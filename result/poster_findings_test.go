@@ -28,7 +28,10 @@ func TestTurnManifestFindingsReachThePostedPayload(t *testing.T) {
 	cases := []struct {
 		name     string
 		findings string // the manifest's findings value; "" omits the key
-		want     []map[string]any
+		// members, when set, replaces the findings member with raw JSON
+		// object members, for cases that need several or case-variant keys.
+		members string
+		want    []map[string]any
 		// wantRaw is the exact posted findings JSON; "" means the key
 		// must be absent from the posted manifest.
 		wantRaw string
@@ -65,6 +68,20 @@ func TestTurnManifestFindingsReachThePostedPayload(t *testing.T) {
 		// A non-empty list the runner cannot read any finding from is not a
 		// clean review: it stays unknown rather than posting `[]`.
 		{name: "unreadable findings post no key", findings: `[{"severity":"high"},{}]`},
+		// Only the exact-case "findings" member counts. encoding/json would
+		// otherwise match "Findings" case-insensitively and let it overwrite
+		// the canonical value.
+		{name: "case-variant empty list cannot replace a canonical null", members: `"findings":null,"Findings":[]`},
+		{
+			name:    "case-variant empty list cannot erase canonical findings",
+			members: `"findings":[{"id":"B1","blocking":true,"severity":"high","title":"t"}],"Findings":[]`,
+			want:    []map[string]any{{"id": "B1", "blocking": true, "severity": "high", "title": "t", "category": "other"}},
+			wantRaw: `[{"id":"B1","category":"other","severity":"high","blocking":true,"title":"t"}]`,
+		},
+		{name: "case-variant empty list alone posts no key", members: `"Findings":[]`},
+		{name: "case-variant list alone posts no key", members: `"FINDINGS":[{"id":"B1","title":"t"}]`},
+		// Duplicate exact-case members follow standard JSON: the last wins.
+		{name: "duplicate exact-case findings: last wins", members: `"findings":[{"id":"B1","title":"t"}],"findings":[]`, want: []map[string]any{}, wantRaw: `[]`},
 		// A findings value that is not an array is discarded; it never costs
 		// the rest of the manifest (summary, verdicts), which the runner
 		// accepted before findings were parsed at all.
@@ -98,7 +115,10 @@ func TestTurnManifestFindingsReachThePostedPayload(t *testing.T) {
 			t.Run(tc.name+"/"+p.name, func(t *testing.T) {
 				t.Parallel()
 				manifest := `{"schemaVersion":1,"verdict":"passed","reviewVerdict":"REQUEST_CHANGES","summary":"s"}`
-				if tc.findings != "" {
+				switch {
+				case tc.members != "":
+					manifest = `{"schemaVersion":1,"verdict":"passed","reviewVerdict":"REQUEST_CHANGES","summary":"s",` + tc.members + `}`
+				case tc.findings != "":
 					manifest = `{"schemaVersion":1,"verdict":"passed","reviewVerdict":"REQUEST_CHANGES","summary":"s","findings":` + tc.findings + `}`
 				}
 				m, err := p.parse(t, manifest)

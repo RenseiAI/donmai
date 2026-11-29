@@ -8,6 +8,7 @@ package agent
 // wire format consumed by QueuedWork.resolvedProfile readers.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1177,7 +1178,46 @@ type TurnManifest struct {
 	//
 	// `omitzero` (not `omitempty`) carries that distinction: it omits only a
 	// nil slice, where `omitempty` would also drop the explicit empty list.
+	//
+	// It is decoded only from the exact-case "findings" member; see
+	// [TurnManifest.UnmarshalJSON].
 	Findings TurnManifestFindings `json:"findings,omitzero"`
+}
+
+// UnmarshalJSON decodes a manifest with the standard rules for every field
+// except Findings, which it reads ONLY from the exact-case "findings" member.
+//
+// encoding/json matches object keys case-insensitively, so without this an
+// agent-written `"findings":null,"Findings":[]` would let the non-canonical
+// member overwrite the canonical one and post "known empty" for a manifest
+// whose findings were unknown (and a trailing `"Findings":[]` would erase a
+// canonical list of real findings). Case variants of the key are ignored.
+// Duplicate exact-case "findings" members follow standard JSON decoding:
+// the last one wins. A malformed findings value never fails the manifest
+// ([TurnManifestFindings.UnmarshalJSON] never errors).
+func (m *TurnManifest) UnmarshalJSON(data []byte) error {
+	if string(bytes.TrimSpace(data)) == "null" {
+		return nil
+	}
+	// plain has TurnManifest's fields but not this method, so decoding into
+	// it cannot recurse.
+	type plain TurnManifest
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return fmt.Errorf("decode turn manifest: %w", err)
+	}
+	p.Findings = nil
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil {
+		return fmt.Errorf("decode turn manifest members: %w", err)
+	}
+	if raw, ok := members["findings"]; ok {
+		if err := p.Findings.UnmarshalJSON(raw); err != nil {
+			return fmt.Errorf("decode turn manifest findings: %w", err)
+		}
+	}
+	*m = TurnManifest(p)
+	return nil
 }
 
 // TurnManifestFindings is the manifest's findings list. It decodes
