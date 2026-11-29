@@ -18,13 +18,20 @@ import (
 // the findings the control plane receives. Findings used to be dropped at
 // parse (the manifest type had no field), so a REQUEST_CHANGES review posted
 // no blocking finding at all.
+//
+// The posted key is tri-state: an explicit `[]` must arrive as
+// `"findings":[]` (reviewed, nothing found), while an absent or non-array
+// value must leave the key out (unknown). Both used to post no key at all.
 func TestTurnManifestFindingsReachThePostedPayload(t *testing.T) {
 	t.Parallel()
 	long := strings.Repeat("x", 300)
 	cases := []struct {
 		name     string
-		findings string
+		findings string // the manifest's findings value; "" omits the key
 		want     []map[string]any
+		// wantRaw is the exact posted findings JSON; "" means the key
+		// must be absent from the posted manifest.
+		wantRaw string
 	}{
 		{
 			name: "gate rows round-trip with blocking first and defaults filled",
@@ -36,6 +43,8 @@ func TestTurnManifestFindingsReachThePostedPayload(t *testing.T) {
 				{"id": "B1", "blocking": true, "severity": "critical", "path": "b.go", "line": float64(10), "title": "nil deref", "fix": "guard it", "category": "needs-real-probe"},
 				{"id": "B2", "blocking": false, "severity": "low", "path": "a.go", "line": float64(3), "title": "nit", "fix": "rename", "category": "other"},
 			},
+			wantRaw: `[{"id":"B1","category":"needs-real-probe","severity":"critical","path":"b.go","line":10,"blocking":true,"title":"nil deref","fix":"guard it"},` +
+				`{"id":"B2","category":"other","severity":"low","path":"a.go","line":3,"blocking":false,"title":"nit","fix":"rename"}]`,
 		},
 		{
 			name: "malformed fields drop the field, never the manifest or the finding",
@@ -46,7 +55,16 @@ func TestTurnManifestFindingsReachThePostedPayload(t *testing.T) {
 			want: []map[string]any{
 				{"blocking": true, "severity": "high", "title": long[:240], "category": "other"},
 			},
+			wantRaw: `[{"category":"other","severity":"high","blocking":true,"title":` + strconvQuote(long[:240]) + `}]`,
 		},
+		// An explicitly empty list is a completed review with nothing found:
+		// the control plane must receive `[]`, not a missing key.
+		{name: "explicit empty findings post an empty list", findings: `[]`, want: []map[string]any{}, wantRaw: `[]`},
+		{name: "explicit empty findings with whitespace post an empty list", findings: "[ \n ]", want: []map[string]any{}, wantRaw: `[]`},
+		{name: "absent findings post no key", findings: ""},
+		// A non-empty list the runner cannot read any finding from is not a
+		// clean review: it stays unknown rather than posting `[]`.
+		{name: "unreadable findings post no key", findings: `[{"severity":"high"},{}]`},
 		// A findings value that is not an array is discarded; it never costs
 		// the rest of the manifest (summary, verdicts), which the runner
 		// accepted before findings were parsed at all.
@@ -79,7 +97,10 @@ func TestTurnManifestFindingsReachThePostedPayload(t *testing.T) {
 		for _, p := range parsers {
 			t.Run(tc.name+"/"+p.name, func(t *testing.T) {
 				t.Parallel()
-				manifest := `{"schemaVersion":1,"verdict":"passed","reviewVerdict":"REQUEST_CHANGES","summary":"s","findings":` + tc.findings + `}`
+				manifest := `{"schemaVersion":1,"verdict":"passed","reviewVerdict":"REQUEST_CHANGES","summary":"s"}`
+				if tc.findings != "" {
+					manifest = `{"schemaVersion":1,"verdict":"passed","reviewVerdict":"REQUEST_CHANGES","summary":"s","findings":` + tc.findings + `}`
+				}
 				m, err := p.parse(t, manifest)
 				if err != nil {
 					t.Fatalf("parse %s manifest: %v", p.name, err)
@@ -95,17 +116,30 @@ func TestTurnManifestFindingsReachThePostedPayload(t *testing.T) {
 					t.Fatalf("Post: %v", err)
 				}
 				var got []map[string]any
+				var gotRaw json.RawMessage
+				sawManifest := false
 				captured.mu.Lock()
 				defer captured.mu.Unlock()
 				for _, body := range captured.bodies {
 					var payload struct {
-						Manifest *struct {
-							Findings []map[string]any `json:"findings"`
-						} `json:"manifest"`
+						Manifest map[string]json.RawMessage `json:"manifest"`
 					}
-					if json.Unmarshal([]byte(body), &payload) == nil && payload.Manifest != nil {
-						got = payload.Manifest.Findings
+					if json.Unmarshal([]byte(body), &payload) != nil || payload.Manifest == nil {
+						continue
 					}
+					sawManifest = true
+					if raw, ok := payload.Manifest["findings"]; ok {
+						gotRaw = raw
+						if err := json.Unmarshal(raw, &got); err != nil {
+							t.Fatalf("posted findings %s are not a list: %v", raw, err)
+						}
+					}
+				}
+				if !sawManifest {
+					t.Fatal("no posted payload carried the manifest")
+				}
+				if string(gotRaw) != tc.wantRaw {
+					t.Fatalf("posted findings JSON\n got %q\nwant %q (empty = key absent)", gotRaw, tc.wantRaw)
 				}
 				gotJSON, _ := json.Marshal(got)
 				wantJSON, _ := json.Marshal(tc.want)

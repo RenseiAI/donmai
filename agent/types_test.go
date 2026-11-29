@@ -415,3 +415,56 @@ func TestEnumValues(t *testing.T) {
 		}
 	}
 }
+
+// TestTurnManifestFindingsWireTriState pins the findings key's three wire
+// states through a decode/encode round trip: an explicit `[]` re-encodes as
+// `"findings":[]` (known empty), an absent key and every non-array value
+// (null, a string, an object) re-encode with the key omitted (unknown), and a
+// list re-encodes as the list.
+func TestTurnManifestFindingsWireTriState(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		findings string // "" omits the key
+		wantNil  bool
+		want     string // expected encoded findings member; "" = key absent
+	}{
+		{name: "explicit empty", findings: `[]`, want: `"findings":[]`},
+		{name: "explicit empty with whitespace", findings: "[\n ]", want: `"findings":[]`},
+		{name: "absent", findings: "", wantNil: true},
+		{name: "null", findings: `null`, wantNil: true},
+		{name: "string", findings: `"none"`, wantNil: true},
+		{name: "object", findings: `{"id":"B1"}`, wantNil: true},
+		{name: "number", findings: `0`, wantNil: true},
+		{name: "list", findings: `[{"id":"B1","title":"t"}]`, want: `"findings":[{"id":"B1","title":"t"}]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw := `{"schemaVersion":1,"verdict":"passed"}`
+			if tc.findings != "" {
+				raw = `{"schemaVersion":1,"verdict":"passed","findings":` + tc.findings + `}`
+			}
+			var m TurnManifest
+			if err := json.Unmarshal([]byte(raw), &m); err != nil {
+				t.Fatalf("decode %s: %v", raw, err)
+			}
+			if (m.Findings == nil) != tc.wantNil {
+				t.Fatalf("decoded findings %#v: nil=%v, want nil=%v", m.Findings, m.Findings == nil, tc.wantNil)
+			}
+			out, err := json.Marshal(m)
+			if err != nil {
+				t.Fatalf("encode: %v", err)
+			}
+			if tc.want == "" {
+				if strings.Contains(string(out), `"findings"`) {
+					t.Fatalf("encoded manifest %s carries a findings key; want it absent", out)
+				}
+				return
+			}
+			if !strings.Contains(string(out), tc.want) {
+				t.Fatalf("encoded manifest %s; want it to contain %s", out, tc.want)
+			}
+		})
+	}
+}

@@ -1167,18 +1167,35 @@ type TurnManifest struct {
 	// decoded tolerantly — a malformed finding never fails the manifest —
 	// and the runner normalizes, orders (blocking first) and bounds the list
 	// before posting (runner.NormalizeManifestFindings).
-	Findings TurnManifestFindings `json:"findings,omitempty"`
+	//
+	// The field is tri-state on the wire, so the control plane can tell "the
+	// review found nothing" from "the agent said nothing about findings":
+	//   - nil (absent, null, or not an array): the key is omitted — unknown;
+	//   - non-nil and empty (the agent wrote `[]`): posted as `"findings":[]`
+	//     — known empty;
+	//   - non-empty: posted as the list.
+	//
+	// `omitzero` (not `omitempty`) carries that distinction: it omits only a
+	// nil slice, where `omitempty` would also drop the explicit empty list.
+	Findings TurnManifestFindings `json:"findings,omitzero"`
 }
 
 // TurnManifestFindings is the manifest's findings list. It decodes
 // tolerantly: a value that is not a JSON array (null, an object, a string)
-// decodes to an empty list rather than failing the manifest, so an agent that
-// writes `"findings": "none"` keeps its summary and verdicts.
+// decodes to nil rather than failing the manifest, so an agent that writes
+// `"findings": "none"` keeps its summary and verdicts. Such a value is
+// treated as ABSENT, not as an empty list: only a real JSON array `[]` means
+// "reviewed, nothing found", so a prose placeholder can never be posted as a
+// clean review.
 type TurnManifestFindings []TurnManifestFinding
 
 // UnmarshalJSON decodes a JSON array of findings and discards any other
-// value. It never returns an error.
+// value. A JSON `[]` decodes to a non-nil empty list (known empty); null and
+// every non-array value decode to nil (absent). It never returns an error.
 func (fs *TurnManifestFindings) UnmarshalJSON(data []byte) error {
+	// encoding/json decodes `[]` into a non-nil empty slice and `null` into
+	// nil; both are what the tri-state needs. Element decoding is tolerant,
+	// so the only error left is a non-array value, which becomes nil.
 	var list []TurnManifestFinding
 	if json.Unmarshal(data, &list) != nil {
 		list = nil
