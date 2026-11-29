@@ -415,3 +415,89 @@ func TestEnumValues(t *testing.T) {
 		}
 	}
 }
+
+// TestTurnManifestFindingsWireTriState pins the findings key's three wire
+// states through a decode/encode round trip: an explicit `[]` re-encodes as
+// `"findings":[]` (known empty), an absent key and every non-array value
+// (null, a string, an object) re-encode with the key omitted (unknown), and a
+// list re-encodes as the list.
+func TestTurnManifestFindingsWireTriState(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		findings string // "" omits the key
+		members  string // raw object members replacing the findings member
+		wantNil  bool
+		want     string // expected encoded findings member; "" = key absent
+	}{
+		{name: "explicit empty", findings: `[]`, want: `"findings":[]`},
+		{name: "explicit empty with whitespace", findings: "[\n ]", want: `"findings":[]`},
+		{name: "absent", findings: "", wantNil: true},
+		{name: "null", findings: `null`, wantNil: true},
+		{name: "string", findings: `"none"`, wantNil: true},
+		{name: "object", findings: `{"id":"B1"}`, wantNil: true},
+		{name: "number", findings: `0`, wantNil: true},
+		{name: "list", findings: `[{"id":"B1","title":"t"}]`, want: `"findings":[{"id":"B1","title":"t"}]`},
+		// Only the exact-case key is read; encoding/json would otherwise
+		// fold "Findings" onto the field and overwrite the canonical value.
+		{name: "case variant cannot replace canonical null", members: `"findings":null,"Findings":[]`, wantNil: true},
+		{name: "case variant cannot erase canonical list", members: `"findings":[{"id":"B1","title":"t"}],"Findings":[]`, want: `"findings":[{"id":"B1","title":"t"}]`},
+		{name: "case variant alone is absent", members: `"Findings":[]`, wantNil: true},
+		{name: "case variant before canonical is ignored", members: `"FINDINGS":[{"id":"B9"}],"findings":[]`, want: `"findings":[]`},
+		{name: "duplicate exact-case key: last wins", members: `"findings":[{"id":"B1"}],"findings":[]`, want: `"findings":[]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw := `{"schemaVersion":1,"verdict":"passed"}`
+			switch {
+			case tc.members != "":
+				raw = `{"schemaVersion":1,"verdict":"passed",` + tc.members + `}`
+			case tc.findings != "":
+				raw = `{"schemaVersion":1,"verdict":"passed","findings":` + tc.findings + `}`
+			}
+			var m TurnManifest
+			if err := json.Unmarshal([]byte(raw), &m); err != nil {
+				t.Fatalf("decode %s: %v", raw, err)
+			}
+			if (m.Findings == nil) != tc.wantNil {
+				t.Fatalf("decoded findings %#v: nil=%v, want nil=%v", m.Findings, m.Findings == nil, tc.wantNil)
+			}
+			out, err := json.Marshal(m)
+			if err != nil {
+				t.Fatalf("encode: %v", err)
+			}
+			if tc.want == "" {
+				if strings.Contains(string(out), `"findings"`) {
+					t.Fatalf("encoded manifest %s carries a findings key; want it absent", out)
+				}
+				return
+			}
+			if !strings.Contains(string(out), tc.want) {
+				t.Fatalf("encoded manifest %s; want it to contain %s", out, tc.want)
+			}
+		})
+	}
+}
+
+// TestTurnManifestUnmarshalKeepsOtherFields pins that the exact-key findings
+// decode leaves every other field on the standard decoding rules, a JSON null
+// is a no-op, and a malformed object still errors.
+func TestTurnManifestUnmarshalKeepsOtherFields(t *testing.T) {
+	t.Parallel()
+	var m TurnManifest
+	raw := `{"schemaVersion":1,"verdict":"failed","Summary":"s","reviewVerdict":"REQUEST_CHANGES","repositories":[{"name":"r"}],"findings":[{"id":"B1"}]}`
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if m.SchemaVersion != 1 || m.Verdict != "failed" || m.Summary != "s" || m.ReviewVerdict != "REQUEST_CHANGES" ||
+		m.Repositories == nil || len(*m.Repositories) != 1 || len(m.Findings) != 1 || m.Findings[0].ID != "B1" {
+		t.Fatalf("decoded manifest %+v lost a field", m)
+	}
+	if err := json.Unmarshal([]byte(`null`), &m); err != nil || m.Verdict != "failed" {
+		t.Fatalf("null decode: err=%v manifest=%+v; want a no-op", err, m)
+	}
+	if err := json.Unmarshal([]byte(`{"schemaVersion":"one"}`), &m); err == nil {
+		t.Fatal("a wrongly typed schemaVersion decoded without error")
+	}
+}

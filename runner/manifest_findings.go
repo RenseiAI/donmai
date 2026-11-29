@@ -50,7 +50,20 @@ var (
 // and a finding too large for the byte budget on its own is shortened.
 // Blocking findings sort first (stable), then the list is cut to
 // MaxManifestFindings and MaxManifestFindingsBytes.
+//
+// It preserves the absent/known-empty distinction of
+// [agent.TurnManifest.Findings]: nil in is nil out (absent), and an
+// explicitly empty list in is a non-nil empty list out (reviewed, nothing
+// found). A non-empty list whose every finding is dropped returns nil, not an
+// empty list: the agent reported findings the runner could not read, so
+// posting "nothing found" would misstate the review.
 func NormalizeManifestFindings(in []agent.TurnManifestFinding) []agent.TurnManifestFinding {
+	if in == nil {
+		return nil
+	}
+	if len(in) == 0 {
+		return []agent.TurnManifestFinding{}
+	}
 	out := make([]agent.TurnManifestFinding, 0, len(in))
 	for _, f := range in {
 		f.ID = strings.TrimSpace(f.ID)

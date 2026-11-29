@@ -8,6 +8,7 @@ package agent
 // wire format consumed by QueuedWork.resolvedProfile readers.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1167,18 +1168,74 @@ type TurnManifest struct {
 	// decoded tolerantly — a malformed finding never fails the manifest —
 	// and the runner normalizes, orders (blocking first) and bounds the list
 	// before posting (runner.NormalizeManifestFindings).
-	Findings TurnManifestFindings `json:"findings,omitempty"`
+	//
+	// The field is tri-state on the wire, so the control plane can tell "the
+	// review found nothing" from "the agent said nothing about findings":
+	//   - nil (absent, null, or not an array): the key is omitted — unknown;
+	//   - non-nil and empty (the agent wrote `[]`): posted as `"findings":[]`
+	//     — known empty;
+	//   - non-empty: posted as the list.
+	//
+	// `omitzero` (not `omitempty`) carries that distinction: it omits only a
+	// nil slice, where `omitempty` would also drop the explicit empty list.
+	//
+	// It is decoded only from the exact-case "findings" member; see
+	// [TurnManifest.UnmarshalJSON].
+	Findings TurnManifestFindings `json:"findings,omitzero"`
+}
+
+// UnmarshalJSON decodes a manifest with the standard rules for every field
+// except Findings, which it reads ONLY from the exact-case "findings" member.
+//
+// encoding/json matches object keys case-insensitively, so without this an
+// agent-written `"findings":null,"Findings":[]` would let the non-canonical
+// member overwrite the canonical one and post "known empty" for a manifest
+// whose findings were unknown (and a trailing `"Findings":[]` would erase a
+// canonical list of real findings). Case variants of the key are ignored.
+// Duplicate exact-case "findings" members follow standard JSON decoding:
+// the last one wins. A malformed findings value never fails the manifest
+// ([TurnManifestFindings.UnmarshalJSON] never errors).
+func (m *TurnManifest) UnmarshalJSON(data []byte) error {
+	if string(bytes.TrimSpace(data)) == "null" {
+		return nil
+	}
+	// plain has TurnManifest's fields but not this method, so decoding into
+	// it cannot recurse.
+	type plain TurnManifest
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return fmt.Errorf("decode turn manifest: %w", err)
+	}
+	p.Findings = nil
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil {
+		return fmt.Errorf("decode turn manifest members: %w", err)
+	}
+	if raw, ok := members["findings"]; ok {
+		if err := p.Findings.UnmarshalJSON(raw); err != nil {
+			return fmt.Errorf("decode turn manifest findings: %w", err)
+		}
+	}
+	*m = TurnManifest(p)
+	return nil
 }
 
 // TurnManifestFindings is the manifest's findings list. It decodes
 // tolerantly: a value that is not a JSON array (null, an object, a string)
-// decodes to an empty list rather than failing the manifest, so an agent that
-// writes `"findings": "none"` keeps its summary and verdicts.
+// decodes to nil rather than failing the manifest, so an agent that writes
+// `"findings": "none"` keeps its summary and verdicts. Such a value is
+// treated as ABSENT, not as an empty list: only a real JSON array `[]` means
+// "reviewed, nothing found", so a prose placeholder can never be posted as a
+// clean review.
 type TurnManifestFindings []TurnManifestFinding
 
 // UnmarshalJSON decodes a JSON array of findings and discards any other
-// value. It never returns an error.
+// value. A JSON `[]` decodes to a non-nil empty list (known empty); null and
+// every non-array value decode to nil (absent). It never returns an error.
 func (fs *TurnManifestFindings) UnmarshalJSON(data []byte) error {
+	// encoding/json decodes `[]` into a non-nil empty slice and `null` into
+	// nil; both are what the tri-state needs. Element decoding is tolerant,
+	// so the only error left is a non-array value, which becomes nil.
 	var list []TurnManifestFinding
 	if json.Unmarshal(data, &list) != nil {
 		list = nil

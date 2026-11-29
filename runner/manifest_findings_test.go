@@ -61,3 +61,35 @@ func TestNormalizeManifestFindingsClipsAnOversizedFinding(t *testing.T) {
 		t.Fatalf("posted findings are %d bytes; cap is %d", len(data), MaxManifestFindingsBytes)
 	}
 }
+
+// TestNormalizeManifestFindingsPreservesKnownEmpty pins the absent vs
+// known-empty distinction through normalization: nil stays nil (the posted
+// key is omitted), an explicit empty list stays a non-nil empty list (posted
+// as `[]`), and a non-empty list with no readable finding becomes nil rather
+// than claiming a clean review.
+func TestNormalizeManifestFindingsPreservesKnownEmpty(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		in      []agent.TurnManifestFinding
+		wantNil bool
+		wantLen int
+	}{
+		{name: "nil is absent", in: nil, wantNil: true},
+		{name: "explicit empty is known empty", in: []agent.TurnManifestFinding{}, wantNil: false},
+		{name: "all findings unreadable is absent", in: []agent.TurnManifestFinding{{Severity: "high"}, {}}, wantNil: true},
+		{name: "readable finding is kept", in: []agent.TurnManifestFinding{{ID: "B1", Title: "t"}}, wantLen: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := NormalizeManifestFindings(tc.in)
+			if (got == nil) != tc.wantNil {
+				t.Fatalf("NormalizeManifestFindings(%#v) = %#v; nil=%v, want nil=%v", tc.in, got, got == nil, tc.wantNil)
+			}
+			if len(got) != tc.wantLen {
+				t.Fatalf("NormalizeManifestFindings kept %d findings; want %d", len(got), tc.wantLen)
+			}
+		})
+	}
+}
