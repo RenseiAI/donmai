@@ -10,6 +10,12 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.19 — 2026-11-29
+
+### Fixes
+
+- Preserve an explicitly empty findings list in the posted turn manifest
+
 ## v0.73.18 — 2026-11-28
 
 ### Features
