@@ -198,6 +198,11 @@ func (q *quotaState) recordClaudeSlotAttempt(home, accountID string, probed agen
 	if q.claudeAttempts == nil {
 		q.claudeAttempts = make(map[string]claudeSlotAttempt)
 	}
+	// Ordered writes: a late completion from an older attempt never
+	// replaces a newer result, for the slot or the default projection.
+	if existing, ok := q.claudeAttempts[home]; ok && existing.at.After(at) {
+		return
+	}
 	// A usage read without an attributable login is unknown, even when the
 	// slot previously verified: the windows cannot be attributed to any
 	// account, so the local attempt carries no windows and no verdict.
@@ -243,6 +248,11 @@ func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed
 	defer q.mu.Unlock()
 	if q.codexAttempts == nil {
 		q.codexAttempts = make(map[string]codexSlotAttempt)
+	}
+	// Ordered writes: a late completion from an older attempt never
+	// replaces a newer result, for the slot or the default projection.
+	if existing, ok := q.codexAttempts[home]; ok && existing.at.After(at) {
+		return
 	}
 	q.codexAttempts[home] = codexSlotAttempt{at: at, accountID: accountID, plan: plan, limits: probed, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at)}
 	if !isDefault {

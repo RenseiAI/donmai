@@ -8,13 +8,17 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/observation"
+	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 )
 
 // quotaSlot is the quota state of one config home a harness reads its
-// login from. configHome "" is the harness's default home.
+// login from. configHome "" is the harness's default home. timedOut
+// marks a scan whose probe for this slot overran: only that slot reports
+// readiness unknown with a scan_timeout reason.
 type quotaSlot struct {
 	configHome string
 	accounts   []agent.UsageAccount
+	timedOut   bool
 }
 
 // subscriptionProviders maps a quota harness onto the subscription
@@ -34,7 +38,7 @@ func (d *Daemon) ObservationReport() *observation.Report {
 		return nil
 	}
 	slots := append([]quotaSlot{{accounts: d.quota.snapshot()}}, d.extraQuotaSlots()...)
-	report, err := subscriptionLoginReport(slots, time.Now(), false)
+	report, err := subscriptionLoginReport(slots, time.Now())
 	if err != nil {
 		slog.Warn("daemon: subscription-login observations omitted", "err", err)
 		return nil
@@ -42,18 +46,67 @@ func (d *Daemon) ObservationReport() *observation.Report {
 	return report
 }
 
-// extraQuotaSlots is the seam for logins read from config homes other
-// than each harness's default. No extra homes are configured yet.
-func (d *Daemon) extraQuotaSlots() []quotaSlot { return nil }
+// extraQuotaSlots projects the declared Codex extras: one slot per home
+// in the current scan plan, joined by canonical home key to the copied
+// attempt. A declared extra with no attempt yet reports an unknown,
+// host-scoped item; a removed home is omitted even when its attempt is
+// still cached. The default snapshot stays exactly once in the caller.
+func (d *Daemon) extraQuotaSlots() []quotaSlot {
+	if d == nil || d.quota == nil {
+		return nil
+	}
+	var extras []string
+	if cfg := d.Config(); cfg != nil {
+		extras = cfg.QuotaProbeHomes[agent.UsageHarnessCodex]
+	}
+	if len(extras) == 0 {
+		return nil
+	}
+	plan := buildCodexScanPlan(extras)
+	if len(plan) <= 1 {
+		return nil
+	}
+	q := d.quota
+	q.mu.Lock()
+	copied := make(map[string]codexSlotAttempt, len(plan)-1)
+	for _, slot := range plan[1:] {
+		if att, ok := q.codexAttempts[slot.key]; ok {
+			copied[slot.key] = codexSlotAttempt{
+				at: att.at, accountID: att.accountID, plan: att.plan,
+				limits: copyUsageLimits(&att.limits), auth: copyAuthCheck(att.auth),
+			}
+		}
+	}
+	q.mu.Unlock()
+	out := make([]quotaSlot, 0, len(plan)-1)
+	for _, slot := range plan[1:] {
+		if att, ok := copied[slot.key]; ok {
+			out = append(out, quotaSlot{
+				configHome: slot.key,
+				accounts: []agent.UsageAccount{{
+					ID: att.accountID, Provider: agent.UsageHarnessCodex, Plan: att.plan,
+					LimitID: providercodex.CodexMainLimitID, Limits: att.limits, AuthCheck: att.auth,
+				}},
+			})
+			continue
+		}
+		out = append(out, quotaSlot{
+			configHome: slot.key,
+			accounts:   []agent.UsageAccount{{Provider: agent.UsageHarnessCodex}},
+		})
+	}
+	return out
+}
 
 // subscriptionLoginReport builds one item per (harness, slot). It returns
-// nil, nil when no slot holds quota state. timedOut marks a scan whose
-// probes overran: every item then reports readiness unknown.
-func subscriptionLoginReport(slots []quotaSlot, now time.Time, timedOut bool) (*observation.Report, error) {
+// nil, nil when no slot holds quota state. Each slot carries its own
+// timeout: only unfinished slots report readiness unknown with a
+// scan_timeout reason, so a blocked extra never downgrades siblings.
+func subscriptionLoginReport(slots []quotaSlot, now time.Time) (*observation.Report, error) {
 	var items []observation.Item
 	for _, slot := range slots {
 		for _, account := range slot.accounts {
-			item, err := subscriptionLoginItem(slot.configHome, account, now, timedOut)
+			item, err := subscriptionLoginItem(slot.configHome, account, now, slot.timedOut)
 			if err != nil {
 				return nil, err
 			}

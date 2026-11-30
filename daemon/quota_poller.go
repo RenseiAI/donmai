@@ -50,8 +50,9 @@ func (d *Daemon) quotaProbes() map[string]quotaProbeFunc {
 }
 
 // defaultQuotaProbes builds the on-demand observation probes: the default
-// home of each configured harness only. Extras are never published, so the
-// observation scan must not wait for them; a slow extra would otherwise
+// home of each configured harness, plus declared Codex extras. Claude
+// stays default-only: extras are never published for it, so the
+// on-demand scan never waits for them; a slow extra would otherwise
 // downgrade an already-verified default to unknown on timeout.
 func (d *Daemon) defaultQuotaProbes() map[string]quotaProbeFunc {
 	probes := map[string]quotaProbeFunc{}
@@ -59,7 +60,11 @@ func (d *Daemon) defaultQuotaProbes() map[string]quotaProbeFunc {
 		return probes
 	}
 	if bin := d.opts.QuotaProbeBinaries[agent.UsageHarnessCodex]; bin != "" {
-		probes[agent.UsageHarnessCodex] = codexQuotaProbe(bin, true, nil)
+		var extras []string
+		if cfg := d.Config(); cfg != nil {
+			extras = cfg.QuotaProbeHomes[agent.UsageHarnessCodex]
+		}
+		probes[agent.UsageHarnessCodex] = codexQuotaProbe(bin, true, extras)
 	}
 	if bin := d.opts.QuotaProbeBinaries[agent.UsageHarnessClaude]; bin != "" {
 		probes[agent.UsageHarnessClaude] = claudeQuotaProbe(bin, nil)
