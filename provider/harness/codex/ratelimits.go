@@ -542,6 +542,18 @@ func (p *Provider) ProbeQuota(ctx context.Context) (accountID, plan string, prob
 	return decodeRateLimitsRead(resp, checkedAt)
 }
 
+// QuotaAndPrograms is one completed selected-login attempt: the login's
+// opaque account identity, plan slug and mapped quota snapshot together
+// with that slot's current public program groups. Programs is nil when
+// the catalog walk did not complete; a failed or incomplete walk never
+// changes the quota result while the parent attempt is live.
+type QuotaAndPrograms struct {
+	AccountID string
+	Plan      string
+	Limits    agent.UsageLimits
+	Programs  []AccessProgramGroup
+}
+
 // ProbeQuotaForLogin reads quota for exactly one login through a probe-owned
 // app-server, bound by the caller's deadline from construction through
 // shutdown. sourceHome selects the login: empty preserves the default host
@@ -558,8 +570,28 @@ func (p *Provider) ProbeQuota(ctx context.Context) (accountID, plan string, prob
 // refusal stays answered. The private home is
 // joined before removal and retained when writer quiescence cannot be proved.
 func ProbeQuotaForLogin(ctx context.Context, opts Options, sourceHome string) (accountID, plan string, probed agent.UsageLimits) {
-	fail := func() (string, string, agent.UsageLimits) {
-		return "", "", agent.MakeUnavailableUsageLimits(agent.ISOTime(time.Now()), agent.UsageUnavailableProbeFailed, "Codex did not answer the usage request.")
+	res := probeSelectedLogin(ctx, opts, sourceHome, false)
+	return res.AccountID, res.Plan, res.Limits
+}
+
+// ProbeQuotaAndProgramsForLogin reads quota and public access programs for
+// one login through one probe-owned app-server. One quota read, then one
+// catalog walk on the same provider under a 3-second child deadline; a
+// failed walk yields zero groups with quota preserved, and cancellation
+// clears identity, plan, quota and groups together.
+func ProbeQuotaAndProgramsForLogin(ctx context.Context, opts Options, sourceHome string) QuotaAndPrograms {
+	return probeSelectedLogin(ctx, opts, sourceHome, true)
+}
+
+// probeSelectedLogin owns one app-server from construction through shutdown
+// for the selected login. When withPrograms is false it performs exactly one
+// quota read and zero catalog requests; when true it performs exactly one
+// quota read followed by one catalog walk on the same provider. Home
+// selection, startup, decode and shutdown are shared so the quota-only path
+// cannot drift from the combined path.
+func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, withPrograms bool) (result QuotaAndPrograms) {
+	fail := func() QuotaAndPrograms {
+		return QuotaAndPrograms{AccountID: "", Plan: "", Limits: agent.MakeUnavailableUsageLimits(agent.ISOTime(time.Now()), agent.UsageUnavailableProbeFailed, "Codex did not answer the usage request.")}
 	}
 	if ctx == nil || ctx.Err() != nil {
 		return fail()
@@ -605,27 +637,28 @@ func ProbeQuotaForLogin(ctx context.Context, opts Options, sourceHome string) (a
 	// at any point — including during shutdown after a successful read or
 	// a live login refusal — supersedes every outcome with unknown: the
 	// daemon must not record a fresh login verdict for an attempt it
-	// cancelled. Only an uncancelled refusal stays answered.
+	// cancelled. Only an uncancelled refusal stays answered. Groups clear
+	// together with identity, plan and quota verdict.
 	defer func() {
 		_ = provider.Shutdown(ctx)
 		if ctx.Err() != nil {
-			accountID, plan, probed = fail()
+			result = fail()
 		}
 	}()
 	if err := provider.ensureProbeStarted(ctx); err != nil {
-		accountID, plan, probed = fail()
-		return accountID, plan, probed
+		result = fail()
+		return result
 	}
 	provider.startMu.Lock()
 	client := provider.client
 	provider.startMu.Unlock()
 	if client == nil {
-		accountID, plan, probed = fail()
-		return accountID, plan, probed
+		result = fail()
+		return result
 	}
 	if ctx.Err() != nil {
-		accountID, plan, probed = fail()
-		return accountID, plan, probed
+		result = fail()
+		return result
 	}
 	// A single read serves identity, plan and windows from the same reply:
 	// discarding it for a second read would publish nothing on a cold cache
@@ -637,24 +670,45 @@ func ProbeQuotaForLogin(ctx context.Context, opts Options, sourceHome string) (a
 	if err != nil {
 		out := agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, RateLimitsFailureMessage(err))
 		out.Unavailable.Answered = answeredByAppServer(client, err)
-		accountID, plan, probed = "", "", out
-		return accountID, plan, probed
+		result = QuotaAndPrograms{AccountID: "", Plan: "", Limits: out}
+		return result
 	}
 	var resp rateLimitsReadResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		accountID, plan, probed = fail()
-		return accountID, plan, probed
+		result = fail()
+		return result
 	}
 	if ctx.Err() != nil {
-		accountID, plan, probed = fail()
-		return accountID, plan, probed
+		result = fail()
+		return result
 	}
-	accountID, plan, probed = decodeRateLimitsRead(resp, checkedAt)
+	accountID, plan, probed := decodeRateLimitsRead(resp, checkedAt)
 	if ctx.Err() != nil {
-		accountID, plan, probed = fail()
-		return accountID, plan, probed
+		result = fail()
+		return result
 	}
-	return accountID, plan, probed
+	result = QuotaAndPrograms{AccountID: accountID, Plan: plan, Limits: probed}
+	if !withPrograms {
+		return result
+	}
+	// One catalog walk on the same live provider that answered the quota
+	// read. The walk runs under a single 3-second child deadline across all
+	// pages; the per-request RPC timeout still applies per call. Never open
+	// a second provider. Complete groups only: any failure yields zero
+	// groups and preserves the successful quota read while the parent is
+	// live. No catalog payload, error or secret enters diagnostics.
+	walkCtx, walkCancel := context.WithTimeout(ctx, RateLimitsProbeTimeout)
+	groups, walkErr := provider.ProbeAccessPrograms(walkCtx)
+	walkCancel()
+	if walkErr != nil {
+		groups = nil
+	}
+	if ctx.Err() != nil {
+		result = fail()
+		return result
+	}
+	result.Programs = groups
+	return result
 }
 
 // rateLimitsRefusalCode is the JSON-RPC code the app-server answers a
