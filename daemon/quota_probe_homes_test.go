@@ -12,6 +12,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/observation"
 )
 
 // writeClaudeMarkerCLI writes a stand-in claude binary that answers for
@@ -321,5 +322,283 @@ func TestLoadConfig_QuotaProbeHomesRejectsAuthoredEmptyElements(t *testing.T) {
 	}
 	if _, err := LoadConfig(ok); err != nil {
 		t.Errorf("omitted (null) list rejected: %v", err)
+	}
+}
+
+// decodeScanItems decodes a scan report's items for slot assertions.
+func decodeScanItems(t *testing.T, report interface{}) ([]map[string]any, string) {
+	t.Helper()
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	return decoded.Items, string(raw)
+}
+
+func itemUsedSet(item map[string]any) map[float64]bool {
+	out := map[float64]bool{}
+	attrs, _ := item["attributes"].(map[string]any)
+	allowances, _ := attrs["allowances"].([]any)
+	for _, a := range allowances {
+		am, _ := a.(map[string]any)
+		windows, _ := am["windows"].([]any)
+		for _, w := range windows {
+			wm, _ := w.(map[string]any)
+			if f, ok := wm["used"].(float64); ok {
+				out[f] = true
+			}
+		}
+	}
+	return out
+}
+
+// TestScanObservations_CodexDeclaredExtrasReportPerSlot drives the production
+// scan with default and declared extra homes: each home is read once and the
+// report carries one item per slot with its hashed key and primary window.
+func TestScanObservations_CodexDeclaredExtrasReportPerSlot(t *testing.T) {
+	skipWithoutShell(t)
+	root := t.TempDir()
+	def := filepath.Join(root, "def")
+	a := filepath.Join(root, "home-a")
+	writeCodexHome(t, def, "default")
+	writeCodexHome(t, a, "home-a")
+	probeLog := filepath.Join(root, "probes.log")
+	bin := writeCodexCountingCLI(t, probeLog)
+	t.Setenv("CODEX_HOME", def)
+	d := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessCodex: bin}})
+	d.config = &Config{QuotaProbeHomes: map[string][]string{agent.UsageHarnessCodex: {a, a}}}
+	result, err := d.ScanObservations(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if lines := codexProbeLines(t, probeLog); len(lines) != 2 {
+		t.Fatalf("codex probes = %v, want one read per declared home", lines)
+	}
+	items, raw := decodeScanItems(t, result.Report)
+	if len(items) != 2 {
+		t.Fatalf("items = %d, want default plus extra: %s", len(items), raw)
+	}
+	bySlot := map[string]map[string]any{}
+	for _, it := range items {
+		bySlot[it["slot"].(string)] = it
+	}
+	defSlot, extraSlot := observation.SlotFor("codex", ""), observation.SlotFor("codex", normalizeCodexProbeHome(a))
+	defItem, ok1 := bySlot[defSlot]
+	extraItem, ok2 := bySlot[extraSlot]
+	if !ok1 || !ok2 {
+		t.Fatalf("slots = %v, want %q and %q", bySlot, defSlot, extraSlot)
+	}
+	if defItem["itemKey"] != observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "fixture-codex-default", "") {
+		t.Errorf("default key = %v", defItem["itemKey"])
+	}
+	if extraItem["itemKey"] != observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "fixture-codex-a", "") {
+		t.Errorf("extra key = %v", extraItem["itemKey"])
+	}
+	if !itemUsedSet(defItem)[10] || !itemUsedSet(extraItem)[11] {
+		t.Errorf("primary usage missing 10/11: %s", raw)
+	}
+	for _, secret := range []string{"fixture-codex-a", "fixture-codex-default", def, a} {
+		if strings.Contains(raw, secret) {
+			t.Errorf("report carries %q", secret)
+		}
+	}
+}
+
+// writeCodexHangingExtraCLI answers the default login at once but never
+// answers a home-a login, so a shortened scan deadline leaves it pending.
+func writeCodexHangingExtraCLI(t *testing.T, probeLog string) string {
+	t.Helper()
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *rateLimits/read*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      [ -n "$id" ] || continue
+      marker=$(cat "$CODEX_HOME/auth.json" 2>/dev/null)
+      case "$marker" in *home-a*) sleep 30;; esac
+      printf '%s\n' "$marker" >> "` + probeLog + `"
+      case "$marker" in *home-a*) acct="fixture-codex-a"; p1=11;; *) acct="fixture-codex-default"; p1=10;; esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"accountId":"%s","rateLimits":{"limitId":"codex","planType":"team","primary":{"usedPercent":%s,"resetsAt":1893456000,"windowDurationMins":300}}}}\n' "$id" "$acct" "$p1"
+      ;;
+    *initialize*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      [ -n "$id" ] || continue
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"codexHome":"%s"}}\n' "$id" "$CODEX_HOME"
+      ;;
+  esac
+done
+`
+	path := filepath.Join(t.TempDir(), "fake-codex-hang")
+	if err := testexec.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatalf("write hanging CLI: %v", err)
+	}
+	return path
+}
+
+// TestScanObservations_CodexSlowExtraKeepsDefaultReadyAndOrdersWrites pins
+// per-slot deadlines and ordered writes: a blocked extra stays unknown while
+// the verified default stays ready, and an older same-home completion never
+// replaces a newer result.
+func TestScanObservations_CodexSlowExtraKeepsDefaultReadyAndOrdersWrites(t *testing.T) {
+	skipWithoutShell(t)
+	root := t.TempDir()
+	def := filepath.Join(root, "def")
+	a := filepath.Join(root, "home-a")
+	writeCodexHome(t, def, "default")
+	writeCodexHome(t, a, "home-a")
+	probeLog := filepath.Join(root, "probes.log")
+	bin := writeCodexHangingExtraCLI(t, probeLog)
+	t.Setenv("CODEX_HOME", def)
+	d := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessCodex: bin}})
+	d.config = &Config{QuotaProbeHomes: map[string][]string{agent.UsageHarnessCodex: {a}}}
+	d.observationScan.timeout = 2 * time.Second
+	result, err := d.ScanObservations(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	items, raw := decodeScanItems(t, result.Report)
+	bySlot := map[string]map[string]any{}
+	for _, it := range items {
+		bySlot[it["slot"].(string)] = it
+	}
+	defItem := bySlot[observation.SlotFor("codex", "")]
+	extraItem := bySlot[observation.SlotFor("codex", normalizeCodexProbeHome(a))]
+	if len(items) != 2 || defItem == nil || extraItem == nil {
+		t.Fatalf("items = %s, want default ready plus unknown extra", raw)
+	}
+	if defItem["readiness"].(map[string]any)["state"] != "ready" {
+		t.Errorf("default readiness = %v, want ready: %s", defItem["readiness"], raw)
+	}
+	if extraItem["readiness"].(map[string]any)["state"] != "unknown" {
+		t.Errorf("extra readiness = %v, want unknown: %s", extraItem["readiness"], raw)
+	}
+	homeKey := buildCodexScanPlan(nil)[0].key
+	newerAt := time.Now()
+	olderAt := newerAt.Add(-time.Minute)
+	mkLimits := func(used float64) agent.UsageLimits {
+		return agent.MakeUsageLimits(agent.ISOTime(newerAt), []agent.UsageWindow{{ID: "primary", Kind: agent.UsageWindowSession, UsedPercent: used}})
+	}
+	d.quota.recordCodexSlotAttempt(homeKey, "newer-acct", "team", mkLimits(42), newerAt, true)
+	d.quota.recordCodexSlotAttempt(homeKey, "older-acct", "team", mkLimits(99), olderAt, true)
+	now, err := d.ObservationsNow()
+	if err != nil {
+		t.Fatalf("local read: %v", err)
+	}
+	got, raw := decodeScanItems(t, now.Report)
+	found := false
+	for _, it := range got {
+		if it["itemKey"] == observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "newer-acct", "") && itemUsedSet(it)[42] {
+			found = true
+		}
+		if it["itemKey"] == observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "older-acct", "") {
+			t.Fatalf("stale older attempt replaced the newer result: %s", raw)
+		}
+	}
+	if !found {
+		t.Fatalf("newer account/window missing after stale completion: %s", raw)
+	}
+}
+
+// TestScanObservations_CodexExtrasSharedAcrossConsumersAndRemoval pins that
+// local, heartbeat and queued replies agree on declared slots, and that a
+// removed extra disappears everywhere even while its attempt stays cached.
+func TestScanObservations_CodexExtrasSharedAcrossConsumersAndRemoval(t *testing.T) {
+	skipWithoutShell(t)
+	root := t.TempDir()
+	def := filepath.Join(root, "def")
+	a := filepath.Join(root, "home-a")
+	writeCodexHome(t, def, "default")
+	writeCodexHome(t, a, "home-a")
+	bin := writeCodexCountingCLI(t, filepath.Join(root, "probes.log"))
+	t.Setenv("CODEX_HOME", def)
+	d := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessCodex: bin}})
+	d.config = &Config{QuotaProbeHomes: map[string][]string{agent.UsageHarnessCodex: {a}}}
+	d.observationScan.minInterval = time.Millisecond
+	if _, err := d.ScanObservations(context.Background(), nil); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	want := map[string]bool{observation.SlotFor("codex", ""): false, observation.SlotFor("codex", normalizeCodexProbeHome(a)): false}
+	check := func(name string, report *observation.Report) {
+		t.Helper()
+		items, raw := decodeScanItems(t, report)
+		if len(items) != 2 {
+			t.Fatalf("%s items = %s, want both slots", name, raw)
+		}
+		for _, it := range items {
+			if _, ok := want[it["slot"].(string)]; !ok {
+				t.Fatalf("%s slot %v unexpected: %s", name, it["slot"], raw)
+			}
+		}
+	}
+	now, err := d.ObservationsNow()
+	if err != nil {
+		t.Fatalf("local read: %v", err)
+	}
+	check("local", now.Report)
+	check("heartbeat", d.ObservationReport())
+	if applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{{ID: "q1", Op: observationsScanOp}}); len(applied) != 0 || len(failures) != 0 {
+		t.Fatalf("queue = %v %v, want deferred", applied, failures)
+	}
+	batch := drainOneScanBatch(t, d)
+	check("queued", batch.report)
+	d.config.QuotaProbeHomes[agent.UsageHarnessCodex] = nil
+	d.observationScan.lastAt = time.Now().Add(-2 * observationScanMinInterval)
+	rescanned, err := d.ScanObservations(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	for _, rep := range []*observation.Report{rescanned.Report, d.ObservationReport()} {
+		items, raw := decodeScanItems(t, rep)
+		if len(items) != 1 || items[0]["slot"] != observation.SlotFor("codex", "") {
+			t.Fatalf("after removal report = %s, want only the default", raw)
+		}
+	}
+	now2, err := d.ObservationsNow()
+	if err != nil {
+		t.Fatalf("local reread: %v", err)
+	}
+	if items, raw := decodeScanItems(t, now2.Report); len(items) != 1 {
+		t.Fatalf("local after removal = %s, want only the default", raw)
+	}
+	if _, ok := d.quota.codexSlotAttempt(normalizeCodexProbeHome(a)); !ok {
+		t.Fatal("cached extra attempt missing; removal must be by declaration, not cache loss")
+	}
+}
+
+// TestQuotaSnapshot_IgnoresCodexExtras pins the legacy projection: the
+// heartbeat quota bytes are identical with and without an extra, and the
+// no-extra observation still uses the default slot.
+func TestQuotaSnapshot_IgnoresCodexExtras(t *testing.T) {
+	at := time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
+	plan, limits := quotaPollerFixtureCodex(t, at)
+	mk := func(extra bool) *Daemon {
+		q := &quotaState{}
+		q.noteCodexProbe("fixture-codex-default", plan, limits, at)
+		if extra {
+			q.recordCodexSlotAttempt("/declared/home-a", "fixture-codex-a", "team", limits, at, false)
+		}
+		return &Daemon{quota: q}
+	}
+	rawDef, err := json.Marshal(mk(false).QuotaSnapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawExtra, err := json.Marshal(mk(true).QuotaSnapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawDef) != string(rawExtra) {
+		t.Fatalf("quota with extra = %s, want identical to %s", rawExtra, rawDef)
+	}
+	report := mk(false).ObservationReport()
+	items, raw := decodeScanItems(t, report)
+	if len(items) != 1 || items[0]["slot"] != observation.DefaultSlot {
+		t.Fatalf("no-extra observation = %s, want one default slot", raw)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/observation"
 )
 
@@ -167,10 +168,11 @@ func (s *observationScanner) interval() time.Duration {
 }
 
 // ScanObservations runs a full scan of kinds (all kinds when empty) now:
-// it probes the default home of every quota harness, then reports what
-// the probes found. Extras are never published, so the on-demand scan
-// stays default-only; waiting for them would downgrade a verified default
-// to unknown when the combined scan overruns its timeout.
+// it probes the declared Codex homes plus the default home of every other
+// quota harness, then reports what the probes found. Claude stays
+// default-only; its extras are never published. Each Codex slot is tracked
+// separately, so a blocked extra marks only itself timed out and never
+// downgrades an already-verified default.
 func (d *Daemon) ScanObservations(ctx context.Context, kinds []string) (*ObservationScanResult, error) {
 	if err := checkObservationKinds(kinds); err != nil {
 		return nil, err
@@ -190,14 +192,17 @@ func (d *Daemon) ScanObservations(ctx context.Context, kinds []string) (*Observa
 	s.inFlight, s.lastAt = true, now
 	probes, timeout := s.probes, s.timeout
 	s.mu.Unlock()
-	if probes == nil {
-		probes = d.defaultQuotaProbes()
-	}
 	if timeout == 0 {
 		timeout = observationScanKindTimeout
 	}
-	timedOut := runObservationProbes(ctx, d.quota, probes, timeout)
-	report, err := d.observationReport(time.Now(), timedOut)
+	var report *observation.Report
+	var err error
+	if probes == nil {
+		report, err = d.scanObservationsProduction(ctx, timeout)
+	} else {
+		timedOut := runObservationProbes(ctx, d.quota, probes, timeout)
+		report, err = d.observationReport(time.Now(), timedOut)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.inFlight = false
@@ -223,10 +228,118 @@ func (d *Daemon) ObservationsNow() (*ObservationScanResult, error) {
 }
 
 // observationReport is a full report over every quota slot; it is empty,
-// not nil, when no slot holds quota state.
+// not nil, when no slot holds quota state. timedOut applies to every slot;
+// production scans use scanObservationsProduction for per-slot timeouts.
 func (d *Daemon) observationReport(now time.Time, timedOut bool) (*observation.Report, error) {
 	slots := append([]quotaSlot{{accounts: d.quota.snapshot()}}, d.extraQuotaSlots()...)
-	report, err := subscriptionLoginReport(slots, now, timedOut)
+	if timedOut {
+		for i := range slots {
+			slots[i].timedOut = true
+		}
+	}
+	report, err := subscriptionLoginReport(slots, now)
+	if err == nil && report == nil {
+		report, err = observation.NewReport(now, true, observationKinds, nil)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("observation report: %w", err)
+	}
+	return report, nil
+}
+
+// scanCodexSlotKey identifies one Codex slot's scan probe.
+func scanCodexSlotKey(homeKey string) string { return "codex-slot\x00" + homeKey }
+
+// scanObservationsProduction probes the declared Codex homes per slot plus
+// the default home of every other harness, under the scan deadline. Each
+// slot uses the existing scan plan and probe with its own attempt ceiling,
+// including app-server teardown. Completion is tracked per slot: at the
+// deadline only unfinished slots are marked timed out, so a blocked extra
+// never downgrades a verified default. Attempt start times order overlapping
+// scan and background writes; a late attempt still feeds the cache but its
+// slot already reports timed out.
+func (d *Daemon) scanObservationsProduction(ctx context.Context, timeout time.Duration) (*observation.Report, error) {
+	scanCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var codexBin string
+	if d.opts.QuotaProbeBinaries != nil {
+		codexBin = d.opts.QuotaProbeBinaries[agent.UsageHarnessCodex]
+	}
+	var extras []string
+	if cfg := d.Config(); cfg != nil {
+		extras = cfg.QuotaProbeHomes[agent.UsageHarnessCodex]
+	}
+	plan := buildCodexScanPlan(extras)
+	generic := d.defaultQuotaProbes()
+	delete(generic, agent.UsageHarnessCodex)
+	var mu sync.Mutex
+	completed := map[string]bool{}
+	mark := func(k string) { mu.Lock(); completed[k] = true; mu.Unlock() }
+	var wg sync.WaitGroup
+	for _, slot := range plan {
+		wg.Add(1)
+		go func(slot codexScanSlot) {
+			defer wg.Done()
+			key := scanCodexSlotKey(slot.key)
+			if codexBin == "" {
+				if slot.isDefault {
+					at := time.Now()
+					d.quota.recordCodexSlotAttempt(slot.key, "", "", agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "Codex did not answer the usage request."), at, true)
+				}
+				mark(key)
+				return
+			}
+			if scanCtx.Err() != nil {
+				return
+			}
+			slotCtx, slotCancel := context.WithTimeout(scanCtx, quotaProbeTimeout)
+			at := time.Now()
+			accountID, planName, probed := probeCodexSlot(slotCtx, codexBin, true, slot.dir)
+			slotCancel()
+			d.quota.recordCodexSlotAttempt(slot.key, accountID, planName, probed, at, slot.isDefault)
+			if scanCtx.Err() == nil {
+				mark(key)
+			}
+		}(slot)
+	}
+	for harness, probe := range generic {
+		wg.Add(1)
+		go func(h string, p quotaProbeFunc) {
+			defer wg.Done()
+			p(scanCtx, d.quota)
+			if scanCtx.Err() == nil {
+				mark(h)
+			}
+		}(harness, probe)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-scanCtx.Done():
+	}
+	now := time.Now()
+	mu.Lock()
+	defTimedOut := false
+	if len(plan) > 0 && !completed[scanCodexSlotKey(plan[0].key)] {
+		defTimedOut = true
+	}
+	for h := range generic {
+		if !completed[h] {
+			defTimedOut = true
+			break
+		}
+	}
+	base := quotaSlot{accounts: d.quota.snapshot(), timedOut: defTimedOut}
+	extraSlots := d.extraQuotaSlots()
+	for i := range extraSlots {
+		if !completed[scanCodexSlotKey(extraSlots[i].configHome)] {
+			extraSlots[i].timedOut = true
+		}
+	}
+	mu.Unlock()
+	slots := append([]quotaSlot{base}, extraSlots...)
+	report, err := subscriptionLoginReport(slots, now)
 	if err == nil && report == nil {
 		report, err = observation.NewReport(now, true, observationKinds, nil)
 	}
