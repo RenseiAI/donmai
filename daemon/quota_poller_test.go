@@ -384,6 +384,8 @@ func writeClaudeSlotCLI(t *testing.T, usageLog string) string {
 	t.Setenv("USER", "probe-operator")
 	script := "#!/bin/sh\n" +
 		"case \" $* \" in *\" auth status --json \"*)\n" +
+		"echo \"status $CLAUDE_CONFIG_DIR\" >> \"" + usageLog + ".status\"\n" +
+		"if [ -e \"$CLAUDE_CONFIG_DIR/.hang-status\" ]; then sleep 30; exit 0; fi\n" +
 		"case \"$CLAUDE_CONFIG_DIR\" in *hang*) (sleep 1.5; touch \"" + usageLog + ".survived\") & sleep 30; exit 0;; *home-a*) printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"m\":\"a\"}\\n'; exit 0;; *home-b*|*exhausted*) printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"m\":\"b\"}\\n'; exit 0;; *) printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"m\":\"d\"}\\n'; exit 0;; esac;;\n" +
 		"esac\necho \"usage $CLAUDE_CONFIG_DIR\" >> \"" + usageLog + "\"\n" +
 		"case \"$CLAUDE_CONFIG_DIR\" in *hang*) (sleep 1.5; touch \"" + usageLog + ".survived\") & sleep 30; exit 0;; *home-a*) u='{\"five_hour\":{\"utilization\":11,\"resets_at\":\"2030-01-01T00:00:00Z\"},\"seven_day\":{\"utilization\":12,\"resets_at\":\"2030-01-01T00:00:00Z\"}}';; *exhausted*) u='{\"five_hour\":{\"utilization\":100,\"resets_at\":\"2030-01-01T00:00:00Z\"},\"seven_day\":{\"utilization\":100,\"resets_at\":\"2030-01-01T00:00:00Z\"}}';; *home-b*) u='{\"five_hour\":{\"utilization\":33,\"resets_at\":\"2030-01-01T00:00:00Z\"},\"seven_day\":{\"utilization\":34,\"resets_at\":\"2030-01-01T00:00:00Z\"}}';; *) u='{\"five_hour\":{\"utilization\":10,\"resets_at\":\"2030-01-01T00:00:00Z\"},\"seven_day\":{\"utilization\":20,\"resets_at\":\"2030-01-01T00:00:00Z\"}}';; esac\n" +
@@ -405,6 +407,106 @@ func slotUsageLines(t *testing.T, log string) []string {
 		}
 	}
 	return out
+}
+
+func slotStatusLines(t *testing.T, log string) []string {
+	t.Helper()
+	return slotUsageLines(t, log)
+}
+
+// TestQuotaPoller_ClaudeExpiredIdentityBecomesUnknown proves the scan
+// records an unknown local attempt when the identity read expires after a
+// successful usage reply: the selected extra first verifies, then its
+// status child hangs while a later healthy sibling still records its own
+// login and the default heartbeat keeps its usage.
+func TestQuotaPoller_ClaudeExpiredIdentityBecomesUnknown(t *testing.T) {
+	root := t.TempDir()
+	def := filepath.Join(root, "def")
+	target := filepath.Join(root, "home-a")
+	sibling := filepath.Join(root, "home-b")
+	for _, d := range []string{def, target, sibling} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	usageLog := filepath.Join(root, "u.log")
+	statusLog := usageLog + ".status"
+	bin := writeClaudeSlotCLI(t, usageLog)
+
+	d := driveClaudeScan(t, bin, def, []string{target, sibling})
+	targetKey := normalizeClaudeProbeHome(target)
+	siblingKey := normalizeClaudeProbeHome(sibling)
+	first, ok := d.quota.claudeSlotAttempt(targetKey)
+	if !ok || first.accountID == "" || len(first.limits.Windows) != 2 || first.auth == nil || !first.auth.OK {
+		t.Fatalf("first scan target = %+v recorded %v, want verified with windows and positive auth", first, ok)
+	}
+
+	// Arm only the target identity read to hang; its usage reply still succeeds.
+	if err := os.WriteFile(filepath.Join(target, ".hang-status"), []byte("hang"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(usageLog)
+	_ = os.Remove(statusLog)
+	_ = os.Remove(usageLog + ".survived")
+	d.quota.mu.Lock()
+	d.quota.claudeAt = time.Now().Add(-providercodex.RateLimitsProbeInterval - time.Second)
+	d.quota.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	defer cancel()
+	start := time.Now()
+	newQuotaPoller(d.quota, d.quotaProbes()).probeDue(ctx)
+	elapsed := time.Since(start)
+	if ctx.Err() != nil {
+		t.Fatalf("rescan did not finish with the scan context live: %v", ctx.Err())
+	}
+	if elapsed >= 15*time.Second {
+		t.Fatalf("rescan held caller for %v, want within its bound", elapsed)
+	}
+	gotStatus := slotStatusLines(t, statusLog)
+	found := false
+	for _, l := range gotStatus {
+		if strings.Contains(l, target) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("target identity read never started: %v", gotStatus)
+	}
+
+	after, ok := d.quota.claudeSlotAttempt(targetKey)
+	if !ok {
+		t.Fatal("target slot missing after rescan")
+	}
+	if after.accountID != "" {
+		t.Errorf("target accountID = %q, want empty when the identity read expired", after.accountID)
+	}
+	if after.limits.Unavailable == nil || after.limits.Unavailable.Reason != agent.UsageUnavailableProbeFailed {
+		t.Fatalf("target limits = %+v, want probeFailed after an expired identity read", after.limits.Unavailable)
+	}
+	if after.limits.Unavailable.Answered {
+		t.Errorf("target Answered = true, want false for an expired read")
+	}
+	if len(after.limits.Windows) != 0 {
+		t.Errorf("target windows = %+v, want none for an unknown attempt", after.limits.Windows)
+	}
+	if after.auth != nil {
+		t.Errorf("target auth = %+v, want nil for an unknown attempt", after.auth)
+	}
+
+	healthy, ok := d.quota.claudeSlotAttempt(siblingKey)
+	if !ok || healthy.accountID == "" || len(healthy.limits.Windows) != 2 || healthy.auth == nil || !healthy.auth.OK {
+		t.Fatalf("sibling after rescan = %+v recorded %v, want its own ID, windows and positive auth", healthy, ok)
+	}
+
+	snap := d.QuotaSnapshot()
+	if len(snap) != 1 || len(snap[0].Limits.Windows) != 2 || snap[0].Limits.Windows[0].UsedPercent != 10 {
+		t.Fatalf("default snapshot = %+v, want the default usage preserved", snap)
+	}
+	if snap[0].AuthCheck == nil || !snap[0].AuthCheck.OK {
+		t.Fatalf("default authCheck = %+v, want ok:true", snap[0].AuthCheck)
+	}
 }
 
 func driveClaudeScan(t *testing.T, bin, def string, extras []string) *Daemon {
