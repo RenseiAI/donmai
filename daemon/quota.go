@@ -198,7 +198,20 @@ func (q *quotaState) recordClaudeSlotAttempt(home, accountID string, probed agen
 	if q.claudeAttempts == nil {
 		q.claudeAttempts = make(map[string]claudeSlotAttempt)
 	}
-	q.claudeAttempts[home] = claudeSlotAttempt{at: at, accountID: accountID, limits: probed, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessClaude, &probed, at)}
+	// A usage read without an attributable login is unknown, even when the
+	// slot previously verified: the windows cannot be attributed to any
+	// account, so the local attempt carries no windows and no verdict.
+	slotLimits := probed
+	slotAccountID := accountID
+	if probed.Unavailable == nil && accountID == "" {
+		checkedAt := probed.CheckedAt
+		if checkedAt == "" {
+			checkedAt = agent.ISOTime(at)
+		}
+		slotLimits = agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, "Claude did not answer the identity request.")
+		slotAccountID = ""
+	}
+	q.claudeAttempts[home] = claudeSlotAttempt{at: at, accountID: slotAccountID, limits: slotLimits, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessClaude, &slotLimits, at)}
 	if !isDefault {
 		return
 	}
