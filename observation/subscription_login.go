@@ -32,15 +32,51 @@ const (
 	BillingUnknown    = "unknown"
 )
 
+// Public access-program vocabulary for subscription-login evidence. The
+// program family, tiers, states and model allowlist are shared with the
+// harness detector; observation owns the list so encoding stays independent
+// of provider code.
+const (
+	AccessProgramDaybreak = "daybreak"
+	AccessProgramTierBlue = "blue"
+	AccessProgramTierRed  = "red"
+
+	AccessProgramEnabled    = "enabled"
+	AccessProgramNotEnabled = "notEnabled"
+	AccessProgramUnknown    = "unknown"
+)
+
+var accessProgramModels = map[string]bool{
+	"gpt-6.2-sol": true, "gpt-6.2-astra": true, "gpt-6-astra": true, "gpt-6.1-sol": true,
+	"gpt-6.1-terra": true, "gpt-6-sol": true, "gpt-6-luna": true, "gpt-5.6-sol": true,
+	"gpt-5.6-terra": true, "gpt-5.6-luna": true, "gpt-daybreak-blue-latest": true,
+	"gpt-daybreak-red-latest": true, "gpt-5.5": true, "codex-auto-review": true,
+}
+
+// IsAccessProgramModel reports whether m is public access-program evidence.
+// Only exact allowlist members may reach the wire; private aliases, even
+// when syntactically valid slugs, are dropped.
+func IsAccessProgramModel(m string) bool { return accessProgramModels[m] }
+
+// AccessProgram is one program-evidence group on the wire. Tier is set
+// only on an enabled group; Models is never nil on the wire.
+type AccessProgram struct {
+	ProgramID string   `json:"programId"`
+	State     string   `json:"state"`
+	Tier      string   `json:"tier,omitempty"`
+	Models    []string `json:"models"`
+}
+
 // SubscriptionLogin is the closed attribute schema of a subscription login.
 // The account id is not an attribute: it reaches the wire only hashed, as
 // the item's itemKey.
 type SubscriptionLogin struct {
-	Harness    string      `json:"harness" disclosure:"enum"`
-	Provider   string      `json:"provider" disclosure:"enum"`
-	Plan       string      `json:"plan,omitempty" disclosure:"public"`
-	Allowances []Allowance `json:"allowances" disclosure:"public"`
-	Billing    Billing     `json:"billing" disclosure:"enum"`
+	Harness        string          `json:"harness" disclosure:"enum"`
+	Provider       string          `json:"provider" disclosure:"enum"`
+	Plan           string          `json:"plan,omitempty" disclosure:"public"`
+	Allowances     []Allowance     `json:"allowances" disclosure:"public"`
+	Billing        Billing         `json:"billing" disclosure:"enum"`
+	AccessPrograms []AccessProgram `json:"accessPrograms" disclosure:"public"`
 }
 
 // Allowance is one allowance the account holds, with its windows.
@@ -100,6 +136,31 @@ func (s SubscriptionLogin) normalize() (Attributes, error) {
 		a.Windows = windows
 		out.Allowances = append(out.Allowances, a)
 	}
+	programs := make([]AccessProgram, 0, len(s.AccessPrograms))
+	for _, g := range s.AccessPrograms {
+		if g.ProgramID != AccessProgramDaybreak {
+			continue
+		}
+		models := make([]string, 0, len(g.Models))
+		for _, m := range g.Models {
+			if IsAccessProgramModel(m) {
+				models = append(models, m)
+			}
+		}
+		state, tier := g.State, g.Tier
+		switch state {
+		case AccessProgramEnabled:
+			if !oneOf(tier, AccessProgramTierBlue, AccessProgramTierRed) || len(models) == 0 {
+				state, tier = AccessProgramUnknown, ""
+			}
+		case AccessProgramNotEnabled, AccessProgramUnknown:
+			tier = ""
+		default:
+			state, tier = AccessProgramUnknown, ""
+		}
+		programs = append(programs, AccessProgram{ProgramID: AccessProgramDaybreak, State: state, Tier: tier, Models: models})
+	}
+	out.AccessPrograms = programs
 	return out, nil
 }
 
