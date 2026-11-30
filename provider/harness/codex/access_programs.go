@@ -6,6 +6,8 @@ import (
 	"errors"
 	"slices"
 	"sort"
+
+	"github.com/RenseiAI/donmai/observation"
 )
 
 // Access-program identifiers reported by ProbeAccessPrograms.
@@ -34,10 +36,12 @@ type AccessProgramGroup struct {
 	Models  []string           `json:"models"`
 }
 
-var (
-	errAccessProgramScan  = errors.New("codex: access program scan did not complete")
-	builtInModelAllowlist = map[string]bool{"gpt-6.2-sol": true, "gpt-6.2-astra": true, "gpt-6-astra": true, "gpt-6.1-sol": true, "gpt-6.1-terra": true, "gpt-6-sol": true, "gpt-6-luna": true, "gpt-5.6-sol": true, "gpt-5.6-terra": true, "gpt-5.6-luna": true, "gpt-daybreak-blue-latest": true, "gpt-daybreak-red-latest": true, "gpt-5.5": true, "codex-auto-review": true}
-)
+var errAccessProgramScan = errors.New("codex: access program scan did not complete")
+
+// builtInModelAllowlist reports whether a model is public access-program
+// evidence. The allowlist lives in observation so the report encoder stays
+// independent of provider code.
+func builtInModelAllowlistContains(m string) bool { return observation.IsAccessProgramModel(m) }
 
 // ProbeAccessPrograms scans the app-server model catalog (model/list) and
 // groups allowlisted models by their access-program state. Any incomplete or
@@ -74,7 +78,7 @@ func (p *Provider) ProbeAccessPrograms(ctx context.Context) ([]AccessProgramGrou
 			if e == nil || e.m == "" {
 				return nil, errAccessProgramScan
 			}
-			if !builtInModelAllowlist[e.m] {
+			if !builtInModelAllowlistContains(e.m) {
 				continue
 			}
 			o := obs[e.m]

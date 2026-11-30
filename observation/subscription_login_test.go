@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -31,6 +33,12 @@ func sampleLogin() (Header, SubscriptionLogin) {
 
 func TestReportGolden(t *testing.T) {
 	h, a := sampleLogin()
+	a.AccessPrograms = []AccessProgram{
+		{ProgramID: AccessProgramDaybreak, State: AccessProgramEnabled, Tier: AccessProgramTierBlue, Models: []string{"gpt-6.1-sol", "gpt-daybreak-blue-latest"}},
+		{ProgramID: AccessProgramDaybreak, State: AccessProgramEnabled, Tier: AccessProgramTierRed, Models: []string{"gpt-daybreak-blue-latest"}},
+		{ProgramID: AccessProgramDaybreak, State: AccessProgramNotEnabled, Models: []string{"gpt-5.6-sol"}},
+		{ProgramID: AccessProgramDaybreak, State: AccessProgramUnknown, Models: []string{"gpt-6-sol"}},
+	}
 	muse := SubscriptionLogin{Harness: "muse", Provider: ProviderMuse, Billing: Billing{Mode: BillingUnknown}}
 	museHeader := Header{
 		ItemKey: HostScopedItemKey(KindSubscriptionLogin, "muse", DefaultSlot), Slot: DefaultSlot,
@@ -78,6 +86,118 @@ func TestSubscriptionLoginRefusesBadAttributes(t *testing.T) {
 			}
 			if _, err := json.Marshal(item); err == nil {
 				t.Fatal("a refused item still marshals")
+			}
+		})
+	}
+}
+
+func TestSubscriptionLoginAccessProgramsFiltering(t *testing.T) {
+	const privateAlias = "private-alias"
+	const credentialSentinel = "sk-sentinel-0000"
+	const unknownFamily = "midnight"
+	const badState = "granted"
+	const badTier = "green"
+	validBlue := AccessProgram{ProgramID: AccessProgramDaybreak, State: AccessProgramEnabled, Tier: AccessProgramTierBlue, Models: []string{"gpt-6.1-sol"}}
+	tests := []struct {
+		name  string
+		input []AccessProgram
+		want  []AccessProgram
+	}{
+		{
+			name: "drops private models keeps sibling",
+			input: []AccessProgram{
+				{ProgramID: AccessProgramDaybreak, State: AccessProgramEnabled, Tier: AccessProgramTierBlue, Models: []string{"gpt-6.1-sol", privateAlias, credentialSentinel}},
+			},
+			want: []AccessProgram{
+				{ProgramID: AccessProgramDaybreak, State: AccessProgramEnabled, Tier: AccessProgramTierBlue, Models: []string{"gpt-6.1-sol"}},
+			},
+		},
+		{
+			name: "drops unknown family keeps sibling",
+			input: []AccessProgram{
+				validBlue,
+				{ProgramID: unknownFamily, State: AccessProgramEnabled, Tier: AccessProgramTierBlue, Models: []string{"gpt-6.1-sol"}},
+			},
+			want: []AccessProgram{validBlue},
+		},
+		{
+			name:  "unknown family only yields empty",
+			input: []AccessProgram{{ProgramID: unknownFamily, State: AccessProgramEnabled, Tier: AccessProgramTierBlue, Models: []string{"gpt-6.1-sol"}}},
+			want:  []AccessProgram{},
+		},
+		{
+			name:  "invalid state downgrades to unknown",
+			input: []AccessProgram{{ProgramID: AccessProgramDaybreak, State: badState, Tier: AccessProgramTierBlue, Models: []string{"gpt-6.1-sol"}}},
+			want:  []AccessProgram{{ProgramID: AccessProgramDaybreak, State: AccessProgramUnknown, Models: []string{"gpt-6.1-sol"}}},
+		},
+		{
+			name:  "invalid enabled tier downgrades",
+			input: []AccessProgram{{ProgramID: AccessProgramDaybreak, State: AccessProgramEnabled, Tier: badTier, Models: []string{"gpt-6.1-sol"}}},
+			want:  []AccessProgram{{ProgramID: AccessProgramDaybreak, State: AccessProgramUnknown, Models: []string{"gpt-6.1-sol"}}},
+		},
+		{
+			name:  "missing enabled tier downgrades",
+			input: []AccessProgram{{ProgramID: AccessProgramDaybreak, State: AccessProgramEnabled, Models: []string{"gpt-6.1-sol"}}},
+			want:  []AccessProgram{{ProgramID: AccessProgramDaybreak, State: AccessProgramUnknown, Models: []string{"gpt-6.1-sol"}}},
+		},
+		{
+			name:  "enabled with no public models downgrades empty",
+			input: []AccessProgram{{ProgramID: AccessProgramDaybreak, State: AccessProgramEnabled, Tier: AccessProgramTierBlue, Models: []string{privateAlias}}},
+			want:  []AccessProgram{{ProgramID: AccessProgramDaybreak, State: AccessProgramUnknown, Models: []string{}}},
+		},
+		{
+			name:  "tier on notEnabled omitted",
+			input: []AccessProgram{{ProgramID: AccessProgramDaybreak, State: AccessProgramNotEnabled, Tier: AccessProgramTierBlue, Models: []string{"gpt-5.6-sol"}}},
+			want:  []AccessProgram{{ProgramID: AccessProgramDaybreak, State: AccessProgramNotEnabled, Models: []string{"gpt-5.6-sol"}}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h, a := sampleLogin()
+			a.AccessPrograms = tt.input
+			item, err := Encode(h, a)
+			if err != nil {
+				for _, s := range []string{privateAlias, credentialSentinel, unknownFamily, badState, badTier} {
+					if strings.Contains(err.Error(), s) {
+						t.Fatalf("diagnostic leaks rejected evidence")
+					}
+				}
+				t.Fatalf("Encode refused filtered evidence: %v", err)
+			}
+			out, err := json.Marshal(item)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			for _, s := range []string{privateAlias, credentialSentinel, unknownFamily, badState, badTier} {
+				if bytes.Contains(out, []byte(s)) {
+					t.Fatalf("wire carries rejected evidence %q: %s", s, out)
+				}
+			}
+			var decoded struct {
+				Attributes SubscriptionLogin `json:"attributes"`
+			}
+			if err := json.Unmarshal(out, &decoded); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			got := decoded.Attributes.AccessPrograms
+			if got == nil {
+				got = []AccessProgram{}
+			}
+			for i := range got {
+				if got[i].Models == nil {
+					got[i].Models = []string{}
+				}
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("got %+v, want %+v", got, tt.want)
+			}
+			for _, g := range got {
+				if (g.State == AccessProgramNotEnabled || g.State == AccessProgramUnknown) && g.Tier != "" {
+					t.Fatalf("tier survives on %+v", g)
+				}
+			}
+			if len(tt.want) == 0 && !bytes.Contains(out, []byte(`"accessPrograms":[]`)) {
+				t.Fatalf("empty collection is not []: %s", out)
 			}
 		})
 	}
