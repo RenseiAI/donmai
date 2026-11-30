@@ -10,6 +10,12 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.20 — 2026-11-30
+
+### Fixes
+
+- Mark Claude slot unknown when its identity read expires
+
 ## v0.73.19 — 2026-11-29
 
 ### Fixes
