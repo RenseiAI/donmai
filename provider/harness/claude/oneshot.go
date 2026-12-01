@@ -288,13 +288,14 @@ func oneShotCost(env oneShotEnvelope) *agent.CostData {
 		u.CacheReadInputToken == 0 && u.CacheCreationInputTokens == 0 {
 		return nil
 	}
+	write5m, write1h := agent.CacheWriteSplit(u.CacheCreationInputTokens, u.CacheCreation.Ephemeral5m, u.CacheCreation.Ephemeral1h)
 	c := &agent.CostData{
 		InputTokens:        u.InputTokens,
 		OutputTokens:       u.OutputTokens,
 		CachedInputTokens:  u.CacheReadInputToken,
 		CacheWriteTokens:   u.CacheCreationInputTokens,
-		CacheWrite5mTokens: u.CacheCreation.Ephemeral5m,
-		CacheWrite1hTokens: u.CacheCreation.Ephemeral1h,
+		CacheWrite5mTokens: write5m,
+		CacheWrite1hTokens: write1h,
 		NumTurns:           env.NumTurns,
 	}
 	if env.TotalCostUSD != nil {

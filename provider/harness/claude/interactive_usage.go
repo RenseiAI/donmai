@@ -295,14 +295,15 @@ func mapTranscriptUsageEvent(line []byte, seen map[string]struct{}, since time.T
 		return agent.LlmCallEvent{}, false
 	}
 	seen[key] = struct{}{}
+	write5m, write1h := agent.CacheWriteSplit(u.CacheCreationInputTokens, u.CacheCreation.Ephemeral5m, u.CacheCreation.Ephemeral1h)
 	return agent.LlmCallEvent{
 		GenerationID:       parsed.Message.ID,
 		InputTokens:        u.InputTokens,
 		OutputTokens:       u.OutputTokens,
 		CachedInputTokens:  u.CacheReadInputTokens,
 		CacheWriteTokens:   u.CacheCreationInputTokens,
-		CacheWrite5mTokens: u.CacheCreation.Ephemeral5m,
-		CacheWrite1hTokens: u.CacheCreation.Ephemeral1h,
+		CacheWrite5mTokens: write5m,
+		CacheWrite1hTokens: write1h,
 		UsageSource:        agent.LlmUsageProvider,
 		TurnCompleted:      true,
 	}, true

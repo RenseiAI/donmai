@@ -400,6 +400,60 @@ func TestBudgetEnforcer_CarriesEveryTokenClass(t *testing.T) {
 	}
 }
 
+// TestBudgetEnforcer_CacheWriteSplitSurvivesFinalResult pins what the meter
+// does with the per-lifetime split when the final result reports cache
+// writes: its own split wins; with none, the split accumulated from the
+// per-call events is kept only if it adds up to the final total; otherwise
+// the split is unset. The split is never inferred.
+func TestBudgetEnforcer_CacheWriteSplitSurvivesFinalResult(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name           string
+		call           agent.LlmCallEvent
+		final          agent.CostData
+		want5m, want1h int64
+	}{
+		{
+			name:   "final has a split and wins",
+			call:   agent.LlmCallEvent{CacheWriteTokens: 100, CacheWrite5mTokens: 70, CacheWrite1hTokens: 30},
+			final:  agent.CostData{CacheWriteTokens: 100, CacheWrite5mTokens: 60, CacheWrite1hTokens: 40},
+			want5m: 60, want1h: 40,
+		},
+		{
+			name:   "final has no split and accumulated sums to the total",
+			call:   agent.LlmCallEvent{CacheWriteTokens: 100, CacheWrite5mTokens: 70, CacheWrite1hTokens: 30},
+			final:  agent.CostData{CacheWriteTokens: 100},
+			want5m: 70, want1h: 30,
+		},
+		{
+			name:   "final has no split and accumulated does not sum",
+			call:   agent.LlmCallEvent{CacheWriteTokens: 100, CacheWrite5mTokens: 50, CacheWrite1hTokens: 20},
+			final:  agent.CostData{CacheWriteTokens: 100},
+			want5m: 0, want1h: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			enf := NewBudgetEnforcer(&prompt.StageBudget{MaxTokens: 1_000_000}, time.Now())
+			tt.call.InputTokens, tt.call.OutputTokens = 5, 5
+			tt.call.UsageSource = agent.LlmUsageProvider
+			if err := enf.ObserveEvent(tt.call); err != nil {
+				t.Fatalf("ObserveEvent(call): %v", err)
+			}
+			final := tt.final
+			final.InputTokens, final.OutputTokens, final.NumTurns = 5, 5, 1
+			if err := enf.ObserveEvent(agent.ResultEvent{Success: true, Cost: &final}); err != nil {
+				t.Fatalf("ObserveEvent(result): %v", err)
+			}
+			got := enf.cost()
+			if got == nil || got.CacheWriteTokens != 100 || got.CacheWrite5mTokens != tt.want5m || got.CacheWrite1hTokens != tt.want1h {
+				t.Fatalf("metered cache writes = %+v; want total 100, 5m %d, 1h %d", got, tt.want5m, tt.want1h)
+			}
+		})
+	}
+}
+
 // TestBudgetEnforcer_MetersWithoutABudget pins that the usage meter runs for
 // every session — the reported cost comes from it — while a session with no
 // budget is never breached.

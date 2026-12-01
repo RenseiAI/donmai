@@ -753,6 +753,19 @@ func WithToolLifecycleProfile(spec Spec, profileID string) Spec {
 // ToolLifecycleProfileID reports the process-selected profile identity.
 func ToolLifecycleProfileID(spec Spec) string { return spec.toolLifecycleProfileID }
 
+// CacheWriteSplit validates a provider-reported split of cache writes by
+// lifetime against the reported total. The provider's rule is that the total
+// equals the sum of the per-lifetime values, so a split is returned only when
+// no count is negative and the two parts sum to the total. Otherwise (absent,
+// short, over, or negative) it returns zeros: the caller keeps the total and
+// leaves the split unset rather than inferring one.
+func CacheWriteSplit(total, fiveMin, oneHour int64) (int64, int64) {
+	if total < 0 || fiveMin < 0 || oneHour < 0 || fiveMin+oneHour != total {
+		return 0, 0
+	}
+	return fiveMin, oneHour
+}
+
 // CostData mirrors AgentCostData from the legacy TS providers/types.ts.
 //
 // All fields are optional; providers populate what they have available.

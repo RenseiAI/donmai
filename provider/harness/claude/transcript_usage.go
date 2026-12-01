@@ -105,6 +105,10 @@ type transcriptUsageSum struct {
 	since time.Time
 	// untrusted is set once a line carried an impossible count.
 	untrusted bool
+	// splitGap is set once a credited line carried cache writes without a
+	// valid per-lifetime split; the summed split then cannot add up to the
+	// summed total and is reported unset.
+	splitGap bool
 }
 
 func newTranscriptUsageSum(since time.Time) *transcriptUsageSum {
@@ -131,7 +135,11 @@ func (s *transcriptUsageSum) result() (agent.CostData, error) {
 	if s.untrusted {
 		return agent.CostData{}, errTranscriptUntrusted
 	}
-	return s.total, nil
+	total := s.total
+	if s.splitGap {
+		total.CacheWrite5mTokens, total.CacheWrite1hTokens = 0, 0
+	}
+	return total, nil
 }
 
 // addTranscript credits one session transcript and the subagent transcripts
@@ -284,12 +292,16 @@ func (s *transcriptUsageSum) addLine(rawLine []byte) {
 	s.seen[key] = struct{}{}
 	u := line.Message.Usage
 	next := s.total
+	write5m, write1h := agent.CacheWriteSplit(u.CacheCreationInputTokens, u.CacheCreation.Ephemeral5m, u.CacheCreation.Ephemeral1h)
+	if u.CacheCreationInputTokens > 0 && write5m+write1h == 0 {
+		s.splitGap = true
+	}
 	if !addTranscriptTokens(&next.InputTokens, u.InputTokens) ||
 		!addTranscriptTokens(&next.OutputTokens, u.OutputTokens) ||
 		!addTranscriptTokens(&next.CachedInputTokens, u.CacheReadInputTokens) ||
 		!addTranscriptTokens(&next.CacheWriteTokens, u.CacheCreationInputTokens) ||
-		!addTranscriptTokens(&next.CacheWrite5mTokens, u.CacheCreation.Ephemeral5m) ||
-		!addTranscriptTokens(&next.CacheWrite1hTokens, u.CacheCreation.Ephemeral1h) {
+		!addTranscriptTokens(&next.CacheWrite5mTokens, write5m) ||
+		!addTranscriptTokens(&next.CacheWrite1hTokens, write1h) {
 		s.untrusted = true
 		return
 	}

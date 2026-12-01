@@ -624,11 +624,18 @@ func TestOneShotCost_CacheClasses(t *testing.T) {
 	}
 	split := usage{InputTokens: 11, OutputTokens: 22, CacheReadInputToken: 3, CacheCreationInputTokens: 248}
 	split.CacheCreation.Ephemeral5m, split.CacheCreation.Ephemeral1h = 148, 100
+	short := split
+	short.CacheCreation.Ephemeral1h = 50
 	tests := []struct {
 		name string
 		env  oneShotEnvelope
 		want *agent.CostData
 	}{
+		{
+			name: "a split that does not sum to the total is left unset",
+			env:  oneShotEnvelope{NumTurns: 1, Usage: short},
+			want: &agent.CostData{InputTokens: 11, OutputTokens: 22, CachedInputTokens: 3, CacheWriteTokens: 248, NumTurns: 1},
+		},
 		{
 			name: "every class projects onto its bucket",
 			env:  oneShotEnvelope{NumTurns: 1, TotalCostUSD: &price, Usage: usage{InputTokens: 11, OutputTokens: 22, CacheReadInputToken: 3, CacheCreationInputTokens: 4}},

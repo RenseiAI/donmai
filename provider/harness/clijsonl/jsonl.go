@@ -476,6 +476,7 @@ func mapAssistant(line []byte) []agent.Event {
 	if a.Message.Usage.InputTokens != 0 || a.Message.Usage.OutputTokens != 0 ||
 		a.Message.Usage.CacheReadInputTokens != 0 || a.Message.Usage.CacheCreationInputTokens != 0 ||
 		a.Message.StopReason != "" {
+		write5m, write1h := agent.CacheWriteSplit(a.Message.Usage.CacheCreationInputTokens, a.Message.Usage.CacheCreation.Ephemeral5m, a.Message.Usage.CacheCreation.Ephemeral1h)
 		out = append(out, agent.LlmCallEvent{
 			GenerationID:       a.Message.ID,
 			Model:              a.Message.Model,
@@ -484,8 +485,8 @@ func mapAssistant(line []byte) []agent.Event {
 			OutputTokens:       a.Message.Usage.OutputTokens,
 			CachedInputTokens:  a.Message.Usage.CacheReadInputTokens,
 			CacheWriteTokens:   a.Message.Usage.CacheCreationInputTokens,
-			CacheWrite5mTokens: a.Message.Usage.CacheCreation.Ephemeral5m,
-			CacheWrite1hTokens: a.Message.Usage.CacheCreation.Ephemeral1h,
+			CacheWrite5mTokens: write5m,
+			CacheWrite1hTokens: write1h,
 			FinishReason:       a.Message.StopReason,
 			UsageSource:        agent.LlmUsageProvider,
 			TurnCompleted:      true,
@@ -597,13 +598,14 @@ func mapResult(line []byte) []agent.Event {
 	if r.NumTurns != nil && *r.NumTurns >= 0 {
 		observedTurns = r.NumTurns
 	}
+	write5m, write1h := agent.CacheWriteSplit(r.Usage.CacheCreationInputTokens, r.Usage.CacheCreation.Ephemeral5m, r.Usage.CacheCreation.Ephemeral1h)
 	cost := &agent.CostData{
 		InputTokens:        r.Usage.InputTokens,
 		OutputTokens:       r.Usage.OutputTokens,
 		CachedInputTokens:  r.Usage.CacheReadInputTokens,
 		CacheWriteTokens:   r.Usage.CacheCreationInputTokens,
-		CacheWrite5mTokens: r.Usage.CacheCreation.Ephemeral5m,
-		CacheWrite1hTokens: r.Usage.CacheCreation.Ephemeral1h,
+		CacheWrite5mTokens: write5m,
+		CacheWrite1hTokens: write1h,
 	}
 	if observedCost != nil {
 		cost.TotalCostUsd = *observedCost

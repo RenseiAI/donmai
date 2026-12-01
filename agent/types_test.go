@@ -501,3 +501,29 @@ func TestTurnManifestUnmarshalKeepsOtherFields(t *testing.T) {
 		t.Fatal("a wrongly typed schemaVersion decoded without error")
 	}
 }
+
+func TestCacheWriteSplit(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name                 string
+		total, fiveMin, hour int64
+		want5m, want1h       int64
+	}{
+		{"sums correctly", 248, 148, 100, 148, 100},
+		{"sums short", 248, 100, 100, 0, 0},
+		{"sums over", 248, 200, 100, 0, 0},
+		{"negative part", 248, 348, -100, 0, 0},
+		{"negative total", -1, 0, 0, 0, 0},
+		{"absent split", 248, 0, 0, 0, 0},
+		{"nothing reported", 0, 0, 0, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got5m, got1h := CacheWriteSplit(tt.total, tt.fiveMin, tt.hour)
+			if got5m != tt.want5m || got1h != tt.want1h {
+				t.Fatalf("CacheWriteSplit(%d, %d, %d) = %d, %d; want %d, %d", tt.total, tt.fiveMin, tt.hour, got5m, got1h, tt.want5m, tt.want1h)
+			}
+		})
+	}
+}

@@ -226,7 +226,6 @@ func (m *sseMapper) Map(ev serverEvent) []agent.Event {
 			llm.InputTokens = p.Tokens.Input
 			llm.OutputTokens = p.Tokens.Output
 			llm.CachedInputTokens, llm.CacheWriteTokens = p.Tokens.cacheTokens()
-			llm.CachedInputTokens, llm.CacheWriteTokens = p.Tokens.cacheTokens()
 		}
 		out = append(out, llm)
 		if isStopReason(reason) {

@@ -384,6 +384,14 @@ func (e *BudgetEnforcer) resultIncrementLocked(cost *agent.CostData) int64 {
 	if previous > 0 && e.pending.NumTurns > 0 && total == previous+callTokens {
 		increment = costDifference(*cost, e.lastResult)
 	}
+	// A final event that reports cache writes without a per-lifetime split
+	// keeps the split the per-call events accumulated, but only when that
+	// split adds up to the cache writes this increment counts; the split is
+	// never inferred.
+	if increment.CacheWriteTokens > 0 && increment.CacheWrite5mTokens == 0 && increment.CacheWrite1hTokens == 0 {
+		increment.CacheWrite5mTokens, increment.CacheWrite1hTokens = agent.CacheWriteSplit(
+			increment.CacheWriteTokens, e.pending.CacheWrite5mTokens, e.pending.CacheWrite1hTokens)
+	}
 	e.metered = addCost(e.metered, increment)
 	e.pending, e.lastResult = agent.CostData{}, *cost
 	return meteredTokens(increment)
