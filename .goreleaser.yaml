@@ -46,6 +46,8 @@ archives:
     files:
       - LICENSE
       - NOTICE
+      - README.md
+      - CHANGELOG.md
 
 # macOS code signing + notarization happens to each Darwin binary before the
 # archive pipe. This is deliberately a binary_signs entry rather than a signs
