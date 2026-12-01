@@ -293,7 +293,7 @@ func (s *transcriptUsageSum) addLine(rawLine []byte) {
 	u := line.Message.Usage
 	next := s.total
 	write5m, write1h := agent.CacheWriteSplit(u.CacheCreationInputTokens, u.CacheCreation.Ephemeral5m, u.CacheCreation.Ephemeral1h)
-	if u.CacheCreationInputTokens > 0 && write5m+write1h == 0 {
+	if agent.CacheWriteSplitMissing(u.CacheCreationInputTokens, u.CacheCreation.Ephemeral5m, u.CacheCreation.Ephemeral1h) {
 		s.splitGap = true
 	}
 	if !addTranscriptTokens(&next.InputTokens, u.InputTokens) ||

@@ -766,6 +766,16 @@ func CacheWriteSplit(total, fiveMin, oneHour int64) (int64, int64) {
 	return fiveMin, oneHour
 }
 
+// CacheWriteSplitMissing reports whether a line or call that counted cache
+// writes has no valid per-lifetime split to contribute (see CacheWriteSplit).
+// A meter that sums lines uses it to report its summed split as unset: once
+// any counted line has cache writes without a valid split, the summed split
+// can no longer add up to the summed total.
+func CacheWriteSplitMissing(total, fiveMin, oneHour int64) bool {
+	f, h := CacheWriteSplit(total, fiveMin, oneHour)
+	return total > 0 && f+h == 0
+}
+
 // CostData mirrors AgentCostData from the legacy TS providers/types.ts.
 //
 // All fields are optional; providers populate what they have available.
@@ -780,11 +790,11 @@ type CostData struct {
 	CachedInputTokens int64 `json:"cachedInputTokens,omitempty"`
 	CacheWriteTokens  int64 `json:"cacheWriteTokens,omitempty"`
 	// CacheWrite5mTokens and CacheWrite1hTokens split CacheWriteTokens by
-	// cache lifetime (five-minute and one-hour writes). They are additive
-	// and are subsets of CacheWriteTokens, never extras: CacheWriteTokens
-	// stays the total, so a consumer that ignores them sees the same
-	// figures as before. A provider that does not report the lifetimes
-	// leaves both unset (zero, omitted on the wire); do not infer a split.
+	// cache lifetime (five-minute and one-hour writes). They are additive:
+	// CacheWriteTokens stays the total, so a consumer that ignores them sees
+	// the same figures as before. Invariant: when either split field is set,
+	// the two sum to CacheWriteTokens; when both are zero and the total is
+	// not, the split was not reported and must not be inferred.
 	CacheWrite5mTokens int64   `json:"cacheWrite5mTokens,omitempty"`
 	CacheWrite1hTokens int64   `json:"cacheWrite1hTokens,omitempty"`
 	ReasoningTokens    int64   `json:"reasoningTokens,omitempty"`

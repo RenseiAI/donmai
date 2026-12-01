@@ -131,6 +131,25 @@ func TestInteractiveUsageTotals_AddIgnoresAggregate(t *testing.T) {
 // that a turn with usage but no observed price still moves the token
 // counts while leaving the dollar total at zero — never recorded as a
 // priced zero.
+func TestInteractiveUsageTotals_CacheWriteSplitGap(t *testing.T) {
+	t.Parallel()
+	for _, tt := range splitGapCases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			u := &interactiveUsageTotals{}
+			for _, call := range tt.calls {
+				call.UsageSource = agent.LlmUsageProvider
+				call.TurnCompleted = true
+				u.add(call)
+			}
+			got, ok := u.snapshot()
+			if !ok || got.CacheWriteTokens != tt.wantWrites || got.CacheWrite5mTokens != tt.want5m || got.CacheWrite1hTokens != tt.want1h {
+				t.Fatalf("snapshot = %+v (ok %v); want writes %d, 5m %d, 1h %d", got, ok, tt.wantWrites, tt.want5m, tt.want1h)
+			}
+		})
+	}
+}
+
 func TestInteractiveUsageTotals_UnpricedUsageKeepsTokensWithoutDollars(t *testing.T) {
 	u := &interactiveUsageTotals{}
 	u.add(agent.LlmCallEvent{InputTokens: 100, OutputTokens: 10, UsageSource: agent.LlmUsageProvider, TurnCompleted: true})

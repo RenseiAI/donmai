@@ -454,6 +454,68 @@ func TestBudgetEnforcer_CacheWriteSplitSurvivesFinalResult(t *testing.T) {
 	}
 }
 
+// splitGapCases are call sequences for the per-call meters: the summed split
+// is reported only while every counted call with cache writes carried a valid
+// split; the total keeps counting either way.
+var splitGapCases = []struct {
+	name                       string
+	calls                      []agent.LlmCallEvent
+	wantWrites, want5m, want1h int64
+}{
+	{
+		name: "split line then unsplit line",
+		calls: []agent.LlmCallEvent{
+			{CacheWriteTokens: 248, CacheWrite5mTokens: 148, CacheWrite1hTokens: 100},
+			{CacheWriteTokens: 30},
+		},
+		wantWrites: 278,
+	},
+	{
+		name: "unsplit line then split line",
+		calls: []agent.LlmCallEvent{
+			{CacheWriteTokens: 30},
+			{CacheWriteTokens: 248, CacheWrite5mTokens: 148, CacheWrite1hTokens: 100},
+		},
+		wantWrites: 278,
+	},
+	{
+		name: "a line with no cache writes keeps the split",
+		calls: []agent.LlmCallEvent{
+			{CacheWriteTokens: 248, CacheWrite5mTokens: 148, CacheWrite1hTokens: 100},
+			{InputTokens: 7},
+		},
+		wantWrites: 248, want5m: 148, want1h: 100,
+	},
+	{
+		name: "every line split",
+		calls: []agent.LlmCallEvent{
+			{CacheWriteTokens: 248, CacheWrite5mTokens: 148, CacheWrite1hTokens: 100},
+			{CacheWriteTokens: 30, CacheWrite5mTokens: 10, CacheWrite1hTokens: 20},
+		},
+		wantWrites: 278, want5m: 158, want1h: 120,
+	},
+}
+
+func TestBudgetEnforcer_CacheWriteSplitGapWithoutFinalResult(t *testing.T) {
+	t.Parallel()
+	for _, tt := range splitGapCases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			enf := NewBudgetEnforcer(&prompt.StageBudget{MaxTokens: 1_000_000}, time.Now())
+			for _, call := range tt.calls {
+				call.UsageSource = agent.LlmUsageProvider
+				if err := enf.ObserveEvent(call); err != nil {
+					t.Fatalf("ObserveEvent: %v", err)
+				}
+			}
+			got := enf.cost()
+			if got == nil || got.CacheWriteTokens != tt.wantWrites || got.CacheWrite5mTokens != tt.want5m || got.CacheWrite1hTokens != tt.want1h {
+				t.Fatalf("cost = %+v; want writes %d, 5m %d, 1h %d", got, tt.wantWrites, tt.want5m, tt.want1h)
+			}
+		})
+	}
+}
+
 // TestBudgetEnforcer_MetersWithoutABudget pins that the usage meter runs for
 // every session — the reported cost comes from it — while a session with no
 // budget is never breached.

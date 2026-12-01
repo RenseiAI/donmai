@@ -314,8 +314,9 @@ type LlmCallEvent struct {
 	// count. Like CachedInputTokens it is excluded from InputTokens.
 	CacheWriteTokens int64 `json:"cacheWriteTokens,omitempty"`
 	// CacheWrite5mTokens and CacheWrite1hTokens split CacheWriteTokens by
-	// cache lifetime. Additive subsets of CacheWriteTokens (see CostData);
-	// unset when the provider does not report the lifetimes.
+	// cache lifetime. When either is set, the two sum to CacheWriteTokens;
+	// when both are zero and the total is not, the split was not reported and
+	// must not be inferred (see CostData).
 	CacheWrite5mTokens int64 `json:"cacheWrite5mTokens,omitempty"`
 	CacheWrite1hTokens int64 `json:"cacheWrite1hTokens,omitempty"`
 	// ReasoningTokens is the reasoning token count inside OutputTokens,
