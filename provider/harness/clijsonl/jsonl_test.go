@@ -108,6 +108,33 @@ func TestMapLine_AssistantPerCallUsage(t *testing.T) {
 	}
 }
 
+func TestMapLine_CacheWriteLifetimeSplit(t *testing.T) {
+	t.Parallel()
+	events := mapLine(readFixture(t, "assistant_cache_split.jsonl"))
+	llm, ok := events[0].(agent.LlmCallEvent)
+	if !ok {
+		t.Fatalf("event[0] %T, want LlmCallEvent", events[0])
+	}
+	if llm.CacheWriteTokens != 248 || llm.CacheWrite5mTokens != 148 || llm.CacheWrite1hTokens != 100 {
+		t.Errorf("call cache writes total/5m/1h = %d/%d/%d, want 248/148/100", llm.CacheWriteTokens, llm.CacheWrite5mTokens, llm.CacheWrite1hTokens)
+	}
+
+	events = mapLine(readFixture(t, "result_cache_split.jsonl"))
+	r, ok := events[0].(agent.ResultEvent)
+	if !ok || r.Cost == nil {
+		t.Fatalf("event[0] %T cost %v, want ResultEvent with cost", events[0], r.Cost)
+	}
+	if r.Cost.CacheWriteTokens != 1200 || r.Cost.CacheWrite5mTokens != 200 || r.Cost.CacheWrite1hTokens != 1000 {
+		t.Errorf("result cache writes total/5m/1h = %d/%d/%d, want 1200/200/1000", r.Cost.CacheWriteTokens, r.Cost.CacheWrite5mTokens, r.Cost.CacheWrite1hTokens)
+	}
+
+	// An emitter without the split keeps both lifetimes unset.
+	events = mapLine(readFixture(t, "result_success.jsonl"))
+	if c := events[0].(agent.ResultEvent).Cost; c.CacheWrite5mTokens != 0 || c.CacheWrite1hTokens != 0 {
+		t.Errorf("unsplit usage reported lifetimes %d/%d, want unset", c.CacheWrite5mTokens, c.CacheWrite1hTokens)
+	}
+}
+
 func TestMapLine_AssistantToolUse(t *testing.T) {
 	t.Parallel()
 

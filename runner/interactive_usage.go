@@ -72,6 +72,8 @@ func (u *interactiveUsageTotals) add(ev agent.LlmCallEvent) {
 		!addTokenCount(&next.OutputTokens, ev.OutputTokens) ||
 		!addTokenCount(&next.CachedInputTokens, ev.CachedInputTokens) ||
 		!addTokenCount(&next.CacheWriteTokens, ev.CacheWriteTokens) ||
+		!addTokenCount(&next.CacheWrite5mTokens, ev.CacheWrite5mTokens) ||
+		!addTokenCount(&next.CacheWrite1hTokens, ev.CacheWrite1hTokens) ||
 		!addTokenCount(&next.ReasoningTokens, ev.ReasoningTokens) {
 		u.corrupt = true
 		return

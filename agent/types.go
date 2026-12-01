@@ -762,13 +762,21 @@ func ToolLifecycleProfileID(spec Spec) string { return spec.toolLifecycleProfile
 // is a count inside OutputTokens, never an additive extra — totals must never
 // add it twice.
 type CostData struct {
-	InputTokens       int64   `json:"inputTokens,omitempty"`
-	OutputTokens      int64   `json:"outputTokens,omitempty"`
-	CachedInputTokens int64   `json:"cachedInputTokens,omitempty"`
-	CacheWriteTokens  int64   `json:"cacheWriteTokens,omitempty"`
-	ReasoningTokens   int64   `json:"reasoningTokens,omitempty"`
-	TotalCostUsd      float64 `json:"totalCostUsd,omitempty"`
-	NumTurns          int     `json:"numTurns,omitempty"`
+	InputTokens       int64 `json:"inputTokens,omitempty"`
+	OutputTokens      int64 `json:"outputTokens,omitempty"`
+	CachedInputTokens int64 `json:"cachedInputTokens,omitempty"`
+	CacheWriteTokens  int64 `json:"cacheWriteTokens,omitempty"`
+	// CacheWrite5mTokens and CacheWrite1hTokens split CacheWriteTokens by
+	// cache lifetime (five-minute and one-hour writes). They are additive
+	// and are subsets of CacheWriteTokens, never extras: CacheWriteTokens
+	// stays the total, so a consumer that ignores them sees the same
+	// figures as before. A provider that does not report the lifetimes
+	// leaves both unset (zero, omitted on the wire); do not infer a split.
+	CacheWrite5mTokens int64   `json:"cacheWrite5mTokens,omitempty"`
+	CacheWrite1hTokens int64   `json:"cacheWrite1hTokens,omitempty"`
+	ReasoningTokens    int64   `json:"reasoningTokens,omitempty"`
+	TotalCostUsd       float64 `json:"totalCostUsd,omitempty"`
+	NumTurns           int     `json:"numTurns,omitempty"`
 }
 
 // DependencyPreparation is the bounded outcome of post-acquire

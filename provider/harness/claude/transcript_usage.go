@@ -77,6 +77,10 @@ type transcriptUsageLine struct {
 			OutputTokens             int64 `json:"output_tokens"`
 			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
 			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+			CacheCreation            struct {
+				Ephemeral5m int64 `json:"ephemeral_5m_input_tokens"`
+				Ephemeral1h int64 `json:"ephemeral_1h_input_tokens"`
+			} `json:"cache_creation"`
 		} `json:"usage"`
 		Content json.RawMessage `json:"content"`
 	} `json:"message"`
@@ -240,7 +244,8 @@ func classifyUsageLine(line transcriptUsageLine, since time.Time) transcriptUsag
 		return usageSkip
 	}
 	u := line.Message.Usage
-	if u.InputTokens < 0 || u.OutputTokens < 0 || u.CacheReadInputTokens < 0 || u.CacheCreationInputTokens < 0 {
+	if u.InputTokens < 0 || u.OutputTokens < 0 || u.CacheReadInputTokens < 0 || u.CacheCreationInputTokens < 0 ||
+		u.CacheCreation.Ephemeral5m < 0 || u.CacheCreation.Ephemeral1h < 0 {
 		return usageImpossible
 	}
 	if u.InputTokens == 0 && u.OutputTokens == 0 && u.CacheReadInputTokens == 0 && u.CacheCreationInputTokens == 0 {
@@ -282,7 +287,9 @@ func (s *transcriptUsageSum) addLine(rawLine []byte) {
 	if !addTranscriptTokens(&next.InputTokens, u.InputTokens) ||
 		!addTranscriptTokens(&next.OutputTokens, u.OutputTokens) ||
 		!addTranscriptTokens(&next.CachedInputTokens, u.CacheReadInputTokens) ||
-		!addTranscriptTokens(&next.CacheWriteTokens, u.CacheCreationInputTokens) {
+		!addTranscriptTokens(&next.CacheWriteTokens, u.CacheCreationInputTokens) ||
+		!addTranscriptTokens(&next.CacheWrite5mTokens, u.CacheCreation.Ephemeral5m) ||
+		!addTranscriptTokens(&next.CacheWrite1hTokens, u.CacheCreation.Ephemeral1h) {
 		s.untrusted = true
 		return
 	}

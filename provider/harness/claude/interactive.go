@@ -296,12 +296,14 @@ func withTranscriptCost(result agent.ResultEvent, hook *stopHookChannel) agent.E
 		return result
 	}
 	result.Cost = &agent.CostData{
-		InputTokens:       total.InputTokens,
-		OutputTokens:      total.OutputTokens,
-		CachedInputTokens: total.CachedInputTokens,
-		CacheWriteTokens:  total.CacheWriteTokens,
-		NumTurns:          total.NumTurns,
-		TotalCostUsd:      total.TotalCostUsd,
+		InputTokens:        total.InputTokens,
+		OutputTokens:       total.OutputTokens,
+		CachedInputTokens:  total.CachedInputTokens,
+		CacheWriteTokens:   total.CacheWriteTokens,
+		CacheWrite5mTokens: total.CacheWrite5mTokens,
+		CacheWrite1hTokens: total.CacheWrite1hTokens,
+		NumTurns:           total.NumTurns,
+		TotalCostUsd:       total.TotalCostUsd,
 	}
 	return result
 }

@@ -24,6 +24,34 @@ func mapAll(m *sseMapper, frames ...serverEvent) []agent.Event {
 	return out
 }
 
+func TestSSEMapper_StepEnded_ReportsCacheUse(t *testing.T) {
+	t.Parallel()
+	const sid = "ses_cache"
+	m := newSSEMapper(sid)
+	events := mapAll(
+		m,
+		evt("e1", evStepEnded, map[string]any{"sessionID": sid, "finish": "stop", "tokens": map[string]any{
+			"input": 10, "output": 5, "cache": map[string]any{"read": 700, "write": 60},
+		}}),
+	)
+	var llm *agent.LlmCallEvent
+	var res *agent.ResultEvent
+	for _, ev := range events {
+		switch v := ev.(type) {
+		case agent.LlmCallEvent:
+			llm = &v
+		case agent.ResultEvent:
+			res = &v
+		}
+	}
+	if llm == nil || llm.CachedInputTokens != 700 || llm.CacheWriteTokens != 60 {
+		t.Errorf("call = %+v, want cache read 700 write 60", llm)
+	}
+	if res == nil || res.Cost == nil || res.Cost.CachedInputTokens != 700 || res.Cost.CacheWriteTokens != 60 {
+		t.Errorf("result = %+v, want cache read 700 write 60", res)
+	}
+}
+
 func TestSSEMapper_HappyPath_Conforms(t *testing.T) {
 	t.Parallel()
 	const sid = "ses_abc"

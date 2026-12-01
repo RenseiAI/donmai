@@ -296,12 +296,14 @@ func mapTranscriptUsageEvent(line []byte, seen map[string]struct{}, since time.T
 	}
 	seen[key] = struct{}{}
 	return agent.LlmCallEvent{
-		GenerationID:      parsed.Message.ID,
-		InputTokens:       u.InputTokens,
-		OutputTokens:      u.OutputTokens,
-		CachedInputTokens: u.CacheReadInputTokens,
-		CacheWriteTokens:  u.CacheCreationInputTokens,
-		UsageSource:       agent.LlmUsageProvider,
-		TurnCompleted:     true,
+		GenerationID:       parsed.Message.ID,
+		InputTokens:        u.InputTokens,
+		OutputTokens:       u.OutputTokens,
+		CachedInputTokens:  u.CacheReadInputTokens,
+		CacheWriteTokens:   u.CacheCreationInputTokens,
+		CacheWrite5mTokens: u.CacheCreation.Ephemeral5m,
+		CacheWrite1hTokens: u.CacheCreation.Ephemeral1h,
+		UsageSource:        agent.LlmUsageProvider,
+		TurnCompleted:      true,
 	}, true
 }

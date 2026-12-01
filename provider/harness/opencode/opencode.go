@@ -1087,6 +1087,22 @@ type tokens struct {
 	Total  int64 `json:"total"`
 	Input  int64 `json:"input"`
 	Output int64 `json:"output"`
+	// Cache carries cache reads and writes when the CLI reports them. The
+	// provider reports no per-lifetime split, so none is derived.
+	Cache *tokensCache `json:"cache,omitempty"`
+}
+
+type tokensCache struct {
+	Read  int64 `json:"read"`
+	Write int64 `json:"write"`
+}
+
+// cacheTokens returns the cache read and write counts, zero when absent.
+func (t *tokens) cacheTokens() (read, write int64) {
+	if t == nil || t.Cache == nil {
+		return 0, 0
+	}
+	return t.Cache.Read, t.Cache.Write
 }
 
 // openCodeLineMapper is the stateful Lane-A NDJSON line mapper. It pairs
@@ -1302,6 +1318,7 @@ func mapOpenCodeStepFinish(line []byte, part *rawOpenCodePart) []agent.Event {
 	if part.Tokens != nil {
 		llm.InputTokens = part.Tokens.Input
 		llm.OutputTokens = part.Tokens.Output
+		llm.CachedInputTokens, llm.CacheWriteTokens = part.Tokens.cacheTokens()
 	}
 	switch part.Reason {
 	case "stop":
@@ -1313,6 +1330,7 @@ func mapOpenCodeStepFinish(line []byte, part *rawOpenCodePart) []agent.Event {
 				OutputTokens: part.Tokens.Output,
 				TotalCostUsd: part.Cost,
 			}
+			cost.CachedInputTokens, cost.CacheWriteTokens = part.Tokens.cacheTokens()
 		}
 		return []agent.Event{llm, agent.ResultEvent{
 			Success: true,

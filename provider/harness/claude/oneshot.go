@@ -89,6 +89,10 @@ type oneShotEnvelope struct {
 		OutputTokens             int64 `json:"output_tokens"`
 		CacheReadInputToken      int64 `json:"cache_read_input_tokens"`
 		CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+		CacheCreation            struct {
+			Ephemeral5m int64 `json:"ephemeral_5m_input_tokens"`
+			Ephemeral1h int64 `json:"ephemeral_1h_input_tokens"`
+		} `json:"cache_creation"`
 	} `json:"usage"`
 }
 
@@ -285,11 +289,13 @@ func oneShotCost(env oneShotEnvelope) *agent.CostData {
 		return nil
 	}
 	c := &agent.CostData{
-		InputTokens:       u.InputTokens,
-		OutputTokens:      u.OutputTokens,
-		CachedInputTokens: u.CacheReadInputToken,
-		CacheWriteTokens:  u.CacheCreationInputTokens,
-		NumTurns:          env.NumTurns,
+		InputTokens:        u.InputTokens,
+		OutputTokens:       u.OutputTokens,
+		CachedInputTokens:  u.CacheReadInputToken,
+		CacheWriteTokens:   u.CacheCreationInputTokens,
+		CacheWrite5mTokens: u.CacheCreation.Ephemeral5m,
+		CacheWrite1hTokens: u.CacheCreation.Ephemeral1h,
+		NumTurns:           env.NumTurns,
 	}
 	if env.TotalCostUSD != nil {
 		c.TotalCostUsd = *env.TotalCostUSD
