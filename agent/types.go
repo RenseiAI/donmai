@@ -753,6 +753,29 @@ func WithToolLifecycleProfile(spec Spec, profileID string) Spec {
 // ToolLifecycleProfileID reports the process-selected profile identity.
 func ToolLifecycleProfileID(spec Spec) string { return spec.toolLifecycleProfileID }
 
+// CacheWriteSplit validates a provider-reported split of cache writes by
+// lifetime against the reported total. The provider's rule is that the total
+// equals the sum of the per-lifetime values, so a split is returned only when
+// no count is negative and the two parts sum to the total. Otherwise (absent,
+// short, over, or negative) it returns zeros: the caller keeps the total and
+// leaves the split unset rather than inferring one.
+func CacheWriteSplit(total, fiveMin, oneHour int64) (int64, int64) {
+	if total < 0 || fiveMin < 0 || oneHour < 0 || fiveMin+oneHour != total {
+		return 0, 0
+	}
+	return fiveMin, oneHour
+}
+
+// CacheWriteSplitMissing reports whether a line or call that counted cache
+// writes has no valid per-lifetime split to contribute (see CacheWriteSplit).
+// A meter that sums lines uses it to report its summed split as unset: once
+// any counted line has cache writes without a valid split, the summed split
+// can no longer add up to the summed total.
+func CacheWriteSplitMissing(total, fiveMin, oneHour int64) bool {
+	f, h := CacheWriteSplit(total, fiveMin, oneHour)
+	return total > 0 && f+h == 0
+}
+
 // CostData mirrors AgentCostData from the legacy TS providers/types.ts.
 //
 // All fields are optional; providers populate what they have available.
@@ -762,13 +785,23 @@ func ToolLifecycleProfileID(spec Spec) string { return spec.toolLifecycleProfile
 // is a count inside OutputTokens, never an additive extra — totals must never
 // add it twice.
 type CostData struct {
-	InputTokens       int64   `json:"inputTokens,omitempty"`
-	OutputTokens      int64   `json:"outputTokens,omitempty"`
-	CachedInputTokens int64   `json:"cachedInputTokens,omitempty"`
-	CacheWriteTokens  int64   `json:"cacheWriteTokens,omitempty"`
-	ReasoningTokens   int64   `json:"reasoningTokens,omitempty"`
-	TotalCostUsd      float64 `json:"totalCostUsd,omitempty"`
-	NumTurns          int     `json:"numTurns,omitempty"`
+	InputTokens       int64 `json:"inputTokens,omitempty"`
+	OutputTokens      int64 `json:"outputTokens,omitempty"`
+	CachedInputTokens int64 `json:"cachedInputTokens,omitempty"`
+	CacheWriteTokens  int64 `json:"cacheWriteTokens,omitempty"`
+	// CacheWrite5mTokens and CacheWrite1hTokens split CacheWriteTokens by
+	// cache lifetime (five-minute and one-hour writes). They are additive:
+	// CacheWriteTokens stays the total, so a consumer that ignores them sees
+	// the same figures as before. Invariant: when either split field is set,
+	// the two sum to CacheWriteTokens; when both are zero and the total is
+	// not, the split was not reported and must not be inferred. A summing
+	// meter reports a final result's valid split as authoritative; otherwise
+	// a counted call with cache writes and no valid split leaves it unset.
+	CacheWrite5mTokens int64   `json:"cacheWrite5mTokens,omitempty"`
+	CacheWrite1hTokens int64   `json:"cacheWrite1hTokens,omitempty"`
+	ReasoningTokens    int64   `json:"reasoningTokens,omitempty"`
+	TotalCostUsd       float64 `json:"totalCostUsd,omitempty"`
+	NumTurns           int     `json:"numTurns,omitempty"`
 }
 
 // DependencyPreparation is the bounded outcome of post-acquire

@@ -79,6 +79,101 @@ func TestSumTranscriptUsage_CountsEachMessageOnce(t *testing.T) {
 	}
 }
 
+// TestSumTranscriptUsage_CacheWriteLifetimeSplit pins that the five-minute
+// and one-hour cache-write fields accumulate beside the combined total, and
+// that a line without the split leaves them unset.
+func TestSumTranscriptUsage_CacheWriteLifetimeSplit(t *testing.T) {
+	t.Parallel()
+	splitLine := func(id string, total, fiveMin, oneHour int64) string {
+		return jsonLine(t, map[string]any{
+			"type": "assistant",
+			"message": map[string]any{
+				"id": id, "role": "assistant",
+				"usage": map[string]any{
+					"input_tokens":                1,
+					"output_tokens":               1,
+					"cache_creation_input_tokens": total,
+					"cache_creation": map[string]any{
+						"ephemeral_5m_input_tokens": fiveMin,
+						"ephemeral_1h_input_tokens": oneHour,
+					},
+				},
+				"content": []any{map[string]any{"type": "text", "text": "work"}},
+			},
+		})
+	}
+	path := writeTranscript(t, []string{
+		splitLine("msg-1", 248, 148, 100),
+		splitLine("msg-2", 30, 10, 20),
+	})
+	got, err := sumTranscriptUsage(path)
+	if err != nil {
+		t.Fatalf("sumTranscriptUsage: %v", err)
+	}
+	if got.CacheWriteTokens != 278 || got.CacheWrite5mTokens != 158 || got.CacheWrite1hTokens != 120 {
+		t.Fatalf("cache writes total/5m/1h = %d/%d/%d; want 278/158/120", got.CacheWriteTokens, got.CacheWrite5mTokens, got.CacheWrite1hTokens)
+	}
+
+	// A line with cache writes but no split means the summed split can no
+	// longer add up to the summed total, so the split is reported unset.
+	mixed := writeTranscript(t, []string{
+		splitLine("msg-1", 248, 148, 100),
+		usageLine(t, "msg-3", 1, 1, 0, 7),
+	})
+	got, err = sumTranscriptUsage(mixed)
+	if err != nil {
+		t.Fatalf("sumTranscriptUsage(mixed): %v", err)
+	}
+	if got.CacheWriteTokens != 255 || got.CacheWrite5mTokens != 0 || got.CacheWrite1hTokens != 0 {
+		t.Fatalf("mixed cache writes total/5m/1h = %d/%d/%d; want 255/0/0", got.CacheWriteTokens, got.CacheWrite5mTokens, got.CacheWrite1hTokens)
+	}
+}
+
+// TestMapTranscriptUsageEvent_CacheWriteLifetimeSplit pins the per-call
+// transcript event: a valid split rides the event, and a split that does not
+// add up to the total is dropped while the total stays.
+func TestMapTranscriptUsageEvent_CacheWriteLifetimeSplit(t *testing.T) {
+	t.Parallel()
+	line := func(id string, total, fiveMin, oneHour int64) []byte {
+		return []byte(jsonLine(t, map[string]any{
+			"type": "assistant",
+			"message": map[string]any{
+				"id": id, "role": "assistant",
+				"usage": map[string]any{
+					"input_tokens": 1, "output_tokens": 1,
+					"cache_creation_input_tokens": total,
+					"cache_creation": map[string]any{
+						"ephemeral_5m_input_tokens": fiveMin,
+						"ephemeral_1h_input_tokens": oneHour,
+					},
+				},
+				"content": []any{map[string]any{"type": "text", "text": id}},
+			},
+		}))
+	}
+	tests := []struct {
+		name                  string
+		total, fiveMin, hour  int64
+		want5m, want1h, wantW int64
+	}{
+		{"sums correctly", 248, 148, 100, 148, 100, 248},
+		{"sums short", 248, 100, 100, 0, 0, 248},
+		{"sums over", 248, 200, 100, 0, 0, 248},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ev, ok := mapTranscriptUsageEvent(line("m-"+tt.name, tt.total, tt.fiveMin, tt.hour), map[string]struct{}{}, time.Time{})
+			if !ok {
+				t.Fatal("no event")
+			}
+			if ev.CacheWriteTokens != tt.wantW || ev.CacheWrite5mTokens != tt.want5m || ev.CacheWrite1hTokens != tt.want1h {
+				t.Fatalf("event total/5m/1h = %d/%d/%d; want %d/%d/%d", ev.CacheWriteTokens, ev.CacheWrite5mTokens, ev.CacheWrite1hTokens, tt.wantW, tt.want5m, tt.want1h)
+			}
+		})
+	}
+}
+
 // TestSumTranscriptUsage_RereadDoesNotDoubleCount pins the restart/resume
 // rule: the totals are a property of the transcript, so reading the same
 // file again — as a resumed session does — returns the identical totals,

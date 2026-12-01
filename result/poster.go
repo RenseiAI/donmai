@@ -223,6 +223,11 @@ type statusRequest struct {
 	// CacheWriteTokens is the cache-write (cache creation) token count
 	// carried from CostData.CacheWriteTokens. Same additive contract.
 	CacheWriteTokens int64 `json:"cacheWriteTokens,omitempty"`
+	// CacheWrite5mTokens and CacheWrite1hTokens split CacheWriteTokens by
+	// cache lifetime. Subsets of CacheWriteTokens, omitted when the
+	// provider does not report the split.
+	CacheWrite5mTokens int64 `json:"cacheWrite5mTokens,omitempty"`
+	CacheWrite1hTokens int64 `json:"cacheWrite1hTokens,omitempty"`
 	// ReasoningTokens is the reasoning token count inside OutputTokens
 	// (see CostData), carried for observability only — never added to
 	// totals. Same additive contract.
@@ -835,6 +840,8 @@ func buildStatusRequest(creds RuntimeCredentials, r agent.Result, opts PostOptio
 		body.OutputTokens = r.Cost.OutputTokens
 		body.CacheReadTokens = r.Cost.CachedInputTokens
 		body.CacheWriteTokens = r.Cost.CacheWriteTokens
+		body.CacheWrite5mTokens = r.Cost.CacheWrite5mTokens
+		body.CacheWrite1hTokens = r.Cost.CacheWrite1hTokens
 		body.ReasoningTokens = r.Cost.ReasoningTokens
 	}
 	if r.Error != "" {

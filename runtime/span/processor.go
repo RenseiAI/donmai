@@ -655,6 +655,8 @@ func aggregateLlmEvent(result agent.ResultEvent, system, model string) agent.Llm
 		e.OutputTokens = result.Cost.OutputTokens
 		e.CachedInputTokens = result.Cost.CachedInputTokens
 		e.CacheWriteTokens = result.Cost.CacheWriteTokens
+		e.CacheWrite5mTokens = result.Cost.CacheWrite5mTokens
+		e.CacheWrite1hTokens = result.Cost.CacheWrite1hTokens
 		e.ReasoningTokens = result.Cost.ReasoningTokens
 	}
 	switch {

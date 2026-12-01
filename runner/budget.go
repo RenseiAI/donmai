@@ -130,6 +130,11 @@ type BudgetEnforcer struct {
 	metered    agent.CostData
 	pending    agent.CostData
 	lastResult agent.CostData
+	// splitGap is set once counted cache writes lacked a valid per-lifetime
+	// split in a final result, so the summed split is reported unset;
+	// pendingSplitGap is the same for the calls in pending only, and a final
+	// result with a valid split clears it (that result is authoritative).
+	splitGap, pendingSplitGap bool
 
 	// wrapUp is the wrap-up request's state, guarded by mu.
 	wrapUp wrapUpState
@@ -250,6 +255,12 @@ func (e *BudgetEnforcer) ObserveEvent(ev agent.Event) *BudgetExceededError {
 			e.pending.OutputTokens += v.OutputTokens
 			e.pending.CachedInputTokens += v.CachedInputTokens
 			e.pending.CacheWriteTokens += v.CacheWriteTokens
+			write5m, write1h := agent.CacheWriteSplit(v.CacheWriteTokens, v.CacheWrite5mTokens, v.CacheWrite1hTokens)
+			e.pending.CacheWrite5mTokens += write5m
+			e.pending.CacheWrite1hTokens += write1h
+			if agent.CacheWriteSplitMissing(v.CacheWriteTokens, v.CacheWrite5mTokens, v.CacheWrite1hTokens) {
+				e.pendingSplitGap = true
+			}
 			e.pending.ReasoningTokens += v.ReasoningTokens
 			e.pending.NumTurns++
 			breach := e.checkTokensLocked()
@@ -372,6 +383,8 @@ func (e *BudgetEnforcer) resultIncrementLocked(cost *agent.CostData) int64 {
 		increment.OutputTokens = e.pending.OutputTokens
 		increment.CachedInputTokens = e.pending.CachedInputTokens
 		increment.CacheWriteTokens = e.pending.CacheWriteTokens
+		increment.CacheWrite5mTokens = e.pending.CacheWrite5mTokens
+		increment.CacheWrite1hTokens = e.pending.CacheWrite1hTokens
 		increment.ReasoningTokens = e.pending.ReasoningTokens
 		if increment.NumTurns == 0 {
 			increment.NumTurns = e.pending.NumTurns
@@ -380,8 +393,19 @@ func (e *BudgetEnforcer) resultIncrementLocked(cost *agent.CostData) int64 {
 	if previous > 0 && e.pending.NumTurns > 0 && total == previous+callTokens {
 		increment = costDifference(*cost, e.lastResult)
 	}
+	// A final event that reports cache writes without a per-lifetime split
+	// keeps the split the per-call events accumulated, but only when that
+	// split adds up to the cache writes this increment counts; the split is
+	// never inferred.
+	if increment.CacheWriteTokens > 0 && increment.CacheWrite5mTokens == 0 && increment.CacheWrite1hTokens == 0 && !e.pendingSplitGap {
+		increment.CacheWrite5mTokens, increment.CacheWrite1hTokens = agent.CacheWriteSplit(
+			increment.CacheWriteTokens, e.pending.CacheWrite5mTokens, e.pending.CacheWrite1hTokens)
+	}
+	if agent.CacheWriteSplitMissing(increment.CacheWriteTokens, increment.CacheWrite5mTokens, increment.CacheWrite1hTokens) {
+		e.splitGap = true
+	}
 	e.metered = addCost(e.metered, increment)
-	e.pending, e.lastResult = agent.CostData{}, *cost
+	e.pending, e.lastResult, e.pendingSplitGap = agent.CostData{}, *cost, false
 	return meteredTokens(increment)
 }
 
@@ -390,13 +414,15 @@ func (e *BudgetEnforcer) resultIncrementLocked(cost *agent.CostData) int64 {
 // meteredTokens, where only cache reads move it beyond input + output.
 func addCost(a, b agent.CostData) agent.CostData {
 	return agent.CostData{
-		InputTokens:       a.InputTokens + b.InputTokens,
-		OutputTokens:      a.OutputTokens + b.OutputTokens,
-		CachedInputTokens: a.CachedInputTokens + b.CachedInputTokens,
-		CacheWriteTokens:  a.CacheWriteTokens + b.CacheWriteTokens,
-		ReasoningTokens:   a.ReasoningTokens + b.ReasoningTokens,
-		TotalCostUsd:      a.TotalCostUsd + b.TotalCostUsd,
-		NumTurns:          a.NumTurns + b.NumTurns,
+		InputTokens:        a.InputTokens + b.InputTokens,
+		OutputTokens:       a.OutputTokens + b.OutputTokens,
+		CachedInputTokens:  a.CachedInputTokens + b.CachedInputTokens,
+		CacheWriteTokens:   a.CacheWriteTokens + b.CacheWriteTokens,
+		CacheWrite5mTokens: a.CacheWrite5mTokens + b.CacheWrite5mTokens,
+		CacheWrite1hTokens: a.CacheWrite1hTokens + b.CacheWrite1hTokens,
+		ReasoningTokens:    a.ReasoningTokens + b.ReasoningTokens,
+		TotalCostUsd:       a.TotalCostUsd + b.TotalCostUsd,
+		NumTurns:           a.NumTurns + b.NumTurns,
 	}
 }
 
@@ -404,13 +430,15 @@ func addCost(a, b agent.CostData) agent.CostData {
 // field by field; a field that did not grow adds nothing.
 func costDifference(total, previous agent.CostData) agent.CostData {
 	return agent.CostData{
-		InputTokens:       max(total.InputTokens-previous.InputTokens, 0),
-		OutputTokens:      max(total.OutputTokens-previous.OutputTokens, 0),
-		CachedInputTokens: max(total.CachedInputTokens-previous.CachedInputTokens, 0),
-		CacheWriteTokens:  max(total.CacheWriteTokens-previous.CacheWriteTokens, 0),
-		ReasoningTokens:   max(total.ReasoningTokens-previous.ReasoningTokens, 0),
-		TotalCostUsd:      max(total.TotalCostUsd-previous.TotalCostUsd, 0),
-		NumTurns:          max(total.NumTurns-previous.NumTurns, 0),
+		InputTokens:        max(total.InputTokens-previous.InputTokens, 0),
+		OutputTokens:       max(total.OutputTokens-previous.OutputTokens, 0),
+		CachedInputTokens:  max(total.CachedInputTokens-previous.CachedInputTokens, 0),
+		CacheWriteTokens:   max(total.CacheWriteTokens-previous.CacheWriteTokens, 0),
+		CacheWrite5mTokens: max(total.CacheWrite5mTokens-previous.CacheWrite5mTokens, 0),
+		CacheWrite1hTokens: max(total.CacheWrite1hTokens-previous.CacheWrite1hTokens, 0),
+		ReasoningTokens:    max(total.ReasoningTokens-previous.ReasoningTokens, 0),
+		TotalCostUsd:       max(total.TotalCostUsd-previous.TotalCostUsd, 0),
+		NumTurns:           max(total.NumTurns-previous.NumTurns, 0),
 	}
 }
 
@@ -434,6 +462,9 @@ func (e *BudgetEnforcer) cost() *agent.CostData {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	total := addCost(e.metered, e.pending)
+	if e.splitGap || e.pendingSplitGap {
+		total.CacheWrite5mTokens, total.CacheWrite1hTokens = 0, 0
+	}
 	if total.InputTokens == 0 && total.OutputTokens == 0 && total.CachedInputTokens == 0 && total.CacheWriteTokens == 0 && total.ReasoningTokens == 0 && total.TotalCostUsd == 0 {
 		return nil
 	}

@@ -225,6 +225,7 @@ func (m *sseMapper) Map(ev serverEvent) []agent.Event {
 		if p.Tokens != nil {
 			llm.InputTokens = p.Tokens.Input
 			llm.OutputTokens = p.Tokens.Output
+			llm.CachedInputTokens, llm.CacheWriteTokens = p.Tokens.cacheTokens()
 		}
 		out = append(out, llm)
 		if isStopReason(reason) {
@@ -237,6 +238,7 @@ func (m *sseMapper) Map(ev serverEvent) []agent.Event {
 				if p.Tokens != nil {
 					cost.InputTokens = p.Tokens.Input
 					cost.OutputTokens = p.Tokens.Output
+					cost.CachedInputTokens, cost.CacheWriteTokens = p.Tokens.cacheTokens()
 				}
 			}
 			out = append(out, agent.ResultEvent{Success: true, Cost: cost, Raw: ev.Properties})

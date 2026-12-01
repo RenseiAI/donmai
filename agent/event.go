@@ -313,6 +313,12 @@ type LlmCallEvent struct {
 	// CacheWriteTokens is the cache-write (cache creation) input token
 	// count. Like CachedInputTokens it is excluded from InputTokens.
 	CacheWriteTokens int64 `json:"cacheWriteTokens,omitempty"`
+	// CacheWrite5mTokens and CacheWrite1hTokens split CacheWriteTokens by
+	// cache lifetime. When either is set, the two sum to CacheWriteTokens;
+	// when both are zero and the total is not, the split was not reported and
+	// must not be inferred (see CostData for how meters sum it).
+	CacheWrite5mTokens int64 `json:"cacheWrite5mTokens,omitempty"`
+	CacheWrite1hTokens int64 `json:"cacheWrite1hTokens,omitempty"`
 	// ReasoningTokens is the reasoning token count inside OutputTokens,
 	// never an additive extra (see CostData).
 	ReasoningTokens int64  `json:"reasoningTokens,omitempty"`
@@ -375,6 +381,7 @@ func (e LlmCallEvent) IsCostOnlyCumulativeDelta() bool {
 		e.ObservedCostUsd != nil &&
 		e.InputTokens == 0 && e.OutputTokens == 0 &&
 		e.CachedInputTokens == 0 && e.CacheWriteTokens == 0 &&
+		e.CacheWrite5mTokens == 0 && e.CacheWrite1hTokens == 0 &&
 		e.ReasoningTokens == 0 &&
 		!e.TurnCompleted && e.GenerationID == ""
 }

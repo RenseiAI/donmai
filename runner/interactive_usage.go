@@ -43,6 +43,9 @@ type interactiveUsageTotals struct {
 	// corrupt is set once a turn carried an impossible token count; the
 	// whole total stays unreported.
 	corrupt bool
+	// splitGap is set once a counted call carried cache writes without a
+	// valid per-lifetime split; the summed split is then reported unset.
+	splitGap bool
 }
 
 // add meters one per-turn usage event into the running total. Aggregate or
@@ -68,10 +71,16 @@ func (u *interactiveUsageTotals) add(ev agent.LlmCallEvent) {
 		return
 	}
 	next := u.cost
+	if agent.CacheWriteSplitMissing(ev.CacheWriteTokens, ev.CacheWrite5mTokens, ev.CacheWrite1hTokens) {
+		u.splitGap = true
+	}
+	write5m, write1h := agent.CacheWriteSplit(ev.CacheWriteTokens, ev.CacheWrite5mTokens, ev.CacheWrite1hTokens)
 	if !addTokenCount(&next.InputTokens, ev.InputTokens) ||
 		!addTokenCount(&next.OutputTokens, ev.OutputTokens) ||
 		!addTokenCount(&next.CachedInputTokens, ev.CachedInputTokens) ||
 		!addTokenCount(&next.CacheWriteTokens, ev.CacheWriteTokens) ||
+		!addTokenCount(&next.CacheWrite5mTokens, write5m) ||
+		!addTokenCount(&next.CacheWrite1hTokens, write1h) ||
 		!addTokenCount(&next.ReasoningTokens, ev.ReasoningTokens) {
 		u.corrupt = true
 		return
@@ -120,6 +129,9 @@ func (u *interactiveUsageTotals) snapshot() (agent.CostData, bool) {
 		return agent.CostData{}, false
 	}
 	out := u.cost
+	if u.splitGap {
+		out.CacheWrite5mTokens, out.CacheWrite1hTokens = 0, 0
+	}
 	out.NumTurns = u.turns
 	if !u.costWK || u.costLost {
 		out.TotalCostUsd = 0

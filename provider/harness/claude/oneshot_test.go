@@ -617,16 +617,34 @@ func TestOneShotCost_CacheClasses(t *testing.T) {
 		OutputTokens             int64 `json:"output_tokens"`
 		CacheReadInputToken      int64 `json:"cache_read_input_tokens"`
 		CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+		CacheCreation            struct {
+			Ephemeral5m int64 `json:"ephemeral_5m_input_tokens"`
+			Ephemeral1h int64 `json:"ephemeral_1h_input_tokens"`
+		} `json:"cache_creation"`
 	}
+	split := usage{InputTokens: 11, OutputTokens: 22, CacheReadInputToken: 3, CacheCreationInputTokens: 248}
+	split.CacheCreation.Ephemeral5m, split.CacheCreation.Ephemeral1h = 148, 100
+	short := split
+	short.CacheCreation.Ephemeral1h = 50
 	tests := []struct {
 		name string
 		env  oneShotEnvelope
 		want *agent.CostData
 	}{
 		{
+			name: "a split that does not sum to the total is left unset",
+			env:  oneShotEnvelope{NumTurns: 1, Usage: short},
+			want: &agent.CostData{InputTokens: 11, OutputTokens: 22, CachedInputTokens: 3, CacheWriteTokens: 248, NumTurns: 1},
+		},
+		{
 			name: "every class projects onto its bucket",
 			env:  oneShotEnvelope{NumTurns: 1, TotalCostUSD: &price, Usage: usage{InputTokens: 11, OutputTokens: 22, CacheReadInputToken: 3, CacheCreationInputTokens: 4}},
 			want: &agent.CostData{InputTokens: 11, OutputTokens: 22, CachedInputTokens: 3, CacheWriteTokens: 4, TotalCostUsd: 0.02, NumTurns: 1},
+		},
+		{
+			name: "cache writes split by lifetime stay a subset of the total",
+			env:  oneShotEnvelope{NumTurns: 1, Usage: split},
+			want: &agent.CostData{InputTokens: 11, OutputTokens: 22, CachedInputTokens: 3, CacheWriteTokens: 248, CacheWrite5mTokens: 148, CacheWrite1hTokens: 100, NumTurns: 1},
 		},
 		{
 			name: "cache-only usage is usage",

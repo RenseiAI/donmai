@@ -823,6 +823,20 @@ func TestMapOpenCodeLine_ToolUse_Pending(t *testing.T) {
 	}
 }
 
+func TestMapOpenCodeLine_StepFinish_ReportsCacheUse(t *testing.T) {
+	t.Parallel()
+	line := []byte(`{"type":"step_finish","sessionID":"ses_x","part":{"type":"step-finish","reason":"stop","tokens":{"total":1100,"input":80,"output":20,"reasoning":0,"cache":{"read":900,"write":100}},"cost":0.001}}`)
+	evs := mapOpenCodeLine(line)
+	llm := evs[0].(agent.LlmCallEvent)
+	if llm.CachedInputTokens != 900 || llm.CacheWriteTokens != 100 || llm.CacheWrite5mTokens != 0 || llm.CacheWrite1hTokens != 0 {
+		t.Errorf("call cache read/write/5m/1h = %d/%d/%d/%d, want 900/100/0/0", llm.CachedInputTokens, llm.CacheWriteTokens, llm.CacheWrite5mTokens, llm.CacheWrite1hTokens)
+	}
+	cost := evs[1].(agent.ResultEvent).Cost
+	if cost == nil || cost.CachedInputTokens != 900 || cost.CacheWriteTokens != 100 {
+		t.Errorf("result cost = %+v, want cache read 900 write 100", cost)
+	}
+}
+
 func TestMapOpenCodeLine_StepFinish_Stop_EmitsResult(t *testing.T) {
 	t.Parallel()
 	line := []byte(`{"type":"step_finish","sessionID":"ses_x","part":{"type":"step-finish","reason":"stop","tokens":{"total":100,"input":80,"output":20},"cost":0.001}}`)

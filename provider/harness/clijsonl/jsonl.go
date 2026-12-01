@@ -51,12 +51,21 @@ type rawAssistantEnvelope struct {
 		StopReason string            `json:"stop_reason,omitempty"`
 		Content    []rawContentBlock `json:"content"`
 		Usage      struct {
-			InputTokens              int64 `json:"input_tokens"`
-			OutputTokens             int64 `json:"output_tokens"`
-			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
-			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+			InputTokens              int64            `json:"input_tokens"`
+			OutputTokens             int64            `json:"output_tokens"`
+			CacheReadInputTokens     int64            `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int64            `json:"cache_creation_input_tokens"`
+			CacheCreation            rawCacheCreation `json:"cache_creation"`
 		} `json:"usage,omitempty"`
 	} `json:"message"`
+}
+
+// rawCacheCreation is the usage.cache_creation object: cache writes split
+// by lifetime. Their sum equals cache_creation_input_tokens. Absent on
+// emitters that predate the split, which leaves both zero.
+type rawCacheCreation struct {
+	Ephemeral5m int64 `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1h int64 `json:"ephemeral_1h_input_tokens"`
 }
 
 // rawContentBlock is one block inside an assistant or user message.
@@ -151,10 +160,11 @@ type rawResultEnvelope struct {
 	// CachedInputTokens) and cache_creation_input_tokens (CostData
 	// CacheWriteTokens).
 	Usage struct {
-		InputTokens              int64 `json:"input_tokens"`
-		OutputTokens             int64 `json:"output_tokens"`
-		CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
-		CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+		InputTokens              int64            `json:"input_tokens"`
+		OutputTokens             int64            `json:"output_tokens"`
+		CacheReadInputTokens     int64            `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens int64            `json:"cache_creation_input_tokens"`
+		CacheCreation            rawCacheCreation `json:"cache_creation"`
 	} `json:"usage"`
 	// APIError carries the endpoint's structured refusal on failure
 	// lines (for example HTTP 429 with a usage-limit code and a reset
@@ -466,17 +476,20 @@ func mapAssistant(line []byte) []agent.Event {
 	if a.Message.Usage.InputTokens != 0 || a.Message.Usage.OutputTokens != 0 ||
 		a.Message.Usage.CacheReadInputTokens != 0 || a.Message.Usage.CacheCreationInputTokens != 0 ||
 		a.Message.StopReason != "" {
+		write5m, write1h := agent.CacheWriteSplit(a.Message.Usage.CacheCreationInputTokens, a.Message.Usage.CacheCreation.Ephemeral5m, a.Message.Usage.CacheCreation.Ephemeral1h)
 		out = append(out, agent.LlmCallEvent{
-			GenerationID:      a.Message.ID,
-			Model:             a.Message.Model,
-			ResponseModel:     a.Message.Model,
-			InputTokens:       a.Message.Usage.InputTokens,
-			OutputTokens:      a.Message.Usage.OutputTokens,
-			CachedInputTokens: a.Message.Usage.CacheReadInputTokens,
-			CacheWriteTokens:  a.Message.Usage.CacheCreationInputTokens,
-			FinishReason:      a.Message.StopReason,
-			UsageSource:       agent.LlmUsageProvider,
-			TurnCompleted:     true,
+			GenerationID:       a.Message.ID,
+			Model:              a.Message.Model,
+			ResponseModel:      a.Message.Model,
+			InputTokens:        a.Message.Usage.InputTokens,
+			OutputTokens:       a.Message.Usage.OutputTokens,
+			CachedInputTokens:  a.Message.Usage.CacheReadInputTokens,
+			CacheWriteTokens:   a.Message.Usage.CacheCreationInputTokens,
+			CacheWrite5mTokens: write5m,
+			CacheWrite1hTokens: write1h,
+			FinishReason:       a.Message.StopReason,
+			UsageSource:        agent.LlmUsageProvider,
+			TurnCompleted:      true,
 		})
 	} else if a.Message.Model != "" {
 		// A response model is not usage. Keep older emitters' terminal
@@ -585,11 +598,14 @@ func mapResult(line []byte) []agent.Event {
 	if r.NumTurns != nil && *r.NumTurns >= 0 {
 		observedTurns = r.NumTurns
 	}
+	write5m, write1h := agent.CacheWriteSplit(r.Usage.CacheCreationInputTokens, r.Usage.CacheCreation.Ephemeral5m, r.Usage.CacheCreation.Ephemeral1h)
 	cost := &agent.CostData{
-		InputTokens:       r.Usage.InputTokens,
-		OutputTokens:      r.Usage.OutputTokens,
-		CachedInputTokens: r.Usage.CacheReadInputTokens,
-		CacheWriteTokens:  r.Usage.CacheCreationInputTokens,
+		InputTokens:        r.Usage.InputTokens,
+		OutputTokens:       r.Usage.OutputTokens,
+		CachedInputTokens:  r.Usage.CacheReadInputTokens,
+		CacheWriteTokens:   r.Usage.CacheCreationInputTokens,
+		CacheWrite5mTokens: write5m,
+		CacheWrite1hTokens: write1h,
 	}
 	if observedCost != nil {
 		cost.TotalCostUsd = *observedCost

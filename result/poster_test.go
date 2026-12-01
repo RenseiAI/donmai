@@ -1300,6 +1300,15 @@ func TestPosterPost_StatusTokenClassesSerialized(t *testing.T) {
 				"reasoningTokens": 40,
 			},
 		},
+		{
+			name: "cache writes split by lifetime",
+			cost: &agent.CostData{
+				CacheWriteTokens: 1200, CacheWrite5mTokens: 200, CacheWrite1hTokens: 1000,
+			},
+			wantKeys: map[string]float64{
+				"cacheWriteTokens": 1200, "cacheWrite5mTokens": 200, "cacheWrite1hTokens": 1000,
+			},
+		},
 		{name: "nil cost omits every token key", omitToken: true},
 		{
 			name:      "zero cost omits every token key",
@@ -1330,7 +1339,7 @@ func TestPosterPost_StatusTokenClassesSerialized(t *testing.T) {
 			if err := json.Unmarshal(statusBody, &body); err != nil {
 				t.Fatalf("status body not JSON: %v (raw %q)", err, statusBody)
 			}
-			for _, key := range []string{"inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens"} {
+			for _, key := range []string{"inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "cacheWrite5mTokens", "cacheWrite1hTokens", "reasoningTokens"} {
 				got, present := body[key]
 				want, wanted := tc.wantKeys[key]
 				if tc.omitToken || !wanted {
