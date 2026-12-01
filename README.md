@@ -681,7 +681,8 @@ particularly:
 ## Contribution and license
 
 Contributions welcome. Please open an issue or PR; follow the conventions in
-`AGENTS.md`. The project uses the MIT license — see `LICENSE`.
+`AGENTS.md`. The project is licensed under the Apache License, Version 2.0 (see `LICENSE`
+and `NOTICE`).
 
 See [CHANGELOG.md](./CHANGELOG.md) and [RELEASING.md](./RELEASING.md)
 for the change history and release process.

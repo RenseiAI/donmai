@@ -43,6 +43,11 @@ archives:
     formats:
       - tar.gz
     name_template: "donmai_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+      - CHANGELOG.md
 
 # macOS code signing + notarization happens to each Darwin binary before the
 # archive pipe. This is deliberately a binary_signs entry rather than a signs

@@ -65,4 +65,4 @@ is never included in diagnostic logs.
 
 ## License
 
-MIT
+Apache-2.0

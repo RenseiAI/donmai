@@ -243,4 +243,4 @@ in an issue.
 ## License
 
 By contributing, you agree that your contributions will be licensed under the
-MIT License. See `LICENSE`.
+Apache License, Version 2.0. See `LICENSE`.
