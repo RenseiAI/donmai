@@ -724,6 +724,130 @@ func TestBeatsNeverDecreaseUsage(t *testing.T) {
 	}
 }
 
+// TestBeatsCarryCacheUsage pins the cache fields on the beat. Each case feeds
+// a sequence of cumulative snapshots (one per beat, as the other counters
+// are) and compares the exact bytes posted. The no-cache case is the
+// pre-existing body shape, so a session with no cache use is unchanged.
+func TestBeatsCarryCacheUsage(t *testing.T) {
+	t.Parallel()
+
+	const head = `{"workerId":"w1","emittedAt":"2026-01-02T03:04:05Z","usage":{`
+	snap := func(read, write, w5, w1 int64) stepheartbeat.UsageSnapshot {
+		return stepheartbeat.UsageSnapshot{
+			InputTokens: 300, OutputTokens: 100, CachedInputTokens: read,
+			CacheWriteTokens: write, CacheWrite5mTokens: w5, CacheWrite1hTokens: w1,
+			TotalCostUsd: 0.01,
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		seq  []stepheartbeat.UsageSnapshot
+		want []string
+	}{
+		{
+			name: "no cache use keeps the old body",
+			seq:  []stepheartbeat.UsageSnapshot{snap(0, 0, 0, 0)},
+			want: []string{head + `"inputTokens":300,"outputTokens":100,"totalCostUsd":0.01}}`},
+		},
+		{
+			name: "reads only",
+			seq:  []stepheartbeat.UsageSnapshot{snap(50, 0, 0, 0)},
+			want: []string{head + `"inputTokens":300,"outputTokens":100,"cachedInputTokens":50,"totalCostUsd":0.01}}`},
+		},
+		{
+			name: "writes with a valid split",
+			seq:  []stepheartbeat.UsageSnapshot{snap(50, 70, 20, 50)},
+			want: []string{head + `"inputTokens":300,"outputTokens":100,"cachedInputTokens":50,` +
+				`"cacheWriteTokens":70,"cacheWrite5mTokens":20,"cacheWrite1hTokens":50,"totalCostUsd":0.01}}`},
+		},
+		{
+			name: "writes with a gap leave the split unset",
+			seq:  []stepheartbeat.UsageSnapshot{snap(0, 70, 0, 0)},
+			want: []string{head + `"inputTokens":300,"outputTokens":100,"cacheWriteTokens":70,"totalCostUsd":0.01}}`},
+		},
+		{
+			name: "values accumulate across beats",
+			seq:  []stepheartbeat.UsageSnapshot{snap(10, 30, 30, 0), snap(25, 100, 40, 60)},
+			want: []string{
+				head + `"inputTokens":300,"outputTokens":100,"cachedInputTokens":10,"cacheWriteTokens":30,"cacheWrite5mTokens":30,"totalCostUsd":0.01}}`,
+				head + `"inputTokens":300,"outputTokens":100,"cachedInputTokens":25,"cacheWriteTokens":100,"cacheWrite5mTokens":40,"cacheWrite1hTokens":60,"totalCostUsd":0.01}}`,
+			},
+		},
+		{
+			name: "a regressed snapshot keeps the previous write fields together",
+			seq:  []stepheartbeat.UsageSnapshot{snap(25, 100, 40, 60), snap(10, 30, 30, 0)},
+			want: []string{
+				head + `"inputTokens":300,"outputTokens":100,"cachedInputTokens":25,"cacheWriteTokens":100,"cacheWrite5mTokens":40,"cacheWrite1hTokens":60,"totalCostUsd":0.01}}`,
+				head + `"inputTokens":300,"outputTokens":100,"cachedInputTokens":25,"cacheWriteTokens":100,"cacheWrite5mTokens":40,"cacheWrite1hTokens":60,"totalCostUsd":0.01}}`,
+			},
+		},
+		{
+			name: "a gap after a valid split never reports a stale split",
+			seq:  []stepheartbeat.UsageSnapshot{snap(0, 30, 30, 0), snap(0, 100, 0, 0), snap(0, 130, 130, 0)},
+			want: []string{
+				head + `"inputTokens":300,"outputTokens":100,"cacheWriteTokens":30,"cacheWrite5mTokens":30,"totalCostUsd":0.01}}`,
+				head + `"inputTokens":300,"outputTokens":100,"cacheWriteTokens":100,"totalCostUsd":0.01}}`,
+				head + `"inputTokens":300,"outputTokens":100,"cacheWriteTokens":130,"totalCostUsd":0.01}}`,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var bodies []string
+			var mu sync.Mutex
+			srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				bodies = append(bodies, string(body))
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			})
+			var calls atomic.Int64
+			e, err := stepheartbeat.New(stepheartbeat.Config{
+				SessionID: "s1",
+				WorkerID:  "w1",
+				BaseURL:   srv.URL,
+				UsageProvider: func(context.Context) stepheartbeat.UsageSnapshot {
+					i := min(int(calls.Add(1))-1, len(tc.seq)-1)
+					return tc.seq[i]
+				},
+				HTTPClient: srv.Client(),
+				Interval:   5 * time.Millisecond,
+				Now:        func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = e.Stop() })
+
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				mu.Lock()
+				n := len(bodies)
+				mu.Unlock()
+				if n >= len(tc.want) {
+					break
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(bodies) < len(tc.want) {
+				t.Fatalf("got %d beats; want at least %d", len(bodies), len(tc.want))
+			}
+			for i, want := range tc.want {
+				if bodies[i] != want {
+					t.Errorf("beat %d body:\n got %s\nwant %s", i, bodies[i], want)
+				}
+			}
+		})
+	}
+}
+
 func TestDispatchTraceHeaders(t *testing.T) {
 	t.Parallel()
 	const parent = "00-11111111111111111111111111111111-2222222222222222-01"
