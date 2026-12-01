@@ -496,6 +496,44 @@ var splitGapCases = []struct {
 	},
 }
 
+func TestBudgetEnforcer_CacheWriteSplitGapThenFinalResult(t *testing.T) {
+	t.Parallel()
+	calls := []agent.LlmCallEvent{
+		{CacheWriteTokens: 248, CacheWrite5mTokens: 148, CacheWrite1hTokens: 100},
+		{CacheWriteTokens: 30},
+	}
+	tests := []struct {
+		name           string
+		final          agent.CostData
+		want5m, want1h int64
+	}{
+		{"final with a valid split wins", agent.CostData{CacheWriteTokens: 278, CacheWrite5mTokens: 178, CacheWrite1hTokens: 100}, 178, 100},
+		{"final with an invalid split is unset", agent.CostData{CacheWriteTokens: 278, CacheWrite5mTokens: 100, CacheWrite1hTokens: 100}, 0, 0},
+		{"final with no split is unset", agent.CostData{CacheWriteTokens: 278}, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			enf := NewBudgetEnforcer(&prompt.StageBudget{MaxTokens: 1_000_000}, time.Now())
+			for _, call := range calls {
+				call.UsageSource = agent.LlmUsageProvider
+				if err := enf.ObserveEvent(call); err != nil {
+					t.Fatalf("ObserveEvent(call): %v", err)
+				}
+			}
+			final := tt.final
+			final.NumTurns = 2
+			if err := enf.ObserveEvent(agent.ResultEvent{Success: true, Cost: &final}); err != nil {
+				t.Fatalf("ObserveEvent(result): %v", err)
+			}
+			got := enf.cost()
+			if got == nil || got.CacheWriteTokens != 278 || got.CacheWrite5mTokens != tt.want5m || got.CacheWrite1hTokens != tt.want1h {
+				t.Fatalf("cost = %+v; want writes 278, 5m %d, 1h %d", got, tt.want5m, tt.want1h)
+			}
+		})
+	}
+}
+
 func TestBudgetEnforcer_CacheWriteSplitGapWithoutFinalResult(t *testing.T) {
 	t.Parallel()
 	for _, tt := range splitGapCases {

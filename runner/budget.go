@@ -131,8 +131,9 @@ type BudgetEnforcer struct {
 	pending    agent.CostData
 	lastResult agent.CostData
 	// splitGap is set once counted cache writes lacked a valid per-lifetime
-	// split, so the summed split is reported unset; pendingSplitGap is the
-	// same for the calls in pending only.
+	// split in a final result, so the summed split is reported unset;
+	// pendingSplitGap is the same for the calls in pending only, and a final
+	// result with a valid split clears it (that result is authoritative).
 	splitGap, pendingSplitGap bool
 
 	// wrapUp is the wrap-up request's state, guarded by mu.
@@ -258,7 +259,7 @@ func (e *BudgetEnforcer) ObserveEvent(ev agent.Event) *BudgetExceededError {
 			e.pending.CacheWrite5mTokens += write5m
 			e.pending.CacheWrite1hTokens += write1h
 			if agent.CacheWriteSplitMissing(v.CacheWriteTokens, v.CacheWrite5mTokens, v.CacheWrite1hTokens) {
-				e.splitGap, e.pendingSplitGap = true, true
+				e.pendingSplitGap = true
 			}
 			e.pending.ReasoningTokens += v.ReasoningTokens
 			e.pending.NumTurns++
@@ -461,7 +462,7 @@ func (e *BudgetEnforcer) cost() *agent.CostData {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	total := addCost(e.metered, e.pending)
-	if e.splitGap {
+	if e.splitGap || e.pendingSplitGap {
 		total.CacheWrite5mTokens, total.CacheWrite1hTokens = 0, 0
 	}
 	if total.InputTokens == 0 && total.OutputTokens == 0 && total.CachedInputTokens == 0 && total.CacheWriteTokens == 0 && total.ReasoningTokens == 0 && total.TotalCostUsd == 0 {

@@ -794,7 +794,9 @@ type CostData struct {
 	// CacheWriteTokens stays the total, so a consumer that ignores them sees
 	// the same figures as before. Invariant: when either split field is set,
 	// the two sum to CacheWriteTokens; when both are zero and the total is
-	// not, the split was not reported and must not be inferred.
+	// not, the split was not reported and must not be inferred. A summing
+	// meter reports a final result's valid split as authoritative; otherwise
+	// a counted call with cache writes and no valid split leaves it unset.
 	CacheWrite5mTokens int64   `json:"cacheWrite5mTokens,omitempty"`
 	CacheWrite1hTokens int64   `json:"cacheWrite1hTokens,omitempty"`
 	ReasoningTokens    int64   `json:"reasoningTokens,omitempty"`

@@ -316,7 +316,7 @@ type LlmCallEvent struct {
 	// CacheWrite5mTokens and CacheWrite1hTokens split CacheWriteTokens by
 	// cache lifetime. When either is set, the two sum to CacheWriteTokens;
 	// when both are zero and the total is not, the split was not reported and
-	// must not be inferred (see CostData).
+	// must not be inferred (see CostData for how meters sum it).
 	CacheWrite5mTokens int64 `json:"cacheWrite5mTokens,omitempty"`
 	CacheWrite1hTokens int64 `json:"cacheWrite1hTokens,omitempty"`
 	// ReasoningTokens is the reasoning token count inside OutputTokens,
