@@ -10,6 +10,17 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.21 — 2026-12-01
+
+### Features
+
+- Attach access programs to selected-login quota probe
+
+### Chores
+
+- Encode public access-program evidence in subscription logins
+- Report declared login slots in host scans
+
 ## v0.73.20 — 2026-11-30
 
 ### Fixes
