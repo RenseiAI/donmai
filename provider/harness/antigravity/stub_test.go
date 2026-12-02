@@ -36,6 +36,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -335,9 +336,28 @@ func (a *stubAgent) prompt(m stubMsg) {
 		<-a.cancelled
 		end("cancelled")
 	case text == "quota":
-		a.chunk(sid, "m1", "Let me look at that.")
-		a.chunk(sid, "m2", "RESOURCE_EXHAUSTED: You have exhausted your capacity on this model. Resets in 3h 10m.")
+		a.chunk(sid, "m1", "RESOURCE_EXHAUSTED: You have exhausted your capacity on this model. Resets in 3h 10m.")
 		end("end_turn")
+	case strings.HasPrefix(text, "say "):
+		// An ordinary answer, sent as given.
+		a.chunk(sid, "m1", strings.TrimPrefix(text, "say "))
+		end("end_turn")
+	case text == "signin-link":
+		// A sign-in link split across two chunks of one message, then
+		// wait for the client to cancel.
+		a.chunk(sid, "m1", "Open https://accounts.invalid/o/auth?client_id=abc&redirect_u")
+		a.chunk(sid, "m1", "ri=http%3A%2F%2Flocalhost&response_type=code&scope=x to continue.")
+		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2})
+		select {
+		case <-a.cancelled:
+			end("cancelled")
+		case <-time.After(10 * time.Second):
+			end("end_turn")
+		}
+	case text == "ignore-cancel":
+		// Never answers the turn, whatever the client sends.
+		a.chunk(sid, "m1", "busy")
+		select {}
 	case text == "suspended":
 		a.chunk(sid, "m1", "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.")
 		end("end_turn")

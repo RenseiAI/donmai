@@ -1,6 +1,7 @@
 package antigravity
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -72,41 +73,110 @@ func signInRequired(methods []acp.AuthMethod) *ConditionError {
 	return &ConditionError{Kind: ConditionSignInRequired, AuthMethods: ids, Instruction: SignInInstruction}
 }
 
-// refusalPattern is one row of the refusal table. Matching is deliberately
-// narrow: a provider code as a whole word or the provider's full sentence,
-// never a loose word such as "quota" or "limit".
-type refusalPattern struct {
-	kind  ConditionKind
-	code  string
-	match func(text string) bool
+// refusalCodes maps the provider's codes to conditions.
+var refusalCodes = []struct {
+	code string
+	kind ConditionKind
+}{
+	{"TOS_VIOLATION", ConditionAccessSuspended},
+	{"RESOURCE_EXHAUSTED", ConditionQuotaExhausted},
+	{"QUOTA_EXHAUSTED", ConditionQuotaExhausted},
 }
 
-var refusalPatterns = []refusalPattern{
-	{kind: ConditionAccessSuspended, code: "TOS_VIOLATION", match: func(s string) bool {
-		return containsWord(s, "TOS_VIOLATION") ||
-			strings.Contains(s, "This service has been disabled in this account for violation of Terms of Service")
-	}},
-	{kind: ConditionQuotaExhausted, code: "RESOURCE_EXHAUSTED", match: func(s string) bool { return containsWord(s, "RESOURCE_EXHAUSTED") }},
-	{kind: ConditionQuotaExhausted, code: "QUOTA_EXHAUSTED", match: func(s string) bool { return containsWord(s, "QUOTA_EXHAUSTED") }},
+// suspensionSentence is the start of the provider's suspension notice.
+const suspensionSentence = "This service has been disabled in this account for violation of Terms of Service"
+
+// maxNoticeBytes bounds a message that can be a notice: a provider notice
+// is a sentence or two, never a long answer.
+const maxNoticeBytes = 600
+
+func newCondition(kind ConditionKind, code string) *ConditionError {
+	c := &ConditionError{Kind: kind, Code: code, Instruction: QuotaInstruction}
+	if kind == ConditionAccessSuspended {
+		c.Instruction = SuspendedNotice
+	}
+	return c
 }
 
-// classifyRefusal returns the condition the text carries, or nil. A
-// suspension wins over a quota signal in the same text.
-func classifyRefusal(text string) *ConditionError {
-	for _, p := range refusalPatterns {
-		if !p.match(text) {
-			continue
+// classifyNotice reads a turn's message as a provider notice. It matches
+// only when the whole trimmed message is the notice: it starts with the
+// provider's suspension sentence or with a provider code (followed by the
+// end, a colon, a space or a full stop), or it is a JSON error object whose
+// reason or status field is a provider code; and it is short. A message that
+// merely mentions a code is ordinary text.
+//
+// Caught: a notice that is the turn's only content (the caller checks
+// that). Not caught: a notice followed by another message in the same turn,
+// a notice split across two message ids, or a notice inside a longer reply;
+// those turns end as the program reports them.
+func classifyNotice(text string) *ConditionError {
+	t := strings.TrimSpace(text)
+	if t == "" || len(t) > maxNoticeBytes {
+		return nil
+	}
+	if strings.HasPrefix(t, suspensionSentence) {
+		return newCondition(ConditionAccessSuspended, "TOS_VIOLATION")
+	}
+	for _, rc := range refusalCodes {
+		if strings.HasPrefix(t, rc.code) {
+			rest := t[len(rc.code):]
+			if rest == "" || rest[0] == ':' || rest[0] == ' ' || rest[0] == '.' {
+				return newCondition(rc.kind, rc.code)
+			}
 		}
-		c := &ConditionError{Kind: p.kind, Code: p.code}
-		switch p.kind {
-		case ConditionAccessSuspended:
-			c.Instruction = SuspendedNotice
-		default:
-			c.Instruction = QuotaInstruction
-		}
-		return c
+	}
+	if strings.HasPrefix(t, "{") {
+		return classifyStructured(json.RawMessage(t))
 	}
 	return nil
+}
+
+// classifyStructured looks for a provider code in the reason or status
+// fields of a JSON value, at any depth.
+func classifyStructured(raw json.RawMessage) *ConditionError {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil
+	}
+	var found *ConditionError
+	var walk func(any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, val := range x {
+				if s, ok := val.(string); ok && (k == "reason" || k == "status" || k == "code") {
+					for _, rc := range refusalCodes {
+						if s == rc.code && (found == nil || rc.kind == ConditionAccessSuspended) {
+							found = newCondition(rc.kind, rc.code)
+						}
+					}
+				}
+				walk(val)
+			}
+		case []any:
+			for _, val := range x {
+				walk(val)
+			}
+		}
+	}
+	walk(v)
+	return found
+}
+
+// classifyErrorText reads an error answer's message: a provider code as a
+// whole word. An error answer is the program's own report, not the
+// session's content.
+func classifyErrorText(text string) *ConditionError {
+	var found *ConditionError
+	for _, rc := range refusalCodes {
+		if containsWord(text, rc.code) && (found == nil || rc.kind == ConditionAccessSuspended) {
+			found = newCondition(rc.kind, rc.code)
+		}
+	}
+	if found == nil && strings.Contains(text, suspensionSentence) {
+		found = newCondition(ConditionAccessSuspended, "TOS_VIOLATION")
+	}
+	return found
 }
 
 // containsWord reports whether word occurs in s bounded by characters that
@@ -138,8 +208,11 @@ func classifyRPCError(err error, methods []acp.AuthMethod) *ConditionError {
 		return signInRequired(methods)
 	}
 	var r *acp.RPCError
-	if errors.As(err, &r) {
-		return classifyRefusal(r.Message + "\n" + string(r.Data))
+	if !errors.As(err, &r) {
+		return nil
 	}
-	return nil
+	if c := classifyStructured(r.Data); c != nil {
+		return c
+	}
+	return classifyErrorText(r.Message)
 }

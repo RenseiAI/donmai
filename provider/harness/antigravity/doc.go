@@ -11,9 +11,14 @@
 // otherwise. These rules bind this package and anyone who changes it; each
 // is held by a test in this package.
 //
-//  1. Only the installed program. The program is the configured path or
-//     "agy" on PATH, named agy or antigravity, run as found. The adapter
-//     never downloads, bundles, copies, patches, wraps or changes it.
+//  1. Only the installed program. The program is the configured absolute
+//     path or "agy" on PATH in an absolute directory, named agy or
+//     antigravity, resolved once at construction with symbolic links
+//     evaluated, and launched by that absolute path. A program inside the
+//     session working directory is refused. A link or wrapper named agy is
+//     the user's own installation choice: it is accepted and its target is
+//     recorded in the launch record. The adapter never downloads, bundles,
+//     copies, patches or changes the program.
 //  2. Only the protocol. The adapter speaks ACP over the child's pipes and
 //     makes no network call of its own. No provider host name and no
 //     address appears in this package.
@@ -23,7 +28,10 @@
 //     directory through the documented --log-file flag. File reads the
 //     program asks for are served from the session working directory only.
 //  4. Never sign-in material. The adapter handles no credential of the
-//     program's and relays no sign-in code or link. When the program
+//     program's and relays no sign-in code or link: on host sign-in, a link
+//     carrying two or more authorization parameters in the program's text
+//     is replaced by SignInLinkPlaceholder, the turn is cancelled, and the
+//     session ends with the sign-in condition. When the program
 //     reports that sign-in is required, the session ends with a
 //     *ConditionError of kind ConditionSignInRequired carrying only the
 //     advertised method ids and a fixed instruction. authenticate is called
@@ -34,13 +42,17 @@
 //  6. No environment tricks. The child environment is the session's
 //     environment as given. On host sign-in the adapter removes the
 //     variables in hostSignInStrippedEnv so an ambient key never replaces
-//     the user's sign-in. It sets no variable of its own, and refuses a
-//     session environment that sets one of refusedExplicitEnv or an AGY_
-//     variable.
+//     the user's sign-in. It sets no variable of its own. The inherited
+//     process environment supplies home and configuration locations; a
+//     session environment that sets a home, profile, configuration-location
+//     or code-injection variable is refused with *EnvironmentRefusedError
+//     (see refusedExplicitEnv), and a session PATH entry must be absolute and
+//     outside the session working directory.
 //  7. Agent sessions only. There is no single-completion path: every use
 //     of the program is a session with its tools and prompt intact.
 //  8. One person per sign-in. The adapter has no notion of accounts,
-//     profiles or rotation.
+//     profiles or rotation, and a session cannot point the program at
+//     another sign-in through its environment (rule 6).
 //  9. The program's bypass flag is passed only when the session's
 //     effective tool approval level is bypass, and the launch record
 //     (SystemSubtypeLaunch) shows it.
@@ -50,11 +62,22 @@
 // A Headless session of one turn: initialize, session/new in the session
 // working directory, session/prompt with the session prompt, streamed
 // message, thought, tool-call and plan updates mapped to agent events,
-// session/cancel on Stop, and exactly one terminal event. Quota and
-// suspension notices, which the program delivers as ordinary message text
-// or error answers, end the session with a typed condition and are never
-// retried. Permission requests are refused unless the session runs at the
-// bypass level.
+// session/cancel on Stop (repeated until the turn ends, then a kill at the
+// caller's deadline), and exactly one terminal event in every case. Each
+// turn runs under Options.TurnTimeout.
+//
+// Quota and suspension end the session with a typed condition and are never
+// retried. They are read from structured signals first: the code and data
+// of an error answer. Message text counts only when the turn's whole
+// content is one short message that is the notice itself, starting with the
+// provider's code or suspension sentence, or a JSON error object carrying
+// the code; that message is then replaced by the condition. Not caught: a
+// notice followed by another message in the same turn, a notice split
+// across two message ids, or a notice inside a longer reply; such a turn
+// ends as the program reports it.
+//
+// Permission requests are refused unless the session runs at the bypass
+// level.
 //
 // Not implemented yet, and declared absent in the manifest: interactive
 // sessions, message injection and steering, resume, MCP servers, tool

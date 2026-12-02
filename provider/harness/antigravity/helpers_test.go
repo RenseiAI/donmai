@@ -44,6 +44,11 @@ func (r *recordingFS) LookPath(file string) (string, error) {
 	return r.osFileSystem.LookPath(file)
 }
 
+func (r *recordingFS) EvalSymlinks(path string) (string, error) {
+	r.note(path)
+	return r.osFileSystem.EvalSymlinks(path)
+}
+
 func (r *recordingFS) Stat(name string) (fs.FileInfo, error) {
 	r.note(name)
 	return r.osFileSystem.Stat(name)

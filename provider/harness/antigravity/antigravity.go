@@ -19,6 +19,7 @@ const ProviderName agent.ProviderName = "antigravity"
 const (
 	DefaultStartTimeout = 60 * time.Second
 	DefaultStopGrace    = 5 * time.Second
+	DefaultTurnTimeout  = 24 * time.Hour
 )
 
 // ownKeyMethod is the sign-in method id the program documents for a key it
@@ -43,13 +44,18 @@ type Options struct {
 	// binary's own name, title and version. Name and Version are required.
 	ClientInfo acp.Implementation
 
-	// BinaryPath is the host-configured path to the installed program.
-	// Empty means "agy" on PATH.
+	// BinaryPath is the host-configured absolute path to the installed
+	// program. Empty means "agy" on PATH. It is resolved once, here.
 	BinaryPath string
 
 	// StartTimeout bounds starting the program, initialize and session
 	// creation. Zero means DefaultStartTimeout.
 	StartTimeout time.Duration
+
+	// TurnTimeout bounds one turn. When it passes the turn is cancelled and
+	// the session ends with ErrorSubtype "turn_timeout". Zero means
+	// DefaultTurnTimeout.
+	TurnTimeout time.Duration
 
 	// StopGrace bounds how long the program may take to exit after its
 	// input closes before it is killed. Zero means DefaultStopGrace.
@@ -63,19 +69,25 @@ type Options struct {
 	// beforePermission is a test seam run at the start of every permission
 	// answer.
 	beforePermission func()
+	// inherited is a test seam for the inherited process environment; nil
+	// means os.Environ. It lets tests give the program a home directory
+	// without setting one in the session environment, which is refused.
+	inherited func() []string
 }
 
 // Provider launches the user's installed program over the Agent Client
 // Protocol, one program process per session.
 type Provider struct {
-	program      string
+	program      program
 	clientInfo   acp.Implementation
 	startTimeout time.Duration
+	turnTimeout  time.Duration
 	stopGrace    time.Duration
 	logger       *slog.Logger
 	fsys         fileSystem
 
 	beforePermission func()
+	inherited        func() []string
 }
 
 // New resolves the installed program and validates the client identity. It
@@ -96,14 +108,19 @@ func New(opts Options) (*Provider, error) {
 		program:      program,
 		clientInfo:   opts.ClientInfo,
 		startTimeout: opts.StartTimeout,
+		turnTimeout:  opts.TurnTimeout,
 		stopGrace:    opts.StopGrace,
 		logger:       opts.Logger,
 		fsys:         fsys,
 
 		beforePermission: opts.beforePermission,
+		inherited:        opts.inherited,
 	}
 	if p.startTimeout <= 0 {
 		p.startTimeout = DefaultStartTimeout
+	}
+	if p.turnTimeout <= 0 {
+		p.turnTimeout = DefaultTurnTimeout
 	}
 	if p.stopGrace <= 0 {
 		p.stopGrace = DefaultStopGrace
@@ -130,8 +147,8 @@ func validateClientInfo(ci acp.Implementation) error {
 	return nil
 }
 
-// Program returns the resolved program path.
-func (p *Provider) Program() string { return p.program }
+// Program returns where the program was found and the file it resolves to.
+func (p *Provider) Program() (path, resolved string) { return p.program.path, p.program.resolved }
 
 // Name returns ProviderName.
 func (*Provider) Name() agent.ProviderName { return ProviderName }

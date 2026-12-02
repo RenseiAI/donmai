@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -273,30 +274,140 @@ func TestCondition_Refusals(t *testing.T) {
 	}
 }
 
-// TestClassifyRefusal_Table pins the refusal table, including text that
-// must not match.
-func TestClassifyRefusal_Table(t *testing.T) {
+// TestClassifyNotice_Table pins what counts as a provider notice: the
+// whole short message, anchored at its start. Text that mentions a code is
+// ordinary text.
+func TestClassifyNotice_Table(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		text string
 		want ConditionKind
 	}{
-		{"This service has been disabled in this account for violation of Terms of Service.", ConditionAccessSuspended},
-		{`{"reason": "TOS_VIOLATION"}`, ConditionAccessSuspended},
-		{"RESOURCE_EXHAUSTED and TOS_VIOLATION", ConditionAccessSuspended},
-		{"error: RESOURCE_EXHAUSTED", ConditionQuotaExhausted},
+		{"This service has been disabled in this account for violation of Terms of Service. Please submit an appeal.", ConditionAccessSuspended},
+		{"  RESOURCE_EXHAUSTED: You have exhausted your capacity on this model.", ConditionQuotaExhausted},
 		{"QUOTA_EXHAUSTED", ConditionQuotaExhausted},
+		{`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`, ConditionQuotaExhausted},
+		{`{"error":{"details":[{"reason":"TOS_VIOLATION"}]}}`, ConditionAccessSuspended},
+		{"I mapped RESOURCE_EXHAUSTED to HTTP 429 in the client.", ""},
+		{"The handler rejects responses whose reason is TOS_VIOLATION.", ""},
+		{"Renamed QUOTA_EXHAUSTED constant.", ""},
+		{"QUOTA_EXHAUSTED_TOTAL is now exported.", ""},
+		{"RESOURCE_EXHAUSTED: " + strings.Repeat("x", maxNoticeBytes), ""},
+		{`{"reason":"OTHER"}`, ""},
 		{"I checked the quota for you; the limit is fine.", ""},
-		{"MY_RESOURCE_EXHAUSTED_FLAG", ""},
-		{"terms of service", ""},
 	} {
-		got := classifyRefusal(tc.text)
+		got := classifyNotice(tc.text)
 		switch {
 		case tc.want == "" && got != nil:
-			t.Errorf("classifyRefusal(%q) = %s, want none", tc.text, got.Kind)
+			t.Errorf("classifyNotice(%q) = %s, want none", tc.text, got.Kind)
 		case tc.want != "" && (got == nil || got.Kind != tc.want):
-			t.Errorf("classifyRefusal(%q) = %v, want %s", tc.text, got, tc.want)
+			t.Errorf("classifyNotice(%q) = %v, want %s", tc.text, got, tc.want)
 		}
+	}
+}
+
+// TestCondition_MentionsAreOrdinaryText: an answer that mentions a
+// provider code ends the session successfully with the answer intact.
+func TestCondition_MentionsAreOrdinaryText(t *testing.T) {
+	t.Parallel()
+	for _, answer := range []string{
+		"I mapped RESOURCE_EXHAUSTED to HTTP 429 and added a test.",
+		"Done: the handler now rejects responses whose reason is TOS_VIOLATION.",
+		"Renamed QUOTA_EXHAUSTED constant.",
+	} {
+		t.Run(answer, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, nil)
+			h := f.spawn(f.spec("", "say "+answer))
+			evs := drain(t, h)
+			term := terminalOf(t, evs)
+			if !term.Success || term.Message != answer || h.Condition() != nil {
+				t.Fatalf("terminal = %+v, condition %v; want success with the answer", term, h.Condition())
+			}
+		})
+	}
+}
+
+// TestCondition_SignInLinkRemoved: a sign-in link the program sends as
+// message text, split across two chunks, never reaches an event; the turn
+// is cancelled and the session ends with the sign-in condition.
+func TestCondition_SignInLinkRemoved(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, nil)
+	h := f.spawn(f.spec("", "signin-link"))
+	start := time.Now()
+	evs := drain(t, h)
+	out := marshalAll(t, evs)
+	for _, leak := range []string{"client_id", "redirect", "response_type", "accounts.invalid"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("events carry the sign-in link (%s):\n%s", leak, out)
+		}
+	}
+	if !strings.Contains(out, SignInLinkPlaceholder) {
+		t.Errorf("no placeholder in the events:\n%s", out)
+	}
+	term := terminalOf(t, evs)
+	if term.Success || term.ErrorSubtype != string(ConditionSignInRequired) {
+		t.Fatalf("terminal = %+v", term)
+	}
+	if time.Since(start) > 5*time.Second || f.readReport().Cancels == 0 {
+		t.Errorf("the turn was not cancelled promptly (cancels %d, %s)", f.readReport().Cancels, time.Since(start))
+	}
+}
+
+// TestStop_TimeoutKeepsOneTerminal: when the program ignores cancel and
+// Stop's deadline passes, the program is killed and exactly one terminal
+// event still arrives, last.
+func TestStop_TimeoutKeepsOneTerminal(t *testing.T) {
+	t.Parallel()
+	for i := range 5 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, nil)
+			h := f.spawn(f.spec("", "ignore-cancel"))
+			waitFor(t, func() bool { return f.readReport().Prompts == 1 })
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			if err := h.Stop(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Stop = %v, want the deadline", err)
+			}
+			evs := drain(t, h)
+			if err := conformance.CheckTerminalContract(evs); err != nil {
+				t.Fatalf("terminal contract: %v; kinds %v", err, kinds(evs))
+			}
+			if term := terminalOf(t, evs); term.Success || term.ErrorSubtype != "stopped" {
+				t.Fatalf("terminal = %+v", term)
+			}
+		})
+	}
+}
+
+// TestStop_BeforeTurnStarts: Stop right after Spawn ends the session
+// promptly, with one terminal event.
+func TestStop_BeforeTurnStarts(t *testing.T) {
+	t.Parallel()
+	for i := range 5 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, nil)
+			h := f.spawn(f.spec("", "wait-cancel"))
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+			start := time.Now()
+			if err := h.Stop(ctx); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+			if d := time.Since(start); d > 3*time.Second {
+				t.Fatalf("Stop took %s", d)
+			}
+			evs := drain(t, h)
+			if err := conformance.CheckTerminalContract(evs); err != nil {
+				t.Fatalf("terminal contract: %v", err)
+			}
+			if term := terminalOf(t, evs); term.Success || term.ErrorSubtype != "cancelled" {
+				t.Fatalf("terminal = %+v", term)
+			}
+		})
 	}
 }
 

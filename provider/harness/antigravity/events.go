@@ -21,15 +21,24 @@ type mapper struct {
 	thought   strings.Builder
 	thoughtID string
 
-	// turnText is every agent message of the turn, kept for refusal
-	// detection and the result message.
-	turnText strings.Builder
+	// messages counts the turn's agent messages; other records any other
+	// content (thoughts, tool calls, plans). Together they decide whether
+	// the turn's only content is a provider notice.
+	messages int
+	other    bool
 	lastText string
+
+	// guardSignIn removes sign-in links from text before it becomes an
+	// event; signIn records that one was removed.
+	guardSignIn bool
+	signIn      bool
 
 	tools map[string]string // tool call id → tool name
 }
 
-func newMapper() *mapper { return &mapper{tools: map[string]string{}} }
+func newMapper(guardSignIn bool) *mapper {
+	return &mapper{tools: map[string]string{}, guardSignIn: guardSignIn}
+}
 
 // update maps one notification. It never blocks.
 func (m *mapper) update(n acp.SessionNotification) []agent.Event {
@@ -44,16 +53,20 @@ func (m *mapper) update(n acp.SessionNotification) []agent.Event {
 		}
 		m.textID = u.Chunk.MessageID
 		m.text.WriteString(chunkText(u.Chunk.Content))
+		m.watchSignIn(&m.text)
 		return out
 	case acp.UpdateAgentThoughtChunk:
+		m.other = true
 		out := m.flushText()
 		if u.Chunk.MessageID != m.thoughtID && m.thought.Len() > 0 {
 			out = append(out, m.flushThought()...)
 		}
 		m.thoughtID = u.Chunk.MessageID
 		m.thought.WriteString(chunkText(u.Chunk.Content))
+		m.watchSignIn(&m.thought)
 		return out
 	case acp.UpdateToolCall:
+		m.other = true
 		out := m.flushAll()
 		tc := u.ToolCall
 		name := toolName(tc.Name, tc.Title, tc.Kind)
@@ -69,6 +82,7 @@ func (m *mapper) update(n acp.SessionNotification) []agent.Event {
 		}
 		return out
 	case acp.UpdateToolCallUpdate:
+		m.other = true
 		out := m.flushAll()
 		tu := u.ToolCallUpdate
 		if tu.Status == nil || (*tu.Status != acp.ToolCompleted && *tu.Status != acp.ToolFailed) {
@@ -76,6 +90,7 @@ func (m *mapper) update(n acp.SessionNotification) []agent.Event {
 		}
 		return append(out, m.toolResult(tu.ToolCallID, *tu.Status, tu.Content, tu.RawOutput, u.Raw))
 	case acp.UpdatePlan:
+		m.other = true
 		out := m.flushAll()
 		steps := make([]agent.PlanStep, 0, len(u.Plan.Entries))
 		for _, e := range u.Plan.Entries {
@@ -107,11 +122,25 @@ func (m *mapper) finish() []agent.Event {
 	return m.flushAll()
 }
 
-// turnMessages returns every agent message of the turn and the last one.
-func (m *mapper) turnMessages() (all, last string) {
+// turnSummary describes the turn once finish has run.
+type turnSummary struct {
+	messages int
+	other    bool
+	last     string
+	signIn   bool
+}
+
+func (m *mapper) summary() turnSummary {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.turnText.String() + m.text.String(), m.lastText
+	return turnSummary{messages: m.messages, other: m.other, last: m.lastText, signIn: m.signIn}
+}
+
+// sawSignIn reports whether a sign-in link has been removed so far.
+func (m *mapper) sawSignIn() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.signIn
 }
 
 func (m *mapper) flushAll() []agent.Event {
@@ -122,11 +151,10 @@ func (m *mapper) flushText() []agent.Event {
 	if m.text.Len() == 0 {
 		return nil
 	}
-	s := m.text.String()
+	s := m.guard(m.text.String())
 	m.text.Reset()
 	m.textID = ""
-	m.turnText.WriteString(s)
-	m.turnText.WriteString("\n")
+	m.messages++
 	m.lastText = s
 	return []agent.Event{agent.AssistantTextEvent{Text: s}}
 }
@@ -135,7 +163,7 @@ func (m *mapper) flushThought() []agent.Event {
 	if m.thought.Len() == 0 {
 		return nil
 	}
-	s := m.thought.String()
+	s := m.guard(m.thought.String())
 	m.thought.Reset()
 	m.thoughtID = ""
 	return []agent.Event{agent.ReasoningEvent{Text: s}}
@@ -204,3 +232,79 @@ func planStatus(s string) agent.PlanStepStatus {
 		return agent.PlanStepPending
 	}
 }
+
+// watchSignIn notices a sign-in link while its message is still streaming,
+// so the turn can be ended before the message completes. Only the tail is
+// scanned; flush redacts the whole message.
+func (m *mapper) watchSignIn(b *strings.Builder) {
+	if !m.guardSignIn || m.signIn {
+		return
+	}
+	s := b.String()
+	if len(s) > 4096 {
+		s = s[len(s)-4096:]
+	}
+	if _, found := redactSignInLinks(s); found {
+		m.signIn = true
+	}
+}
+
+func (m *mapper) guard(s string) string {
+	if !m.guardSignIn {
+		return s
+	}
+	out, found := redactSignInLinks(s)
+	if found {
+		m.signIn = true
+	}
+	return out
+}
+
+// SignInLinkPlaceholder replaces a sign-in link removed from the program's
+// text.
+const SignInLinkPlaceholder = "[sign-in link removed]"
+
+// signInLinkMarkers are query parameters of an authorization request. A
+// link carrying two or more of them is treated as sign-in material.
+var signInLinkMarkers = []string{"client_id=", "redirect_uri=", "response_type=", "code_challenge=", "scope="}
+
+// redactSignInLinks replaces every whitespace-separated word carrying two
+// or more authorization parameters with SignInLinkPlaceholder.
+func redactSignInLinks(s string) (string, bool) {
+	found := false
+	var b strings.Builder
+	i := 0
+	for i < len(s) {
+		j := i
+		for j < len(s) && !isSpace(s[j]) {
+			j++
+		}
+		word := s[i:j]
+		if word != "" && isSignInLink(word) {
+			b.WriteString(SignInLinkPlaceholder)
+			found = true
+		} else {
+			b.WriteString(word)
+		}
+		k := j
+		for k < len(s) && isSpace(s[k]) {
+			k++
+		}
+		b.WriteString(s[j:k])
+		i = k
+	}
+	return b.String(), found
+}
+
+func isSignInLink(word string) bool {
+	lower := strings.ToLower(word)
+	n := 0
+	for _, marker := range signInLinkMarkers {
+		if strings.Contains(lower, marker) {
+			n++
+		}
+	}
+	return n >= 2
+}
+
+func isSpace(c byte) bool { return c == ' ' || c == '\n' || c == '\t' || c == '\r' }

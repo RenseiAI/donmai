@@ -27,6 +27,7 @@ const SystemSubtypeLaunch = "harness_launch"
 // identities only, never a value from the environment.
 type LaunchRecord struct {
 	Program          string   `json:"program"`
+	ProgramResolved  string   `json:"programResolved"`
 	Args             []string `json:"args"`
 	LoginType        string   `json:"loginType"`
 	EnvSet           []string `json:"envSet"`
@@ -58,12 +59,16 @@ type Handle struct {
 	stderr  *stderrTail
 
 	sessionID atomic.Value // string
-	prompting atomic.Bool
 
-	q       *eventQueue
-	events  chan agent.Event
-	done    chan struct{} // closed when the session has ended
-	discard chan struct{} // closed when Stop gave up waiting for the consumer
+	// turnMu guards the turn's start against Stop.
+	turnMu        sync.Mutex
+	prompting     bool
+	stopRequested bool
+	cancelOnce    sync.Once
+
+	q      *eventQueue
+	events chan agent.Event
+	done   chan struct{} // closed when the session has ended
 
 	stopOnce sync.Once
 	stopErr  error
@@ -86,9 +91,16 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) 
 	if err != nil {
 		return nil, fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, err)
 	}
-	env, removed, err := childEnv(os.Environ(), spec, login)
-	if err != nil {
+	if err := p.program.checkOutsideWorkspace(spec.Cwd); err != nil {
 		return nil, fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, err)
+	}
+	inherited := os.Environ
+	if p.inherited != nil {
+		inherited = p.inherited
+	}
+	env, removed, err := childEnv(inherited(), spec, login)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	logFile := sessionLogFile(spec.Cwd)
 	if err := p.fsys.MkdirAll(filepath.Dir(logFile), 0o700); err != nil {
@@ -97,18 +109,18 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) 
 	args := launchArgs(logFile, spec)
 
 	h := &Handle{
-		p:       p,
-		logger:  p.logger.With("cwd", spec.Cwd),
-		mapper:  newMapper(),
-		cwd:     filepath.Clean(spec.Cwd),
-		skip:    skipsPermissions(spec),
-		stderr:  &stderrTail{max: 4096},
-		q:       newEventQueue(),
-		events:  make(chan agent.Event),
-		done:    make(chan struct{}),
-		discard: make(chan struct{}),
+		p:      p,
+		logger: p.logger.With("cwd", spec.Cwd),
+		mapper: newMapper(login == loginHost),
+		cwd:    filepath.Clean(spec.Cwd),
+		skip:   skipsPermissions(spec),
+		stderr: &stderrTail{max: 4096},
+		q:      newEventQueue(),
+		events: make(chan agent.Event),
+		done:   make(chan struct{}),
 		launch: LaunchRecord{
-			Program:          p.program,
+			Program:          p.program.path,
+			ProgramResolved:  p.program.resolved,
 			Args:             args,
 			LoginType:        string(login),
 			EnvSet:           []string{},
@@ -121,7 +133,10 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) 
 	}
 	h.sessionID.Store("")
 
-	cmd := exec.Command(p.program, args...) //nolint:gosec // G204: the user's installed program, resolved in New; arguments are fixed flags.
+	// Launch exactly the file resolved in New, by absolute path, with the
+	// name it was found under as argv[0].
+	cmd := exec.Command(p.program.resolved, args...) //nolint:gosec // G204: the user's installed program, resolved in New; arguments are fixed flags.
+	cmd.Args[0] = p.program.path
 	cmd.Dir = spec.Cwd
 	cmd.Env = env
 	cmd.Stderr = h.stderr
@@ -211,7 +226,8 @@ func advertises(methods []acp.AuthMethod, id string) bool {
 }
 
 // run drives the one turn and ends the session with exactly one terminal
-// event.
+// event, whatever happens: the turn ends, fails, times out, is stopped
+// before it starts, or the program is killed.
 func (h *Handle) run(prompt string) {
 	defer close(h.done)
 	sid := h.SessionID()
@@ -220,14 +236,36 @@ func (h *Handle) run(prompt string) {
 		h.q.push(agent.SystemEvent{Subtype: SystemSubtypeLaunch, Message: string(b)})
 	}
 
+	h.turnMu.Lock()
+	if h.stopRequested {
+		h.turnMu.Unlock()
+		h.shutdownProcess()
+		h.q.push(agent.ResultEvent{Success: false, ErrorSubtype: "cancelled", Errors: []string{"the session was stopped before its turn started"}})
+		h.q.close()
+		return
+	}
+	h.prompting = true
+	h.turnMu.Unlock()
+
 	started := time.Now()
-	h.prompting.Store(true)
-	resp, err := h.proc.Prompt(context.Background(), acp.PromptRequest{SessionID: sid, Prompt: []acp.ContentBlock{acp.TextBlock(prompt)}})
-	h.prompting.Store(false)
-	for _, ev := range h.mapper.finish() {
+	ctx, cancel := context.WithTimeout(context.Background(), h.p.turnTimeout)
+	resp, err := h.proc.Prompt(ctx, acp.PromptRequest{SessionID: sid, Prompt: []acp.ContentBlock{acp.TextBlock(prompt)}})
+	timedOut := ctx.Err() != nil
+	cancel()
+	h.turnMu.Lock()
+	h.prompting = false
+	h.turnMu.Unlock()
+
+	events := h.mapper.finish()
+	terminal, dropLast := h.terminal(resp, err, timedOut)
+	if dropLast && len(events) > 0 {
+		// The turn's only content was the provider's notice: the condition
+		// replaces it, and its text stays out of the events.
+		events = events[:len(events)-1]
+	}
+	for _, ev := range events {
 		h.q.push(ev)
 	}
-	terminal := h.terminal(resp, err)
 	h.logger.Info("antigravity: turn ended", "elapsed", time.Since(started).String(),
 		"stopReason", resp.StopReason, "outcome", terminalOutcome(terminal))
 	h.shutdownProcess()
@@ -235,17 +273,27 @@ func (h *Handle) run(prompt string) {
 	h.q.close()
 }
 
-// terminal builds the session's terminal event from the turn's answer.
-func (h *Handle) terminal(resp acp.PromptResponse, err error) agent.ResultEvent {
-	_, last := h.mapper.turnMessages()
+// terminal builds the session's terminal event. dropLast reports that the
+// last flushed event is a provider notice the condition replaces.
+func (h *Handle) terminal(resp acp.PromptResponse, err error, timedOut bool) (agent.ResultEvent, bool) {
+	turn := h.mapper.summary()
 	if h.defect.Load() {
-		return agent.ResultEvent{Success: false, ErrorSubtype: "adapter_defect", Errors: []string{"an adapter callback failed; the turn's outcome is not trusted"}}
+		return agent.ResultEvent{Success: false, ErrorSubtype: "adapter_defect", Errors: []string{"an adapter callback failed; the turn's outcome is not trusted"}}, false
 	}
-	// A refusal arrives as the turn's final message followed by an
-	// ordinary turn end, or as an error answer.
-	cond := classifyRefusal(last)
-	if cond == nil && err != nil {
+	// Structured signals first: a sign-in link the program sent, then the
+	// error answer. Message text counts only when the turn's whole content
+	// is one short message that is the provider's notice.
+	var cond *ConditionError
+	dropLast := false
+	switch {
+	case turn.signIn:
+		cond = signInRequired(h.methods)
+	case err != nil:
 		cond = classifyRPCError(err, h.methods)
+	case turn.messages == 1 && !turn.other:
+		if cond = classifyNotice(turn.last); cond != nil {
+			dropLast = true
+		}
 	}
 	if cond != nil {
 		h.setCondition(cond)
@@ -253,21 +301,30 @@ func (h *Handle) terminal(resp acp.PromptResponse, err error) agent.ResultEvent 
 		if cond.Code != "" {
 			res.Upstream = &agent.UpstreamError{ProviderCode: cond.Code}
 		}
-		return res
+		return res, dropLast
 	}
+	h.turnMu.Lock()
+	stopped := h.stopRequested
+	h.turnMu.Unlock()
 	if err != nil {
-		if errors.Is(err, acp.ErrClosed) {
-			return agent.ResultEvent{Success: false, ErrorSubtype: "agent_exited", Errors: []string{"the program ended before the turn finished"}}
+		switch {
+		case stopped:
+			return agent.ResultEvent{Success: false, ErrorSubtype: "stopped", Errors: []string{"the session was stopped"}}, false
+		case timedOut:
+			return agent.ResultEvent{Success: false, ErrorSubtype: "turn_timeout", Errors: []string{"the turn did not end within the turn timeout"}}, false
+		case errors.Is(err, acp.ErrClosed):
+			return agent.ResultEvent{Success: false, ErrorSubtype: "agent_exited", Errors: []string{"the program ended before the turn finished"}}, false
+		default:
+			return agent.ResultEvent{Success: false, ErrorSubtype: "session_error", Errors: []string{safeReason(err)}}, false
 		}
-		return agent.ResultEvent{Success: false, ErrorSubtype: "session_error", Errors: []string{safeReason(err)}}
 	}
 	switch resp.StopReason {
 	case acp.StopEndTurn:
-		return agent.ResultEvent{Success: true, Message: last}
+		return agent.ResultEvent{Success: true, Message: turn.last}, false
 	case acp.StopCancelled:
-		return agent.ResultEvent{Success: false, ErrorSubtype: "cancelled", Errors: []string{"the turn was cancelled"}}
+		return agent.ResultEvent{Success: false, ErrorSubtype: "cancelled", Errors: []string{"the turn was cancelled"}}, false
 	default:
-		return agent.ResultEvent{Success: false, ErrorSubtype: "stop_" + resp.StopReason, Errors: []string{"the turn ended with stop reason " + resp.StopReason}}
+		return agent.ResultEvent{Success: false, ErrorSubtype: "stop_" + resp.StopReason, Errors: []string{"the turn ended with stop reason " + resp.StopReason}}, false
 	}
 }
 
@@ -319,6 +376,11 @@ func (h *Handle) onProtocolError(err error) {
 func (h *Handle) onUpdate(n acp.SessionNotification) {
 	for _, ev := range h.mapper.update(n) {
 		h.q.push(ev)
+	}
+	if h.mapper.sawSignIn() {
+		// The program is asking for a sign-in: end the turn now. Cancel
+		// writes to the program, so it runs off the read goroutine.
+		h.cancelOnce.Do(func() { go func() { _ = h.proc.Cancel(h.SessionID()) }() })
 	}
 }
 
@@ -416,27 +478,44 @@ func (h *Handle) stop(ctx context.Context) error {
 		return nil
 	default:
 	}
-	if h.prompting.Load() {
-		_ = h.proc.Cancel(h.SessionID())
-		h.logger.Info("antigravity: session/cancel sent")
+	h.turnMu.Lock()
+	h.stopRequested = true
+	h.turnMu.Unlock()
+	// Send session/cancel while the turn runs, and again until it ends: a
+	// cancel that reaches the program before the turn's own request is
+	// ignored by it.
+	tick := time.NewTicker(cancelRepeat)
+	defer tick.Stop()
+	for {
+		h.turnMu.Lock()
+		prompting := h.prompting
+		h.turnMu.Unlock()
+		if prompting {
+			_ = h.proc.Cancel(h.SessionID())
+		}
+		select {
+		case <-h.done:
+			return nil
+		case <-ctx.Done():
+			// The program did not end the turn in time: kill it. The
+			// turn then fails as closed and run still emits the one
+			// terminal event.
+			killed, cancel := context.WithCancel(context.Background())
+			cancel()
+			_ = h.proc.Shutdown(killed)
+			select {
+			case <-h.done:
+			case <-time.After(h.p.stopGrace):
+			}
+			return ctx.Err()
+		case <-tick.C:
+		}
 	}
-	select {
-	case <-h.done:
-		return nil
-	case <-ctx.Done():
-	}
-	// The program did not end the turn in time: kill it. The turn then
-	// fails as closed and run finishes promptly.
-	killed, cancel := context.WithCancel(context.Background())
-	cancel()
-	_ = h.proc.Shutdown(killed)
-	close(h.discard)
-	select {
-	case <-h.done:
-	case <-time.After(h.p.stopGrace):
-	}
-	return ctx.Err()
 }
+
+// cancelRepeat is how often Stop repeats session/cancel until the turn
+// ends.
+const cancelRepeat = 250 * time.Millisecond
 
 // eventQueue is an unbounded FIFO between producers that must not block
 // and the single pump goroutine.
@@ -481,17 +560,14 @@ func (q *eventQueue) take() ([]agent.Event, bool) {
 }
 
 // pump delivers queued events in order and closes the channel after the
-// queue closes.
+// queue closes. It never drops an event: the terminal event always reaches
+// a consumer that keeps reading.
 func (h *Handle) pump() {
 	defer close(h.events)
 	for {
 		items, closed := h.q.take()
 		for _, ev := range items {
-			select {
-			case h.events <- ev:
-			case <-h.discard:
-				return
-			}
+			h.events <- ev
 		}
 		if closed && len(items) == 0 {
 			if rest, _ := h.q.take(); len(rest) == 0 {
@@ -500,11 +576,7 @@ func (h *Handle) pump() {
 			continue
 		}
 		if len(items) == 0 {
-			select {
-			case <-h.q.signal:
-			case <-h.discard:
-				return
-			}
+			<-h.q.signal
 		}
 	}
 }

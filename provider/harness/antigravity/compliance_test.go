@@ -74,15 +74,53 @@ func TestRule1_ProgramResolution(t *testing.T) {
 		{"shim", mk("agy.sh"), false},
 		{"other program", mk("node"), false},
 		{"missing", filepath.Join(dir, "nothere", "agy"), false},
+		{"relative", "./agy", false},
+		{"bare name", "agy", false},
 		{"directory", subdirAgy, false},
 	} {
 		_, err := resolveProgram(osFileSystem{}, tc.path)
 		if (err == nil) != tc.ok {
 			t.Errorf("%s: resolveProgram(%q) error = %v, want ok=%v", tc.name, tc.path, err, tc.ok)
 		}
+		if !filepath.IsAbs(tc.path) && (err == nil || !strings.Contains(err.Error(), "not absolute")) {
+			t.Errorf("%s: resolveProgram(%q) = %v, want refused as not absolute", tc.name, tc.path, err)
+		}
 		if err != nil && !errors.Is(err, agent.ErrProviderUnavailable) {
 			t.Errorf("%s: error %v does not wrap ErrProviderUnavailable", tc.name, err)
 		}
+	}
+}
+
+// TestRule1_ProgramInWorkspaceRefused: a program inside the session
+// working directory, which the session edits, is refused and never run;
+// the program that does run is the absolute path resolved in New.
+func TestRule1_ProgramInWorkspaceRefused(t *testing.T) {
+	t.Parallel()
+	cwd := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "ran")
+	script := filepath.Join(cwd, "agy")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o700); err != nil { //nolint:gosec // G306: an executable fixture in t.TempDir().
+		t.Fatal(err)
+	}
+	p, err := New(Options{ClientInfo: testClient, BinaryPath: script})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = p.Spawn(context.Background(), agent.Spec{Prompt: "hello", Cwd: cwd})
+	if err == nil || !strings.Contains(err.Error(), "inside the session working directory") {
+		t.Fatalf("Spawn = %v, want a refusal", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the program in the working directory ran")
+	}
+
+	f := newFixture(t, nil)
+	h := f.spawn(f.spec("", "hello"))
+	drain(t, h)
+	exe, _ := os.Executable()
+	exe, _ = filepath.EvalSymlinks(exe)
+	if l := h.Launch(); l.Program != f.program || l.ProgramResolved != exe || l.AgentVersion != "0.0.1" {
+		t.Errorf("launch record program %q resolved %q version %q", l.Program, l.ProgramResolved, l.AgentVersion)
 	}
 }
 
@@ -205,9 +243,12 @@ func TestRule3_NoAccessUnderProgramConfig(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(filepath.Join(home, ".gemini"), 0o700) }) //nolint:gosec // G302: restores a t.TempDir() directory so cleanup can remove it.
 
-	f := newFixture(t, nil)
+	// The home comes from the inherited environment, as in production;
+	// the session environment may not set it.
+	f := newFixture(t, func(o *Options) {
+		o.inherited = func() []string { return append(withoutKey(os.Environ(), "HOME"), "HOME="+home) }
+	})
 	spec := f.spec("", "read "+secretPath)
-	spec.Env["HOME"] = home
 	evs := drain(t, f.spawn(spec))
 	term := terminalOf(t, evs)
 	if !term.Success {
@@ -427,6 +468,86 @@ func TestRule7_NoSingleCompletionPath(t *testing.T) {
 }
 
 // Rule 8: no notion of accounts.
+
+func withoutKey(env []string, key string) []string {
+	out := env[:0:0]
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, key+"=") {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// TestRule8_EnvironmentCannotMoveTheSignIn: a session environment that
+// sets a home, profile, configuration-location or code-injection variable
+// is refused with a typed error naming it, before the program starts.
+func TestRule8_EnvironmentCannotMoveTheSignIn(t *testing.T) {
+	t.Parallel()
+	other := t.TempDir()
+	for _, tc := range []struct {
+		key, value string
+		mode       agent.AuthMode
+	}{
+		{"HOME", other, ""},
+		{"USERPROFILE", other, ""},
+		{"APPDATA", other, ""},
+		{"LOCALAPPDATA", other, ""},
+		{"XDG_CONFIG_HOME", other, ""},
+		{"XDG_DATA_HOME", other, ""},
+		{"XDG_STATE_HOME", other, ""},
+		{"XDG_CACHE_HOME", other, ""},
+		{"CLOUDSDK_CONFIG", other, ""},
+		{"GEMINI_HOME", other, ""},
+		{"AGY_ACP_FORCE_FILE_STORAGE", "1", ""},
+		{"GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(other, "c.json"), agent.AuthHostSession},
+		{"NODE_OPTIONS", "--require /x.js", ""},
+		{"NODE_PATH", other, ""},
+		{"LD_PRELOAD", "/x.so", ""},
+		{"LD_LIBRARY_PATH", other, ""},
+		{"DYLD_INSERT_LIBRARIES", "/x.dylib", ""},
+		{"SSH_CONNECTION", "1 2 3 4", ""},
+		{"home", other, ""},
+		{"PATH", "relative/bin:/usr/bin", ""},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, nil)
+			spec := f.spec("", "hello")
+			spec.AuthMode = tc.mode
+			spec.Env[tc.key] = tc.value
+			_, err := f.provider.Spawn(context.Background(), spec)
+			var refused *EnvironmentRefusedError
+			if !errors.As(err, &refused) || refused.Variable != tc.key {
+				t.Fatalf("Spawn = %v, want an EnvironmentRefusedError naming %s", err, tc.key)
+			}
+			if strings.Contains(err.Error(), tc.value) {
+				t.Errorf("the error carries the value: %v", err)
+			}
+			if _, err := os.Stat(f.report); !errors.Is(err, os.ErrNotExist) {
+				t.Error("the program started")
+			}
+		})
+	}
+	t.Run("PATH inside the working directory", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t, nil)
+		spec := f.spec("", "hello")
+		spec.Env["PATH"] = filepath.Join(f.cwd, "bin") + string(os.PathListSeparator) + "/usr/bin"
+		if _, err := f.provider.Spawn(context.Background(), spec); err == nil {
+			t.Fatal("a PATH entry inside the working directory was accepted")
+		}
+	})
+	t.Run("absolute PATH outside the working directory is allowed", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t, nil)
+		spec := f.spec("", "hello")
+		spec.Env["PATH"] = other + string(os.PathListSeparator) + "/usr/bin"
+		if term := terminalOf(t, drain(t, f.spawn(spec))); !term.Success {
+			t.Fatalf("terminal = %+v", term)
+		}
+	})
+}
 
 func TestRule8_NoAccountSelection(t *testing.T) {
 	t.Parallel()

@@ -44,9 +44,12 @@ func (*Provider) Manifest() agent.HarnessManifest {
 			// terminal is not one of its permitted interfaces.
 			SupportsInteractivePTY: false,
 			NoticeDelivery:         agent.NoticeDeliveryNone,
-			Drives:                 []agent.WireProtocol{agent.ProtoGeminiGenerate},
-			DrivesHosts:            []agent.ServingHost{agent.HostOAuthCLI, agent.HostDirect},
-			Transport:              agent.TransportSubprocessRPC,
+			// The adapter speaks only ACP to the program; which model
+			// protocol and host the program uses is the program's own, so
+			// the adapter claims none.
+			Drives:      nil,
+			DrivesHosts: nil,
+			Transport:   agent.TransportSubprocessRPC,
 		},
 		PromptDelivery: []agent.PromptDeliveryProfile{{
 			ID: "antigravity/acp/prompt-v1", Mode: agent.PromptModeAutonomous,
