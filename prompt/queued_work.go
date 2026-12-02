@@ -333,6 +333,20 @@ type QueuedWork struct {
 	// SystemPromptOverride wire-gap precedent (silent-drop hazard).
 	MemoryBlock string `json:"memoryBlock,omitempty"`
 
+	// CoordinationGuidance is an optional block of guidance text supplied by
+	// the control plane. The system templates render it verbatim (surrounding
+	// whitespace trimmed, content never evaluated as a template, no size
+	// bound) immediately after the operating rules, which is the end of the
+	// text that is identical for every session of the same kind, and before
+	// the repository-specific and kit sections. Empty or whitespace-only
+	// renders nothing: the system prompt is byte-identical to one built
+	// without the field. Threaded through every wire hop like MemoryBlock.
+	// A launch that carries a receipted operational payload takes the block
+	// only from inside that payload; a top-level-only copy is dropped.
+	//
+	// Wire shape: "coordinationGuidance" (camelCase, omitempty).
+	CoordinationGuidance string `json:"coordinationGuidance,omitempty"`
+
 	// ── Interactive run-mode fields (Wave 2 donmai wire-plumbing) ─
 	//
 	// Mode is the run-mode discriminant. "" or absent = normal headless
