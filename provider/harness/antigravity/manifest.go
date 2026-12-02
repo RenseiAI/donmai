@@ -11,8 +11,9 @@ var antigravityExecutionSecurity = agent.ExecutionSecurityRendering{}
 
 // Manifest declares only what this adapter implements and has tested
 // against a stub agent: a Headless session of one turn over the Agent
-// Client Protocol, with model and effort selection and the program's own
-// sub-agents projected as events. Message injection, resume, MCP servers,
+// Client Protocol, with model and effort selection, the program's own
+// sub-agents projected as events, steering of the running turn by a second
+// session/prompt, and resume by session/resume or session/load. MCP servers,
 // tool policy and the interactive mode are declared absent. The usage read
 // and login check (usage.go) are methods of the Provider, not manifest
 // capabilities.
@@ -28,8 +29,8 @@ func (*Provider) Manifest() agent.HarnessManifest {
 		ContractABI:       "harness/v2",
 		ExecutionSecurity: antigravityExecutionSecurity,
 		Caps: agent.HarnessCaps{
-			SupportsMessageInjection: false,
-			SupportsSessionResume:    false,
+			SupportsMessageInjection: true,
+			SupportsSessionResume:    true,
 			SupportsToolPlugins:      false,
 			AcceptsMcpServerSpec:     false,
 			AcceptsAllowedToolsList:  false,
@@ -47,7 +48,7 @@ func (*Provider) Manifest() agent.HarnessManifest {
 			// Running the program's own full-screen interface under a
 			// terminal is not one of its permitted interfaces.
 			SupportsInteractivePTY: false,
-			NoticeDelivery:         agent.NoticeDeliveryNone,
+			NoticeDelivery:         agent.NoticeDeliveryACP,
 			// The adapter speaks only ACP to the program; which model
 			// protocol and host the program uses is the program's own, so
 			// the adapter claims none.

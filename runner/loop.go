@@ -1844,7 +1844,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// continuation or a retry) rather than the first turn's.
 	lastTurnFollowUp := false
 	if runtimeInjectEnabled && !streamRes.blocked && budgetStop == nil {
-		injRes := r.drainMemoryInjects(ctx, handle, runnerStatePath, qw, res, enforcer, sink, traceProcessor, injectCh, beacons)
+		injRes := r.drainMemoryInjects(ctx, handle, runnerStatePath, qw, res, enforcer, sink, traceProcessor, injectCh, beacons, r.newIdleWaker(provider, &handle, spec, qw))
 		injRes.applyTo(res, provider.Name())
 		if injRes.terminalEvent != nil || injRes.lastAssistantText != "" {
 			applyFollowUp(injRes)
@@ -2960,6 +2960,7 @@ func (r *Runner) drainMemoryInjects(
 	traceProcessor spanEventProcessor,
 	injectCh <-chan heartbeat.InjectPayload,
 	beacons *statusBeaconReporter,
+	wake idleWaker,
 ) streamObservation {
 	var merged streamObservation
 	for {
@@ -2978,10 +2979,22 @@ func (r *Runner) drainMemoryInjects(
 				"deliveryId", p.DeliveryID,
 				"len", len(p.Text),
 			)
-			if err := r.injectDirective(ctx, qw, handle, p.Text, injectFromPlatform); err != nil {
+			next, err := r.injectOrWake(ctx, qw, handle, p.Text, wake)
+			handle = next
+			if err != nil {
 				if errors.Is(err, errPolicyRefused) {
 					// Refused by policy: this block is not delivered and
 					// no turn follows; keep draining the rest.
+					continue
+				}
+				if errors.Is(err, errNotWoken) {
+					// An idle session took nothing and could not be
+					// woken: report this block and keep draining.
+					r.logger.Warn("memory inject: not delivered",
+						"sessionId", qw.SessionID,
+						"deliveryId", p.DeliveryID,
+						"err", err,
+					)
 					continue
 				}
 				// Non-benign inject failure — log and stop draining; the

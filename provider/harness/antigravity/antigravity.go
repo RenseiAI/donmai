@@ -173,8 +173,8 @@ func (*Provider) Name() agent.ProviderName { return ProviderName }
 // Capabilities declares only what this adapter implements.
 func (*Provider) Capabilities() agent.Capabilities {
 	return agent.Capabilities{
-		SupportsMessageInjection: false,
-		SupportsSessionResume:    false,
+		SupportsMessageInjection: true,
+		SupportsSessionResume:    true,
 		SupportsToolPlugins:      false,
 		EmitsSubagentEvents:      true,
 		SupportsReasoningEffort:  true,
@@ -190,26 +190,11 @@ func (*Provider) Capabilities() agent.Capabilities {
 // that reports no usable sign-in fails Spawn with a *ConditionError of kind
 // ConditionSignInRequired wrapping agent.ErrNotAuthenticated.
 func (p *Provider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
-	}
-	if spec.Interactive != nil {
-		return nil, fmt.Errorf("%w: antigravity: interactive sessions run over the protocol, not a terminal; not implemented yet: %w",
-			agent.ErrSpawnFailed, agent.ErrUnsupported)
-	}
-	prepared, err := agent.PrepareHarness(spec, p.Manifest())
+	prepared, err := p.prepare(ctx, spec)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+		return nil, err
 	}
-	if strings.TrimSpace(prepared.Prompt) == "" {
-		return nil, fmt.Errorf("%w: antigravity: the session has no prompt", agent.ErrSpawnFailed)
-	}
-	return p.start(ctx, prepared)
-}
-
-// Resume is not implemented yet.
-func (*Provider) Resume(context.Context, string, agent.Spec) (agent.Handle, error) {
-	return nil, fmt.Errorf("antigravity: Resume: %w", agent.ErrUnsupported)
+	return p.start(ctx, prepared, "")
 }
 
 // Shutdown is a no-op: every session owns its own program process.

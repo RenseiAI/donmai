@@ -18,6 +18,15 @@ var (
 	// instruction translates to "unsupported" on the selected harness.
 	ErrInstructionUnsupported = errors.New("agent: required instruction unsupported by harness")
 
+	// ErrNoTurnRunning is returned by Handle.Inject when the handle has no
+	// running turn that took the message: the session is idle or has
+	// ended. Nothing was delivered. On a harness whose handle ends with
+	// its turn, waking an idle session is a Provider.Resume, which a
+	// caller does only where the session's policy allows a wake; a caller
+	// that cannot wake it reports the message as undelivered and never
+	// drops it silently.
+	ErrNoTurnRunning = errors.New("agent: no running turn took the message")
+
 	// ErrNoProvider is returned when the runner cannot resolve a
 	// Provider for a requested ProviderName (e.g. an org's profile
 	// names a provider not registered with the running binary).

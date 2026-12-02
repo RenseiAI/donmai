@@ -66,6 +66,10 @@ type Handle struct {
 	turnMu        sync.Mutex
 	prompting     bool
 	stopRequested bool
+	// turnStarted closes when the turn starts (see Inject); resumeFrom is
+	// the program session id a resumed session reopens (see Resume).
+	turnStarted chan struct{}
+	resumeFrom  string
 
 	q        *eventQueue
 	events   chan agent.Event
@@ -85,7 +89,7 @@ type Handle struct {
 
 // start launches the program and completes the handshake. On failure the
 // process is gone before it returns.
-func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) {
+func (p *Provider) start(ctx context.Context, spec agent.Spec, resumeFrom string) (*Handle, error) {
 	if !filepath.IsAbs(spec.Cwd) {
 		return nil, fmt.Errorf("%w: antigravity: the session working directory %q must be absolute", agent.ErrSpawnFailed, spec.Cwd)
 	}
@@ -121,6 +125,9 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) 
 		events:   make(chan agent.Event),
 		done:     make(chan struct{}),
 		pumpDone: make(chan struct{}),
+
+		turnStarted: make(chan struct{}),
+		resumeFrom:  resumeFrom,
 		launch: LaunchRecord{
 			Program:          p.program.path,
 			ProgramResolved:  p.program.resolved,
@@ -209,13 +216,13 @@ func (h *Handle) handshake(ctx context.Context, login loginType) error {
 		}
 		h.launch.Authenticated = ownKeyMethod
 	}
-	sess, err := h.proc.NewSession(ctx, acp.NewSessionRequest{Cwd: h.cwd})
+	sess, err := h.openSession(ctx)
 	if err != nil {
 		if cond := classifyRPCError(err, h.methods); cond != nil {
 			h.setCondition(cond)
 			return fmt.Errorf("%w: %w", agent.ErrSpawnFailed, cond)
 		}
-		return fmt.Errorf("%w: antigravity: session/new: %w", agent.ErrSpawnFailed, safeError(err))
+		return fmt.Errorf("%w: antigravity: open session: %w", agent.ErrSpawnFailed, safeError(err))
 	}
 	h.sessionID.Store(sess.SessionID)
 	h.mapper.setRoot(sess.SessionID)
@@ -259,6 +266,7 @@ func (h *Handle) run(prompt string) {
 		return
 	}
 	h.prompting = true
+	close(h.turnStarted)
 	h.turnMu.Unlock()
 
 	started := time.Now()
@@ -474,11 +482,6 @@ func (h *Handle) SessionID() string {
 
 // Events returns the event channel. It closes after the terminal event.
 func (h *Handle) Events() <-chan agent.Event { return h.events }
-
-// Inject is not implemented yet.
-func (*Handle) Inject(context.Context, string) error {
-	return fmt.Errorf("antigravity: Inject: %w", agent.ErrUnsupported)
-}
 
 // Stop cancels the running turn with session/cancel and waits for it to
 // end, then for the program to exit. If ctx ends first, the program is

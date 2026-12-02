@@ -287,6 +287,10 @@ func (r *Runner) injectDirective(ctx context.Context, qw QueuedWork, handle agen
 	}
 	if err := handle.Inject(ctx, text); err != nil {
 		switch {
+		case errors.Is(err, agent.ErrNoTurnRunning):
+			// The handle had no running turn: nothing was delivered, and
+			// the caller must wake the session or report the message.
+			return fmt.Errorf("inject: %w", err)
 		case errors.Is(err, agent.ErrUnsupported):
 			r.logger.Debug("inject skipped: provider does not support injection")
 			return nil

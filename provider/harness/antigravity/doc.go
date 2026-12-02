@@ -99,6 +99,34 @@
 // Permission requests are refused unless the session runs at the bypass
 // level.
 //
+// Steering and waking: the manifest declares agent.NoticeDeliveryACP, carried
+// by Handle.Inject. A message injected while the turn runs is sent as a
+// second session/prompt, which the program documents as steering that turn
+// rather than starting a new one; a message injected before the turn starts
+// waits for it. It is not queued for a later turn and the turn is not
+// cancelled for it. Inject returns nil only when the program answered the
+// steering prompt without an error before it answered the turn. A handle
+// runs one turn, so once the turn has ended (or its answer arrived before
+// the steering prompt's) Inject sends nothing and returns an error wrapping
+// agent.ErrNoTurnRunning and agent.ErrUnsupported: waking an idle session
+// is Resume, which the runner does only where the session's policy allows
+// a wake (wake_inject). When the turn's answer came first, session/cancel is
+// sent too, so a program that read the message after its turn ended does
+// not run it as a turn of its own. A refusal, an exit or a cancelled context
+// is an error as well; no message is dropped silently. Unverified against
+// the program itself: in which order it answers a steering prompt and the
+// turn. If it answers the turn first, every steering message is reported
+// undelivered (and then delivered by a wake), never lost.
+//
+// Resume: Resume reopens the program session the InitEvent named in a new
+// program process, launched exactly as Spawn launches one (the same program,
+// environment rules and login type; nothing chooses or changes a sign-in),
+// with session/resume when initialize advertises it, else session/load, and
+// runs the spec's prompt as its turn. History session/load replays is not
+// projected as events. A program that advertises neither fails Resume with
+// agent.ErrUnsupported and no new session is started in its place; an
+// unknown id fails with agent.ErrSessionNotFound.
+//
 // Model and effort: the program names effort inside the model name. A
 // session that asks for a model or an effort has it mapped by ChooseModel
 // to one of the values the program's model option offered at session/new,
@@ -150,6 +178,5 @@
 // retries or repeats; how often to call them is the caller's decision.
 //
 // Not implemented yet, and declared absent in the manifest: interactive
-// sessions, message injection and steering, resume, MCP servers and tool
-// policy rendering.
+// sessions, MCP servers and tool policy rendering.
 package antigravity

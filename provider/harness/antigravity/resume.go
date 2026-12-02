@@ -1,0 +1,104 @@
+package antigravity
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/provider/acp"
+)
+
+// Resume reopens the program's session sessionID (the id the session's
+// InitEvent carried) in a new program process and runs spec.Prompt as its
+// next turn. The process is launched exactly as Spawn launches one: the same
+// installed program, the same environment rules and the same login type, so
+// a resume never changes which sign-in the program uses and nothing here
+// chooses between sign-ins.
+//
+// The session is reopened with session/resume when initialize advertises
+// it, else with session/load. History session/load replays before it
+// answers is not projected as events of the new turn. A program that
+// advertises neither fails Resume with an error wrapping agent.ErrUnsupported
+// (and agent.ErrSpawnFailed); a new session is never started in its place.
+// A session id the program does not know fails with agent.ErrSessionNotFound.
+func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec) (agent.Handle, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, fmt.Errorf("%w: antigravity: Resume needs the program's session id: %w", agent.ErrSpawnFailed, agent.ErrSessionNotFound)
+	}
+	prepared, err := p.prepare(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	return p.start(ctx, prepared, sessionID)
+}
+
+// prepare runs the checks Spawn and Resume share before anything starts.
+func (p *Provider) prepare(ctx context.Context, spec agent.Spec) (agent.Spec, error) {
+	if err := ctx.Err(); err != nil {
+		return agent.Spec{}, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+	}
+	if spec.Interactive != nil {
+		return agent.Spec{}, fmt.Errorf("%w: antigravity: interactive sessions run over the protocol, not a terminal; not implemented yet: %w",
+			agent.ErrSpawnFailed, agent.ErrUnsupported)
+	}
+	prepared, err := agent.PrepareHarness(spec, p.Manifest())
+	if err != nil {
+		return agent.Spec{}, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+	}
+	if strings.TrimSpace(prepared.Prompt) == "" {
+		return agent.Spec{}, fmt.Errorf("%w: antigravity: the session has no prompt", agent.ErrSpawnFailed)
+	}
+	return prepared, nil
+}
+
+// Session reopening methods, as recorded in the log.
+const (
+	reopenResume = "session/resume"
+	reopenLoad   = "session/load"
+)
+
+// openSession creates the session's program session: session/new, or for a
+// resumed session the reopening method initialize advertised.
+func (h *Handle) openSession(ctx context.Context) (acp.NewSessionResponse, error) {
+	if h.resumeFrom == "" {
+		return h.proc.NewSession(ctx, acp.NewSessionRequest{Cwd: h.cwd})
+	}
+	ir, _ := h.proc.Agent()
+	method, ok := reopenMethod(ir.AgentCapabilities)
+	if !ok {
+		return acp.NewSessionResponse{}, fmt.Errorf("the program advertises neither %s nor %s, so the session cannot be resumed; no new session was started in its place: %w",
+			reopenResume, reopenLoad, agent.ErrUnsupported)
+	}
+	req := acp.LoadSessionRequest{SessionID: h.resumeFrom, Cwd: h.cwd}
+	var resp acp.LoadSessionResponse
+	var err error
+	if method == reopenResume {
+		resp, err = h.proc.ResumeSession(ctx, req)
+	} else {
+		resp, err = h.proc.LoadSession(ctx, req)
+	}
+	var r *acp.RPCError
+	if errors.As(err, &r) && r.Code == acp.CodeResourceNotFound {
+		return acp.NewSessionResponse{}, fmt.Errorf("%s failed with code %d: %w", method, r.Code, agent.ErrSessionNotFound)
+	}
+	if err != nil {
+		return acp.NewSessionResponse{}, err
+	}
+	h.logger.Info("antigravity: session reopened", "method", method)
+	return acp.NewSessionResponse{SessionID: h.resumeFrom, SessionState: resp.SessionState}, nil
+}
+
+// reopenMethod picks how a stored session is reopened from what the program
+// advertised: session/resume first (it replays nothing), then session/load.
+func reopenMethod(caps acp.AgentCapabilities) (string, bool) {
+	switch {
+	case caps.CanResume():
+		return reopenResume, true
+	case caps.LoadSession:
+		return reopenLoad, true
+	default:
+		return "", false
+	}
+}

@@ -76,12 +76,13 @@ const (
 	// (`opencode serve` + POST /api/session/:id/prompt).
 	NoticeDeliveryHTTPSession NoticeDelivery = "http-session"
 
-	// NoticeDeliveryACP declares the Agent Client Protocol over stdio
-	// (`gemini --acp`, formerly `--experimental-acp`): the client drives
-	// session/prompt against a running agent. Reserved and unused today — the
-	// Gemini harness in this repo is the in-box generateContent loop, not the
-	// `gemini` CLI, so nothing here may declare ACP until a CLI-wrapping
-	// harness exists to expose it.
+	// NoticeDeliveryACP declares the Agent Client Protocol over stdio: the
+	// client drives session/prompt against a running agent, and a second
+	// session/prompt during a turn steers that turn where the agent
+	// documents it. It is carried by Handle.Inject: during a turn the
+	// message steers it; a handle with no running turn answers
+	// ErrNoTurnRunning and an idle session is woken by Provider.Resume.
+	// The antigravity harness declares it.
 	NoticeDeliveryACP NoticeDelivery = "acp"
 
 	// NoticeDeliveryRPCSteer declares a line-delimited RPC channel with an
