@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/RenseiAI/donmai/prompt"
 )
@@ -56,8 +57,18 @@ func stageBudgetsEqual(left, right *prompt.StageBudget) bool {
 	if left.MaxDurationSeconds != right.MaxDurationSeconds || left.MaxTokens != right.MaxTokens {
 		return false
 	}
+	if !sameFloat(left.CacheReadWeight, right.CacheReadWeight) || !sameFloat(left.CacheWriteWeight, right.CacheWriteWeight) {
+		return false
+	}
 	if left.MaxSubAgents == nil || right.MaxSubAgents == nil {
 		return left.MaxSubAgents == right.MaxSubAgents
 	}
 	return *left.MaxSubAgents == *right.MaxSubAgents
+}
+
+func sameFloat(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b || (math.IsNaN(*a) && math.IsNaN(*b))
 }

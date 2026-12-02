@@ -108,6 +108,31 @@ The local `donmai orchestrator` separately launches its chosen harness directly
 from Linear issues; it does not enqueue those dispatches in Redis or the
 wizard's directory. Local `code` commands need neither Redis nor a daemon.
 
+## Token budget cache weights
+
+A session can carry a token cap (`maxTokens`) in its stage budget. The runner
+meters input and output tokens one for one, plus cache use at two weights.
+Both weights are optional fields of the same stage budget the session arrives
+with; the runner has no local setting for them.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `cacheReadWeight` | `0.1` | Each cache-read token counts as this many tokens against the cap. |
+| `cacheWriteWeight` | `1.0` | Each cache-write token (either lifetime) counts as this many tokens against the cap. |
+
+- An absent field uses its default. An explicit `0` leaves that bucket out of
+  the cap and is accepted.
+- A weight is applied to millionths and each bucket is rounded down, in integer
+  arithmetic. The default `0.1` meters exactly one token per ten cache reads.
+- A weight that is negative, not a number, or above `100` is rejected: the
+  default for that weight stands, so a bad value never loosens the cap, and the
+  rejection is listed in the budget report.
+- The session's budget report (`budgetReport.cacheWeights`) states the weights
+  the meter used (`cacheRead`, `cacheWrite`) and any rejected value
+  (`rejected`).
+- Before this setting, cache writes were not counted. They now count in full by
+  default, so a session that rebuilds a cache reaches its cap sooner.
+
 ## What the global `--url` means
 
 `--url` selects the server base URL for API-backed commands. Precedence is an

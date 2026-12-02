@@ -11,6 +11,11 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 ### Features
 
 - A launch can carry an optional `coordinationGuidance` block that the runner renders verbatim in the system prompt, after the operating rules and before the repository-specific and kit sections. An absent or empty block leaves the system prompt byte-identical. The block has no size limit and is never evaluated as a template. A launch with a receipted operational payload takes the block only from inside that payload.
+- The token budget takes two optional settings from the session's stage budget: `cacheReadWeight` (default 0.1) and `cacheWriteWeight` (default 1.0), each from 0 to 100. The budget report states the weights used. A weight outside that range is rejected and its default stands.
+
+### Changes
+
+- Cache writes now count at full weight toward the token cap by default (`cacheWriteWeight` 1.0); they counted as nothing before, so an existing session that rebuilds its cache reaches the same cap sooner. Cache reads keep their default weight of 0.1 (`cacheReadWeight`).
 
 ## v0.73.23 — 2026-12-02
 

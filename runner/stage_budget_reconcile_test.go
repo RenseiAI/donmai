@@ -20,8 +20,13 @@ func TestReconcileStageBudgetPreservesOperationalAuthority(t *testing.T) {
 	// an absent cap refuses none.
 	unsetCap := prompt.StageBudget{MaxDurationSeconds: 1800, MaxTokens: 24_000}
 	zeroCap := prompt.StageBudget{MaxDurationSeconds: 1800, MaxSubAgents: subAgentCap(0), MaxTokens: 24_000}
+	weighted := budget
+	read, write := 0.5, 1.0
+	weighted.CacheReadWeight, weighted.CacheWriteWeight = &read, &write
+	respelled := `{"maxDurationSeconds":1800,"maxSubAgents":3,"maxTokens":24000,"cacheReadWeight":5e-1,"cacheWriteWeight":1.00}`
 	tests := []struct {
 		name               string
+		siblingRaw         string
 		hasOperational     bool
 		admitted           *prompt.StageBudget
 		sibling            *prompt.StageBudget
@@ -37,6 +42,9 @@ func TestReconcileStageBudgetPreservesOperationalAuthority(t *testing.T) {
 		{name: "explicit zero cap differs from unset cap", hasOperational: true, admitted: &unsetCap, sibling: &zeroCap, siblingPresent: true, wantErr: true},
 		{name: "unset cap differs from explicit zero cap", hasOperational: true, admitted: &zeroCap, sibling: &unsetCap, siblingPresent: true, wantErr: true},
 		{name: "both receipt and sibling omit budget", hasOperational: true},
+		{name: "weights on the receipt but not the sibling", hasOperational: true, admitted: &weighted, sibling: &budget, siblingPresent: true, wantErr: true},
+		{name: "weights on the sibling but not the receipt", hasOperational: true, admitted: &budget, sibling: &weighted, siblingPresent: true, wantErr: true},
+		{name: "equal weights spelled differently match", hasOperational: true, admitted: &weighted, siblingRaw: respelled, siblingPresent: true},
 	}
 
 	for _, tt := range tests {
@@ -51,7 +59,9 @@ func TestReconcileStageBudgetPreservesOperationalAuthority(t *testing.T) {
 			}
 			admittedPointer := qw.StageBudget
 			var siblingJSON json.RawMessage
-			if tt.siblingPresent {
+			if tt.siblingRaw != "" {
+				siblingJSON = json.RawMessage(tt.siblingRaw)
+			} else if tt.siblingPresent {
 				var err error
 				siblingJSON, err = json.Marshal(tt.sibling)
 				if err != nil {
