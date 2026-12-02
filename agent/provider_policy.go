@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"sort"
 	"strings"
@@ -112,11 +113,12 @@ const (
 type ProviderPolicy struct {
 	// ContractVersion must equal ProviderPolicyVersion.
 	ContractVersion string `json:"contractVersion"`
-	// Digest identifies the policy version the sender evaluated; it is
-	// echoed into refusal events so a refusal can be traced to a version.
+	// Digest identifies the policy version the sender evaluated. The runner
+	// does not verify it; see ParseProviderPolicy.
 	Digest string `json:"digest"`
-	// Provider, Harness and LoginType say which cell the values are for.
-	// They are informational: the runner never widens by reading them.
+	// Provider (model company), Harness and LoginType (subscription,
+	// own_key or metered) say which cell the values are for. The runner
+	// refuses a launch whose actual cell differs.
 	Provider  string `json:"provider,omitempty"`
 	Harness   string `json:"harness,omitempty"`
 	LoginType string `json:"loginType,omitempty"`
@@ -156,63 +158,171 @@ func (e *PolicyRefusal) Error() string {
 // Is reports a match with ErrProviderPolicyRefused.
 func (e *PolicyRefusal) Is(target error) bool { return target == ErrProviderPolicyRefused }
 
+// MaxProviderPolicyBytes caps the size of a policy block. A larger block is
+// malformed.
+const MaxProviderPolicyBytes = 64 << 10
+
 // ParseProviderPolicy decodes a policy block from the launch input. An empty
-// input or JSON null is "no block" and returns (nil, nil). Unknown top-level
-// fields are ignored; unknown switch names are dropped and logged once each
-// on logger (nil is safe). Anything else wrong returns *ProviderPolicyError.
+// input or JSON null is "no block" and returns (nil, nil).
+//
+// Field names are matched case-sensitively and a duplicate key anywhere in
+// the block is malformed. Unknown top-level fields are ignored. Unknown
+// switch names are dropped and logged once each on logger (nil is safe).
+// provider, harness and loginType are required: the runner compares them with
+// the session actually being launched (see runner), so a block that does not
+// say which cell it is for is malformed. Anything else wrong returns
+// *ProviderPolicyError.
+//
+// Digest is an identifier the sender computed over the policy version it
+// evaluated. Nothing in the runner verifies it against anything; it is
+// echoed into refusal events and persisted so a refusal can be traced to the
+// sender's version. Integrity of the block comes from the launch input that
+// carries it (the receipted operational payload where one exists), not from
+// the digest.
 func ParseProviderPolicy(raw json.RawMessage, logger *slog.Logger) (*ProviderPolicy, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
 	}
-	var wire struct {
-		ContractVersion string            `json:"contractVersion"`
-		Digest          string            `json:"digest"`
-		Provider        string            `json:"provider"`
-		Harness         string            `json:"harness"`
-		LoginType       string            `json:"loginType"`
-		Switches        map[string]string `json:"switches"`
+	if len(trimmed) > MaxProviderPolicyBytes {
+		return nil, &ProviderPolicyError{Reason: fmt.Sprintf("block is %d bytes; limit is %d", len(trimmed), MaxProviderPolicyBytes)}
 	}
-	if err := json.Unmarshal(trimmed, &wire); err != nil {
-		return nil, &ProviderPolicyError{Reason: "invalid JSON: " + err.Error()}
+	top, err := strictJSONObject(trimmed)
+	if err != nil {
+		return nil, &ProviderPolicyError{Reason: err.Error()}
 	}
-	if wire.ContractVersion != ProviderPolicyVersion {
-		return nil, &ProviderPolicyError{Reason: fmt.Sprintf("unsupported contractVersion %q", wire.ContractVersion)}
+	str := func(name string) (string, error) {
+		field, ok := top[name]
+		if !ok {
+			return "", &ProviderPolicyError{Reason: name + " is required"}
+		}
+		var out string
+		if err := json.Unmarshal(field, &out); err != nil || strings.TrimSpace(out) == "" {
+			return "", &ProviderPolicyError{Reason: name + " must be a non-empty string"}
+		}
+		return out, nil
 	}
-	if strings.TrimSpace(wire.Digest) == "" {
-		return nil, &ProviderPolicyError{Reason: "digest is required"}
+	policy := &ProviderPolicy{}
+	for _, f := range []struct {
+		name string
+		dst  *string
+	}{
+		{"contractVersion", &policy.ContractVersion},
+		{"digest", &policy.Digest},
+		{"provider", &policy.Provider},
+		{"harness", &policy.Harness},
+		{"loginType", &policy.LoginType},
+	} {
+		value, err := str(f.name)
+		if err != nil {
+			return nil, err
+		}
+		*f.dst = value
 	}
-	if wire.Switches == nil {
+	if policy.ContractVersion != ProviderPolicyVersion {
+		return nil, &ProviderPolicyError{Reason: fmt.Sprintf("unsupported contractVersion %q", policy.ContractVersion)}
+	}
+	rawSwitches, ok := top["switches"]
+	if !ok {
 		return nil, &ProviderPolicyError{Reason: "switches is required"}
 	}
-	policy := &ProviderPolicy{
-		ContractVersion: wire.ContractVersion,
-		Digest:          wire.Digest,
-		Provider:        wire.Provider,
-		Harness:         wire.Harness,
-		LoginType:       wire.LoginType,
-		Switches:        make(map[PolicySwitch]PolicyValue, len(wire.Switches)),
+	named, err := strictJSONObject(rawSwitches)
+	if err != nil {
+		return nil, &ProviderPolicyError{Reason: "switches: " + err.Error()}
 	}
-	names := make([]string, 0, len(wire.Switches))
-	for name := range wire.Switches {
+	policy.Switches = make(map[PolicySwitch]PolicyValue, len(named))
+	names := make([]string, 0, len(named))
+	for name := range named {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		value := PolicyValue(wire.Switches[name])
+		var text string
+		if err := json.Unmarshal(named[name], &text); err != nil {
+			return nil, &ProviderPolicyError{Reason: fmt.Sprintf("switch %q must be \"on\" or \"off\"", name)}
+		}
+		value := PolicyValue(text)
 		if value != PolicyOn && value != PolicyOff {
-			return nil, &ProviderPolicyError{Reason: fmt.Sprintf("switch %q has value %q; want \"on\" or \"off\"", name, wire.Switches[name])}
+			return nil, &ProviderPolicyError{Reason: fmt.Sprintf("switch %q has value %q; want \"on\" or \"off\"", name, text)}
 		}
 		sw := PolicySwitch(name)
 		if _, known := knownPolicySwitches[sw]; !known {
 			if logger != nil {
-				logger.Warn("provider policy: ignoring unknown switch", "switch", name, "policyDigest", wire.Digest)
+				logger.Warn("provider policy: ignoring unknown switch", "switch", name, "policyDigest", policy.Digest)
 			}
 			continue
 		}
 		policy.Switches[sw] = value
 	}
 	return policy, nil
+}
+
+// strictJSONObject decodes one JSON object into its members, rejecting
+// duplicate keys, non-objects and trailing data. Keys match exactly.
+func strictJSONObject(raw []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("invalid JSON: %w", err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, errors.New("must be a JSON object")
+	}
+	out := map[string]json.RawMessage{}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("invalid JSON: %w", err)
+		}
+		key, _ := keyTok.(string)
+		if _, dup := out[key]; dup {
+			return nil, fmt.Errorf("duplicate key %q", key)
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, fmt.Errorf("invalid JSON: %w", err)
+		}
+		out[key] = value
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, fmt.Errorf("invalid JSON: %w", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("trailing data after the block")
+	}
+	return out, nil
+}
+
+// Reconcile combines the policy a session already ran under (prior, restored
+// from its persisted state) with the one this launch carries. A session that
+// had a block never runs without one, and a later launch never widens it:
+//   - prior nil: incoming stands (it may itself be nil).
+//   - incoming nil: prior stands.
+//   - both present: they must name the same provider, harness and login type
+//     or the combination is refused; each switch is allowed only if both
+//     allow it.
+func ReconcileProviderPolicy(prior, incoming *ProviderPolicy) (*ProviderPolicy, error) {
+	switch {
+	case prior == nil:
+		return incoming, nil
+	case incoming == nil:
+		return prior, nil
+	}
+	if prior.Provider != incoming.Provider || prior.Harness != incoming.Harness || prior.LoginType != incoming.LoginType {
+		return nil, &ProviderPolicyError{Reason: "persisted policy is for a different provider, harness or login type than the relaunch"}
+	}
+	out := incoming.Clone()
+	narrowed := false
+	for sw := range knownPolicySwitches {
+		if out.Allows(sw) && !prior.Allows(sw) {
+			out.Switches[sw] = PolicyOff
+			narrowed = true
+		}
+	}
+	if narrowed && prior.Digest != incoming.Digest {
+		out.Digest = prior.Digest + "+" + incoming.Digest
+	}
+	return out, nil
 }
 
 // Allows reports whether the policy allows sw. A nil policy (no block) allows

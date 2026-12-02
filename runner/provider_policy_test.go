@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -13,7 +15,15 @@ import (
 
 func policyForTest(t *testing.T, switches map[string]string) *agent.ProviderPolicy {
 	t.Helper()
-	raw, err := json.Marshal(map[string]any{"contractVersion": agent.ProviderPolicyVersion, "digest": "dg", "switches": switches})
+	return policyForCell(t, "anthropic", "claude", "subscription", switches)
+}
+
+func policyForCell(t *testing.T, provider, harness, login string, switches map[string]string) *agent.ProviderPolicy {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"contractVersion": agent.ProviderPolicyVersion, "digest": "dg",
+		"provider": provider, "harness": harness, "loginType": login, "switches": switches,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,40 +34,211 @@ func policyForTest(t *testing.T, switches map[string]string) *agent.ProviderPoli
 	return p
 }
 
-func TestRefuseBySwitchReportsNamedNotice(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name    string
-		policy  *agent.ProviderPolicy
-		want    bool
-		wantEvt bool
-	}{
-		{"no block", nil, true, false},
-		{"switch on", policyForTest(t, map[string]string{"wake_inject": "on"}), true, false},
-		{"switch off", policyForTest(t, map[string]string{"wake_inject": "off"}), false, true},
-		{"switch not named", policyForTest(t, map[string]string{"append": "on"}), false, true},
+// qwWithPolicy returns work carrying policy and a gate wired to sink.
+func qwWithPolicy(t *testing.T, r *Runner, policy *agent.ProviderPolicy, sink activitySink) QueuedWork {
+	t.Helper()
+	qw := QueuedWork{QueuedWork: queuedWorkBase("POLICY")}.withProviderPolicy(policy, r.logger)
+	if sink != nil {
+		qw.policyGate.attach(context.Background(), sink)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+	return qw
+}
+
+func wantRefusalNotice(t *testing.T, sink *recordingSink, sw string) {
+	t.Helper()
+	if len(sink.events) != 1 {
+		t.Fatalf("events = %v; want one refusal notice", sink.events)
+	}
+	notice, ok := sink.events[0].(agent.NoticeEvent)
+	raw, _ := notice.Raw.(map[string]string)
+	if !ok || notice.Code != agent.PolicyRefusedNoticeCode || raw["switch"] != sw || raw["policyDigest"] != "dg" {
+		t.Fatalf("event = %+v; want a %s refusal naming %s", sink.events[0], agent.PolicyRefusedNoticeCode, sw)
+	}
+}
+
+func TestQueuedWorkAllowReportsNamedNotice(t *testing.T) {
+	t.Parallel()
+	r := minimalRunner(t)
+	if !(QueuedWork{}).allow(context.Background(), agent.SwitchWakeInject) {
+		t.Fatal("no block must allow")
+	}
+	sink := &recordingSink{}
+	if !qwWithPolicy(t, r, policyForTest(t, map[string]string{"wake_inject": "on"}), sink).allow(context.Background(), agent.SwitchWakeInject) || len(sink.events) != 0 {
+		t.Fatal("an on switch must allow silently")
+	}
+	for name, policy := range map[string]*agent.ProviderPolicy{
+		"off":       policyForTest(t, map[string]string{"wake_inject": "off"}),
+		"not named": policyForTest(t, map[string]string{"append": "on"}),
+	} {
+		sink := &recordingSink{}
+		if qwWithPolicy(t, r, policy, sink).allow(context.Background(), agent.SwitchWakeInject) {
+			t.Fatalf("%s: wake_inject allowed", name)
+		}
+		wantRefusalNotice(t, sink, "wake_inject")
+	}
+}
+
+func TestPolicyGateBuffersUntilTheSinkExists(t *testing.T) {
+	t.Parallel()
+	r := minimalRunner(t)
+	qw := qwWithPolicy(t, r, policyForTest(t, map[string]string{}), nil)
+	qw.allow(context.Background(), agent.SwitchHookContext)
+	qw.allow(context.Background(), agent.SwitchWakeInject)
+	sink := &recordingSink{}
+	qw.policyGate.attach(context.Background(), sink)
+	if len(sink.events) != 2 {
+		t.Fatalf("buffered refusals flushed on attach = %d; want 2", len(sink.events))
+	}
+	qw.policyGate.detach()
+	qw.allow(context.Background(), agent.SwitchAppend)
+	if pending := qw.policyGate.takePending(); len(pending) != 1 || len(sink.events) != 2 {
+		t.Fatalf("after detach the refusal must buffer: pending=%d sent=%d", len(pending), len(sink.events))
+	}
+	// A refusal that surfaces as a prompt adaptation error is reported too.
+	qw.policyGate.noteError(context.Background(), qw.SessionID, &agent.PromptAdaptationError{Switch: agent.SwitchLeanProfile})
+	if pending := qw.policyGate.takePending(); len(pending) != 1 {
+		t.Fatalf("adaptation denial not reported: %d", len(pending))
+	}
+}
+
+// Every route that starts a turn in an idle session passes through a function
+// that checks wake_inject itself; each test fails when that check is removed.
+func TestWakeInjectGatesEveryRoute(t *testing.T) {
+	t.Parallel()
+	off := policyForTest(t, map[string]string{"wake_inject": "off"})
+	on := policyForTest(t, map[string]string{"wake_inject": "on"})
+	caps := agent.Capabilities{SupportsMessageInjection: true}
+
+	type route struct {
+		name string
+		// run returns how many times the harness handle was injected into.
+		run func(t *testing.T, r *Runner, qw QueuedWork) int
+	}
+	routes := []route{
+		{"follow-up prompt", func(t *testing.T, r *Runner, qw QueuedWork) int {
+			p, _ := stub.New()
+			h := &fakeNoSessionHandle{events: make(chan agent.Event)}
+			if _, _, err := r.deliverFollowUp(context.Background(), p, h, agent.Spec{}, caps, qw, "continue"); err != nil {
+				t.Fatal(err)
+			}
+			return h.injectCalls
+		}},
+		{"steering prompt", func(t *testing.T, r *Runner, qw QueuedWork) int {
+			p, _ := stub.New()
+			h := &fakeNoSessionHandle{events: make(chan agent.Event)}
+			if _, err := r.attemptSteering(context.Background(), p, h, agent.Spec{}, caps, qw, streamObservation{terminalSuccess: true}, &Result{}); err != nil {
+				t.Fatal(err)
+			}
+			return h.injectCalls
+		}},
+		{"memory inject and interview memory inject", func(t *testing.T, r *Runner, qw QueuedWork) int {
+			h := &fakeNoSessionHandle{events: make(chan agent.Event)}
+			err := r.injectDirective(context.Background(), qw, h, "memory", injectFromPlatform)
+			if err != nil && !errors.Is(err, errPolicyRefused) {
+				t.Fatal(err)
+			}
+			return h.injectCalls
+		}},
+	}
+	for _, rt := range routes {
+		t.Run(rt.name, func(t *testing.T) {
 			t.Parallel()
 			r := minimalRunner(t)
 			sink := &recordingSink{}
-			qw := QueuedWork{providerPolicy: tt.policy}
-			if got := r.refuseBySwitch(context.Background(), sink, qw, agent.SwitchWakeInject); got != tt.want {
-				t.Fatalf("allowed = %v; want %v", got, tt.want)
+			if got := rt.run(t, r, qwWithPolicy(t, r, off, sink)); got != 0 {
+				t.Fatalf("refused route still injected %d time(s)", got)
 			}
-			if tt.wantEvt != (len(sink.events) == 1) {
-				t.Fatalf("events = %v; want event=%v", sink.events, tt.wantEvt)
+			wantRefusalNotice(t, sink, "wake_inject")
+			if got := rt.run(t, r, qwWithPolicy(t, r, on, nil)); got != 1 {
+				t.Fatalf("allowed route injected %d time(s); want 1", got)
 			}
-			if tt.wantEvt {
-				notice, ok := sink.events[0].(agent.NoticeEvent)
-				raw, _ := notice.Raw.(map[string]string)
-				if !ok || notice.Code != agent.PolicyRefusedNoticeCode || raw["switch"] != "wake_inject" {
-					t.Fatalf("event = %+v", sink.events[0])
-				}
+			if got := rt.run(t, r, QueuedWork{QueuedWork: queuedWorkBase("NOBLOCK")}); got != 1 {
+				t.Fatalf("no block: injected %d time(s); want 1", got)
 			}
 		})
 	}
+
+	t.Run("a person's own turn is not a wake", func(t *testing.T) {
+		t.Parallel()
+		r := minimalRunner(t)
+		h := &fakeNoSessionHandle{events: make(chan agent.Event)}
+		if err := r.injectDirective(context.Background(), qwWithPolicy(t, r, off, &recordingSink{}), h, "typed by a person", injectFromPerson); err != nil {
+			t.Fatal(err)
+		}
+		if h.injectCalls != 1 {
+			t.Fatalf("person-originated turn injected %d time(s); want 1", h.injectCalls)
+		}
+	})
+
+	t.Run("interactive notices", func(t *testing.T) {
+		t.Parallel()
+		r := minimalRunner(t)
+		sink := &recordingSink{}
+		qw := qwWithPolicy(t, r, off, sink)
+		pulser := newFakeInteractivePulser()
+		nch := &fakeNoticeChannel{}
+		q := &interactiveNoticeQueue{channel: agent.NoticeDeliveryHook, sink: pulser}
+		q.hold("hello", "dlv-1")
+		res := &Result{}
+		if got := q.attempt(r, qw, res, liveRecordingInteractiveSession(), nch); got != noticeDeadLettered {
+			t.Fatalf("outcome = %v; want dead-lettered", got)
+		}
+		if dead := pulser.deadLettered(); len(dead) != 1 || dead[0].reason != noticeDeadPolicyRefused {
+			t.Fatalf("dead letters = %+v", dead)
+		}
+		if len(nch.offers) != 0 {
+			t.Fatal("the Stop-hook channel was offered a message despite the refusal")
+		}
+		wantRefusalNotice(t, sink, "wake_inject")
+
+		allowed := &interactiveNoticeQueue{channel: agent.NoticeDeliveryHook, sink: newFakeInteractivePulser()}
+		allowed.hold("hello", "dlv-2")
+		allowedCh := &fakeNoticeChannel{}
+		allowed.attempt(r, qwWithPolicy(t, r, on, nil), &Result{}, liveRecordingInteractiveSession(), allowedCh)
+		if len(allowedCh.offers) != 1 {
+			t.Fatalf("allowed notice offers = %d; want 1", len(allowedCh.offers))
+		}
+	})
+}
+
+func TestHookContextGatesTheLaunchContextFile(t *testing.T) {
+	t.Parallel()
+	r := minimalRunner(t)
+	qwBase := QueuedWork{QueuedWork: prompt.QueuedWork{SessionID: "hc-1", MemoryBlock: "remembered", InitialPrompt: "seed"}}
+	stage := func(t *testing.T, policy *agent.ProviderPolicy) (string, *launchContextTestHandle) {
+		dir := t.TempDir()
+		handle, _ := stageInteractiveHandle(dir)
+		qw := qwBase.withProviderPolicy(policy, r.logger)
+		qw.policyGate.attach(context.Background(), noopSink{})
+		writeLaunchContextFileFor(context.Background(), qw, handle, nil)
+		return filepath.Join(dir, agent.ClaudeLaunchContextFileName), handle
+	}
+	if file, _ := stage(t, nil); !fileExists(file) {
+		t.Fatal("no block: launch context must be staged")
+	}
+	if file, _ := stage(t, policyForTest(t, map[string]string{"hook_context": "on"})); !fileExists(file) {
+		t.Fatal("hook_context on: launch context must be staged")
+	}
+	if file, _ := stage(t, policyForTest(t, map[string]string{"hook_context": "off"})); fileExists(file) {
+		t.Fatal("hook_context off: launch context was staged")
+	}
+	// A file left by an earlier launch of the session is removed.
+	dir := t.TempDir()
+	handle, _ := stageInteractiveHandle(dir)
+	stale := filepath.Join(dir, agent.ClaudeLaunchContextFileName)
+	if err := os.WriteFile(stale, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	qw := qwBase.withProviderPolicy(policyForTest(t, map[string]string{"hook_context": "off"}), r.logger)
+	writeLaunchContextFileFor(context.Background(), qw, handle, nil)
+	if fileExists(stale) {
+		t.Fatal("stale launch context survived a hook_context refusal")
+	}
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func TestPlanSessionSkillsHookContextSwitch(t *testing.T) {
@@ -73,30 +254,89 @@ func TestPlanSessionSkillsHookContextSwitch(t *testing.T) {
 	if err != nil || got.refusal != nil {
 		t.Fatalf("no block: refusal=%v err=%v", got.refusal, err)
 	}
-	baseline := len(got.residue) + len(got.delivery.Plan.Entries)
-	if baseline == 0 {
+	if len(got.residue)+len(got.delivery.Plan.Entries) == 0 {
 		t.Fatal("test premise: skills should plan to something without a block")
 	}
-
 	off := base
 	off.providerPolicy = policyForTest(t, map[string]string{"hook_context": "off"})
 	got, err = planSessionSkills(off, p, mode)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var refusal *agent.PolicyRefusal
-	if !errors.As(got.refusal, &refusal) || refusal.Switch != agent.SwitchHookContext {
-		t.Fatalf("refusal = %v", got.refusal)
-	}
-	if len(got.residue) != 0 || got.delivery != nil {
+	if got.refusal == nil || got.refusal.Switch != agent.SwitchHookContext || len(got.residue) != 0 || got.delivery != nil {
 		t.Fatalf("skills delivered despite refusal: %+v", got)
 	}
-
 	on := base
 	on.providerPolicy = policyForTest(t, map[string]string{"hook_context": "on"})
-	got, err = planSessionSkills(on, p, mode)
-	if err != nil || got.refusal != nil {
+	if got, err = planSessionSkills(on, p, mode); err != nil || got.refusal != nil {
 		t.Fatalf("on: refusal=%v err=%v", got.refusal, err)
+	}
+}
+
+func TestProviderCellMismatch(t *testing.T) {
+	t.Parallel()
+	qw := func(auth agent.AuthMode, company agent.Company) QueuedWork {
+		w := QueuedWork{ResolvedProfile: ResolvedProfile{AuthMode: auth}}
+		if company != "" {
+			w.ResolvedProfile.Endpoint = &agent.EndpointBinding{Company: company}
+		}
+		return w
+	}
+	tests := []struct {
+		name    string
+		policy  *agent.ProviderPolicy
+		work    QueuedWork
+		harness agent.ProviderName
+		wantErr bool
+	}{
+		{"no block", nil, qw(agent.AuthHostSession, ""), agent.ProviderClaude, false},
+		{"matching subscription claude", policyForCell(t, "anthropic", "claude", "subscription", map[string]string{}), qw(agent.AuthHostSession, ""), agent.ProviderClaude, false},
+		{"matching own key with endpoint", policyForCell(t, "google", "gemini", "own_key", map[string]string{}), qw(agent.AuthBYOK, agent.CompanyGoogle), agent.ProviderGemini, false},
+		{"matching metered", policyForCell(t, "openai", "codex", "metered", map[string]string{}), qw(agent.AuthMetered, ""), agent.ProviderCodex, false},
+		{"another harness", policyForCell(t, "anthropic", "codex", "subscription", map[string]string{"append": "on"}), qw(agent.AuthHostSession, ""), agent.ProviderClaude, true},
+		{"another provider", policyForCell(t, "google", "claude", "subscription", map[string]string{}), qw(agent.AuthHostSession, ""), agent.ProviderClaude, true},
+		{"another login type", policyForCell(t, "anthropic", "claude", "metered", map[string]string{}), qw(agent.AuthHostSession, ""), agent.ProviderClaude, true},
+		{"endpoint company wins", policyForCell(t, "anthropic", "claude", "own_key", map[string]string{}), qw(agent.AuthBYOK, agent.CompanyGoogle), agent.ProviderClaude, true},
+		{"unknown auth mode", policyForCell(t, "anthropic", "claude", "subscription", map[string]string{}), qw("", ""), agent.ProviderClaude, true},
+		{"shared auth mode has no login type", policyForCell(t, "anthropic", "claude", "subscription", map[string]string{}), qw(agent.AuthShared, ""), agent.ProviderClaude, true},
+		{"harness with no company", policyForCell(t, "x", "stub", "subscription", map[string]string{}), qw(agent.AuthHostSession, ""), agent.ProviderStub, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			work := tt.work
+			work.providerPolicy = tt.policy
+			err := providerCellMismatch(work, tt.harness)
+			var typed *agent.ProviderPolicyError
+			if tt.wantErr != errors.As(err, &typed) {
+				t.Fatalf("err = %v; wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestRunRefusesABlockForAnotherCell(t *testing.T) {
+	t.Parallel()
+	r := minimalRunner(t)
+	p, err := stub.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.registry.Register(p); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"contractVersion": agent.ProviderPolicyVersion, "digest": "dg", "provider": "anthropic",
+		"harness": "claude", "loginType": "subscription", "switches": map[string]string{"append": "on"},
+	})
+	qw := QueuedWork{
+		QueuedWork: queuedWorkBase("CELL"), ProviderPolicy: raw,
+		PlatformURL: "http://127.0.0.1:1", AuthToken: "t", WorkerID: "w",
+		ResolvedProfile: ResolvedProfile{Provider: agent.ProviderStub, AuthMode: agent.AuthHostSession},
+	}
+	res, runErr := r.Run(context.Background(), qw)
+	if !errors.Is(runErr, agent.ErrProviderPolicyMalformed) || res == nil || res.FailureMode != FailureProviderPolicy {
+		t.Fatalf("err=%v result=%+v; want a typed policy failure", runErr, res)
 	}
 }
 
@@ -113,15 +353,49 @@ func TestRunMalformedProviderPolicyFailsLaunch(t *testing.T) {
 	}
 }
 
-func TestTranslateSpecCarriesProviderPolicy(t *testing.T) {
+func TestRestorePolicyKeepsASessionGoverned(t *testing.T) {
 	t.Parallel()
-	qw := QueuedWork{QueuedWork: queuedWorkBase("POLICY-SPEC")}
-	if got := translateSpec(qw, agent.Capabilities{}, SpecInputs{}); got.ProviderPolicy != nil {
-		t.Fatalf("no block produced policy %+v", got.ProviderPolicy)
+	r := minimalRunner(t)
+	dir := t.TempDir()
+	first := policyForTest(t, map[string]string{"append": "off", "wake_inject": "on"})
+	if got, err := r.restorePolicy(dir, first); err != nil || got.Allows(agent.SwitchAppend) {
+		t.Fatalf("first launch: %+v %v", got, err)
 	}
-	qw.providerPolicy = policyForTest(t, map[string]string{"append": "off"})
-	got := translateSpec(qw, agent.Capabilities{}, SpecInputs{})
-	if got.ProviderPolicy == nil || got.ProviderPolicy.Allows(agent.SwitchAppend) {
-		t.Fatalf("spec policy = %+v", got.ProviderPolicy)
+	// A relaunch that arrives without a block still runs under the persisted one.
+	got, err := r.restorePolicy(dir, nil)
+	if err != nil || got == nil || got.Allows(agent.SwitchAppend) || !got.Allows(agent.SwitchWakeInject) {
+		t.Fatalf("relaunch without a block ran ungoverned: %+v %v", got, err)
+	}
+	// A relaunch with a looser block cannot widen it.
+	got, err = r.restorePolicy(dir, policyForTest(t, map[string]string{"append": "on", "wake_inject": "on"}))
+	if err != nil || got.Allows(agent.SwitchAppend) {
+		t.Fatalf("relaunch widened the persisted policy: %+v %v", got, err)
+	}
+	// A block for another cell is refused.
+	if _, err := r.restorePolicy(dir, policyForCell(t, "anthropic", "claude", "metered", map[string]string{})); !errors.Is(err, agent.ErrProviderPolicyMalformed) {
+		t.Fatalf("other cell: %v", err)
+	}
+	// A session that never had a block writes no state and stays ungoverned.
+	empty := t.TempDir()
+	if got, err := r.restorePolicy(empty, nil); got != nil || err != nil {
+		t.Fatalf("no block ever: %v %v", got, err)
+	}
+	if fileExists(filepath.Join(empty, ".agent")) {
+		t.Fatal("a session without a block had state written")
+	}
+}
+
+func TestProviderPolicyIsPartOfTheOperationalPayloadDigest(t *testing.T) {
+	t.Parallel()
+	without := QueuedWork{QueuedWork: queuedWorkBase("DIGEST")}
+	with := without
+	with.ProviderPolicy = json.RawMessage(`{"contractVersion":"provider-policy/v1","digest":"d","provider":"p","harness":"h","loginType":"l","switches":{}}`)
+	a, errA := DigestOperationalPayload(without)
+	b, errB := DigestOperationalPayload(with)
+	if errA != nil || errB != nil {
+		t.Fatal(errA, errB)
+	}
+	if a == b {
+		t.Fatal("the typed fallback digest ignores the provider policy block")
 	}
 }

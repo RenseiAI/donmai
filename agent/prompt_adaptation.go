@@ -367,21 +367,16 @@ func AdaptPrompt(spec Spec, profile PromptDeliveryProfile) (Spec, PromptDelivery
 	return adapted, receipt, err
 }
 
-// isAppendDelivery reports a delivery kind that is a harness's documented
-// system-prompt append option (not a user-turn or seed surface).
-func isAppendDelivery(kind PromptDeliveryKind) bool {
+// contextStaysOutOfSystem reports an initial-context delivery that never lands
+// in the system prompt: turn input and PTY seeds. Every other supported kind
+// is appended to the system parts by AdaptPrompt.
+func contextStaysOutOfSystem(kind PromptDeliveryKind) bool {
 	switch kind {
-	case PromptDeliveryUnsupported, PromptDeliveryPreserveExisting,
-		PromptDeliveryClaudeUserStdin, PromptDeliveryClaudePTYSeed,
-		PromptDeliveryCodexTurnInput, PromptDeliveryCodexPTYSeed,
-		PromptDeliveryGeminiUserContent, PromptDeliveryOllamaUserMessage,
-		PromptDeliveryOpenCodePrompt, PromptDeliveryPiRPCPrompt, PromptDeliveryPiPTYSeed,
-		PromptDeliveryShellPTYSeed, PromptDeliveryStubPTYSeed,
-		PromptDeliveryAuthorizedUserDowngrade, PromptDeliveryMuseTurnInput,
-		PromptDeliveryMuseTurnSteer, PromptDeliveryMusePTYSeed:
-		return false
+	case PromptDeliveryUnsupported, PromptDeliveryCodexTurnInput, PromptDeliveryCodexPTYSeed,
+		PromptDeliveryPiPTYSeed, PromptDeliveryStubPTYSeed, PromptDeliveryMusePTYSeed:
+		return true
 	}
-	return true
+	return false
 }
 
 func isSystemPromptChannel(channel PromptChannel) bool {
@@ -392,18 +387,22 @@ func isSystemPromptChannel(channel PromptChannel) bool {
 	return false
 }
 
-// narrowPromptProfile removes from profile every system-side delivery the
-// policy switches forbid: with append off, the documented append options;
-// with lean_profile off, the replace option. It only ever narrows, so the
-// existing downgrade and denial rules decide what happens to the content.
+// narrowPromptProfile removes from profile every delivery that would put
+// content in the system prompt when the policy forbids it: with append off,
+// the system, base-append and (non-turn-input) context deliveries; with
+// lean_profile off, the replace option. It only ever narrows, so the existing
+// downgrade and denial rules decide what happens to the content.
 func narrowPromptProfile(policy *ProviderPolicy, profile PromptDeliveryProfile) (out PromptDeliveryProfile, appendOff, replaceOff bool) {
 	out = profile
 	if !policy.Allows(SwitchAppend) {
-		if isAppendDelivery(out.SystemDelivery) {
+		if out.SystemDelivery != PromptDeliveryUnsupported {
 			out.SystemDelivery, appendOff = PromptDeliveryUnsupported, true
 		}
-		if isAppendDelivery(out.BaseAppendDelivery) {
+		if out.BaseAppendDelivery != PromptDeliveryUnsupported {
 			out.BaseAppendDelivery, appendOff = PromptDeliveryUnsupported, true
+		}
+		if !contextStaysOutOfSystem(out.ContextDelivery) {
+			out.ContextDelivery, appendOff = PromptDeliveryUnsupported, true
 		}
 	}
 	if !policy.Allows(SwitchLeanProfile) && out.BaseReplaceDelivery != PromptDeliveryUnsupported {

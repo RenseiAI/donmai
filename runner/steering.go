@@ -97,6 +97,10 @@ func (r *Runner) attemptSteering(
 	if !qw.requiresPR() {
 		return handle, nil
 	}
+	// The steering prompt starts a turn in an idle session, so it is a wake.
+	if !qw.allow(ctx, agent.SwitchWakeInject) {
+		return handle, nil
+	}
 	if obs.terminalSuccess && obs.pullRequestURL != "" {
 		// Sanity guard — shouldSteer already returned false in this
 		// case but keep the post-condition explicit so future calls
@@ -265,7 +269,13 @@ func (r *Runner) resumeWithDirective(
 // Any other error is returned to the caller (fatal-ish; the caller decides
 // whether to log-and-continue or abort). All Inject calls flow through here
 // on the single runner goroutine — never call Inject concurrently.
-func (r *Runner) injectDirective(ctx context.Context, handle agent.Handle, text string) error {
+func (r *Runner) injectDirective(ctx context.Context, qw QueuedWork, handle agent.Handle, text string, origin injectOrigin) error {
+	// A message the platform or runner originated starts a turn in an idle
+	// session: wake_inject must allow it. A message a person typed is the
+	// person's own turn and is not gated. A refused message is not sent.
+	if origin == injectFromPlatform && !qw.allow(ctx, agent.SwitchWakeInject) {
+		return errPolicyRefused
+	}
 	if err := handle.Inject(ctx, text); err != nil {
 		switch {
 		case errors.Is(err, agent.ErrUnsupported):

@@ -161,7 +161,7 @@ func TestOperationalPayloadProjectionClassifiesEveryQueuedWorkField(t *testing.T
 		// The provider policy block only narrows what the session may do and
 		// is applied as a second line behind the sender; it rides beside the
 		// receipts, not inside the digested projection.
-		"ProviderPolicy": "execution-sidecar", "providerPolicy": "execution-sidecar",
+		"ProviderPolicy": "projected", "providerPolicy": "execution-sidecar", "policyGate": "daemon-runtime",
 		// Trusted registry policy; local admission binds it in producer evidence,
 		// never as a caller-selectable operational payload field.
 		"runtimeTransport": "daemon-runtime",

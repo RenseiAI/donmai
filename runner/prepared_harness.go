@@ -300,7 +300,6 @@ func applyPreparedSourceAuthority(target, source agent.Spec, plan *agent.Prepare
 	target.PermissionConfig = source.PermissionConfig
 	target.ProviderConfig = source.ProviderConfig
 	target.PromptPlan = source.PromptPlan
-	target.ProviderPolicy = source.ProviderPolicy.Clone()
 	target.ToolLifecyclePlan = source.ToolLifecyclePlan
 	target.AdditionalExtensions = boundRuntimeExtensionDeliveries(source)
 	target.Skills = source.Skills.Clone()

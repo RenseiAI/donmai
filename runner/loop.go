@@ -24,7 +24,6 @@ import (
 	"github.com/RenseiAI/donmai/internal/kit"
 	"github.com/RenseiAI/donmai/internal/providerretry"
 	"github.com/RenseiAI/donmai/prompt"
-	"github.com/RenseiAI/donmai/runtime/activity"
 	"github.com/RenseiAI/donmai/runtime/executionevent"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 	spanruntime "github.com/RenseiAI/donmai/runtime/span"
@@ -121,7 +120,7 @@ func worktreeProvisionStrategy(qw QueuedWork) worktree.CloneStrategy {
 // the step ordering that is the package's primary contract.
 //
 //nolint:gocyclo,funlen // intentional — see comment above.
-func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, admission *HarnessAdmission) (*Result, error) {
+func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, admission *HarnessAdmission) (_ *Result, loopErr error) {
 	res := &Result{
 		SessionID:       qw.SessionID,
 		IssueIdentifier: qw.IssueIdentifier,
@@ -144,7 +143,26 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		res.Status, res.FailureMode, res.Error = "failed", FailureProviderPolicy, policyErr.Error()
 		return res, policyErr
 	}
-	qw.providerPolicy = policy
+	qw = qw.withProviderPolicy(policy, r.logger)
+	gate := qw.policyGate
+	// Refusals still buffered when the launch ends (it failed before the
+	// event sink existed) go out through a short-lived sink so they are
+	// visible to the session. Registered first, so it runs last.
+	defer func() {
+		pending := gate.takePending()
+		if len(pending) == 0 {
+			return
+		}
+		flushCtx := context.WithoutCancel(ctx)
+		sink, stop := r.startActivityPoster(flushCtx, qw, string(qw.ResolvedProfile.Provider))
+		defer stop()
+		for _, notice := range pending {
+			sink.Send(flushCtx, notice)
+		}
+	}()
+	// A refusal that surfaced as an error from another layer (a prompt
+	// adaptation denied by a switch) is reported as a refusal notice.
+	defer func() { gate.noteError(ctx, qw.SessionID, loopErr) }()
 
 	// 1. Resolve exactly one harness/provider pair before any posterior network
 	// request, worktree creation, credential delivery, or provider spawn.
@@ -168,6 +186,11 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		return res, err
 	}
 	provider := selection.Provider
+	// The block must be for the session actually being launched.
+	if cellErr := providerCellMismatch(qw, provider.Name()); cellErr != nil {
+		res.Status, res.FailureMode, res.Error = "failed", FailureProviderPolicy, cellErr.Error()
+		return res, cellErr
+	}
 	// Register the session's quota reporter before any harness side
 	// effect: live quota updates stream from the first turn, and the
 	// reporter must already be held so the consecutive-update dedup
@@ -664,6 +687,31 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		if err != nil || !stateInfo.IsDir() || stateInfo.Mode()&os.ModeSymlink != 0 {
 			return res, fmt.Errorf("root-owned runner state is unsafe")
 		}
+	}
+
+	// Reconcile the launch's policy block with the one this session already
+	// ran under (persisted in its runner state): a relaunch or resume without
+	// a block keeps the persisted one, and a different block can only narrow
+	// it. Skills are planned again under the reconciled policy. The prepared
+	// authority above was compiled from the launch input alone; a reconciled
+	// policy that differs from it fails the authority equality check closed.
+	if reconciled, restoreErr := r.restorePolicy(runnerStatePath, qw.providerPolicy); restoreErr != nil {
+		res.Status, res.FailureMode, res.Error = "failed", FailureProviderPolicy, restoreErr.Error()
+		return res, restoreErr
+	} else if reconciled != qw.providerPolicy {
+		qw = qw.withProviderPolicy(reconciled, r.logger)
+		if cellErr := providerCellMismatch(qw, provider.Name()); cellErr != nil {
+			res.Status, res.FailureMode, res.Error = "failed", FailureProviderPolicy, cellErr.Error()
+			return res, cellErr
+		}
+	}
+	skills, err = planSessionSkills(qw, provider, sessionPromptMode(qw, selection.effectiveCell))
+	if err != nil {
+		res.Status, res.FailureMode, res.Error = "failed", FailureProviderResolve, err.Error()
+		return res, err
+	}
+	if skills.refusal != nil {
+		qw.policyGate.refuse(ctx, qw.SessionID, skills.refusal)
 	}
 
 	// Check out the continued pull request's head branch at the dispatched
@@ -1458,41 +1506,8 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// activity buffer + topology view stay populated. Best-effort: a
 	// construction or start error is logged and the loop falls back to
 	// the noop sink so the rest of the run is unaffected.
-	var sink activitySink = noopSink{}
-	var actCredentialProvider activity.CredentialProvider
-	if r.credentialProvider != nil {
-		actCredentialProvider = func(ctx context.Context) (activity.RuntimeCredentials, error) {
-			creds, err := r.credentialProvider(ctx)
-			return activity.RuntimeCredentials{
-				WorkerID:  creds.WorkerID,
-				AuthToken: creds.AuthToken,
-			}, err
-		}
-	}
-	actPoster, actErr := activity.New(activity.Config{
-		SessionID:          qw.SessionID,
-		WorkerID:           qw.WorkerID,
-		BaseURL:            qw.PlatformURL,
-		AuthToken:          qw.AuthToken,
-		CredentialProvider: actCredentialProvider,
-		Traceparent:        qw.Traceparent,
-		Tracestate:         qw.Tracestate,
-		HTTPClient:         r.httpClient,
-		Logger:             r.logger,
-		// ProviderName flows onto the wire payload so the platform's
-		// hook-bus bridge can build a faithful ProviderRef for the
-		// reconstructed Layer 6 hook events. Resolved earlier (the
-		// registry.Resolve call at line 93 used the same value).
-		ProviderName: string(provider.Name()),
-	})
-	if actErr != nil {
-		r.logger.Warn("activity poster construct failed", "err", actErr)
-	} else if startErr := actPoster.Start(ctx); startErr != nil {
-		r.logger.Warn("activity poster start failed", "err", startErr)
-	} else {
-		sink = actPoster
-		defer func() { _ = actPoster.Stop() }()
-	}
+	sink, stopActivityPoster := r.startActivityPoster(ctx, qw, string(provider.Name()))
+	defer stopActivityPoster()
 
 	// 9b.1 Start normalized execution-event capture only when the target
 	// explicitly advertises its ingest route. The uploader owns its durable
@@ -1522,11 +1537,10 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		defer func() { eventSink.Close(res) }()
 	}
 
-	// Report a skills refusal decided at planning time now that the session's
-	// event sink exists.
-	if skills.refusal != nil {
-		r.reportPolicyRefusal(ctx, sink, qw, skills.refusal)
-	}
+	// Refusals decided before the sink existed go out now; later ones are
+	// sent as they happen. Detached before the sinks close (LIFO).
+	gate.attach(ctx, sink)
+	defer gate.detach()
 
 	// 9b.2 Drain the session's signal-guard refusal log into typed
 	// activity events on every terminal path below. The pkill/killall
@@ -1955,9 +1969,6 @@ tailRecovery:
 		case tailSteer:
 			followUps.steered = true
 			res.SteeringTriggered = true
-			if !r.refuseBySwitch(ctx, sink, qw, agent.SwitchWakeInject) {
-				break tailRecovery
-			}
 			beacons.Report(ctx, StatusBeaconSteering)
 			newHandle, err := r.attemptSteering(ctx, provider, handle, spec, caps, qw, steerView, res)
 			if err != nil {
@@ -2046,12 +2057,6 @@ tailRecovery:
 				"narrationNudge", narration.sent+1,
 				"limit", narration.limit,
 			)
-		}
-		// A follow-up starts a turn in an idle session: the wake_inject
-		// switch must allow it. A refusal ends tail recovery like an
-		// undelivered prompt.
-		if !r.refuseBySwitch(ctx, sink, qw, agent.SwitchWakeInject) {
-			break tailRecovery
 		}
 		newHandle, delivered, err := r.deliverFollowUp(ctx, provider, handle, spec, caps, qw, prompt)
 		handle = newHandle
@@ -2992,7 +2997,12 @@ func (r *Runner) drainMemoryInjects(
 				"deliveryId", p.DeliveryID,
 				"len", len(p.Text),
 			)
-			if err := r.injectDirective(ctx, handle, p.Text); err != nil {
+			if err := r.injectDirective(ctx, qw, handle, p.Text, injectFromPlatform); err != nil {
+				if errors.Is(err, errPolicyRefused) {
+					// Refused by policy: this block is not delivered and
+					// no turn follows; keep draining the rest.
+					continue
+				}
 				// Non-benign inject failure — log and stop draining; the
 				// remaining blocks ride the next heartbeat re-delivery.
 				r.logger.Warn("memory inject: delivery failed",

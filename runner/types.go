@@ -39,6 +39,10 @@ type QueuedWork struct {
 	// on the wire.
 	providerPolicy *agent.ProviderPolicy
 
+	// policyGate is the session's refusal reporter; nil without a block. It
+	// is shared by pointer across copies of the QueuedWork.
+	policyGate *policyGate
+
 	// RepositoryDeclaration is emitted only after exact session-root-v1
 	// negotiation. Nil preserves the legacy singular flat worktree path.
 	RepositoryDeclaration *workarea.RepositoryDeclarationV1 `json:"repositoryDeclaration,omitempty"`

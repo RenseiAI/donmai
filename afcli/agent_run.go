@@ -1743,6 +1743,7 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 		ExecutionRuntimeBinding: bytes.Clone(d.ExecutionRuntimeBinding),
 		OperationalPayload:      bytes.Clone(d.OperationalPayload),
 		HostAdaptationReceipt:   bytes.Clone(d.HostAdaptationReceipt),
+		ProviderPolicy:          bytes.Clone(d.ProviderPolicy),
 		RepositoryDeclaration:   d.RepositoryDeclaration,
 		WorkareaMode:            d.WorkareaMode,
 		ParentWorkareaID:        d.ParentWorkareaID,
@@ -1842,6 +1843,12 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 		}
 		if err := applyResolvedRepositoryCompatibility(d, &admitted); err != nil {
 			return runner.QueuedWork{}, err
+		}
+		// The provider policy block rides in the receipted payload. A mirror
+		// that names a block the payload does not carry, or a different one,
+		// must refuse: otherwise a governed session would run ungoverned.
+		if len(d.ProviderPolicy) > 0 && !runner.ProviderPolicyBlocksEqual(d.ProviderPolicy, admitted.ProviderPolicy) {
+			return runner.QueuedWork{}, errors.New("operational payload provider policy differs from the session detail's provider policy")
 		}
 		qw = admitted
 		qw.AdmissionReceipt = bytes.Clone(d.AdmissionReceipt)

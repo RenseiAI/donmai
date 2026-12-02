@@ -325,7 +325,7 @@ func TestInjectDirective_SoftFails(t *testing.T) {
 	}
 	defer func() { _ = handle.Stop(context.Background()) }()
 
-	if err := r.injectDirective(ctx, handle, "remember this"); err != nil {
+	if err := r.injectDirective(ctx, QueuedWork{}, handle, "remember this", injectFromPlatform); err != nil {
 		t.Fatalf("injectDirective should soft-fail on ErrUnsupported, got %v", err)
 	}
 }

@@ -11,7 +11,14 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/provider/harness/claude"
+	"github.com/RenseiAI/donmai/provider/harness/codex"
 	"github.com/RenseiAI/donmai/provider/harness/gemini"
+	"github.com/RenseiAI/donmai/provider/harness/muse"
+	"github.com/RenseiAI/donmai/provider/harness/ollama"
+	"github.com/RenseiAI/donmai/provider/harness/opencode"
+	"github.com/RenseiAI/donmai/provider/harness/pi"
+	"github.com/RenseiAI/donmai/provider/harness/shell"
+	"github.com/RenseiAI/donmai/provider/harness/stub"
 )
 
 var allPolicySwitches = []agent.PolicySwitch{
@@ -28,6 +35,9 @@ func policyBlock(t *testing.T, switches map[string]string) json.RawMessage {
 	raw, err := json.Marshal(map[string]any{
 		"contractVersion": agent.ProviderPolicyVersion,
 		"digest":          "d1",
+		"provider":        "anthropic",
+		"harness":         "claude",
+		"loginType":       "subscription",
 		"switches":        switches,
 	})
 	if err != nil {
@@ -57,12 +67,20 @@ func TestParseProviderPolicyMalformedFailsClosed(t *testing.T) {
 	tests := []struct{ name, raw string }{
 		{"not json", `{`},
 		{"array", `[]`},
-		{"wrong version", `{"contractVersion":"provider-policy/v9","digest":"d","switches":{}}`},
-		{"missing version", `{"digest":"d","switches":{}}`},
-		{"missing digest", `{"contractVersion":"provider-policy/v1","switches":{}}`},
-		{"missing switches", `{"contractVersion":"provider-policy/v1","digest":"d"}`},
-		{"bad value", `{"contractVersion":"provider-policy/v1","digest":"d","switches":{"append":"maybe"}}`},
-		{"bad value on unknown switch", `{"contractVersion":"provider-policy/v1","digest":"d","switches":{"nope":"yes"}}`},
+		{"wrong version", `{"contractVersion":"provider-policy/v9","digest":"d","provider":"p","harness":"h","loginType":"l","switches":{}}`},
+		{"missing version", `{"digest":"d","provider":"p","harness":"h","loginType":"l","switches":{}}`},
+		{"missing digest", `{"contractVersion":"provider-policy/v1","provider":"p","harness":"h","loginType":"l","switches":{}}`},
+		{"missing switches", `{"contractVersion":"provider-policy/v1","digest":"d","provider":"p","harness":"h","loginType":"l"}`},
+		{"bad value", `{"contractVersion":"provider-policy/v1","digest":"d","provider":"p","harness":"h","loginType":"l","switches":{"append":"maybe"}}`},
+		{"bad value on unknown switch", `{"contractVersion":"provider-policy/v1","digest":"d","provider":"p","harness":"h","loginType":"l","switches":{"nope":"yes"}}`},
+		{"missing provider", `{"contractVersion":"provider-policy/v1","digest":"d","harness":"h","loginType":"l","switches":{}}`},
+		{"missing harness", `{"contractVersion":"provider-policy/v1","digest":"d","provider":"p","loginType":"l","switches":{}}`},
+		{"empty loginType", `{"contractVersion":"provider-policy/v1","digest":"d","provider":"p","harness":"h","loginType":"","switches":{}}`},
+		{"duplicate top-level key", `{"contractVersion":"provider-policy/v1","digest":"d","digest":"e","provider":"p","harness":"h","loginType":"l","switches":{}}`},
+		{"duplicate switch", `{"contractVersion":"provider-policy/v1","digest":"d","provider":"p","harness":"h","loginType":"l","switches":{"append":"off","append":"on"}}`},
+		{"case-different field name", `{"contractVersion":"provider-policy/v1","Digest":"d","provider":"p","harness":"h","loginType":"l","switches":{}}`},
+		{"trailing data", `{"contractVersion":"provider-policy/v1","digest":"d","provider":"p","harness":"h","loginType":"l","switches":{}} {}`},
+		{"over the size cap", `{"contractVersion":"provider-policy/v1","digest":"` + strings.Repeat("x", agent.MaxProviderPolicyBytes) + `","provider":"p","harness":"h","loginType":"l","switches":{}}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -80,7 +98,7 @@ func TestParseProviderPolicyUnknownSwitchIgnoredAndLoggedOnce(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	raw := json.RawMessage(`{"contractVersion":"provider-policy/v1","digest":"d","futureField":1,"switches":{"wake_inject":"on","brand_new":"on"}}`)
+	raw := json.RawMessage(`{"contractVersion":"provider-policy/v1","digest":"d","provider":"p","harness":"h","loginType":"l","futureField":1,"switches":{"wake_inject":"on","brand_new":"on"}}`)
 	p, err := agent.ParseProviderPolicy(raw, logger)
 	if err != nil {
 		t.Fatal(err)
@@ -213,4 +231,107 @@ func TestAdaptPromptPolicyWiring(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	})
+}
+
+func TestReconcileProviderPolicy(t *testing.T) {
+	t.Parallel()
+	block := func(login string, switches map[string]string) *agent.ProviderPolicy {
+		raw, _ := json.Marshal(map[string]any{
+			"contractVersion": agent.ProviderPolicyVersion, "digest": "d-" + login, "provider": "anthropic",
+			"harness": "claude", "loginType": login, "switches": switches,
+		})
+		p, err := agent.ParseProviderPolicy(raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	prior := block("subscription", map[string]string{"append": "off", "wake_inject": "on"})
+	loosened := block("subscription", map[string]string{"append": "on", "wake_inject": "on"})
+	tightened := block("subscription", map[string]string{"append": "on", "wake_inject": "off"})
+
+	if got, err := agent.ReconcileProviderPolicy(nil, nil); got != nil || err != nil {
+		t.Fatalf("nil+nil = %v, %v", got, err)
+	}
+	if got, err := agent.ReconcileProviderPolicy(prior, nil); got != prior || err != nil {
+		t.Fatalf("relaunch without a block must keep the prior one: %v, %v", got, err)
+	}
+	if got, err := agent.ReconcileProviderPolicy(nil, loosened); got != loosened || err != nil {
+		t.Fatalf("first block stands: %v, %v", got, err)
+	}
+	got, err := agent.ReconcileProviderPolicy(prior, loosened)
+	if err != nil || got.Allows(agent.SwitchAppend) || !got.Allows(agent.SwitchWakeInject) {
+		t.Fatalf("a later block must not widen: append allowed=%v err=%v", got.Allows(agent.SwitchAppend), err)
+	}
+	got, err = agent.ReconcileProviderPolicy(prior, tightened)
+	if err != nil || got.Allows(agent.SwitchAppend) || got.Allows(agent.SwitchWakeInject) {
+		t.Fatalf("a later block may narrow: %+v err=%v", got, err)
+	}
+	if _, err := agent.ReconcileProviderPolicy(prior, block("metered", map[string]string{})); !errors.Is(err, agent.ErrProviderPolicyMalformed) {
+		t.Fatalf("different cell must be refused, got %v", err)
+	}
+}
+
+// Every registered harness manifest, every prompt mode: with append off no
+// adapted plan carries text in the system prompt append or base instructions.
+func TestAppendOffNeverReachesTheSystemPromptForAnyHarness(t *testing.T) {
+	t.Parallel()
+	manifests := map[string]agent.HarnessManifest{
+		"claude": (&claude.Provider{}).Manifest(), "codex": (&codex.Provider{}).Manifest(),
+		"gemini": (&gemini.Provider{}).Manifest(), "muse": (&muse.Provider{}).Manifest(),
+		"ollama": (&ollama.Provider{}).Manifest(), "opencode": (&opencode.Provider{}).Manifest(),
+		"pi": (&pi.Provider{}).Manifest(), "shell": (&shell.Provider{}).Manifest(),
+	}
+	if stubProvider, err := stub.New(); err == nil {
+		if harness, ok := stubProvider.(agent.HarnessProvider); ok {
+			manifests["stub"] = harness.Manifest()
+		}
+	}
+	off, err := agent.ParseProviderPolicy(policyBlock(t, map[string]string{"append": "off"}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	downgrades := []agent.PromptDowngradeAuthorization{
+		{ID: "a", Channel: agent.PromptChannelHarnessProtocol, To: agent.PromptChannelUserPrompt},
+		{ID: "b", Channel: agent.PromptChannelRoleIntent, To: agent.PromptChannelUserPrompt},
+		{ID: "c", Channel: agent.PromptChannelInitialContext, To: agent.PromptChannelUserPrompt},
+	}
+	for name, manifest := range manifests {
+		for _, mode := range []agent.PromptSessionMode{agent.PromptModeAutonomous, agent.PromptModeHumanControlled} {
+			profile, ok := manifest.PromptProfile(mode)
+			if !ok {
+				continue
+			}
+			for _, strategy := range []agent.BaseInstructionStrategy{agent.BaseInstructionsPreserve, agent.BaseInstructionsAppend} {
+				for _, withDowngrades := range []bool{true, false} {
+					plan := agent.PromptPlan{
+						ContractVersion:  agent.PromptContractVersion,
+						HarnessProtocol:  &agent.PromptContent{ID: "proto", Text: "SYS-PROTOCOL", Required: true},
+						BaseInstructions: agent.BaseInstructionPlan{Strategy: strategy},
+						RoleIntent:       &agent.PromptContent{ID: "role", Text: "SYS-ROLE", Required: true},
+						InitialContext:   []agent.PromptContent{{ID: "ctx", Text: "CTX-INTO-SYSTEM", Required: true}},
+						UserPrompt:       agent.PromptContent{ID: "user", Text: "task", Required: true},
+					}
+					if strategy == agent.BaseInstructionsAppend {
+						plan.BaseInstructions.Content = &agent.PromptContent{ID: "base", Text: "SYS-BASE", Required: true}
+					}
+					if withDowngrades {
+						plan.AuthorizedDowngrades = downgrades
+					}
+					spec := agent.Spec{PromptPlan: &plan, ProviderPolicy: off}
+					if mode == agent.PromptModeHumanControlled {
+						spec.Interactive = &agent.InteractiveSpec{}
+					}
+					adapted, _, err := agent.AdaptPrompt(spec, profile)
+					if err != nil {
+						continue // a denial puts nothing in the system prompt
+					}
+					if adapted.SystemPromptAppend != "" || adapted.BaseInstructions != "" {
+						t.Errorf("%s/%s/%s/downgrades=%v: append off but system=%q base=%q",
+							name, mode, strategy, withDowngrades, adapted.SystemPromptAppend, adapted.BaseInstructions)
+					}
+				}
+			}
+		}
+	}
 }

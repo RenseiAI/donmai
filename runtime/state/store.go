@@ -129,6 +129,11 @@ type State struct {
 	// WorkerID is the daemon worker that owns this session.
 	WorkerID string `json:"workerId,omitempty"`
 
+	// ProviderPolicy is the session's reconciled provider policy block,
+	// persisted so a relaunch or resume re-applies it and never runs a later
+	// turn ungoverned. Absent for a session that never had a block.
+	ProviderPolicy json.RawMessage `json:"providerPolicy,omitempty"`
+
 	// PromptReceipt is the digest-only pre-spawn prompt adaptation record.
 	// The runner persists it before the provider may start a process or send
 	// prompt bytes; a persistence failure denies spawn.
