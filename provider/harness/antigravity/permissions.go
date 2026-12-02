@@ -6,6 +6,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/provider/acp"
@@ -172,6 +176,9 @@ type toolRequest struct {
 	commandUnsure bool
 	paths         []string
 	url           string
+	// base is the directory the raw input names for its relative paths
+	// (cwd, workdir); relative paths are read against it.
+	base string
 	// unread is set when the raw input carries a key the adapter does not
 	// read, which could name a path, a command or an address.
 	unread bool
@@ -188,13 +195,15 @@ var (
 		"dir", "directory",
 	}
 	urlKeys = []string{"url"}
+	// baseKeys name the directory relative paths are read against.
+	baseKeys = []string{"cwd", "workdir", "working_directory", "workingDirectory"}
 	// contentKeys carry text, flags or numbers, never a path, a command or
 	// an address.
 	contentKeys = []string{
 		"content", "contents", "text", "old_string", "new_string", "old_text", "new_text", "oldText", "newText",
 		"replace_all", "description", "explanation", "instruction", "instructions", "title",
 		"limit", "offset", "line", "timeout", "query", "pattern", "prompt",
-		"cwd", "workdir", "run_in_background", "is_background",
+		"run_in_background", "is_background",
 	}
 )
 
@@ -243,6 +252,12 @@ func readRawInput(r *toolRequest, raw json.RawMessage) {
 				r.unread = true
 			}
 			r.paths = append(r.paths, paths...)
+		case slices.Contains(baseKeys, key):
+			var base string
+			if json.Unmarshal(value, &base) != nil || (r.base != "" && r.base != base) {
+				r.unread = true
+			}
+			r.base = base
 		case slices.Contains(urlKeys, key):
 			if json.Unmarshal(value, &r.url) != nil {
 				r.unread = true
@@ -254,6 +269,13 @@ func readRawInput(r *toolRequest, raw json.RawMessage) {
 	}
 	if commands > 1 {
 		r.commandUnsure = true
+	}
+	if r.base = strings.TrimSpace(r.base); r.base != "" {
+		for i, path := range r.paths {
+			if !filepath.IsAbs(path) && !strings.HasPrefix(path, "~") {
+				r.paths[i] = filepath.Join(r.base, path)
+			}
+		}
 	}
 }
 
@@ -392,11 +414,11 @@ func (p toolPolicy) matches(e policyEntry, r toolRequest, deny bool) (match, sur
 		return commandMatches(e.arg, r.command, deny), true
 	case strings.EqualFold(e.name, "WebFetch"):
 		domain, ok := strings.CutPrefix(e.arg, "domain:")
-		host := urlHost(r.url)
-		if !ok || host == "" || strings.ContainsAny(r.url, "\\ \t\n") {
+		host, plain := urlHost(r.url)
+		if !ok || !plain || host == "" {
 			return false, false
 		}
-		domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+		domain = strings.TrimRight(strings.ToLower(strings.TrimSpace(domain)), ".")
 		return host == domain || strings.HasSuffix(host, "."+domain), true
 	case len(r.paths) > 0:
 		for _, path := range r.paths {
@@ -426,18 +448,26 @@ func plainCommand(command string) bool {
 	return true
 }
 
-// urlHost returns the lower-cased host of an address without a trailing
-// dot, or "" when it has none. It parses text only; the adapter makes no
-// network call. An address with a backslash or white space is never
-// placed under a domain entry (see matches), because clients read it
-// differently.
-func urlHost(address string) string {
+// urlHost returns the host of an address, lower-cased and without
+// trailing dots. plain is false when the address cannot be placed with
+// certainty: a backslash or white space anywhere, or in its authority a
+// percent sign (clients decode it), text outside ASCII (an
+// internationalised name maps to another host) or nothing at all. A domain
+// entry refuses such an address. It parses text only; the adapter makes no
+// network call.
+func urlHost(address string) (host string, plain bool) {
+	if strings.ContainsAny(address, "\\ \t\r\n") {
+		return "", false
+	}
 	_, rest, ok := strings.Cut(address, "//")
 	if !ok {
-		return ""
+		return "", false
 	}
 	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
 		rest = rest[:i]
+	}
+	if strings.Contains(rest, "%") || !isASCII(rest) {
+		return "", false
 	}
 	if i := strings.LastIndexByte(rest, '@'); i >= 0 {
 		rest = rest[i+1:]
@@ -445,7 +475,17 @@ func urlHost(address string) string {
 	if i := strings.LastIndexByte(rest, ':'); i >= 0 && !strings.Contains(rest[i:], "]") {
 		rest = rest[:i]
 	}
-	return strings.TrimSuffix(strings.ToLower(strings.Trim(rest, "[]")), ".")
+	host = strings.TrimRight(strings.ToLower(strings.Trim(rest, "[]")), ".")
+	return host, host != ""
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 // nameMatches compares a grammar name with the request's names, ignoring
@@ -494,8 +534,10 @@ func commandMatches(pattern, command string, deny bool) bool {
 			return true
 		}
 		for _, stages := range segments {
-			if slices.ContainsFunc(stages, one) {
-				return true
+			for _, stage := range stages {
+				if one(stage) || wrappedMatches(stage, one) {
+					return true
+				}
 			}
 		}
 		return false
@@ -509,6 +551,32 @@ func commandMatches(pattern, command string, deny bool) bool {
 		}
 	}
 	return true
+}
+
+// commandRunners are programs that run another command given among their
+// arguments. Their options are not parsed: in a deny, a stage that starts
+// with one is tested at every later word, so an option that takes an
+// argument (env -u NAME, nice -n 5, exec -a NAME) cannot hide the program.
+var commandRunners = map[string]bool{
+	"builtin": true, "command": true, "env": true, "exec": true, "eval": true, "nohup": true, "time": true,
+	"nice": true, "ionice": true, "timeout": true, "stdbuf": true, "setsid": true, "chrt": true, "taskset": true,
+	"xargs": true, "parallel": true, "find": true, "watch": true, "flock": true, "chroot": true,
+	"sudo": true, "doas": true, "su": true, "runuser": true,
+	"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "fish": true,
+}
+
+// wrappedMatches tests a deny at every word after a leading command runner.
+func wrappedMatches(stage string, one func(string) bool) bool {
+	words := strings.Fields(stage)
+	if len(words) < 2 || !commandRunners[normalCommand(words[0])] {
+		return false
+	}
+	for i := 1; i < len(words); i++ {
+		if one(strings.Join(words[i:], " ")) {
+			return true
+		}
+	}
+	return false
 }
 
 // normalCommand collapses white space and reduces the program, the first
@@ -533,7 +601,7 @@ var shellSeparators = regexp.MustCompile("(?:&&|\\|\\||\\$\\(|[;&|\\n()`])")
 
 // commandWrappers matches one leading word that runs the rest of the line
 // as a command, or a shell reserved word that starts a command.
-var commandWrappers = regexp.MustCompile(`^(?i:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|[{}!]|(?:if|then|elif|else|do|while|until|fi|done)|(?:\S*/)?(?:env|command|exec|nohup|time|nice|xargs|eval|sudo)(?:\s+-\S+)*|(?:\S*/)?timeout(?:\s+-\S+)*\s+\S+|(?:\S*/)?(?:ba|z|da|k)?sh(?:\s+-\S+)*\s+-[A-Za-z]*c)(?:\s+|$))`)
+var commandWrappers = regexp.MustCompile(`^(?i:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|[{}!]|(?:if|then|elif|else|do|while|until|fi|done)|(?:\S*/)?(?:env|command|builtin|exec|nohup|time|nice|xargs|eval|sudo)(?:\s+-\S+)*|(?:\S*/)?timeout(?:\s+-\S+)*\s+\S+|(?:\S*/)?(?:ba|z|da|k)?sh(?:\s+-\S+)*\s+-[A-Za-z]*c)(?:\s+|$))`)
 
 // chainedCommands returns, for each command the line runs, every form of it
 // as its leading words are peeled one at a time: "do sudo ls" gives
@@ -563,9 +631,11 @@ func chainedCommands(command string) [][]string {
 // segment. A relative pattern is relative to the session working directory.
 // A pattern starting with "~/" is matched as a suffix anywhere in the path
 // for a deny (the adapter never looks up a home directory) and never for an
-// allow. A deny folds case, because the default file systems of macOS and
-// Windows do, and a deny on "dir/**" also covers "dir" itself, since
-// deleting or moving the directory reaches everything under it.
+// allow. Both sides are compared in one Unicode normal form, since the
+// default file systems of macOS and Windows treat the forms as one name. A
+// deny also folds case, because those file systems do, and a deny on
+// "dir/**" also covers "dir" itself, since deleting or moving the directory
+// reaches everything under it.
 func (p toolPolicy) pathMatches(pattern, path string, deny bool) bool {
 	path = filepath.ToSlash(filepath.Clean(path))
 	if !filepath.IsAbs(path) {
@@ -588,20 +658,29 @@ func (p toolPolicy) pathMatches(pattern, path string, deny bool) bool {
 			pattern = trimmed
 		}
 	}
-	return globRegexp(pattern, deny).MatchString(path)
+	fold := comparableName(deny)
+	return globRegexp(fold(pattern)).MatchString(fold(path))
 }
 
-func globRegexp(pattern string, foldCase bool) *regexp.Regexp {
-	var b strings.Builder
-	if foldCase {
-		b.WriteString("(?i)")
+// comparableName returns the form a path and a pattern are compared in:
+// decomposed Unicode, and for a deny also case-folded.
+func comparableName(foldCase bool) func(string) string {
+	if !foldCase {
+		return norm.NFD.String
 	}
+	return func(s string) string { return norm.NFD.String(cases.Fold().String(norm.NFD.String(s))) }
+}
+
+// globRegexp compiles a path glob rune by rune.
+func globRegexp(pattern string) *regexp.Regexp {
+	var b strings.Builder
 	b.WriteString("^")
-	for i := 0; i < len(pattern); i++ {
-		switch c := pattern[i]; {
-		case c == '*' && i+1 < len(pattern) && pattern[i+1] == '*':
+	runes := []rune(pattern)
+	for i := 0; i < len(runes); i++ {
+		switch c := runes[i]; {
+		case c == '*' && i+1 < len(runes) && runes[i+1] == '*':
 			i++
-			if i+1 < len(pattern) && pattern[i+1] == '/' {
+			if i+1 < len(runes) && runes[i+1] == '/' {
 				b.WriteString("(?:.*/)?")
 				i++
 			} else {
@@ -610,7 +689,8 @@ func globRegexp(pattern string, foldCase bool) *regexp.Regexp {
 		case c == '*':
 			b.WriteString("[^/]*")
 		case c == '?':
-			b.WriteString("[^/]")
+			// One character, with any combining marks of its decomposed form.
+			b.WriteString(`[^/]\p{M}*`)
 		default:
 			b.WriteString(regexp.QuoteMeta(string(c)))
 		}

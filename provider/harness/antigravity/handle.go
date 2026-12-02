@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -436,7 +437,8 @@ func (h *Handle) answerPermission(_ context.Context, req acp.RequestPermissionRe
 // The path is checked lexically first, so a path outside the working
 // directory is refused before the file system is touched; then its symbolic
 // links are resolved, and the resolved file must also be inside the working
-// directory and allowed.
+// directory and allowed. The bytes served come from the file that was
+// checked (openChecked).
 func (h *Handle) readTextFile(_ context.Context, req acp.ReadTextFileRequest) (string, error) {
 	if !filepath.IsAbs(req.Path) {
 		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: "path must be absolute"}
@@ -445,7 +447,7 @@ func (h *Handle) readTextFile(_ context.Context, req acp.ReadTextFileRequest) (s
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errOutsideWorkspace.Error()}
 	}
-	resolvedRel, err := h.resolveInWorkspace(rel)
+	root, resolvedRel, err := h.resolveInWorkspace(rel)
 	if err != nil {
 		return "", err
 	}
@@ -456,7 +458,7 @@ func (h *Handle) readTextFile(_ context.Context, req acp.ReadTextFileRequest) (s
 		h.logger.Info("antigravity: file read refused", "decision", string(decision), "reason", reason)
 		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errReadDenied.Error()}
 	}
-	b, err := h.p.fsys.ReadFile(h.cwd, resolvedRel)
+	b, err := h.openChecked(root, resolvedRel)
 	if err != nil {
 		return "", err
 	}
@@ -470,26 +472,59 @@ func (h *Handle) readTextFile(_ context.Context, req acp.ReadTextFileRequest) (s
 var (
 	errReadDenied     = errors.New("the session's tool policy does not allow reading this file")
 	errReadUnresolved = errors.New("the path cannot be resolved")
+	errReadChanged    = errors.New("the file changed while it was read")
 )
+
+// openChecked opens rel inside root once and reads that handle, after
+// proving the handle is the file that was checked: no component of the
+// resolved path is a link now, the path names a regular file, and that file
+// is the one opened. A link or file swapped in between the check and the
+// open is refused. A hard link to another file is not detected; it is the
+// same as the program copying the file.
+func (h *Handle) openChecked(root, rel string) ([]byte, error) {
+	changed := &acp.RPCError{Code: acp.CodeInvalidParams, Message: errReadChanged.Error()}
+	f, err := h.p.fsys.Open(root, rel)
+	if err != nil {
+		return nil, changed
+	}
+	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, changed
+	}
+	path := root
+	var named fs.FileInfo
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		path = filepath.Join(path, part)
+		if named, err = h.p.fsys.Lstat(path); err != nil || named.Mode()&fs.ModeSymlink != 0 {
+			return nil, changed
+		}
+	}
+	if named == nil || !named.Mode().IsRegular() || !os.SameFile(opened, named) {
+		return nil, changed
+	}
+	return io.ReadAll(io.LimitReader(f, maxReadBytes+1))
+}
 
 // resolveInWorkspace resolves every symbolic link of rel inside the session's
 // working directory and returns the result relative to the resolved working
-// directory. A path that cannot be resolved (a dangling link, a missing file)
-// or that resolves outside the working directory is refused.
-func (h *Handle) resolveInWorkspace(rel string) (string, error) {
-	root, err := h.p.fsys.EvalSymlinks(h.cwd)
-	if err != nil {
-		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errReadUnresolved.Error()}
+// directory, with the resolved working directory. A path that cannot be
+// resolved (a dangling link, a missing file) or that resolves outside the
+// working directory, or to the directory itself, is refused.
+func (h *Handle) resolveInWorkspace(rel string) (root, out string, err error) {
+	unresolved := &acp.RPCError{Code: acp.CodeInvalidParams, Message: errReadUnresolved.Error()}
+	if root, err = h.p.fsys.EvalSymlinks(h.cwd); err != nil {
+		return "", "", unresolved
 	}
 	target, err := h.p.fsys.EvalSymlinks(filepath.Join(h.cwd, rel))
 	if err != nil {
-		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errReadUnresolved.Error()}
+		return "", "", unresolved
 	}
-	out, err := filepath.Rel(root, target)
-	if err != nil || out == ".." || strings.HasPrefix(out, ".."+string(filepath.Separator)) || filepath.IsAbs(out) {
-		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errOutsideWorkspace.Error()}
+	out, err = filepath.Rel(root, target)
+	if err != nil || out == "." || out == ".." || strings.HasPrefix(out, ".."+string(filepath.Separator)) || filepath.IsAbs(out) {
+		return "", "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errOutsideWorkspace.Error()}
 	}
-	return out, nil
+	return root, out, nil
 }
 
 func sliceLines(s string, line, limit *int) string {

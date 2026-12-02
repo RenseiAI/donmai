@@ -3,7 +3,6 @@ package antigravity
 import (
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -135,7 +134,11 @@ type fileSystem interface {
 	EvalSymlinks(path string) (string, error)
 	Stat(name string) (fs.FileInfo, error)
 	MkdirAll(path string, perm fs.FileMode) error
-	ReadFile(root, rel string) ([]byte, error)
+	// Lstat describes name itself, never the target of a link.
+	Lstat(name string) (fs.FileInfo, error)
+	// Open opens rel inside root for reading, through os.Root so a link
+	// cannot lead outside root.
+	Open(root, rel string) (fs.File, error)
 }
 
 // maxReadBytes bounds one file read served to the program, so the answer
@@ -151,20 +154,15 @@ func (osFileSystem) Stat(name string) (fs.FileInfo, error) {
 }
 func (osFileSystem) MkdirAll(path string, perm fs.FileMode) error { return os.MkdirAll(path, perm) }
 
-// ReadFile reads at most maxReadBytes+1 bytes of rel inside root through
-// os.Root, so a symbolic link cannot lead outside root.
-func (osFileSystem) ReadFile(root, rel string) ([]byte, error) {
+func (osFileSystem) Lstat(name string) (fs.FileInfo, error) { return os.Lstat(name) }
+
+func (osFileSystem) Open(root, rel string) (fs.File, error) {
 	dir, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = dir.Close() }()
-	f, err := dir.Open(rel)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	return io.ReadAll(io.LimitReader(f, maxReadBytes+1))
+	return dir.Open(rel)
 }
 
 // program is the installed program, resolved once at construction.

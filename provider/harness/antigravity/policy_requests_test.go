@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -275,13 +276,15 @@ func TestPolicy_FileReadResolvesLinks(t *testing.T) {
 	const secret = "SECRET=link-probe"
 	for _, tc := range []struct {
 		name   string
+		link   string
 		target func(f *fixture, outside string) string
 		want   string
 	}{
-		{"link to a denied file", func(f *fixture, _ string) string { return filepath.Join(f.cwd, ".env") }, errReadDenied.Error()},
-		{"link outside the working directory", func(_ *fixture, outside string) string { return outside }, errOutsideWorkspace.Error()},
-		{"dangling link", func(f *fixture, _ string) string { return filepath.Join(f.cwd, "missing.txt") }, errReadUnresolved.Error()},
-		{"link to an allowed file", func(f *fixture, _ string) string { return filepath.Join(f.cwd, "notes.txt") }, secret},
+		{"asked path denied, leading to an allowed file", ".env", func(f *fixture, _ string) string { return filepath.Join(f.cwd, "notes.txt") }, errReadDenied.Error()},
+		{"link to a denied file", "link.txt", func(f *fixture, _ string) string { return filepath.Join(f.cwd, ".env") }, errReadDenied.Error()},
+		{"link outside the working directory", "link.txt", func(_ *fixture, outside string) string { return outside }, errOutsideWorkspace.Error()},
+		{"dangling link", "link.txt", func(f *fixture, _ string) string { return filepath.Join(f.cwd, "missing.txt") }, errReadUnresolved.Error()},
+		{"link to an allowed file", "link.txt", func(f *fixture, _ string) string { return filepath.Join(f.cwd, "notes.txt") }, secret},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -292,7 +295,8 @@ func TestPolicy_FileReadResolvesLinks(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			link := filepath.Join(f.cwd, "link.txt")
+			link := filepath.Join(f.cwd, tc.link)
+			_ = os.Remove(link)
 			if err := os.Symlink(tc.target(f, outside), link); err != nil {
 				t.Fatal(err)
 			}
@@ -308,6 +312,56 @@ func TestPolicy_FileReadResolvesLinks(t *testing.T) {
 				t.Fatal("the file's content reached an event")
 			}
 		})
+	}
+}
+
+// swapFS replaces a checked file with a link to a denied one right after
+// the adapter resolves it, the way a program racing the check could.
+type swapFS struct {
+	*recordingFS
+	checked, denied string
+	once            sync.Once
+}
+
+func (s *swapFS) EvalSymlinks(path string) (string, error) {
+	resolved, err := s.recordingFS.EvalSymlinks(path)
+	if path == s.checked {
+		s.once.Do(func() {
+			_ = os.Remove(s.checked)
+			_ = os.Symlink(filepath.Base(s.denied), s.checked)
+		})
+	}
+	return resolved, err
+}
+
+// TestPolicy_FileReadServesTheCheckedFile: a link swapped in between the
+// check and the open is refused, and the denied file's bytes are never
+// served.
+func TestPolicy_FileReadServesTheCheckedFile(t *testing.T) {
+	t.Parallel()
+	const secret = "SECRET=swap-probe"
+	var swap *swapFS
+	f := newFixture(t, func(o *Options) {
+		swap = &swapFS{recordingFS: o.fsys.(*recordingFS)}
+		o.fsys = swap
+	})
+	swap.checked, swap.denied = filepath.Join(f.cwd, "plain.txt"), filepath.Join(f.cwd, ".env")
+	if err := os.WriteFile(swap.denied, []byte(secret), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(swap.checked, []byte("plain text"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec := f.spec("", "read "+swap.checked)
+	spec.ExecutionSecurity = bypassSecurity()
+	spec.DisallowedTools = []string{"Read(.env)"}
+	evs := drain(t, f.spawn(spec))
+	term := terminalOf(t, evs)
+	if strings.Contains(marshalAll(t, evs), secret) {
+		t.Fatalf("read answer = %q: the denied file was served", term.Message)
+	}
+	if !term.Success || !strings.Contains(term.Message, errReadChanged.Error()) {
+		t.Fatalf("read answer = %q, want %q", term.Message, errReadChanged.Error())
 	}
 }
 

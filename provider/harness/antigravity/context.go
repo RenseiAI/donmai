@@ -134,6 +134,15 @@ func appendedInstructions(text string, caps acp.SessionCapabilities) (*acp.Syste
 	return &acp.SystemPrompt{Mode: acp.SystemPromptAppend, Content: []acp.ContentBlock{acp.TextBlock(text)}}, nil
 }
 
+// toolPolicyNote states what permission answers check and what they do not.
+const toolPolicyNote = "Only calls the program asks about, and the files the adapter serves, are checked; calls the program runs without asking are not. " +
+	"Under a scoped entry, a request the adapter cannot read whole is refused: input keys it does not list, a shell expansion or escape, " +
+	"text outside ASCII in a command or a host, a percent-encoded host. " +
+	"Entries matched on a tool name rely on a field the protocol does not define and are unproven against the real program. " +
+	"Not covered: symbolic links in the program's own requests; hard links; a synonym flag (git push -f under a --force entry); " +
+	"shell output written to a file (>, >>, tee) under an Edit entry; a shell fetch such as curl under a WebFetch entry; text fed to an interpreter; " +
+	"cat of a denied file."
+
 // renderingRecord is the session's rendering record: one report per channel
 // the session asked for, and the channels this adapter never delivers.
 func renderingRecord(spec agent.Spec) []ChannelReport {
@@ -146,9 +155,7 @@ func renderingRecord(spec agent.Spec) []ChannelReport {
 	} else {
 		out = append(out, ChannelReport{
 			Channel: ChannelToolPolicy, Status: ChannelApproximated, Mechanism: "session/request_permission answers",
-			Note: "only calls the program asks about, and the files the adapter serves, are checked; calls the program runs without asking are not; " +
-				"entries matched on a tool name rely on a field the protocol does not define and are unproven against the real program; " +
-				"symbolic links in the program's own requests are not resolved",
+			Note: toolPolicyNote,
 		})
 	}
 	if sandboxed(spec) {
