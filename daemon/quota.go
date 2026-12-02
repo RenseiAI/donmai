@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/observation"
 	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 )
 
@@ -42,6 +43,7 @@ type codexSlotAttempt struct {
 	plan      string
 	limits    agent.UsageLimits
 	auth      *agent.UsageAuthCheck
+	programs  []observation.AccessProgram
 }
 
 type claudeSlotAttempt struct {
@@ -240,7 +242,44 @@ func (q *quotaState) claudeSlotAttempt(home string) (claudeSlotAttempt, bool) {
 	return attempt, ok
 }
 
-func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed agent.UsageLimits, at time.Time, isDefault bool) {
+// mapCodexPrograms translates provider program groups into public
+// observation groups, owning every model slice. The observation encoder
+// still allowlists models and tiers, so this mapping only renames fields.
+func mapCodexPrograms(groups []providercodex.AccessProgramGroup) []observation.AccessProgram {
+	if len(groups) == 0 {
+		return nil
+	}
+	out := make([]observation.AccessProgram, 0, len(groups))
+	for _, g := range groups {
+		models := make([]string, len(g.Models))
+		copy(models, g.Models)
+		out = append(out, observation.AccessProgram{
+			ProgramID: g.Program,
+			State:     string(g.State),
+			Tier:      g.Tier,
+			Models:    models,
+		})
+	}
+	return out
+}
+
+func copyAccessPrograms(src []observation.AccessProgram) []observation.AccessProgram {
+	if src == nil {
+		return nil
+	}
+	out := make([]observation.AccessProgram, len(src))
+	for i, g := range src {
+		out[i] = g
+		if g.Models != nil {
+			models := make([]string, len(g.Models))
+			copy(models, g.Models)
+			out[i].Models = models
+		}
+	}
+	return out
+}
+
+func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed agent.UsageLimits, programs []providercodex.AccessProgramGroup, at time.Time, isDefault bool) {
 	if q == nil {
 		return
 	}
@@ -254,7 +293,7 @@ func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed
 	if existing, ok := q.codexAttempts[home]; ok && existing.at.After(at) {
 		return
 	}
-	q.codexAttempts[home] = codexSlotAttempt{at: at, accountID: accountID, plan: plan, limits: probed, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at)}
+	q.codexAttempts[home] = codexSlotAttempt{at: at, accountID: accountID, plan: plan, limits: probed, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at), programs: mapCodexPrograms(programs)}
 	if !isDefault {
 		return
 	}
