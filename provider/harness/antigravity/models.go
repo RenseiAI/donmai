@@ -10,18 +10,18 @@ import (
 	"github.com/RenseiAI/donmai/provider/acp"
 )
 
-// ConditionModelNotEntitled means the program does not offer the requested
-// model on this sign-in. The session ends before its turn; no other model is
-// tried and nothing is retried.
+// ConditionModelNotEntitled means the program's model option does not
+// offer the requested model on this sign-in. The session ends before its
+// turn; no other model is tried and nothing is retried. A program that
+// offers no model selection at all is not a refusal (ModelSelectionUnsupported).
 const ConditionModelNotEntitled ConditionKind = "model_not_entitled"
 
-// Fixed texts of a model refusal: the program's model option does not
-// offer the model, or the program offers no model selection at all. Both
-// end the session as ConditionModelNotEntitled.
-const (
-	ModelNotEntitledInstruction     = "The program does not offer the requested model on this sign-in. The session was not started; no other model was tried and nothing was retried."
-	ModelSelectionUnavailableNotice = "The program offers no model selection, so the requested model cannot be chosen. The session was not started; no other model was tried and nothing was retried."
-)
+// ModelNotEntitledInstruction is the fixed text of a model refusal.
+const ModelNotEntitledInstruction = "The program does not offer the requested model on this sign-in. The session was not started; no other model was tried and nothing was retried."
+
+// ModelSelectionUnsupportedNote is the note of a ModelSelectionUnsupported
+// selection record.
+const ModelSelectionUnsupportedNote = "The program offers no model selection through the session's configuration options. The session runs on the program's default model; the requested model and effort were not applied."
 
 // SystemSubtypeModelSelection is the SystemEvent subtype carrying the
 // session's ModelSelection as JSON. It follows the launch record whenever
@@ -43,6 +43,11 @@ const (
 	// values. Nothing was sent; the effort is not refused, it has nothing
 	// to apply to.
 	ModelEffortNotApplicable = "effort_not_applicable"
+	// ModelSelectionUnsupported: the program offers no model option among
+	// the session's configuration options. A missing capability is not a
+	// missing entitlement: nothing is sent or refused, and the session runs
+	// on the program's default model and effort.
+	ModelSelectionUnsupported = "unsupported"
 )
 
 // ModelSelection is the observation of one session's model selection:
@@ -62,6 +67,8 @@ type ModelSelection struct {
 	// names none.
 	AppliedEffort agent.EffortLevel `json:"appliedEffort,omitempty"`
 	Outcome       string            `json:"outcome"`
+	// Note explains an outcome in words; set for ModelSelectionUnsupported.
+	Note string `json:"note,omitempty"`
 }
 
 // ModelChoice is one of the program's offered model names and the effort
@@ -84,8 +91,9 @@ type ModelChoice struct {
 //     so a clamp never spends more than was asked. Effort is never refused.
 //  3. With variants and no effort (empty or not a known level): model
 //     itself when it is offered as an exact name, else the program's
-//     current value when it is one of the variants, else the first variant
-//     in the program's own order. The adapter picks no level of its own.
+//     current value when it is one of the variants, else the variant
+//     nearest to the middle level, medium, by rule 2 (ties to the lower).
+//     Never the first in the program's order.
 //  4. Without variants, model is chosen when it is offered as an exact
 //     name (a model with no effort variants, or a full name with its effort
 //     already in it). The effort cannot be applied; the choice reports the
@@ -121,7 +129,7 @@ func ChooseModel(model string, effort agent.EffortLevel, offered []string, curre
 		if base, level, ok := splitEffort(current); ok && base == model && containsLevel(levels, level) {
 			return variant(level), true
 		}
-		return variant(levels[0]), true
+		return variant(nearestLevel(levels, agent.EffortMedium)), true
 	}
 	if exact {
 		_, level, _ := splitEffort(model)
@@ -230,8 +238,10 @@ func requestedModel(spec agent.Spec) string {
 
 // selectModel applies the session's model and effort through the
 // program's model option, choosing only among the values session/new
-// offered. A model that is not offered records the ConditionModelNotEntitled
-// condition and returns nil: the session then ends before its turn.
+// offered. A model that option does not offer records the
+// ConditionModelNotEntitled condition and returns nil: the session then
+// ends before its turn. Without a model option nothing is chosen or
+// refused; the selection is recorded as ModelSelectionUnsupported.
 func (h *Handle) selectModel(ctx context.Context, sid string, state acp.SessionState) error {
 	r := &h.model
 	if !r.wanted() {
@@ -240,16 +250,19 @@ func (h *Handle) selectModel(ctx context.Context, sid string, state acp.SessionS
 	sel := &ModelSelection{RequestedModel: r.model, RequestedEffort: r.effort, Offered: []string{}}
 	r.selection = sel
 	opt, found := modelOption(state.ConfigOptions)
-	if found {
-		sel.OptionID = opt.ID
-		sel.Current, _ = opt.CurrentString()
-		values, err := opt.Values()
-		if err != nil {
-			h.logger.Info("antigravity: the program's model option has unreadable values", "optionId", opt.ID)
-		}
-		for _, v := range values {
-			sel.Offered = append(sel.Offered, v.Value)
-		}
+	if !found {
+		sel.Outcome, sel.Note = ModelSelectionUnsupported, ModelSelectionUnsupportedNote
+		h.logSelection(sel)
+		return nil
+	}
+	sel.OptionID = opt.ID
+	sel.Current, _ = opt.CurrentString()
+	values, err := opt.Values()
+	if err != nil {
+		h.logger.Info("antigravity: the program's model option has unreadable values", "optionId", opt.ID)
+	}
+	for _, v := range values {
+		sel.Offered = append(sel.Offered, v.Value)
 	}
 	model := r.model
 	if model == "" {
@@ -264,11 +277,7 @@ func (h *Handle) selectModel(ctx context.Context, sid string, state acp.SessionS
 	choice, ok := ChooseModel(model, r.effort, sel.Offered, sel.Current)
 	if !ok {
 		sel.Outcome = ModelNotOffered
-		reason := ModelNotEntitledInstruction
-		if !found {
-			reason = ModelSelectionUnavailableNotice
-		}
-		h.setCondition(&ConditionError{Kind: ConditionModelNotEntitled, Instruction: reason})
+		h.setCondition(&ConditionError{Kind: ConditionModelNotEntitled, Instruction: ModelNotEntitledInstruction})
 		h.logSelection(sel)
 		return nil
 	}

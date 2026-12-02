@@ -99,11 +99,14 @@
 // set with session/set_config_option when it is not already current, and
 // recorded (SystemSubtypeModelSelection, then the applied effort). Effort
 // clamps to the nearest offered level and is never refused. A model that is
-// not offered ends the session before its turn with
-// ConditionModelNotEntitled (ModelNotEntitledInstruction); so does a model
-// asked of a program that offers no model option, with the reason
-// ModelSelectionUnavailableNotice. No other model is tried and nothing is
-// retried. Single-completion use stays
+// not offered by that option ends the session before its turn with
+// ConditionModelNotEntitled; no other model is tried and nothing is
+// retried. A program that offers no model selection through the session's
+// configuration options is not a refusal: the session runs on the
+// program's default and the record says ModelSelectionUnsupported, with
+// what was asked. A model with effort variants asked without an effort
+// keeps the current variant, else takes the one nearest to medium.
+// Single-completion use stays
 // refused (rule 7), so ChooseModel has no other caller yet.
 //
 // Sub-agents: the adapter advertises the protocol's subagents capability.

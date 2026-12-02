@@ -35,7 +35,10 @@ func TestChooseModel_Table(t *testing.T) {
 		{"tie goes to the lower level", "m", agent.EffortMedium, []string{"m-high", "m-low"}, "", "m-low", agent.EffortLow, true},
 		{"clamps up when nothing is lower", "m", agent.EffortLow, []string{"m-xhigh", "m-high"}, "", "m-high", agent.EffortHigh, true},
 		{"no effort keeps the current variant", "gemini-4-neon", "", neon, "gemini-4-neon-high", "gemini-4-neon-high", agent.EffortHigh, true},
-		{"no effort, current elsewhere: first offered variant", "gemini-4-neon", "", neon, "gemini-pro-orchestrator-neon", "gemini-4-neon-xhigh", agent.EffortXHigh, true},
+		{"no effort, current elsewhere: nearest to medium", "gemini-4-neon", "", neon, "gemini-pro-orchestrator-neon", "gemini-4-neon-medium", agent.EffortMedium, true},
+		{"no effort, low/medium/high/xhigh in any order: medium", "m", "", []string{"m-xhigh", "m-high", "m-low", "m-medium"}, "", "m-medium", agent.EffortMedium, true},
+		{"no effort, low/high: tie to the lower", "m", "", []string{"m-high", "m-low"}, "", "m-low", agent.EffortLow, true},
+		{"no effort, only above medium: the nearest", "m", "", []string{"m-max", "m-high"}, "", "m-high", agent.EffortHigh, true},
 		{"unknown effort is no effort", "gemini-4-neon", "minimal", neon, "gemini-4-neon-low", "gemini-4-neon-low", agent.EffortLow, true},
 		{"no effort, bare name offered", "m", "", []string{"m-high", "m"}, "", "m", "", true},
 		{"model with no effort variants ignores effort", "gemini-pro-orchestrator-neon", agent.EffortHigh, neon, "", "gemini-pro-orchestrator-neon", "", true},
@@ -132,7 +135,6 @@ func TestModelSelection_Fixtures(t *testing.T) {
 		{"no effort", "models", "gemini-4-neon", "", "gemini-4-neon-medium", agent.EffortMedium, ModelAlreadyCurrent, nil},
 		{"no effort variants", "models", "gemini-pro-orchestrator-neon", agent.EffortHigh, "gemini-pro-orchestrator-neon", "", ModelSelected, []string{"model=gemini-pro-orchestrator-neon"}},
 		{"effort only", "models", "", agent.EffortHigh, "gemini-4-neon-high", agent.EffortHigh, ModelSelected, []string{"model=gemini-4-neon-high"}},
-		{"effort only, no model option", "", "", agent.EffortHigh, "", "", ModelEffortNotApplicable, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -167,14 +169,13 @@ func TestModelSelection_Fixtures(t *testing.T) {
 	}
 }
 
-// TestModelSelection_NotOffered: a model the program does not offer, or a
-// model asked of a program that offers no model option, ends the session
-// with model_not_entitled before any turn: the prompt is never sent, no
-// option is set, no other model is tried, and the observation names what
-// was offered.
+// TestModelSelection_NotOffered: a model the program's model option does
+// not offer ends the session with model_not_entitled before any turn: the
+// prompt is never sent, no option is set, no other model is tried, and the
+// observation names what was offered.
 func TestModelSelection_NotOffered(t *testing.T) {
 	t.Parallel()
-	for script, reason := range map[string]string{"models": ModelNotEntitledInstruction, "": ModelSelectionUnavailableNotice} {
+	for script, reason := range map[string]string{"models": ModelNotEntitledInstruction} {
 		f := newFixture(t, nil)
 		spec := f.spec(script, "echo ran")
 		spec.Model, spec.Effort = "gemini-4-flash", agent.EffortHigh
@@ -393,4 +394,72 @@ func TestSubagents_ForeignAnnouncementCannotHideANotice(t *testing.T) {
 	if c := h.Condition(); c == nil || c.Kind != ConditionAccessSuspended {
 		t.Errorf("Condition() = %+v", c)
 	}
+}
+
+// TestModelSelection_Unsupported: a program that offers no model selection
+// is not a refusal. The session runs on the program's default, and the
+// selection record says unsupported with what was asked; nothing is set,
+// no condition is recorded and the launch record does not claim the model.
+func TestModelSelection_Unsupported(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, model string
+		effort      agent.EffortLevel
+	}{
+		{"model", "gemini-4-neon", ""},
+		{"model and effort", "gemini-4-neon", agent.EffortHigh},
+		{"effort only", "", agent.EffortHigh},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, nil)
+			spec := f.spec("", "echo ran")
+			spec.Model, spec.Effort = tc.model, tc.effort
+			h := f.spawn(spec)
+			evs := drain(t, h)
+			if err := conformance.CheckEventContract(evs); err != nil {
+				t.Fatalf("event contract: %v; kinds %v", err, kinds(evs))
+			}
+			if term := terminalOf(t, evs); !term.Success || term.Message != "ran" {
+				t.Fatalf("terminal = %+v", term)
+			}
+			if c := h.Condition(); c != nil {
+				t.Errorf("condition = %+v, want none", c)
+			}
+			sel, applied := selectionOf(t, evs)
+			if sel.Outcome != ModelSelectionUnsupported || sel.RequestedModel != tc.model || sel.RequestedEffort != tc.effort ||
+				sel.Chosen != "" || sel.AppliedEffort != "" || sel.OptionID != "" || len(sel.Offered) != 0 {
+				t.Errorf("selection = %+v", sel)
+			}
+			if note := selectionNote(t, evs); note != ModelSelectionUnsupportedNote {
+				t.Errorf("selection note = %q", note)
+			}
+			if applied == nil || applied.Message != "" {
+				t.Errorf("applied effort event = %+v, want not applied", applied)
+			}
+			if l := h.Launch(); l.ModelRequested != tc.model || l.ModelApplied {
+				t.Errorf("launch record model %q applied %v", l.ModelRequested, l.ModelApplied)
+			}
+			if r := f.readReport(); r.Prompts != 1 || len(r.ConfigSets) != 0 {
+				t.Errorf("prompts %d, config sets %v", r.Prompts, r.ConfigSets)
+			}
+		})
+	}
+}
+
+// selectionNote is the note of the session's model selection record.
+func selectionNote(t *testing.T, evs []agent.Event) string {
+	t.Helper()
+	for _, ev := range evs {
+		if se, ok := ev.(agent.SystemEvent); ok && se.Subtype == SystemSubtypeModelSelection {
+			var raw struct {
+				Note string `json:"note"`
+			}
+			if err := json.Unmarshal([]byte(se.Message), &raw); err != nil {
+				t.Fatalf("model selection record: %v", err)
+			}
+			return raw.Note
+		}
+	}
+	return ""
 }
