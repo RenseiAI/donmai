@@ -13,6 +13,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
 	"github.com/RenseiAI/donmai/observation"
+	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 )
 
 // writeClaudeMarkerCLI writes a stand-in claude binary that answers for
@@ -426,6 +427,11 @@ while IFS= read -r line; do
       case "$marker" in *home-a*) acct="fixture-codex-a"; p1=11;; *) acct="fixture-codex-default"; p1=10;; esac
       printf '{"jsonrpc":"2.0","id":%s,"result":{"accountId":"%s","rateLimits":{"limitId":"codex","planType":"team","primary":{"usedPercent":%s,"resetsAt":1893456000,"windowDurationMins":300}}}}\n' "$id" "$acct" "$p1"
       ;;
+    *model/list*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      [ -n "$id" ] || continue
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[]}}\n' "$id"
+      ;;
     *initialize*)
       id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
       [ -n "$id" ] || continue
@@ -484,8 +490,10 @@ func TestScanObservations_CodexSlowExtraKeepsDefaultReadyAndOrdersWrites(t *test
 	mkLimits := func(used float64) agent.UsageLimits {
 		return agent.MakeUsageLimits(agent.ISOTime(newerAt), []agent.UsageWindow{{ID: "primary", Kind: agent.UsageWindowSession, UsedPercent: used}})
 	}
-	d.quota.recordCodexSlotAttempt(homeKey, "newer-acct", "team", mkLimits(42), newerAt, true)
-	d.quota.recordCodexSlotAttempt(homeKey, "older-acct", "team", mkLimits(99), olderAt, true)
+	newerPrograms := []providercodex.AccessProgramGroup{{Program: providercodex.AccessProgramDaybreak, State: providercodex.AccessProgramEnabled, Tier: providercodex.AccessProgramTierBlue, Models: []string{"gpt-6.1-sol"}}}
+	olderPrograms := []providercodex.AccessProgramGroup{{Program: providercodex.AccessProgramDaybreak, State: providercodex.AccessProgramEnabled, Tier: providercodex.AccessProgramTierBlue, Models: []string{"gpt-6-sol"}}}
+	d.quota.recordCodexSlotAttempt(homeKey, "newer-acct", "team", mkLimits(42), newerPrograms, newerAt, true)
+	d.quota.recordCodexSlotAttempt(homeKey, "older-acct", "team", mkLimits(99), olderPrograms, olderAt, true)
 	now, err := d.ObservationsNow()
 	if err != nil {
 		t.Fatalf("local read: %v", err)
@@ -495,9 +503,25 @@ func TestScanObservations_CodexSlowExtraKeepsDefaultReadyAndOrdersWrites(t *test
 	for _, it := range got {
 		if it["itemKey"] == observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "newer-acct", "") && itemUsedSet(it)[42] {
 			found = true
+			attrs, _ := it["attributes"].(map[string]any)
+			programs, _ := attrs["accessPrograms"].([]any)
+			if len(programs) != 1 {
+				t.Fatalf("newer programs = %v, want one group: %s", programs, raw)
+			}
+			group, _ := programs[0].(map[string]any)
+			models, _ := group["models"].([]any)
+			if len(models) != 1 || models[0] != "gpt-6.1-sol" {
+				t.Fatalf("newer models = %v, want [gpt-6.1-sol]: %s", models, raw)
+			}
+			if group["programId"] != "daybreak" || group["state"] != "enabled" || group["tier"] != "blue" {
+				t.Fatalf("newer group = %v, want daybreak/enabled/blue: %s", group, raw)
+			}
 		}
 		if it["itemKey"] == observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "older-acct", "") {
 			t.Fatalf("stale older attempt replaced the newer result: %s", raw)
+		}
+		if strings.Contains(raw, "gpt-6-sol") && !strings.Contains(raw, "gpt-6.1-sol") {
+			t.Fatalf("stale older programs replaced the newer result: %s", raw)
 		}
 	}
 	if !found {
@@ -581,7 +605,7 @@ func TestQuotaSnapshot_IgnoresCodexExtras(t *testing.T) {
 		q := &quotaState{}
 		q.noteCodexProbe("fixture-codex-default", plan, limits, at)
 		if extra {
-			q.recordCodexSlotAttempt("/declared/home-a", "fixture-codex-a", "team", limits, at, false)
+			q.recordCodexSlotAttempt("/declared/home-a", "fixture-codex-a", "team", limits, nil, at, false)
 		}
 		return &Daemon{quota: q}
 	}

@@ -16,9 +16,10 @@ import (
 // marks a scan whose probe for this slot overran: only that slot reports
 // readiness unknown with a scan_timeout reason.
 type quotaSlot struct {
-	configHome string
-	accounts   []agent.UsageAccount
-	timedOut   bool
+	configHome     string
+	accounts       []agent.UsageAccount
+	accessPrograms []observation.AccessProgram
+	timedOut       bool
 }
 
 // subscriptionProviders maps a quota harness onto the subscription
@@ -29,6 +30,71 @@ var subscriptionProviders = map[string]string{
 	agent.UsageHarnessMuse:   observation.ProviderMuse,
 }
 
+// observationSlots snapshots every quota slot exactly once under the quota
+// mutex: the default accounts plus the default Codex evidence stored with
+// that default projection (its public config home is empty), and each
+// declared extra joined by canonical home. Groups ride alongside quota so a
+// scan, a cached read and the heartbeat never observe a torn pairing.
+func (d *Daemon) observationSlots() []quotaSlot {
+	if d == nil || d.quota == nil {
+		return nil
+	}
+	var extras []string
+	if cfg := d.Config(); cfg != nil {
+		extras = cfg.QuotaProbeHomes[agent.UsageHarnessCodex]
+	}
+	plan := buildCodexScanPlan(extras)
+	q := d.quota
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var accounts []agent.UsageAccount
+	if q.codex != nil && q.codex.Unavailable == nil {
+		accounts = append(accounts, agent.UsageAccount{
+			ID: q.codexID, Provider: agent.UsageHarnessCodex, Plan: q.codexPlan,
+			LimitID: providercodex.CodexMainLimitID, Limits: copyUsageLimits(q.codex), AuthCheck: copyAuthCheck(q.codexAuth),
+		})
+	}
+	if q.claude != nil && q.claude.Unavailable == nil {
+		accounts = append(accounts, agent.UsageAccount{
+			ID: q.claudeID, Provider: agent.UsageHarnessClaude,
+			Limits: copyUsageLimits(q.claude), AuthCheck: copyAuthCheck(q.claudeAuth),
+		})
+	}
+	if q.muse != nil && q.muse.Unavailable == nil {
+		accounts = append(accounts, agent.UsageAccount{
+			ID: q.museID, Provider: agent.UsageHarnessMuse,
+			Limits: copyUsageLimits(q.muse), AuthCheck: copyAuthCheck(q.museAuth),
+		})
+	}
+	// The default programs ride with the default quota projection recorded
+	// in the same critical section, never with the current default plan key:
+	// repointing the default home onto an already-probed extra must not mix
+	// the previous default identity and quota with the extra's groups.
+	defPrograms := copyAccessPrograms(q.codexPrograms)
+	slots := []quotaSlot{{accounts: accounts, accessPrograms: defPrograms}}
+	if len(plan) <= 1 {
+		return slots
+	}
+	for _, slot := range plan[1:] {
+		if att, ok := q.codexAttempts[slot.key]; ok {
+			slots = append(slots, quotaSlot{
+				configHome: slot.key,
+				accounts: []agent.UsageAccount{{
+					ID: att.accountID, Provider: agent.UsageHarnessCodex, Plan: att.plan,
+					LimitID: providercodex.CodexMainLimitID, Limits: copyUsageLimits(&att.limits), AuthCheck: copyAuthCheck(att.auth),
+				}},
+				accessPrograms: copyAccessPrograms(att.programs),
+			})
+			continue
+		}
+		slots = append(slots, quotaSlot{
+			configHome: slot.key,
+			accounts:   []agent.UsageAccount{{Provider: agent.UsageHarnessCodex}},
+		})
+	}
+	return slots
+}
+
 // ObservationReport composes the heartbeat observations field: a full
 // subscription-login report over every quota slot. Nil when the daemon
 // has no quota state, mirroring the quota key; nil also when an item
@@ -37,65 +103,13 @@ func (d *Daemon) ObservationReport() *observation.Report {
 	if d == nil {
 		return nil
 	}
-	slots := append([]quotaSlot{{accounts: d.quota.snapshot()}}, d.extraQuotaSlots()...)
+	slots := d.observationSlots()
 	report, err := subscriptionLoginReport(slots, time.Now())
 	if err != nil {
 		slog.Warn("daemon: subscription-login observations omitted", "err", err)
 		return nil
 	}
 	return report
-}
-
-// extraQuotaSlots projects the declared Codex extras: one slot per home
-// in the current scan plan, joined by canonical home key to the copied
-// attempt. A declared extra with no attempt yet reports an unknown,
-// host-scoped item; a removed home is omitted even when its attempt is
-// still cached. The default snapshot stays exactly once in the caller.
-func (d *Daemon) extraQuotaSlots() []quotaSlot {
-	if d == nil || d.quota == nil {
-		return nil
-	}
-	var extras []string
-	if cfg := d.Config(); cfg != nil {
-		extras = cfg.QuotaProbeHomes[agent.UsageHarnessCodex]
-	}
-	if len(extras) == 0 {
-		return nil
-	}
-	plan := buildCodexScanPlan(extras)
-	if len(plan) <= 1 {
-		return nil
-	}
-	q := d.quota
-	q.mu.Lock()
-	copied := make(map[string]codexSlotAttempt, len(plan)-1)
-	for _, slot := range plan[1:] {
-		if att, ok := q.codexAttempts[slot.key]; ok {
-			copied[slot.key] = codexSlotAttempt{
-				at: att.at, accountID: att.accountID, plan: att.plan,
-				limits: copyUsageLimits(&att.limits), auth: copyAuthCheck(att.auth),
-			}
-		}
-	}
-	q.mu.Unlock()
-	out := make([]quotaSlot, 0, len(plan)-1)
-	for _, slot := range plan[1:] {
-		if att, ok := copied[slot.key]; ok {
-			out = append(out, quotaSlot{
-				configHome: slot.key,
-				accounts: []agent.UsageAccount{{
-					ID: att.accountID, Provider: agent.UsageHarnessCodex, Plan: att.plan,
-					LimitID: providercodex.CodexMainLimitID, Limits: att.limits, AuthCheck: att.auth,
-				}},
-			})
-			continue
-		}
-		out = append(out, quotaSlot{
-			configHome: slot.key,
-			accounts:   []agent.UsageAccount{{Provider: agent.UsageHarnessCodex}},
-		})
-	}
-	return out
 }
 
 // subscriptionLoginReport builds one item per (harness, slot). It returns
@@ -106,7 +120,11 @@ func subscriptionLoginReport(slots []quotaSlot, now time.Time) (*observation.Rep
 	var items []observation.Item
 	for _, slot := range slots {
 		for _, account := range slot.accounts {
-			item, err := subscriptionLoginItem(slot.configHome, account, now, slot.timedOut)
+			var programs []observation.AccessProgram
+			if account.Provider == agent.UsageHarnessCodex && !slot.timedOut {
+				programs = slot.accessPrograms
+			}
+			item, err := subscriptionLoginItem(slot.configHome, account, programs, now, slot.timedOut)
 			if err != nil {
 				return nil, err
 			}
@@ -127,7 +145,7 @@ func subscriptionLoginReport(slots []quotaSlot, now time.Time) (*observation.Rep
 // item. A probed account id keys the item by account; otherwise, and for
 // muse, whose fixed id names a host session rather than an account, the
 // item is host-scoped. The raw id never leaves this function unhashed.
-func subscriptionLoginItem(configHome string, account agent.UsageAccount, now time.Time, timedOut bool) (observation.Item, error) {
+func subscriptionLoginItem(configHome string, account agent.UsageAccount, programs []observation.AccessProgram, now time.Time, timedOut bool) (observation.Item, error) {
 	harness := account.Provider
 	provider := subscriptionProviders[harness]
 	slot := observation.SlotFor(harness, configHome)
@@ -160,6 +178,9 @@ func subscriptionLoginItem(configHome string, account agent.UsageAccount, now ti
 	attrs := observation.SubscriptionLogin{
 		Harness: harness, Provider: provider, Plan: plan,
 		Billing: observation.Billing{Mode: observation.BillingUnknown},
+	}
+	if harness == agent.UsageHarnessCodex && len(programs) > 0 {
+		attrs.AccessPrograms = copyAccessPrograms(programs)
 	}
 	if windows := account.Limits.Windows; len(windows) > 0 {
 		allowance := observation.Allowance{ID: account.LimitID, Unit: observation.UnitPercent}

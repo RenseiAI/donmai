@@ -231,7 +231,7 @@ func (d *Daemon) ObservationsNow() (*ObservationScanResult, error) {
 // not nil, when no slot holds quota state. timedOut applies to every slot;
 // production scans use scanObservationsProduction for per-slot timeouts.
 func (d *Daemon) observationReport(now time.Time, timedOut bool) (*observation.Report, error) {
-	slots := append([]quotaSlot{{accounts: d.quota.snapshot()}}, d.extraQuotaSlots()...)
+	slots := d.observationSlots()
 	if timedOut {
 		for i := range slots {
 			slots[i].timedOut = true
@@ -284,7 +284,7 @@ func (d *Daemon) scanObservationsProduction(ctx context.Context, timeout time.Du
 			if codexBin == "" {
 				if slot.isDefault {
 					at := time.Now()
-					d.quota.recordCodexSlotAttempt(slot.key, "", "", agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "Codex did not answer the usage request."), at, true)
+					d.quota.recordCodexSlotAttempt(slot.key, "", "", agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "Codex did not answer the usage request."), nil, at, true)
 				}
 				mark(key)
 				return
@@ -294,9 +294,9 @@ func (d *Daemon) scanObservationsProduction(ctx context.Context, timeout time.Du
 			}
 			slotCtx, slotCancel := context.WithTimeout(scanCtx, quotaProbeTimeout)
 			at := time.Now()
-			accountID, planName, probed := probeCodexSlot(slotCtx, codexBin, true, slot.dir)
+			res := probeCodexSlot(slotCtx, codexBin, true, slot.dir)
 			slotCancel()
-			d.quota.recordCodexSlotAttempt(slot.key, accountID, planName, probed, at, slot.isDefault)
+			d.quota.recordCodexSlotAttempt(slot.key, res.AccountID, res.Plan, res.Limits, res.Programs, at, slot.isDefault)
 			if scanCtx.Err() == nil {
 				mark(key)
 			}
@@ -330,15 +330,16 @@ func (d *Daemon) scanObservationsProduction(ctx context.Context, timeout time.Du
 			break
 		}
 	}
-	base := quotaSlot{accounts: d.quota.snapshot(), timedOut: defTimedOut}
-	extraSlots := d.extraQuotaSlots()
-	for i := range extraSlots {
-		if !completed[scanCodexSlotKey(extraSlots[i].configHome)] {
-			extraSlots[i].timedOut = true
+	slots := d.observationSlots()
+	if len(slots) > 0 {
+		slots[0].timedOut = defTimedOut
+	}
+	for i := 1; i < len(slots); i++ {
+		if !completed[scanCodexSlotKey(slots[i].configHome)] {
+			slots[i].timedOut = true
 		}
 	}
 	mu.Unlock()
-	slots := append([]quotaSlot{base}, extraSlots...)
 	report, err := subscriptionLoginReport(slots, now)
 	if err == nil && report == nil {
 		report, err = observation.NewReport(now, true, observationKinds, nil)

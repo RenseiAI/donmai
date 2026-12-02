@@ -739,6 +739,11 @@ while IFS= read -r line; do
       esac
       printf '{"jsonrpc":"2.0","id":%s,"result":{"accountId":"%s","rateLimits":{"limitId":"codex","planType":"%s","primary":{"usedPercent":%s,"resetsAt":1893456000,"windowDurationMins":300},"secondary":{"usedPercent":%s,"resetsAt":1893456000,"windowDurationMins":10080}}}}\n' "$id" "$acct" "$plan" "$p1" "$p2"
       ;;
+    *model/list*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      [ -n "$id" ] || continue
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[]}}\n' "$id"
+      ;;
     *initialized*)
       ;;
     *initialize*)
@@ -783,10 +788,25 @@ while IFS= read -r line; do
       case "$marker" in
         *home-a*) acct="fixture-codex-a"; plan="team"; p1=11; p2=12;;
         *home-b*) acct="fixture-codex-b"; plan="plus"; p1=33; p2=34;;
+        *home-c*) acct="fixture-codex-c"; plan="team"; p1=13; p2=14;;
         *exhausted*) acct="fixture-codex-exhausted"; plan="team"; p1=100; p2=100;;
         *) acct="fixture-codex-default"; plan="team"; p1=10; p2=20;;
       esac
       printf '{"jsonrpc":"2.0","id":%s,"result":{"accountId":"%s","rateLimits":{"limitId":"codex","planType":"%s","primary":{"usedPercent":%s,"resetsAt":1893456000,"windowDurationMins":300},"secondary":{"usedPercent":%s,"resetsAt":1893456000,"windowDurationMins":10080}}}}\n' "$id" "$acct" "$plan" "$p1" "$p2"
+      ;;
+    *model/list*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      [ -n "$id" ] || continue
+      marker=$(cat "$CODEX_HOME/auth.json" 2>/dev/null)
+      case "$marker" in
+        *fail-sentinel*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"SENTINEL_RPC_FAILURE_7731"}}\n' "$id";;
+        *fail*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"catalog unavailable"}}\n' "$id";;
+        *sentinel*) printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"x1","model":"gpt-6.1-sol","availableAccessPrograms":{"cyber":["daybreakBlue"],"daybreakAvailability":"available"}},{"id":"xp","model":"private-alias-sentinel-xyz","availableAccessPrograms":{"cyber":["daybreakBlue"],"daybreakAvailability":"available"}},{"id":"xc","model":"sk-ant-sentinel-credential-999","availableAccessPrograms":{"cyber":["daybreakBlue"],"daybreakAvailability":"available"}},{"id":"xe","model":"gpt-5.6-sol","availableAccessPrograms":{"cyber":["standard"],"daybreakAvailability":"enrollmentRequired","sentinelExtraField":"sk-ant-sentinel-credential-999","apiKey":"sk-ant-sentinel-credential-999"}}]}}\n' "$id";;
+        *unknown-phase*|*home-b*) printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"x3","model":"gpt-6-sol","availableAccessPrograms":{"cyber":["daybreakBlue"],"daybreakAvailability":"unavailableForModel"}}]}}\n' "$id";;
+        *home-a*) printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"x2","model":"gpt-5.6-sol","availableAccessPrograms":{"cyber":["standard"],"daybreakAvailability":"enrollmentRequired"}}]}}\n' "$id";;
+        *home-c*) printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"x4","model":"gpt-6-luna","availableAccessPrograms":{"cyber":["daybreakBlue"],"daybreakAvailability":"available"}}]}}\n' "$id";;
+        *) printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"x1","model":"gpt-6.1-sol","availableAccessPrograms":{"cyber":["daybreakBlue"],"daybreakAvailability":"available"}}]}}\n' "$id";;
+      esac
       ;;
     *initialized*)
       ;;
