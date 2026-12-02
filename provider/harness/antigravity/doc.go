@@ -115,8 +115,11 @@
 // A tool call whose content references a child session the program
 // announced becomes a SubagentEvent, and the child's own tool calls carry
 // that call's id as their parent. A child's tool-call ids are emitted
-// prefixed with the child's session id, so a child that repeats its
-// parent's ids cannot collide with them; see subagents. Only the root session's
+// prefixed with the child's session id ("%" and "/" percent-escaped) and
+// "/", so a child that repeats its parent's or another child's ids cannot
+// collide with them; see subagents. The root session's ids are passed
+// through unchanged, so one root id that itself reads <child>/<id> could
+// still equal a child's; this is accepted. Only the root session's
 // own updates feed the turn's text, final message and cost. An
 // announcement counts only when made on the root or an announced
 // descendant and never names the root; updates from any other session are

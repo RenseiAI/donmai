@@ -2,6 +2,7 @@ package antigravity
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/provider/acp"
@@ -20,8 +21,8 @@ import (
 // failed with the call). A child's own tool calls become tool events whose
 // ParentToolUseID is the delegating call's id. The protocol scopes a tool
 // call's id to its session, so a child may repeat its parent's ids: every
-// id of a child's call is emitted namespaced, as the child's session id,
-// "/", then the program's id (see eventID), and parent ids name the
+// id of a child's call is emitted namespaced, as the child's escaped
+// session id, "/", then the program's id (see eventID), and parent ids name the
 // delegating call by that emitted id. The root session's ids are emitted
 // as the program sent them; a child the program has not
 // yet referenced from a tool call has no known parent, and its updates are
@@ -77,14 +78,17 @@ func (s *subagents) isChild(session string) bool {
 }
 
 // eventID is the id a tool call of session is emitted with: the program's
-// id for the root session, and the id prefixed with the session's id for a
-// child, so that ids stay unique across the session's event stream.
+// id for the root session, and for a child the child's session id with "%"
+// and "/" percent-escaped, then "/", then the program's id unchanged. The
+// child part holds no "/", so two children's calls never share an id.
 func (s *subagents) eventID(session, id string) string {
 	if s.isChild(session) {
-		return session + "/" + id
+		return childIDEscaper.Replace(session) + "/" + id
 	}
 	return id
 }
+
+var childIDEscaper = strings.NewReplacer("%", "%25", "/", "%2F")
 
 // call returns the sub-agent lifecycle events of one tool call update in
 // session: started when its content first references an announced child of

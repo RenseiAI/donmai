@@ -20,7 +20,7 @@ const ModelNotEntitledInstruction = "The program does not offer the requested mo
 
 // ModelSelectionUnsupportedNote is the note of a ModelSelectionUnsupported
 // selection record.
-const ModelSelectionUnsupportedNote = "The program offers no readable model selection, neither a model configuration option nor a model list. The session runs on the program's default model; the requested model and effort were not applied."
+const ModelSelectionUnsupportedNote = "The program offers no model to choose from: no model configuration option or model list, or only ones that are empty or cannot be read. The session runs on the program's default model; the requested model and effort were not applied."
 
 // SystemSubtypeModelSelection is the SystemEvent subtype carrying the
 // session's ModelSelection as JSON. It follows the launch record whenever
@@ -42,10 +42,10 @@ const (
 	// values. Nothing was sent; the effort is not refused, it has nothing
 	// to apply to.
 	ModelEffortNotApplicable = "effort_not_applicable"
-	// ModelSelectionUnsupported: the program offers no readable model
-	// selection: no model configuration option and no model list, or only
-	// ones that cannot be read (ReadError). A missing capability is not a
-	// missing entitlement, and an unreadable list says nothing about one:
+	// ModelSelectionUnsupported: no surface offers any model: no model
+	// configuration option and no model list, or only ones that are empty
+	// or cannot be read (ReadError). A missing capability is not a missing
+	// entitlement, and an empty or unreadable list says nothing about one:
 	// nothing is sent or refused, and the session runs on the program's
 	// default model and effort.
 	ModelSelectionUnsupported = "unsupported"
@@ -59,8 +59,9 @@ type ModelSelection struct {
 	RequestedEffort agent.EffortLevel `json:"requestedEffort,omitempty"`
 	// Surface is the surface the model was chosen through
 	// (ModelSurfaceConfigOption or ModelSurfaceModelList); Surfaces lists
-	// every surface the program offered, readable or not; ReadError holds
-	// the read failure of each offered surface that could not be read.
+	// every surface the program offered, readable, empty or not; ReadError
+	// holds the read failure of each offered surface that could not be
+	// read, bounded to MaxReadErrorBytes.
 	Surface   string   `json:"surface,omitempty"`
 	Surfaces  []string `json:"surfaces,omitempty"`
 	ReadError string   `json:"readError,omitempty"`
@@ -259,7 +260,7 @@ func (h *Handle) selectModel(ctx context.Context, sid string, state acp.SessionS
 	r.selection = sel
 	surface, offered, readFailures := offeredModels(state)
 	sel.Surfaces = offered
-	sel.ReadError = strings.Join(readFailures, "; ")
+	sel.ReadError = boundReadError(h.mapper.guard(strings.Join(readFailures, "; ")))
 	if surface == nil {
 		sel.Outcome, sel.Note = ModelSelectionUnsupported, ModelSelectionUnsupportedNote
 		h.logSelection(sel)

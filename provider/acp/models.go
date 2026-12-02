@@ -15,7 +15,9 @@ import (
 // package types it as published in release v0.13.4 (tag commit
 // df3856f60f7cc626276694d8dda6d4a5d808fda1, file schema/schema.unstable.json:
 // SessionModelState, ModelInfo, SetSessionModelRequest and
-// SetSessionModelResponse). An agent may still send it.
+// SetSessionModelResponse). It is read on a best-effort basis from that
+// withdrawn draft; an agent may still send it. A listing of any other
+// shape reads as unreadable: [SessionState.Models] returns an error.
 
 // MethodSessionSetModel switches the session's model through the older
 // model listing; see [Client.SetModel].
@@ -58,7 +60,10 @@ func (s SessionState) Models() (*SessionModelState, error) {
 	if p.Current == nil || p.Available == nil {
 		return nil, errors.New("acp: session model list needs currentModelId and availableModels")
 	}
-	out := &SessionModelState{CurrentModelID: *p.Current, AvailableModels: make([]ModelInfo, 0, len(*p.Available))}
+	out := &SessionModelState{AvailableModels: make([]ModelInfo, 0, len(*p.Available))}
+	if p.Current != nil {
+		out.CurrentModelID = *p.Current
+	}
 	for i, m := range *p.Available {
 		if m.ID == nil || m.Name == nil {
 			return nil, fmt.Errorf("acp: session model list entry %d needs modelId and name", i)

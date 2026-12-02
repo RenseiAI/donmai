@@ -2,7 +2,9 @@ package antigravity
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/provider/acp"
@@ -30,21 +32,28 @@ type modelSurface struct {
 }
 
 // offeredModels reads the surfaces session/new offered and picks the one
-// to choose through. The configuration option wins whenever it is offered
-// and readable, even when the older listing offers other values: it is the
-// protocol's current surface, and the listing was withdrawn from it. The
-// listing is used only when no readable configuration option is offered.
-// A surface that is offered but cannot be read teaches nothing about the
-// entitlement: it is never chosen through, and its read failure is
-// returned. A nil surface means no model selection could be read.
+// to choose through: the first, in this order, that is readable and offers
+// at least one model.
+//
+//  1. The configuration option. It wins over the older listing even when
+//     the listing offers other values: it is the protocol's current
+//     surface, and the listing was withdrawn from it.
+//  2. The older listing.
+//
+// A surface that cannot be read, or that is readable but empty, offers
+// nothing and is skipped: it teaches nothing about the entitlement, so
+// model_not_entitled rests only on a non-empty set the program offered.
+// The read failure of each unreadable surface is returned. A nil surface
+// means no surface offers any model.
 func offeredModels(state acp.SessionState) (chosen *modelSurface, offered, readFailures []string) {
 	if opt, found := modelOption(state.ConfigOptions); found {
 		offered = append(offered, ModelSurfaceConfigOption)
 		values, err := opt.Values()
-		if err != nil {
-			readFailures = append(readFailures, fmt.Sprintf("%s: %v", ModelSurfaceConfigOption, err))
-		} else {
-			s := &modelSurface{kind: ModelSurfaceConfigOption, optionID: opt.ID, offered: []string{}}
+		switch {
+		case err != nil:
+			readFailures = append(readFailures, readFailure(ModelSurfaceConfigOption, err))
+		case len(values) > 0:
+			s := &modelSurface{kind: ModelSurfaceConfigOption, optionID: opt.ID}
 			s.current, _ = opt.CurrentString()
 			for _, v := range values {
 				s.offered = append(s.offered, v.Value)
@@ -56,16 +65,46 @@ func offeredModels(state acp.SessionState) (chosen *modelSurface, offered, readF
 	if listed != nil || err != nil {
 		offered = append(offered, ModelSurfaceModelList)
 	}
-	if err != nil {
-		readFailures = append(readFailures, fmt.Sprintf("%s: %v", ModelSurfaceModelList, err))
-	} else if listed != nil && chosen == nil {
-		s := &modelSurface{kind: ModelSurfaceModelList, current: listed.CurrentModelID, offered: []string{}}
+	switch {
+	case err != nil:
+		readFailures = append(readFailures, readFailure(ModelSurfaceModelList, err))
+	case listed != nil && len(listed.AvailableModels) > 0 && chosen == nil:
+		s := &modelSurface{kind: ModelSurfaceModelList, current: listed.CurrentModelID}
 		for _, m := range listed.AvailableModels {
 			s.offered = append(s.offered, m.ModelID)
 		}
 		chosen = s
 	}
 	return chosen, offered, readFailures
+}
+
+// readFailure names a surface's read failure by its innermost cause (the
+// decoder's own message, which names types and field paths, not values),
+// so that no identifier the program chose is repeated.
+func readFailure(surface string, err error) string {
+	for u := errors.Unwrap(err); u != nil; u = errors.Unwrap(err) {
+		err = u
+	}
+	return surface + ": " + err.Error()
+}
+
+// MaxReadErrorBytes bounds the read failure a model selection records.
+// Longer text is cut on a rune boundary and ends with ReadErrorCutMarker.
+const (
+	MaxReadErrorBytes  = 300
+	ReadErrorCutMarker = " [cut]"
+)
+
+// boundReadError cuts s to MaxReadErrorBytes, marker included.
+func boundReadError(s string) string {
+	if len(s) <= MaxReadErrorBytes {
+		return s
+	}
+	n := MaxReadErrorBytes - len(ReadErrorCutMarker)
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + ReadErrorCutMarker
 }
 
 // apply sets value through the surface. The configuration option's answer

@@ -24,6 +24,11 @@ package antigravity
 //	modellist-bad  session/new lists models the older way, unreadably
 //	models-bad  session/new offers a model option whose values are unreadable
 //	modellist-seterror  with modellist: session/set_model fails
+//	opt-<s>, list-<s>  the model option and the older model list, each
+//	          empty, bad (unreadable), a (offers gemini-4-neon-high and -low,
+//	          current -low) or other (offers gemini-4-flash); see stubGrid
+//	models-longid  a model option with a 5000-character id and unreadable values
+//	modellist-huge  a model list whose models are a 100 KB string
 //
 // Prompts are scripted by their text:
 //
@@ -54,6 +59,8 @@ package antigravity
 //	          speaks; the root's only message is a suspension notice
 //	subagent-repeat-id  when the client advertised subagents: a child and a
 //	          grandchild whose tool calls repeat their parent's ids
+//	subagent-slash-ids  when the client advertised subagents: children "a"
+//	          and "a/b" whose call ids would read the same unescaped
 
 import (
 	"bufio"
@@ -378,6 +385,9 @@ func (a *stubAgent) request(m stubMsg) {
 		}
 		a.result(m.ID, map[string]any{"sessionId": "stub-session-1"})
 	case "session/set_config_option":
+		if a.gridSetConfig(m) {
+			return
+		}
 		var p struct {
 			ConfigID string `json:"configId"`
 			Value    string `json:"value"`
@@ -524,6 +534,8 @@ func (a *stubAgent) prompt(m stubMsg) {
 		end("end_turn")
 	case text == "subagent-repeat-id":
 		a.repeatIDs(sid, end)
+	case text == "subagent-slash-ids":
+		a.slashedIDs(sid, end)
 	case text == "cost-eur":
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 0.3, "currency": "USD"}})
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 1, "currency": "EUR"}})
