@@ -4,8 +4,13 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/observation"
 )
 
 // getSessionDetail issues a GET /api/daemon/sessions/<id> against addr,
@@ -503,5 +508,102 @@ func TestSessionDetail_UnstatedTokenPathKeepsLegacyShape(t *testing.T) {
 		t.Fatalf("operator GET = %d, want 200", status)
 	} else if full.ControlTokenPath != "" {
 		t.Errorf("operator ControlTokenPath = %q, want empty without a stated path", full.ControlTokenPath)
+	}
+}
+
+func TestLoginSlot_AcceptResolvesExtraAndRefuses(t *testing.T) {
+	root := t.TempDir()
+	defHome, extraHome := root+"/a", root+"/b"
+	for _, dir := range []string{defHome, extraHome} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, h := range []string{defHome, extraHome} {
+		if err := os.WriteFile(h+"/auth.json", []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("CODEX_HOME", defHome)
+	dir := t.TempDir()
+	cfg := DefaultConfig()
+	cfg.Machine.ID = "test-machine"
+	cfg.Capacity.MaxConcurrentSessions = 4
+	cfg.Projects = []ProjectConfig{{ID: "demo", Repository: "github.com/foo/bar"}}
+	cfg.Orchestrator.URL = "http://127.0.0.1:1"
+	cfg.QuotaProbeHomes = map[string][]string{agent.UsageHarnessCodex: {extraHome}}
+	cfgPath := dir + "/daemon.yaml"
+	if err := WriteConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	d := New(Options{ConfigPath: cfgPath, JWTPath: dir + "/daemon.jwt", HTTPHost: "127.0.0.1", SkipWizard: true, RequireControlToken: true, ControlToken: testControlToken, SpawnerOptions: SpawnerOptions{WorkerCommand: []string{"sleep", "10"}}})
+	if err := d.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(d)
+	if _, err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Shutdown(t.Context()); _ = d.Stop(t.Context()) }()
+	slotB := observation.SlotFor(agent.UsageHarnessCodex, normalizeCodexProbeHome(extraHome))
+	projects := d.spawner.AllProjects()
+	hs := func() *SessionResolvedProfile {
+		return &SessionResolvedProfile{Provider: string(agent.ProviderCodex), Harness: string(agent.HarnessCodex), AuthMode: string(agent.AuthHostSession)}
+	}
+	build := func(id, slot, mode string, p *SessionResolvedProfile) (SessionSpec, *SessionDetail) {
+		item := PollWorkItem{SessionID: id, Repository: "github.com/foo/bar", Ref: "main", Mode: mode, ResolvedProfile: p, LoginSlot: slot}
+		return PollItemToSessionSpec(item, projects), PollItemToSessionDetail(item, projects, "https://platform.example", "tok", "wkr_1")
+	}
+	spec, detail := build("sess-slot-b", slotB, "", hs())
+	detail.CodexHostSessionHome = "/tmp/smuggled"
+	if _, err := d.AcceptWorkWithDetail(spec, detail); err != nil {
+		t.Fatalf("accept extra: %v", err)
+	}
+	stored, _ := d.SessionDetail("sess-slot-b")
+	if stored.LoginSlot != slotB || stored.CodexHostSessionHome != normalizeCodexProbeHome(extraHome) {
+		t.Fatalf("stored = %+v", stored)
+	}
+	if _, redacted := getSessionDetail(t, srv.Addr(), "sess-slot-b", ""); redacted.CodexHostSessionHome != "" || redacted.LoginSlot != slotB {
+		t.Fatalf("redacted = %+v", redacted)
+	}
+	if raw := rawSessionDetailBody(t, srv.Addr(), "sess-slot-b", ""); strings.Contains(raw, extraHome) {
+		t.Fatalf("redacted leaks path: %s", raw)
+	}
+	if _, err := d.AcceptWorkWithDetail(build("sess-legacy", "", "", hs())); err != nil {
+		t.Fatalf("legacy: %v", err)
+	} else if s, _ := d.SessionDetail("sess-legacy"); s.CodexHostSessionHome != "" || s.LoginSlot != "" {
+		t.Fatalf("legacy stamped: %+v", s)
+	}
+	for _, tc := range []struct{ name, id, slot, mode string; p *SessionResolvedProfile }{
+		{"unknown", "sess-unknown", "0123456789abcdef", "", hs()},
+		{"malformed", "sess-malformed", "not-a-slot", "", hs()},
+		{"auth", "sess-auth", slotB, "", &SessionResolvedProfile{Provider: string(agent.ProviderCodex), AuthMode: string(agent.AuthBYOK)}},
+		{"mode", "sess-mode", slotB, "interactive", hs()},
+		{"mirror", "sess-mirror", slotB, "", hs()},
+	} {
+		spec, detail := build(tc.id, tc.slot, tc.mode, tc.p)
+		if tc.name == "mirror" {
+			detail.OperationalPayload = []byte(`{"loginSlot":"ffffffffffffffff"}`)
+		}
+		if _, err := d.AcceptWorkWithDetail(spec, detail); err == nil || err.Error() != selectedLoginSlotUnavailable {
+			t.Fatalf("%s err = %v", tc.name, err)
+		} else if strings.Contains(err.Error(), extraHome) {
+			t.Fatalf("%s leaks path", tc.name)
+		}
+		if _, ok := d.SessionDetail(tc.id); ok {
+			t.Fatalf("%s published", tc.name)
+		}
+	}
+	_, acceptErr := d.AcceptWorkWithDetail(build("sess-nack", "0123456789abcdef", "", hs()))
+	var seen string
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Reason string `json:"reason"` }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seen = body.Reason
+	}))
+	defer srv2.Close()
+	_ = NackRejectedWork(t.Context(), srv2.Client(), srv2.URL, "wkr_1", "jwt", &PollWorkItem{SessionID: "sess-nack", LoginSlot: "0123456789abcdef"}, acceptErr)
+	if !strings.Contains(seen, selectedLoginSlotUnavailable) || strings.Contains(seen, extraHome) {
+		t.Fatalf("nack = %q", seen)
 	}
 }

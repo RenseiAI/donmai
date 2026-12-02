@@ -379,6 +379,9 @@ func (l *localRuntime) allowAccept(spec SessionSpec, detail *SessionDetail, perm
 	if detail == nil || spec.Mode != "" || spec.OrganizationID != l.identity.ScopeID {
 		return errors.New("local sessions require issuer-owned headless detail")
 	}
+	if detail.LoginSlot != "" || detail.CodexHostSessionHome != "" {
+		return errors.New(selectedLoginSlotUnavailable)
+	}
 	projection, err := l.store.Session(context.Background(), l.identity.ScopeID, spec.SessionID)
 	if err != nil || projection.Attempt == nil || projection.Terminal != nil || projection.Admission.DispatchState != localqueue.DispatchUnknown {
 		return errors.New("local admission has no durable launch intent")

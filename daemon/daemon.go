@@ -3569,6 +3569,10 @@ func (d *Daemon) acceptWorkWithDetail(spec SessionSpec, detail *SessionDetail, p
 		if path := strings.TrimSpace(d.opts.ControlTokenPath); path != "" {
 			detail.ControlTokenPath = path
 		}
+		// Resolve the login slot before reservation; the home is daemon-owned.
+		if err := d.applyCodexLoginSlotSelection(detail); err != nil {
+			return nil, err
+		}
 		// Reserve the session before compiling or publishing its receipt and
 		// hold the lease through spawn and marker completion. The
 		// reservation is invisible: no detail is published yet, so the
