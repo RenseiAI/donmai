@@ -574,7 +574,10 @@ func TestLoginSlot_AcceptResolvesExtraAndRefuses(t *testing.T) {
 	} else if s, _ := d.SessionDetail("sess-legacy"); s.CodexHostSessionHome != "" || s.LoginSlot != "" {
 		t.Fatalf("legacy stamped: %+v", s)
 	}
-	for _, tc := range []struct{ name, id, slot, mode string; p *SessionResolvedProfile }{
+	for _, tc := range []struct {
+		name, id, slot, mode string
+		p                    *SessionResolvedProfile
+	}{
 		{"unknown", "sess-unknown", "0123456789abcdef", "", hs()},
 		{"malformed", "sess-malformed", "not-a-slot", "", hs()},
 		{"auth", "sess-auth", slotB, "", &SessionResolvedProfile{Provider: string(agent.ProviderCodex), AuthMode: string(agent.AuthBYOK)}},
@@ -596,8 +599,10 @@ func TestLoginSlot_AcceptResolvesExtraAndRefuses(t *testing.T) {
 	}
 	_, acceptErr := d.AcceptWorkWithDetail(build("sess-nack", "0123456789abcdef", "", hs()))
 	var seen string
-	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct{ Reason string `json:"reason"` }
+	srv2 := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Reason string `json:"reason"`
+		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		seen = body.Reason
 	}))

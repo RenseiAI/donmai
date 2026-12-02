@@ -157,6 +157,20 @@ func TestCodexLoginSlotGate(t *testing.T) {
 	if err := validateCodexLoginSlotGate(legacy, agentRunHints(legacy)); err != nil {
 		t.Fatalf("legacy gate: %v", err)
 	}
+	legacyPayload := &daemon.SessionDetail{SessionID: "s", ResolvedProfile: hostSession, OperationalPayload: []byte(`{"sessionId":"s"}`)}
+	if err := validateCodexLoginSlotGate(legacyPayload, agentRunHints(legacyPayload)); err != nil {
+		t.Fatalf("legacy with payload gate: %v", err)
+	}
+	if _, err := detailToQueuedWork(legacyPayload); err != nil {
+		t.Fatalf("detailToQueuedWork legacy with payload: %v", err)
+	}
+	smuggled := &daemon.SessionDetail{SessionID: "s", ResolvedProfile: hostSession, OperationalPayload: payload(extra)}
+	if err := validateCodexLoginSlotGate(smuggled, agentRunHints(smuggled)); err == nil {
+		t.Fatal("legacy with smuggled slot passed gate, want refusal")
+	}
+	if _, err := detailToQueuedWork(smuggled); err == nil {
+		t.Fatal("legacy with smuggled slot passed payload check, want refusal")
+	}
 	if _, err := detailToQueuedWork(good); err != nil {
 		t.Fatalf("detailToQueuedWork extra: %v", err)
 	}

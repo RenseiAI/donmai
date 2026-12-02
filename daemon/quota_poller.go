@@ -579,7 +579,7 @@ func (p *quotaPoller) probeDue(ctx context.Context) {
 }
 
 // selectedLoginSlotUnavailable is the credential-free refusal for an unservable slot.
-const selectedLoginSlotUnavailable = "Selected login slot is unavailable on this host"
+const selectedLoginSlotUnavailable = "selected login slot is unavailable on this host"
 
 var extraLoginSlotPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
 

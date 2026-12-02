@@ -1923,7 +1923,11 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 		if d.AgentCardID != admitted.AgentCardID || d.AgentCardName != admitted.AgentCardName {
 			return runner.QueuedWork{}, errors.New("operational payload agent card annotation differs from compatibility mirror")
 		}
-		if slot, present := codexLoginSlotFromPayload(d.OperationalPayload); !present || slot != d.LoginSlot {
+		if d.LoginSlot == "" {
+			if _, present := codexLoginSlotFromPayload(d.OperationalPayload); present {
+				return runner.QueuedWork{}, errors.New("operational payload login slot differs from compatibility mirror")
+			}
+		} else if slot, present := codexLoginSlotFromPayload(d.OperationalPayload); !present || slot != d.LoginSlot {
 			return runner.QueuedWork{}, errors.New("operational payload login slot differs from compatibility mirror")
 		}
 		if err := applyResolvedRepositoryCompatibility(d, &admitted); err != nil {
