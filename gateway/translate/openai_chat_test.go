@@ -158,7 +158,8 @@ func TestFinishReason_Mapping(t *testing.T) {
 	cases := map[string]ir.FinishReason{
 		"stop": ir.FinishStop, "end_turn": ir.FinishStop,
 		"tool_calls": ir.FinishToolCalls, "length": ir.FinishLength,
-		"content_filter": ir.FinishContentFilter, "unknown": ir.FinishStop,
+		"content_filter": ir.FinishContentFilter, "error": ir.FinishError,
+		"unknown": ir.FinishUnknown, "SAFETY": ir.FinishUnknown,
 	}
 	for in, want := range cases {
 		if got := finishToIR(in); got != want {

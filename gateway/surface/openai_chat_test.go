@@ -109,34 +109,56 @@ func TestServeHTTP_DispatchHTTPError(t *testing.T) {
 	}
 }
 
+// TestServeHTTP_NonStreamingMeters pins that a billed turn is metered once
+// whatever the client is served: a clean finish as the reply, an abnormal
+// one as a 502 error that never reads as a finished reply.
 func TestServeHTTP_NonStreamingMeters(t *testing.T) {
-	var metered bool
-	fd := &fakeDispatcher{outcome: Outcome{
-		Response: &ir.Response{Model: "m", Content: []ir.Part{{Kind: ir.PartText, Text: "hi"}}, FinishReason: ir.FinishStop, Usage: ir.Usage{TokensIn: 2, TokensOut: 1}},
-		Model:    "m",
-		Meter:    func(_ ir.Usage, _ ir.FinishReason) { metered = true },
-	}}
-	h := NewOpenAIChat(fd)
-	rec := post(t, h, "Bearer tok", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
-	}
-	if fd.gotTok != "tok" {
-		t.Errorf("dispatch token = %q, want tok", fd.gotTok)
-	}
-	if !metered {
-		t.Error("non-streaming response should meter")
-	}
-	var resp struct {
-		Choices []struct {
-			Message struct{ Content string } `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if resp.Choices[0].Message.Content != "hi" {
-		t.Errorf("content = %q, want hi", resp.Choices[0].Message.Content)
+	for _, tc := range []struct {
+		finish ir.FinishReason
+		status int
+	}{
+		{ir.FinishStop, http.StatusOK},
+		{ir.FinishUnknown, http.StatusBadGateway},
+		{ir.FinishError, http.StatusBadGateway},
+	} {
+		t.Run(string(tc.finish), func(t *testing.T) {
+			var metered int
+			var meteredFinish ir.FinishReason
+			fd := &fakeDispatcher{outcome: Outcome{
+				Response: &ir.Response{Model: "m", Content: []ir.Part{{Kind: ir.PartText, Text: "hi"}}, FinishReason: tc.finish, Usage: ir.Usage{TokensIn: 2, TokensOut: 1}},
+				Model:    "m",
+				Meter:    func(_ ir.Usage, f ir.FinishReason) { metered++; meteredFinish = f },
+			}}
+			h := NewOpenAIChat(fd)
+			rec := post(t, h, "Bearer tok", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
+			}
+			if fd.gotTok != "tok" {
+				t.Errorf("dispatch token = %q, want tok", fd.gotTok)
+			}
+			if metered != 1 || meteredFinish != tc.finish {
+				t.Errorf("metered %d times with finish %q, want once with %q", metered, meteredFinish, tc.finish)
+			}
+			if tc.status != http.StatusOK {
+				var env errorEnvelope
+				if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.Error.Code != "abnormal_finish" || strings.Contains(rec.Body.String(), "hi") {
+					t.Errorf("abnormal finish body = %s, want an abnormal_finish error without the partial output", rec.Body.String())
+				}
+				return
+			}
+			var resp struct {
+				Choices []struct {
+					Message struct{ Content string } `json:"message"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if resp.Choices[0].Message.Content != "hi" {
+				t.Errorf("content = %q, want hi", resp.Choices[0].Message.Content)
+			}
+		})
 	}
 }
 

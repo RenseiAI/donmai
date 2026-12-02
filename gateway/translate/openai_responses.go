@@ -647,7 +647,11 @@ func DecodeResponsesResponse(body []byte) (ir.Response, error) {
 	}
 	// Only a turn the backend ended is admitted: completed, or incomplete
 	// with its reason. A failed or still-running response is never decoded.
-	if w.ID == "" || w.Status != "completed" && w.Status != "incomplete" || validateResponseEnvelope(w) != nil {
+	if w.Status != "completed" && w.Status != "incomplete" {
+		logAbnormalFinish("openai-responses", w.Status, w.Status != "")
+		return ir.Response{}, ErrResponsesUnsupported
+	}
+	if w.ID == "" || validateResponseEnvelope(w) != nil {
 		return ir.Response{}, ErrResponsesUnsupported
 	}
 	incomplete, err := responsesIncompleteFinish(w)
@@ -697,6 +701,7 @@ func responsesIncompleteFinish(w responsesWireResponse) (ir.FinishReason, error)
 	case "content_filter":
 		return ir.FinishContentFilter, nil
 	default:
+		logAbnormalFinish("openai-responses", "incomplete."+details.Reason, details.Reason != "")
 		return "", ErrResponsesUnsupported
 	}
 }
@@ -774,16 +779,17 @@ func EncodeResponsesResponse(resp ir.Response, id string) ([]byte, error) {
 }
 
 // responsesFinishStatus maps a canonical finish onto the Responses status and
-// incomplete reason. An unknown finish is refused rather than labeled.
+// incomplete reason. An error, unknown or missing finish is failed, never
+// completed; a value outside the canonical set is refused rather than labeled.
 func responsesFinishStatus(finish ir.FinishReason) (status, incompleteReason string, err error) {
 	switch finish {
-	case "", ir.FinishStop, ir.FinishToolCalls:
+	case ir.FinishStop, ir.FinishToolCalls:
 		return "completed", "", nil
 	case ir.FinishLength:
 		return "incomplete", "max_output_tokens", nil
 	case ir.FinishContentFilter:
 		return "incomplete", "content_filter", nil
-	case ir.FinishError:
+	case "", ir.FinishError, ir.FinishUnknown:
 		return "failed", "", nil
 	default:
 		return "", "", ErrResponsesUnsupported
@@ -904,18 +910,28 @@ func DecodeResponsesStreamEvent(body []byte) (ir.ResponsesStreamEvent, error) {
 		if ev.Response.FinishReason, err = responsesIncompleteFinish(*w.Response); err != nil {
 			return ev, err
 		}
+		// A completed terminal names its finish as the non-streaming decoder
+		// does, so no encoder ever meets a terminal without one.
+		completed := ev.Response.FinishReason == ""
+		if completed {
+			ev.Response.FinishReason = ir.FinishStop
+		}
 		for _, raw := range w.Response.Output {
 			item, err := decodeResponseItem(raw)
 			if err != nil {
 				return ev, err
 			}
 			ev.Response.Items = append(ev.Response.Items, item)
+			if completed && (item.Kind == "function_call" || item.Kind == "custom_tool_call") {
+				ev.Response.FinishReason = ir.FinishToolCalls
+			}
 		}
 		ev.Response.Usage = *usage
 		ev.Response.UsageReported = true
 		ev.Usage = usage
 		ev.EndTurn = w.Response.EndTurn
 	case "response.failed", "response.error":
+		logAbnormalFinish("openai-responses", w.Type, true)
 		return ev, ErrResponsesUnsupported
 	default:
 		return ev, ErrResponsesUnsupported

@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -119,16 +120,25 @@ func (h *OpenAIChat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.writeJSON(w, req, outcome)
 }
 
-// writeJSON renders a non-streaming response and meters it.
+// writeJSON renders a non-streaming response and meters it. A turn that
+// ended abnormally is served as a 502 error, never as a finished reply; the
+// upstream still billed it, so it is metered either way.
 func (h *OpenAIChat) writeJSON(w http.ResponseWriter, req ir.Request, o Outcome) {
 	if o.Response == nil {
 		writeError(w, http.StatusBadGateway, "empty_response", "upstream returned no response")
 		return
 	}
+	if o.Meter != nil {
+		defer o.Meter(o.Response.Usage, o.Response.FinishReason)
+	}
 	if o.Response.Model == "" {
 		o.Response.Model = req.Model
 	}
 	out, err := translate.EncodeResponse(*o.Response, h.newID(), h.now().Unix())
+	if errors.Is(err, translate.ErrAbnormalFinish) {
+		writeError(w, http.StatusBadGateway, "abnormal_finish", "upstream ended the turn abnormally")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "encode_error", "could not encode response")
 		return
@@ -136,13 +146,12 @@ func (h *OpenAIChat) writeJSON(w http.ResponseWriter, req ir.Request, o Outcome)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(out)
-	if o.Meter != nil {
-		o.Meter(o.Response.Usage, o.Response.FinishReason)
-	}
 }
 
 // streamSSE relays the upstream IR stream as OpenAI chat.completion.chunk SSE,
-// accumulating usage/finish for a single terminal Meter call.
+// accumulating usage/finish for a single terminal Meter call. A stream that
+// ends before any finish reason, cleanly or on a transport failure, was cut
+// off: it closes with an abnormal terminal chunk rather than a bare [DONE].
 func (h *OpenAIChat) streamSSE(w http.ResponseWriter, req ir.Request, o Outcome) {
 	if o.Stream == nil {
 		writeError(w, http.StatusBadGateway, "empty_stream", "upstream returned no stream")
@@ -163,8 +172,18 @@ func (h *OpenAIChat) streamSSE(w http.ResponseWriter, req ir.Request, o Outcome)
 
 	var (
 		usage  ir.Usage
-		finish = ir.FinishStop
+		finish ir.FinishReason
 	)
+	write := func(delta ir.StreamDelta) {
+		chunk, err := translate.EncodeStreamChunk(delta, id, model, created)
+		if err != nil {
+			return // skip an unencodable chunk rather than tear down the stream
+		}
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
 	for delta := range o.Stream.Deltas {
 		if delta.Usage != nil {
 			usage = *delta.Usage
@@ -172,14 +191,17 @@ func (h *OpenAIChat) streamSSE(w http.ResponseWriter, req ir.Request, o Outcome)
 		if delta.Finish != "" {
 			finish = delta.Finish
 		}
-		chunk, err := translate.EncodeStreamChunk(delta, id, model, created)
-		if err != nil {
-			continue // skip an unencodable chunk rather than tear down the stream
+		write(delta)
+	}
+	// A finish already relayed stands; a stream that never sent one was cut
+	// off, by a transport failure or by simply ending.
+	if finish == "" {
+		finish = ir.FinishUnknown
+		if o.Stream.Err != nil && o.Stream.Err() != nil {
+			finish = ir.FinishError
 		}
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
-		if flusher != nil {
-			flusher.Flush()
-		}
+		slog.Warn("gateway: upstream stream ended without a finish reason", "protocol", "openai-chat", "finish", string(finish))
+		write(ir.StreamDelta{Finish: finish})
 	}
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if flusher != nil {

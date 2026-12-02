@@ -13,7 +13,9 @@ package translate
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/RenseiAI/donmai/gateway/ir"
@@ -86,7 +88,32 @@ type ChatResponse struct {
 	Model   string       `json:"model"`
 	Choices []ChatChoice `json:"choices"`
 	Usage   *ChatUsage   `json:"usage,omitempty"`
+	// Error is the in-stream failure object: an upstream that fails after
+	// streaming began sends it, and the gateway sends it on the terminal
+	// chunk of a turn that ended abnormally.
+	Error *ChatError `json:"error,omitempty"`
 }
+
+// ChatError is the OpenAI-shaped error object carried in a stream chunk.
+type ChatError struct {
+	Message string `json:"message"`
+	Type    string `json:"type,omitempty"`
+	Code    string `json:"code,omitempty"`
+}
+
+// ErrAbnormalFinish refuses to encode a turn that ended with an error, an
+// unknown or a missing finish reason as a non-streaming Chat reply: the
+// reply would read as a clean finish, so the surface serves an error.
+var ErrAbnormalFinish = errors.New("gateway/translate: upstream ended the turn abnormally")
+
+// abnormalFinishError is the error object on the terminal chunk of a
+// streamed turn that ended abnormally. It names no upstream content.
+var abnormalFinishError = ChatError{Message: "upstream ended the turn abnormally", Type: "upstream_error", Code: "abnormal_finish"}
+
+// chatAbnormalFinish is the finish_reason on that terminal chunk. It is not
+// in the documented Chat set, so a client that does not know it cannot read
+// it as stop; the chunk's error object is the documented failure signal.
+const chatAbnormalFinish = "error"
 
 // ChatChoice is one choice in a response.
 type ChatChoice struct {
@@ -234,7 +261,10 @@ func DecodeResponse(body []byte) (ir.Response, error) {
 	if err := json.Unmarshal(body, &cr); err != nil {
 		return ir.Response{}, fmt.Errorf("gateway/translate: decode openai response: %w", err)
 	}
-	resp := ir.Response{Model: cr.Model, FinishReason: ir.FinishStop}
+	// A complete reply that names no finish reason does not say the turn
+	// ended cleanly: it is abnormal until a choice says otherwise.
+	resp := ir.Response{Model: cr.Model, FinishReason: ir.FinishUnknown}
+	missing := true
 	if len(cr.Choices) > 0 {
 		ch := cr.Choices[0]
 		if ch.Message != nil {
@@ -248,9 +278,16 @@ func DecodeResponse(body []byte) (ir.Response, error) {
 				})
 			}
 		}
-		if ch.FinishReason != nil {
+		if ch.FinishReason != nil && *ch.FinishReason != "" {
 			resp.FinishReason = finishToIR(*ch.FinishReason)
+			missing = false
 		}
+	}
+	switch {
+	case cr.Error != nil:
+		resp.FinishReason = ir.FinishError
+	case missing:
+		logAbnormalFinish("openai-chat", "", false)
 	}
 	if cr.Usage != nil {
 		resp.Usage = usageToIR(cr.Usage)
@@ -260,8 +297,12 @@ func DecodeResponse(body []byte) (ir.Response, error) {
 }
 
 // EncodeResponse maps the IR back onto a non-streaming client response body.
-// id and created stamp the envelope OpenAI clients expect.
+// id and created stamp the envelope OpenAI clients expect. A turn that ended
+// abnormally is refused with ErrAbnormalFinish.
 func EncodeResponse(resp ir.Response, id string, created int64) ([]byte, error) {
+	if !resp.FinishReason.Normal() {
+		return nil, ErrAbnormalFinish
+	}
 	msg := &ChatMessage{Role: "assistant"}
 	var text strings.Builder
 	for _, p := range resp.Content {
@@ -323,6 +364,9 @@ func DecodeStreamChunk(data []byte) (delta ir.StreamDelta, done bool, err error)
 			delta.Finish = finishToIR(*ch.FinishReason)
 		}
 	}
+	if cr.Error != nil {
+		delta.Finish = ir.FinishError
+	}
 	if cr.Usage != nil {
 		u := usageToIR(cr.Usage)
 		delta.Usage = &u
@@ -332,6 +376,8 @@ func DecodeStreamChunk(data []byte) (delta ir.StreamDelta, done bool, err error)
 
 // EncodeStreamChunk maps an ir.StreamDelta onto one OpenAI-compatible
 // chat.completion.chunk JSON object (the caller wraps it in `data: …\n\n`).
+// A terminal delta whose finish is abnormal carries the error object and the
+// "error" finish_reason, never "stop".
 func EncodeStreamChunk(delta ir.StreamDelta, id, model string, created int64) ([]byte, error) {
 	cd := &ChatDelta{}
 	if delta.TextDelta != "" {
@@ -356,6 +402,10 @@ func EncodeStreamChunk(delta ir.StreamDelta, id, model string, created int64) ([
 		Created: created,
 		Model:   model,
 		Choices: []ChatChoice{choice},
+	}
+	if delta.Finish != "" && !delta.Finish.Normal() {
+		e := abnormalFinishError
+		chunk.Error = &e
 	}
 	if delta.Usage != nil {
 		chunk.Usage = usageFromIR(*delta.Usage)
@@ -500,24 +550,40 @@ func finishToIR(r string) ir.FinishReason {
 		return ir.FinishLength
 	case "content_filter":
 		return ir.FinishContentFilter
+	case "error":
+		return ir.FinishError
 	default:
-		return ir.FinishStop
+		logAbnormalFinish("openai-chat", r, true)
+		return ir.FinishUnknown
 	}
 }
 
 func finishFromIR(r ir.FinishReason) string {
 	switch r {
+	case ir.FinishStop:
+		return "stop"
 	case ir.FinishToolCalls:
 		return "tool_calls"
 	case ir.FinishLength:
 		return "length"
 	case ir.FinishContentFilter:
 		return "content_filter"
-	case ir.FinishError:
-		return "stop"
 	default:
-		return "stop"
+		return chatAbnormalFinish
 	}
+}
+
+// maxLoggedFinish bounds the upstream finish value written to the log.
+const maxLoggedFinish = 64
+
+// logAbnormalFinish records an upstream finish value no codec maps, or its
+// absence. Only the bounded value is logged, never the payload around it.
+func logAbnormalFinish(protocol, raw string, present bool) {
+	if len(raw) > maxLoggedFinish {
+		raw = raw[:maxLoggedFinish]
+	}
+	slog.Warn("gateway: upstream turn ended without a recognized finish reason",
+		"protocol", protocol, "finish_reason", strings.ToValidUTF8(raw, ""), "present", present)
 }
 
 func usageToIR(u *ChatUsage) ir.Usage {
