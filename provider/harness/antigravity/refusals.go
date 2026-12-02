@@ -22,9 +22,11 @@ import (
 //	none of these, and the turn did not end        a failure, never success
 //	normally
 //
-// Where each signal counts is in conditions.go: structured fields first,
-// error-answer text by whole word, and session text only when the whole
-// short message is the notice.
+// Where each signal counts is in conditions.go (refusalSignals): a code as
+// the whole value of a structured field; in an error's message, or a
+// message inside its data, only a code or the suspension sentence leading
+// that message; and session text only when the whole short message is the
+// notice. The highest ranked signal wins, whichever source it came from.
 
 // maxReset bounds a reset the program reports. A longer one is not a quota
 // window this adapter knows and is not reported.

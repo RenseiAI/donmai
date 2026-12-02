@@ -156,16 +156,22 @@ func (s *refusalSignals) add(kind ConditionKind, code string) {
 	}
 }
 
-// text reads the program's own error text: a provider code as a whole
-// word, or the suspension sentence anywhere in it.
+// text reads one error message, the program's own or one inside its
+// data. It counts only when the provider's report leads the message: the
+// trimmed message starts with the suspension sentence, or with a provider
+// code that is followed by the end of the message or by a character that
+// cannot be part of a code. A code or the sentence quoted somewhere inside
+// other text (a command line, tool output carried in an error) is ordinary
+// text.
 func (s *refusalSignals) text(t string) {
+	t = strings.TrimSpace(t)
+	if strings.HasPrefix(t, suspensionSentence) {
+		s.add(ConditionAccessSuspended, "TOS_VIOLATION")
+	}
 	for _, rc := range refusalCodes {
-		if containsWord(t, rc.code) {
+		if leadsWith(t, rc.code) {
 			s.add(rc.kind, rc.code)
 		}
-	}
-	if strings.Contains(t, suspensionSentence) {
-		s.add(ConditionAccessSuspended, "TOS_VIOLATION")
 	}
 }
 
@@ -276,9 +282,9 @@ func classifyNotice(text string) *ConditionError {
 	return nil
 }
 
-// classifyErrorText reads an error answer's message: a provider code as a
-// whole word, or the suspension sentence. An error answer is the program's
-// own report, not the session's content.
+// classifyErrorText reads an error answer's message: a provider code or
+// the suspension sentence leading it (refusalSignals.text). An error answer
+// is the program's own report, not the session's content.
 func classifyErrorText(text string) *ConditionError {
 	var sig refusalSignals
 	sig.text(text)
@@ -303,21 +309,10 @@ func classifyProtocolError(message string, data json.RawMessage, code429 bool) *
 // sign-in error when one report carries both.
 func accountRefusal(c *ConditionError) bool { return c != nil && severity(c.Kind) > 0 }
 
-// containsWord reports whether word occurs in s bounded by characters that
-// cannot be part of a code (letters, digits, underscore).
-func containsWord(s, word string) bool {
-	for i := 0; ; {
-		j := strings.Index(s[i:], word)
-		if j < 0 {
-			return false
-		}
-		start := i + j
-		end := start + len(word)
-		if (start == 0 || !codeChar(s[start-1])) && (end == len(s) || !codeChar(s[end])) {
-			return true
-		}
-		i = start + 1
-	}
+// leadsWith reports whether s starts with word and word is not the start
+// of a longer code (letters, digits, underscore).
+func leadsWith(s, word string) bool {
+	return strings.HasPrefix(s, word) && (len(s) == len(word) || !codeChar(s[len(word)]))
 }
 
 func codeChar(b byte) bool {

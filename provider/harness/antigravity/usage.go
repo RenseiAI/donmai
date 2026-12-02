@@ -250,10 +250,11 @@ func usageCondition(at time.Time, c *ConditionError) UsageReading {
 //     disabled is skipped and counted, never read as zero or as unlimited. At least
 //     one bucket must map, else the report is unrecognized.
 //  2. An error: one JSON object, from any exit status, with an "error"
-//     object. A numeric "code" of -32000 (the program's
-//     authentication-required error) is sign-in required. Otherwise the
-//     refusal table is applied to its structured fields, then to its
-//     "message" by whole word.
+//     object. The refusal table is applied to its structured fields and to
+//     every "message" inside it, where only a leading code or the
+//     suspension sentence counts; an account refusal there outranks a
+//     numeric "code" of -32000 (the program's authentication-required
+//     error), which is otherwise sign-in required.
 //  3. A provider notice as the whole text output, under the same narrow
 //     rule as a session's only message (classifyNotice). Text never
 //     decides sign-in.
