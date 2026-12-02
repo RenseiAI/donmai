@@ -59,8 +59,10 @@ const (
 	// SwitchWakeInject permits starting a turn in an idle session through
 	// the harness's own channel.
 	SwitchWakeInject PolicySwitch = "wake_inject"
-	// SwitchHookContext permits session-start, sub-agent-start and MCP
-	// instructions, and skills.
+	// SwitchHookContext permits session-start and sub-agent-start context
+	// and skills. MCP servers come from the launch input and the runner
+	// never sees their instructions, so whoever builds the launch input
+	// governs them.
 	SwitchHookContext PolicySwitch = "hook_context"
 	// SwitchAppend permits the harness's documented append option.
 	SwitchAppend PolicySwitch = "append"
@@ -110,6 +112,13 @@ const (
 
 // ProviderPolicy is the parsed policy block. A nil pointer means no block was
 // sent. Switches holds only switches this runner knows.
+//
+// The policy for a launch is exactly the block on THAT launch input: launch,
+// relaunch and resume alike. The runner keeps nothing between launches,
+// because on an unsandboxed host there is no place the governed program
+// cannot reach. Contract requirement on the sender: include the block on
+// every launch, relaunch and resume of a governed session. A launch input
+// without a block is ungoverned by design.
 type ProviderPolicy struct {
 	// ContractVersion must equal ProviderPolicyVersion.
 	ContractVersion string `json:"contractVersion"`
@@ -289,38 +298,6 @@ func strictJSONObject(raw []byte) (map[string]json.RawMessage, error) {
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("trailing data after the block")
-	}
-	return out, nil
-}
-
-// Reconcile combines the policy a session already ran under (prior, restored
-// from its persisted state) with the one this launch carries. A session that
-// had a block never runs without one, and a later launch never widens it:
-//   - prior nil: incoming stands (it may itself be nil).
-//   - incoming nil: prior stands.
-//   - both present: they must name the same provider, harness and login type
-//     or the combination is refused; each switch is allowed only if both
-//     allow it.
-func ReconcileProviderPolicy(prior, incoming *ProviderPolicy) (*ProviderPolicy, error) {
-	switch {
-	case prior == nil:
-		return incoming, nil
-	case incoming == nil:
-		return prior, nil
-	}
-	if prior.Provider != incoming.Provider || prior.Harness != incoming.Harness || prior.LoginType != incoming.LoginType {
-		return nil, &ProviderPolicyError{Reason: "persisted policy is for a different provider, harness or login type than the relaunch"}
-	}
-	out := incoming.Clone()
-	narrowed := false
-	for sw := range knownPolicySwitches {
-		if out.Allows(sw) && !prior.Allows(sw) {
-			out.Switches[sw] = PolicyOff
-			narrowed = true
-		}
-	}
-	if narrowed && prior.Digest != incoming.Digest {
-		out.Digest = prior.Digest + "+" + incoming.Digest
 	}
 	return out, nil
 }

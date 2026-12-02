@@ -339,7 +339,8 @@ func (r *Runner) runInterviewLoop(ctx context.Context, cfg interviewLoopConfig) 
 			// Non-fatal benign failures (ErrUnsupported / not-ready /
 			// in-flight) are swallowed by injectDirective; a hard failure
 			// stops the loop.
-			// Only an explicit person-typed turn is exempt from wake_inject;
+			// The kind is declared by the sender and trusted like the block
+			// itself. Only an explicit person-typed turn is exempt from wake_inject;
 			// memory blocks and any unknown kind are platform-originated.
 			origin := injectFromPlatform
 			if kind == interview.InjectKindUser {

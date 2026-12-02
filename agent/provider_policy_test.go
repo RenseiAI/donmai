@@ -233,45 +233,6 @@ func TestAdaptPromptPolicyWiring(t *testing.T) {
 	})
 }
 
-func TestReconcileProviderPolicy(t *testing.T) {
-	t.Parallel()
-	block := func(login string, switches map[string]string) *agent.ProviderPolicy {
-		raw, _ := json.Marshal(map[string]any{
-			"contractVersion": agent.ProviderPolicyVersion, "digest": "d-" + login, "provider": "anthropic",
-			"harness": "claude", "loginType": login, "switches": switches,
-		})
-		p, err := agent.ParseProviderPolicy(raw, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	prior := block("subscription", map[string]string{"append": "off", "wake_inject": "on"})
-	loosened := block("subscription", map[string]string{"append": "on", "wake_inject": "on"})
-	tightened := block("subscription", map[string]string{"append": "on", "wake_inject": "off"})
-
-	if got, err := agent.ReconcileProviderPolicy(nil, nil); got != nil || err != nil {
-		t.Fatalf("nil+nil = %v, %v", got, err)
-	}
-	if got, err := agent.ReconcileProviderPolicy(prior, nil); got != prior || err != nil {
-		t.Fatalf("relaunch without a block must keep the prior one: %v, %v", got, err)
-	}
-	if got, err := agent.ReconcileProviderPolicy(nil, loosened); got != loosened || err != nil {
-		t.Fatalf("first block stands: %v, %v", got, err)
-	}
-	got, err := agent.ReconcileProviderPolicy(prior, loosened)
-	if err != nil || got.Allows(agent.SwitchAppend) || !got.Allows(agent.SwitchWakeInject) {
-		t.Fatalf("a later block must not widen: append allowed=%v err=%v", got.Allows(agent.SwitchAppend), err)
-	}
-	got, err = agent.ReconcileProviderPolicy(prior, tightened)
-	if err != nil || got.Allows(agent.SwitchAppend) || got.Allows(agent.SwitchWakeInject) {
-		t.Fatalf("a later block may narrow: %+v err=%v", got, err)
-	}
-	if _, err := agent.ReconcileProviderPolicy(prior, block("metered", map[string]string{})); !errors.Is(err, agent.ErrProviderPolicyMalformed) {
-		t.Fatalf("different cell must be refused, got %v", err)
-	}
-}
-
 // Every registered harness manifest, every prompt mode: with append off no
 // adapted plan carries text in the system prompt append or base instructions.
 func TestAppendOffNeverReachesTheSystemPromptForAnyHarness(t *testing.T) {

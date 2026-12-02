@@ -213,6 +213,9 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		res.Status, res.FailureMode, res.Error = "failed", FailureProviderResolve, err.Error()
 		return res, err
 	}
+	if skills.refusal != nil {
+		qw.policyGate.refuse(ctx, qw.SessionID, skills.refusal)
+	}
 	repositoryDeclaration, provisionDeclaration, executorWorkareaCapabilities, workareaErr := resolveRepositoryWorkareaDeclaration(qw, provider)
 	if workareaErr != nil {
 		res.Status, res.FailureMode, res.Error = "failed", FailureWorktreeProvision, workareaErr.Error()
@@ -687,31 +690,6 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		if err != nil || !stateInfo.IsDir() || stateInfo.Mode()&os.ModeSymlink != 0 {
 			return res, fmt.Errorf("root-owned runner state is unsafe")
 		}
-	}
-
-	// Reconcile the launch's policy block with the one this session already
-	// ran under (persisted in its runner state): a relaunch or resume without
-	// a block keeps the persisted one, and a different block can only narrow
-	// it. Skills are planned again under the reconciled policy. The prepared
-	// authority above was compiled from the launch input alone; a reconciled
-	// policy that differs from it fails the authority equality check closed.
-	if reconciled, restoreErr := r.restorePolicy(runnerStatePath, qw.providerPolicy); restoreErr != nil {
-		res.Status, res.FailureMode, res.Error = "failed", FailureProviderPolicy, restoreErr.Error()
-		return res, restoreErr
-	} else if reconciled != qw.providerPolicy {
-		qw = qw.withProviderPolicy(reconciled, r.logger)
-		if cellErr := providerCellMismatch(qw, provider.Name()); cellErr != nil {
-			res.Status, res.FailureMode, res.Error = "failed", FailureProviderPolicy, cellErr.Error()
-			return res, cellErr
-		}
-	}
-	skills, err = planSessionSkills(qw, provider, sessionPromptMode(qw, selection.effectiveCell))
-	if err != nil {
-		res.Status, res.FailureMode, res.Error = "failed", FailureProviderResolve, err.Error()
-		return res, err
-	}
-	if skills.refusal != nil {
-		qw.policyGate.refuse(ctx, qw.SessionID, skills.refusal)
 	}
 
 	// Check out the continued pull request's head branch at the dispatched

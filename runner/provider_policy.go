@@ -11,7 +11,6 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/runtime/activity"
-	"github.com/RenseiAI/donmai/runtime/state"
 )
 
 // policyGate is the per-session enforcement point for the provider policy
@@ -233,44 +232,6 @@ func providerCellMismatch(qw QueuedWork, harness agent.ProviderName) error {
 		return fail("loginType %q, session uses %q", policy.LoginType, login)
 	}
 	return nil
-}
-
-// restorePolicy reconciles the incoming policy with the one persisted in the
-// session's runner state and persists the result. A session that had a block
-// never runs a later launch without one; a later launch can only narrow it
-// (see agent.ReconcileProviderPolicy). The incoming block is the launch
-// input, which is authoritative for what to add; what was persisted is
-// authoritative for what may not be widened. State that cannot be parsed is
-// refused rather than treated as empty.
-func (r *Runner) restorePolicy(statePath string, incoming *agent.ProviderPolicy) (*agent.ProviderPolicy, error) {
-	var prior *agent.ProviderPolicy
-	switch st, err := r.store.Read(statePath); {
-	case err == nil:
-		if len(st.ProviderPolicy) > 0 {
-			if prior, err = agent.ParseProviderPolicy(st.ProviderPolicy, nil); err != nil {
-				return nil, fmt.Errorf("persisted provider policy: %w", err)
-			}
-		}
-	case errors.Is(err, state.ErrNotFound), errors.Is(err, state.ErrMalformed):
-		// No usable prior state: the incoming block (if any) stands.
-	default:
-		return nil, err
-	}
-	merged, err := agent.ReconcileProviderPolicy(prior, incoming)
-	if err != nil || merged == nil {
-		return merged, err
-	}
-	raw, err := json.Marshal(merged)
-	if err != nil {
-		return nil, fmt.Errorf("persist provider policy: %w", err)
-	}
-	if _, err := r.store.Update(statePath, func(s *state.State) error {
-		s.ProviderPolicy = raw
-		return nil
-	}); err != nil {
-		return nil, fmt.Errorf("persist provider policy: %w", err)
-	}
-	return merged, nil
 }
 
 // ProviderPolicyBlocksEqual reports whether two raw provider policy blocks

@@ -201,6 +201,15 @@ func (r *Runner) resumeWithDirective(
 	steerText string,
 	res *Result,
 ) (agent.Handle, bool, error) {
+	// Resuming starts a turn in a session that is not running one, from a
+	// prompt the runner chose: a wake. Every route that restarts a turn this
+	// way (steering, follow-ups, the stall retry) passes here. A refusal
+	// returns "not resumed", which each caller already handles: steering is a
+	// no-op, follow-ups end, and the stall retry fails the seat as a typed
+	// provider stall rather than hanging.
+	if !qw.allow(ctx, agent.SwitchWakeInject) {
+		return handle, false, nil
+	}
 	sessionID := handle.SessionID()
 	if sessionID == "" {
 		// No InitEvent was ever observed on this handle, so there is no

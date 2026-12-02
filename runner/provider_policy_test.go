@@ -6,11 +6,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
+	"github.com/RenseiAI/donmai/runtime/state"
 )
 
 func policyForTest(t *testing.T, switches map[string]string) *agent.ProviderPolicy {
@@ -353,36 +356,73 @@ func TestRunMalformedProviderPolicyFailsLaunch(t *testing.T) {
 	}
 }
 
-func TestRestorePolicyKeepsASessionGoverned(t *testing.T) {
+// The runner keeps nothing between launches: the policy for a launch is the
+// block on that launch input. A relaunch or resume with no block is therefore
+// "no block" (legacy) by design; the sender must include the block every
+// time, and a detail that names a block the payload lacks is refused. Policy
+// is never read from or written to the session's state file, because the
+// governed program can edit that file.
+func TestPolicyIsNotCarriedBetweenLaunches(t *testing.T) {
 	t.Parallel()
 	r := minimalRunner(t)
 	dir := t.TempDir()
-	first := policyForTest(t, map[string]string{"append": "off", "wake_inject": "on"})
-	if got, err := r.restorePolicy(dir, first); err != nil || got.Allows(agent.SwitchAppend) {
-		t.Fatalf("first launch: %+v %v", got, err)
+	state := filepath.Join(dir, ".agent", "state.json")
+	if err := os.MkdirAll(filepath.Dir(state), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	// A relaunch that arrives without a block still runs under the persisted one.
-	got, err := r.restorePolicy(dir, nil)
-	if err != nil || got == nil || got.Allows(agent.SwitchAppend) || !got.Allows(agent.SwitchWakeInject) {
-		t.Fatalf("relaunch without a block ran ungoverned: %+v %v", got, err)
+	if err := os.WriteFile(state, []byte(`{"issueId":"x","providerPolicy":{"switches":{"append":"on"}}}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	// A relaunch with a looser block cannot widen it.
-	got, err = r.restorePolicy(dir, policyForTest(t, map[string]string{"append": "on", "wake_inject": "on"}))
-	if err != nil || got.Allows(agent.SwitchAppend) {
-		t.Fatalf("relaunch widened the persisted policy: %+v %v", got, err)
+	before, _ := os.ReadFile(state)
+
+	first := QueuedWork{QueuedWork: queuedWorkBase("RELAUNCH")}.withProviderPolicy(policyForTest(t, map[string]string{"append": "off"}), r.logger)
+	if first.allow(context.Background(), agent.SwitchAppend) {
+		t.Fatal("launch with a block must apply it")
 	}
-	// A block for another cell is refused.
-	if _, err := r.restorePolicy(dir, policyForCell(t, "anthropic", "claude", "metered", map[string]string{})); !errors.Is(err, agent.ErrProviderPolicyMalformed) {
-		t.Fatalf("other cell: %v", err)
+	// Relaunch with no block: legacy behaviour, whatever the state file says.
+	relaunch := QueuedWork{QueuedWork: queuedWorkBase("RELAUNCH")}.withProviderPolicy(nil, r.logger)
+	if !relaunch.allow(context.Background(), agent.SwitchAppend) {
+		t.Fatal("a launch input without a block is ungoverned by design")
 	}
-	// A session that never had a block writes no state and stays ungoverned.
-	empty := t.TempDir()
-	if got, err := r.restorePolicy(empty, nil); got != nil || err != nil {
-		t.Fatalf("no block ever: %v %v", got, err)
+	// Relaunch with a block uses that block, even a looser one.
+	loose := QueuedWork{QueuedWork: queuedWorkBase("RELAUNCH")}.withProviderPolicy(policyForTest(t, map[string]string{"append": "on"}), r.logger)
+	if !loose.allow(context.Background(), agent.SwitchAppend) {
+		t.Fatal("a relaunch uses exactly the block on its own input")
 	}
-	if fileExists(filepath.Join(empty, ".agent")) {
-		t.Fatal("a session without a block had state written")
+	after, _ := os.ReadFile(state)
+	if string(before) != string(after) {
+		t.Fatalf("policy handling touched the state file: %s", after)
 	}
+}
+
+func TestStateFileHasNoPolicyField(t *testing.T) {
+	t.Parallel()
+	typ := reflect.TypeOf(state.State{})
+	for i := 0; i < typ.NumField(); i++ {
+		if strings.Contains(strings.ToLower(typ.Field(i).Name), "policy") {
+			t.Fatalf("runner state has a policy field: %s", typ.Field(i).Name)
+		}
+	}
+}
+
+// A stalled-turn retry restarts a turn through resumeWithDirective; with
+// wake_inject off it is not resumed, so the stall path fails the seat as a
+// typed provider stall instead of hanging.
+func TestResumeWithDirectiveIsGatedByWakeInject(t *testing.T) {
+	t.Parallel()
+	r := minimalRunner(t)
+	p, err := stub.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &recordingSink{}
+	qw := qwWithPolicy(t, r, policyForTest(t, map[string]string{"wake_inject": "off"}), sink)
+	h := &fakeNoSessionHandle{events: make(chan agent.Event)}
+	next, resumed, err := r.resumeWithDirective(context.Background(), p, h, agent.Spec{}, qw, "retry", nil)
+	if err != nil || resumed || next != agent.Handle(h) {
+		t.Fatalf("refused resume = (%v, %v, %v)", next, resumed, err)
+	}
+	wantRefusalNotice(t, sink, "wake_inject")
 }
 
 func TestProviderPolicyIsPartOfTheOperationalPayloadDigest(t *testing.T) {
