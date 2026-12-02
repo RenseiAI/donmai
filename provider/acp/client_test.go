@@ -455,7 +455,10 @@ func TestAuthRequired(t *testing.T) {
 	}
 }
 
-func TestSecondPromptSteersRunningTurn(t *testing.T) {
+// TestSecondPromptDuringTurn: Prompt refuses a second turn on a busy
+// session and sends nothing; a steering prompt for an agent that documents
+// steering goes through Call deliberately.
+func TestSecondPromptDuringTurn(t *testing.T) {
 	t.Parallel()
 	p, rec := startStub(t, "", nil)
 	_, s := startSession(t, p)
@@ -468,13 +471,22 @@ func TestSecondPromptSteersRunningTurn(t *testing.T) {
 		first <- err
 	}()
 	rec.waitText(t, "working")
-	if resp, err := p.Prompt(ctxT(t), acp.PromptRequest{SessionID: s.SessionID, Prompt: text("go left")}); err != nil || resp.StopReason != acp.StopEndTurn {
+	if _, err := p.Prompt(ctxT(t), acp.PromptRequest{SessionID: s.SessionID, Prompt: text("go right")}); !errors.Is(err, acp.ErrPromptInProgress) {
+		t.Fatalf("second Prompt error %v, want ErrPromptInProgress", err)
+	}
+	var resp acp.PromptResponse
+	if err := p.Call(ctxT(t), acp.MethodSessionPrompt, acp.PromptRequest{SessionID: s.SessionID, Prompt: text("go left")}, &resp); err != nil || resp.StopReason != acp.StopEndTurn {
 		t.Fatalf("steering prompt: %+v %v", resp, err)
 	}
 	if err := <-first; err != nil {
 		t.Fatal(err)
 	}
+	// The refused prompt never reached the agent: it steered with "go left".
 	rec.waitText(t, "steered by: go left")
+	// The session takes a new turn once the first has ended.
+	if resp, err := p.Prompt(ctxT(t), acp.PromptRequest{SessionID: s.SessionID, Prompt: text("quota")}); err != nil || resp.StopReason != acp.StopEndTurn {
+		t.Fatalf("next turn: %+v %v", resp, err)
+	}
 }
 
 func TestQuotaNoticePassesThroughAsText(t *testing.T) {
