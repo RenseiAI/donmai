@@ -100,8 +100,8 @@ func newCondition(kind ConditionKind, code string) *ConditionError {
 
 // classifyNotice reads a turn's message as a provider notice. It matches
 // only when the whole trimmed message is the notice: it starts with the
-// provider's suspension sentence or with a provider code (followed by the
-// end, a colon, a space or a full stop), or it is a JSON error object whose
+// provider's suspension sentence or with a provider code followed by a colon
+// or by nothing, or it is a JSON error object whose
 // reason or status field is a provider code; and it is short. A message that
 // merely mentions a code is ordinary text.
 //
@@ -120,7 +120,7 @@ func classifyNotice(text string) *ConditionError {
 	for _, rc := range refusalCodes {
 		if strings.HasPrefix(t, rc.code) {
 			rest := t[len(rc.code):]
-			if rest == "" || rest[0] == ':' || rest[0] == ' ' || rest[0] == '.' {
+			if rest == "" || rest[0] == ':' {
 				return newCondition(rc.kind, rc.code)
 			}
 		}

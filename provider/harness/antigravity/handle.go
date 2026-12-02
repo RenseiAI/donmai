@@ -64,11 +64,11 @@ type Handle struct {
 	turnMu        sync.Mutex
 	prompting     bool
 	stopRequested bool
-	cancelOnce    sync.Once
 
-	q      *eventQueue
-	events chan agent.Event
-	done   chan struct{} // closed when the session has ended
+	q        *eventQueue
+	events   chan agent.Event
+	done     chan struct{} // closed when the session has ended
+	pumpDone chan struct{} // closed when the event channel has closed
 
 	stopOnce sync.Once
 	stopErr  error
@@ -109,15 +109,16 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) 
 	args := launchArgs(logFile, spec)
 
 	h := &Handle{
-		p:      p,
-		logger: p.logger.With("cwd", spec.Cwd),
-		mapper: newMapper(login == loginHost),
-		cwd:    filepath.Clean(spec.Cwd),
-		skip:   skipsPermissions(spec),
-		stderr: &stderrTail{max: 4096},
-		q:      newEventQueue(),
-		events: make(chan agent.Event),
-		done:   make(chan struct{}),
+		p:        p,
+		logger:   p.logger.With("cwd", spec.Cwd),
+		mapper:   newMapper(login == loginHost),
+		cwd:      filepath.Clean(spec.Cwd),
+		skip:     skipsPermissions(spec),
+		stderr:   &stderrTail{max: 4096},
+		q:        newEventQueue(),
+		events:   make(chan agent.Event),
+		done:     make(chan struct{}),
+		pumpDone: make(chan struct{}),
 		launch: LaunchRecord{
 			Program:          p.program.path,
 			ProgramResolved:  p.program.resolved,
@@ -280,14 +281,13 @@ func (h *Handle) terminal(resp acp.PromptResponse, err error, timedOut bool) (ag
 	if h.defect.Load() {
 		return agent.ResultEvent{Success: false, ErrorSubtype: "adapter_defect", Errors: []string{"an adapter callback failed; the turn's outcome is not trusted"}}, false
 	}
-	// Structured signals first: a sign-in link the program sent, then the
-	// error answer. Message text counts only when the turn's whole content
+	// Structured signals first: the error answer, including the program's
+	// authentication-required error. Message text never decides sign-in;
+	// for quota and suspension it counts only when the turn's whole content
 	// is one short message that is the provider's notice.
 	var cond *ConditionError
 	dropLast := false
 	switch {
-	case turn.signIn:
-		cond = signInRequired(h.methods)
 	case err != nil:
 		cond = classifyRPCError(err, h.methods)
 	case turn.messages == 1 && !turn.other:
@@ -376,11 +376,6 @@ func (h *Handle) onProtocolError(err error) {
 func (h *Handle) onUpdate(n acp.SessionNotification) {
 	for _, ev := range h.mapper.update(n) {
 		h.q.push(ev)
-	}
-	if h.mapper.sawSignIn() {
-		// The program is asking for a sign-in: end the turn now. Cancel
-		// writes to the program, so it runs off the read goroutine.
-		h.cancelOnce.Do(func() { go func() { _ = h.proc.Cancel(h.SessionID()) }() })
 	}
 }
 
@@ -560,14 +555,22 @@ func (q *eventQueue) take() ([]agent.Event, bool) {
 }
 
 // pump delivers queued events in order and closes the channel after the
-// queue closes. It never drops an event: the terminal event always reaches
-// a consumer that keeps reading.
+// queue closes. While the session runs it waits for the consumer as long as
+// it takes (the queue is unbounded, so the session itself never waits on
+// the consumer and still reaches its terminal event and stops its program).
+// Once the session has ended, each delivery waits at most StopGrace: a
+// consumer that stopped reading does not keep this goroutine alive, and the
+// undelivered events are dropped and counted.
 func (h *Handle) pump() {
+	defer close(h.pumpDone)
 	defer close(h.events)
 	for {
 		items, closed := h.q.take()
-		for _, ev := range items {
-			h.events <- ev
+		for i, ev := range items {
+			if !h.deliver(ev) {
+				h.logger.Warn("antigravity: the consumer stopped reading; undelivered events dropped", "dropped", len(items)-i)
+				return
+			}
 		}
 		if closed && len(items) == 0 {
 			if rest, _ := h.q.take(); len(rest) == 0 {
@@ -578,6 +581,24 @@ func (h *Handle) pump() {
 		if len(items) == 0 {
 			<-h.q.signal
 		}
+	}
+}
+
+// deliver sends one event, waiting without limit while the session runs and
+// at most StopGrace after it has ended.
+func (h *Handle) deliver(ev agent.Event) bool {
+	select {
+	case h.events <- ev:
+		return true
+	case <-h.done:
+	}
+	timer := time.NewTimer(h.p.stopGrace)
+	defer timer.Stop()
+	select {
+	case h.events <- ev:
+		return true
+	case <-timer.C:
+		return false
 	}
 }
 

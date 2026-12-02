@@ -114,6 +114,15 @@ func TestRule1_ProgramInWorkspaceRefused(t *testing.T) {
 		t.Fatal("the program in the working directory ran")
 	}
 
+	// The working directory named through a link is still recognized.
+	linkCwd := filepath.Join(t.TempDir(), "checkout")
+	if err := os.Symlink(cwd, linkCwd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Spawn(context.Background(), agent.Spec{Prompt: "hello", Cwd: linkCwd}); err == nil {
+		t.Fatal("a program inside a working directory named through a link was accepted")
+	}
+
 	f := newFixture(t, nil)
 	h := f.spawn(f.spec("", "hello"))
 	drain(t, h)
@@ -508,6 +517,16 @@ func TestRule8_EnvironmentCannotMoveTheSignIn(t *testing.T) {
 		{"DYLD_INSERT_LIBRARIES", "/x.dylib", ""},
 		{"SSH_CONNECTION", "1 2 3 4", ""},
 		{"home", other, ""},
+		{"PYTHONPATH", other, ""},
+		{"PYTHONSTARTUP", "/x.py", ""},
+		{"BUN_OPTIONS", "--preload /x", ""},
+		{"DENO_DIR", other, ""},
+		{"GIT_CONFIG_GLOBAL", "/x", ""},
+		{"GIT_CONFIG_COUNT", "1", ""},
+		{"GIT_SSH_COMMAND", "ssh -i /x", ""},
+		{"RUBYOPT", "-r/x", ""},
+		{"PERL5OPT", "-M/x", ""},
+		{"JAVA_TOOL_OPTIONS", "-javaagent:/x.jar", ""},
 		{"PATH", "relative/bin:/usr/bin", ""},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
@@ -536,6 +555,49 @@ func TestRule8_EnvironmentCannotMoveTheSignIn(t *testing.T) {
 		spec.Env["PATH"] = filepath.Join(f.cwd, "bin") + string(os.PathListSeparator) + "/usr/bin"
 		if _, err := f.provider.Spawn(context.Background(), spec); err == nil {
 			t.Fatal("a PATH entry inside the working directory was accepted")
+		}
+	})
+	t.Run("PATH entry through a link into the working directory", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t, nil)
+		link := filepath.Join(t.TempDir(), "tools")
+		if err := os.Symlink(f.cwd, link); err != nil {
+			t.Fatal(err)
+		}
+		spec := f.spec("", "hello")
+		spec.Env["PATH"] = filepath.Join(link, "bin") + string(os.PathListSeparator) + "/usr/bin"
+		if _, err := f.provider.Spawn(context.Background(), spec); err == nil {
+			t.Fatal("a PATH entry linking into the working directory was accepted")
+		}
+	})
+	t.Run("PATH entry naming the working directory by its real path", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t, nil)
+		realCwd, err := filepath.EvalSymlinks(f.cwd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec := f.spec("", "hello")
+		spec.Env["PATH"] = realCwd + string(os.PathListSeparator) + "/usr/bin"
+		if _, err := f.provider.Spawn(context.Background(), spec); err == nil {
+			t.Fatalf("PATH entry %q (real form of %q) was accepted", realCwd, f.cwd)
+		}
+	})
+	t.Run("PATH entry that cannot be resolved", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t, nil)
+		locked := filepath.Join(t.TempDir(), "locked")
+		if err := os.MkdirAll(filepath.Join(locked, "inner"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(locked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o700) }) //nolint:gosec // G302: restores a t.TempDir() directory so cleanup can remove it.
+		spec := f.spec("", "hello")
+		spec.Env["PATH"] = filepath.Join(locked, "inner", "bin")
+		if _, err := f.provider.Spawn(context.Background(), spec); err == nil {
+			t.Fatal("an unresolvable PATH entry was accepted")
 		}
 	})
 	t.Run("absolute PATH outside the working directory is allowed", func(t *testing.T) {

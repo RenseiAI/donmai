@@ -13,6 +13,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/agent/conformance"
+	"github.com/RenseiAI/donmai/provider/acp"
 )
 
 // TestSession_FullTurn drives one turn end to end against the stub agent
@@ -291,6 +292,8 @@ func TestClassifyNotice_Table(t *testing.T) {
 		{"I mapped RESOURCE_EXHAUSTED to HTTP 429 in the client.", ""},
 		{"The handler rejects responses whose reason is TOS_VIOLATION.", ""},
 		{"Renamed QUOTA_EXHAUSTED constant.", ""},
+		{"RESOURCE_EXHAUSTED is the gRPC status we return now.", ""},
+		{"QUOTA_EXHAUSTED.", ""},
 		{"QUOTA_EXHAUSTED_TOTAL is now exported.", ""},
 		{"RESOURCE_EXHAUSTED: " + strings.Repeat("x", maxNoticeBytes), ""},
 		{`{"reason":"OTHER"}`, ""},
@@ -314,6 +317,7 @@ func TestCondition_MentionsAreOrdinaryText(t *testing.T) {
 		"I mapped RESOURCE_EXHAUSTED to HTTP 429 and added a test.",
 		"Done: the handler now rejects responses whose reason is TOS_VIOLATION.",
 		"Renamed QUOTA_EXHAUSTED constant.",
+		"RESOURCE_EXHAUSTED is the gRPC status we return now.",
 	} {
 		t.Run(answer, func(t *testing.T) {
 			t.Parallel()
@@ -328,30 +332,116 @@ func TestCondition_MentionsAreOrdinaryText(t *testing.T) {
 	}
 }
 
-// TestCondition_SignInLinkRemoved: a sign-in link the program sends as
-// message text, split across two chunks, never reaches an event; the turn
-// is cancelled and the session ends with the sign-in condition.
+// TestCondition_SignInLinkRemoved: on host sign-in, an authorization link
+// in the program's text (split across two chunks, or a device link in a
+// plan entry) is replaced by the placeholder; the turn continues and ends
+// normally. Text never decides sign-in.
 func TestCondition_SignInLinkRemoved(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, nil)
 	h := f.spawn(f.spec("", "signin-link"))
-	start := time.Now()
 	evs := drain(t, h)
 	out := marshalAll(t, evs)
-	for _, leak := range []string{"client_id", "redirect", "response_type", "accounts.invalid"} {
+	for _, leak := range []string{"client_id", "redirect", "response_type", "accounts.invalid", "user_code", "WXYZ"} {
 		if strings.Contains(out, leak) {
-			t.Fatalf("events carry the sign-in link (%s):\n%s", leak, out)
+			t.Fatalf("events carry the link (%s):\n%s", leak, out)
 		}
 	}
-	if !strings.Contains(out, SignInLinkPlaceholder) {
-		t.Errorf("no placeholder in the events:\n%s", out)
-	}
 	term := terminalOf(t, evs)
-	if term.Success || term.ErrorSubtype != string(ConditionSignInRequired) {
-		t.Fatalf("terminal = %+v", term)
+	if !term.Success || term.Message != "Open "+SignInLinkPlaceholder+" to continue." {
+		t.Fatalf("terminal = %+v, want success with the placeholder", term)
 	}
-	if time.Since(start) > 5*time.Second || f.readReport().Cancels == 0 {
-		t.Errorf("the turn was not cancelled promptly (cancels %d, %s)", f.readReport().Cancels, time.Since(start))
+	if f.readReport().Cancels != 0 || h.Condition() != nil {
+		t.Errorf("text cancelled the turn or set a condition")
+	}
+}
+
+// TestCondition_AuthorizationCodeIsOrdinaryText: the reviewer's probe. An
+// answer showing authorization-request code ends normally; the link is a
+// placeholder and the rest of the answer is intact.
+func TestCondition_AuthorizationCodeIsOrdinaryText(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, nil)
+	answer := "Build the request as https://accounts.example/o/oauth2/v2/auth?client_id=${CLIENT_ID}&redirect_uri=${CALLBACK} and send the user there."
+	h := f.spawn(f.spec("", "say "+answer))
+	term := terminalOf(t, drain(t, h))
+	want := "Build the request as " + SignInLinkPlaceholder + " and send the user there."
+	if !term.Success || term.Message != want || h.Condition() != nil {
+		t.Fatalf("terminal = %+v condition %v; want success with %q", term, h.Condition(), want)
+	}
+}
+
+// TestRedactSignInLinks_Table pins which links are replaced.
+func TestRedactSignInLinks_Table(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		in   string
+		hide bool
+	}{
+		{"https://a.invalid/auth?client_id=1&redirect_uri=2", true},
+		{"https://a.invalid/auth?response_type=code&scope=openid", true},
+		{"https://a.invalid/auth%3Fclient_id%3D1%26redirect_uri%3D2", true},
+		{"https://a.invalid/device?user_code=ABCD-1234", true},
+		{"http://localhost:8080/callback?code=xyz&state=1", true},
+		{"https://a.invalid/auth?client_id=1", false},
+		{"https://a.invalid/search?q=client_id", false},
+		{"client_id=1&redirect_uri=2", false},
+		{"see docs at a.invalid/page", false},
+	} {
+		out, found := redactSignInLinks("x " + tc.in + " y")
+		if found != tc.hide || (tc.hide && out != "x "+SignInLinkPlaceholder+" y") || (!tc.hide && out != "x "+tc.in+" y") {
+			t.Errorf("redactSignInLinks(%q) = %q, %v; want hidden=%v", tc.in, out, found, tc.hide)
+		}
+	}
+}
+
+// TestMapper_RedactsTitlesAndPlansNotToolContent: tool-call titles and plan
+// entries are guarded; tool input and output (the user's code) are not.
+func TestMapper_RedactsTitlesAndPlansNotToolContent(t *testing.T) {
+	t.Parallel()
+	link := "https://a.invalid/auth?client_id=1&redirect_uri=2"
+	m := newMapper(true)
+	evs := m.update(acp.SessionNotification{Update: acp.SessionUpdate{Kind: acp.UpdateToolCall, ToolCall: &acp.ToolCall{
+		ToolCallID: "t", Title: "Open " + link, Status: acp.ToolCompleted, RawInput: json.RawMessage(`{"url":"` + link + `"}`),
+		Content: []acp.ToolCallContent{{Type: "content", Content: &acp.ContentBlock{Type: acp.ContentText, Text: link}}},
+	}}})
+	evs = append(evs, m.update(acp.SessionNotification{Update: acp.SessionUpdate{Kind: acp.UpdatePlan, Plan: &acp.Plan{Entries: []acp.PlanEntry{{Content: "go to " + link}}}}})...)
+	use := evs[0].(agent.ToolUseEvent)
+	res := evs[1].(agent.ToolResultEvent)
+	plan := evs[2].(agent.PlanEvent)
+	if strings.Contains(use.ToolName, "client_id") || strings.Contains(plan.Steps[0].Text, "client_id") {
+		t.Errorf("title %q or plan %q not guarded", use.ToolName, plan.Steps[0].Text)
+	}
+	if use.Input["url"] != link || res.Content != link {
+		t.Errorf("tool input %v or output %q was rewritten", use.Input, res.Content)
+	}
+	if out, _ := newMapper(false).guard(link), 0; out != link {
+		t.Errorf("own-key sessions are not guarded")
+	}
+}
+
+// TestPump_ConsumerStopsReading: a consumer that stops reading mid-turn does
+// not stop the session from reaching its end and stopping its program, and
+// does not keep the event pump alive.
+func TestPump_ConsumerStopsReading(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, func(o *Options) { o.StopGrace = 200 * time.Millisecond })
+	h := f.spawn(f.spec("", "hello"))
+	<-h.Events() // read one event, then stop reading
+	select {
+	case <-h.done:
+	case <-time.After(testTimeout):
+		t.Fatal("the session did not end while its consumer was not reading")
+	}
+	select {
+	case <-h.proc.Exited():
+	case <-time.After(testTimeout):
+		t.Fatal("the program was not stopped")
+	}
+	select {
+	case <-h.pumpDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the event pump is still blocked on a consumer that went away")
 	}
 }
 

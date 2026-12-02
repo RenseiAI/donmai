@@ -21,6 +21,10 @@ package antigravity
 //	permission   a permission request; answers with the outcome
 //	wait-cancel  answers "working", then waits for session/cancel
 //	quota        a quota notice as message text, then end_turn
+//	say <x>      answers x
+//	signin-link  a message whose authorization link is split across chunks,
+//	             then a plan entry with a device link
+//	ignore-cancel answers nothing, ever
 //	suspended    a suspension notice as message text, then end_turn
 //	quota-error  an error answer carrying a quota code
 //	url-error    an error answer and a non-JSON line carrying a sign-in address
@@ -36,7 +40,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 )
 
 const (
@@ -348,12 +351,8 @@ func (a *stubAgent) prompt(m stubMsg) {
 		a.chunk(sid, "m1", "Open https://accounts.invalid/o/auth?client_id=abc&redirect_u")
 		a.chunk(sid, "m1", "ri=http%3A%2F%2Flocalhost&response_type=code&scope=x to continue.")
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2})
-		select {
-		case <-a.cancelled:
-			end("cancelled")
-		case <-time.After(10 * time.Second):
-			end("end_turn")
-		}
+		a.update(sid, map[string]any{"sessionUpdate": "plan", "entries": []any{map[string]any{"content": "visit https://x.invalid/device?user_code=WXYZ", "priority": "high", "status": "pending"}}})
+		end("end_turn")
 	case text == "ignore-cancel":
 		// Never answers the turn, whatever the client sends.
 		a.chunk(sid, "m1", "busy")

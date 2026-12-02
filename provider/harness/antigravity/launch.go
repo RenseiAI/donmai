@@ -63,26 +63,51 @@ var hostSignInStrippedEnv = []string{
 // really is remote. The refusal is for the runner's own layer, which is
 // where an environment trick would come from.
 
-// refusedExplicitEnv are refused by exact name.
-var refusedExplicitEnv = []string{
-	// home and profile locations: pointing one elsewhere selects another
-	// cached sign-in.
-	"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
-	// configuration locations of the program and of cloud tooling.
-	"CLOUDSDK_CONFIG", "GEMINI_HOME",
-	// code injection into the program or its runtime.
-	"NODE_OPTIONS", "NODE_PATH",
-	// where the program believes it runs.
-	"SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
-}
+// envClass is why a session variable is refused.
+type envClass string
 
-// refusedExplicitEnvPrefixes are refused by family.
-var refusedExplicitEnvPrefixes = []string{
-	"XDG_",  // configuration, data, state and cache locations
-	"LD_",   // dynamic loader injection
-	"DYLD_", // dynamic loader injection
-	"AGY_",  // the program's own variables
-	"CLOUDSDK_",
+const (
+	envHome      envClass = "moves the home or profile location, which selects a cached sign-in"
+	envConfig    envClass = "moves where the program or its tooling keeps configuration"
+	envInjection envClass = "injects code or options into the program, its runtime or a tool it starts"
+	envPlace     envClass = "changes where the program believes it runs"
+)
+
+// refusedExplicitEnv is the one list of session variables this adapter
+// refuses: an entry ending in "*" is a family (a prefix).
+var refusedExplicitEnv = []struct {
+	name  string
+	class envClass
+}{
+	{"HOME", envHome},
+	{"USERPROFILE", envHome},
+	{"APPDATA", envHome},
+	{"LOCALAPPDATA", envHome},
+	{"HOMEDRIVE", envHome},
+	{"HOMEPATH", envHome},
+
+	{"XDG_*", envConfig},
+	{"CLOUDSDK_*", envConfig},
+	{"GEMINI_HOME", envConfig},
+	{"AGY_*", envConfig},
+	{"GIT_CONFIG*", envConfig},
+
+	{"NODE_OPTIONS", envInjection},
+	{"NODE_PATH", envInjection},
+	{"BUN_OPTIONS", envInjection},
+	{"DENO_*", envInjection},
+	{"PYTHONPATH", envInjection},
+	{"PYTHONSTARTUP", envInjection},
+	{"RUBYOPT", envInjection},
+	{"PERL5OPT", envInjection},
+	{"JAVA_TOOL_OPTIONS", envInjection},
+	{"LD_*", envInjection},
+	{"DYLD_*", envInjection},
+	{"GIT_SSH*", envInjection},
+
+	{"SSH_CONNECTION", envPlace},
+	{"SSH_CLIENT", envPlace},
+	{"SSH_TTY", envPlace},
 }
 
 // refusedOnHostSignIn are refused only on host sign-in, where a credential
@@ -189,24 +214,61 @@ func resolveProgram(fsys fileSystem, configured string) (program, error) {
 	return program{path: path, resolved: resolved}, nil
 }
 
-// within reports whether path is dir or inside it.
-func within(dir, path string) bool {
-	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+// realPath returns path cleaned and absolute with every symbolic link
+// evaluated. A path that does not exist resolves through its nearest
+// existing parent. Any other failure is an error.
+func realPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	rest := ""
+	cur := abs
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			return filepath.Join(resolved, rest), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
+}
+
+// within reports whether path is dir or inside it, comparing real paths so
+// a link cannot hide either. An unresolvable path is an error.
+func within(dir, path string) (bool, error) {
+	d, err := realPath(dir)
+	if err != nil {
+		return false, err
+	}
+	p, err := realPath(path)
+	if err != nil {
+		return false, err
+	}
+	rel, err := filepath.Rel(d, p)
+	if err != nil {
+		return false, err
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel), nil
 }
 
 // checkOutsideWorkspace refuses a program that lives in the session's
 // working directory, which the session itself edits.
 func (p program) checkOutsideWorkspace(cwd string) error {
-	realCwd := cwd
-	if r, err := filepath.EvalSymlinks(cwd); err == nil {
-		realCwd = r
-	}
 	for _, path := range []string{p.path, p.resolved} {
-		for _, dir := range []string{cwd, realCwd} {
-			if within(dir, path) {
-				return fmt.Errorf("the program %q is inside the session working directory; only the installed program outside it is launched", path)
-			}
+		inside, err := within(cwd, path)
+		if err != nil {
+			return fmt.Errorf("cannot compare the program %q with the session working directory: %w", path, err)
+		}
+		if inside {
+			return fmt.Errorf("the program %q is inside the session working directory; only the installed program outside it is launched", path)
 		}
 	}
 	return nil
@@ -316,14 +378,10 @@ func childEnv(parent []string, spec agent.Spec, login loginType) (env, removed [
 // session writes can never stand in for the program's runtime or helpers.
 func refuseExplicit(key, value, cwd string, login loginType) *EnvironmentRefusedError {
 	upper := strings.ToUpper(key)
-	for _, k := range refusedExplicitEnv {
-		if upper == k {
-			return &EnvironmentRefusedError{Variable: key, Reason: "moves where the program keeps its sign-in or configuration, injects code, or changes where it believes it runs"}
-		}
-	}
-	for _, p := range refusedExplicitEnvPrefixes {
-		if strings.HasPrefix(upper, p) {
-			return &EnvironmentRefusedError{Variable: key, Reason: "moves the program's configuration or injects code into it"}
+	for _, e := range refusedExplicitEnv {
+		prefix, family := strings.CutSuffix(e.name, "*")
+		if (family && strings.HasPrefix(upper, prefix)) || (!family && upper == e.name) {
+			return &EnvironmentRefusedError{Variable: key, Reason: string(e.class)}
 		}
 	}
 	if login == loginHost {
@@ -335,8 +393,15 @@ func refuseExplicit(key, value, cwd string, login loginType) *EnvironmentRefused
 	}
 	if upper == "PATH" {
 		for _, dir := range filepath.SplitList(value) {
-			if dir == "" || !filepath.IsAbs(dir) || (cwd != "" && within(cwd, dir)) {
-				return &EnvironmentRefusedError{Variable: key, Reason: "has an entry that is relative or inside the session working directory"}
+			if dir == "" || !filepath.IsAbs(dir) {
+				return &EnvironmentRefusedError{Variable: key, Reason: "has an entry that is relative"}
+			}
+			if cwd == "" {
+				continue
+			}
+			inside, err := within(cwd, dir)
+			if err != nil || inside {
+				return &EnvironmentRefusedError{Variable: key, Reason: "has an entry inside the session working directory or one that cannot be resolved"}
 			}
 		}
 	}

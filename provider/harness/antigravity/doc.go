@@ -28,15 +28,20 @@
 //     directory through the documented --log-file flag. File reads the
 //     program asks for are served from the session working directory only.
 //  4. Never sign-in material. The adapter handles no credential of the
-//     program's and relays no sign-in code or link: on host sign-in, a link
-//     carrying two or more authorization parameters in the program's text
-//     is replaced by SignInLinkPlaceholder, the turn is cancelled, and the
-//     session ends with the sign-in condition. When the program
-//     reports that sign-in is required, the session ends with a
-//     *ConditionError of kind ConditionSignInRequired carrying only the
-//     advertised method ids and a fixed instruction. authenticate is called
-//     only for the documented key method on an own-key session, never for a
-//     personal sign-in.
+//     program's and relays no sign-in code or link. Sign-in required is
+//     decided only by the program's authentication-required error: the
+//     session then ends with a *ConditionError of kind
+//     ConditionSignInRequired carrying only the advertised method ids and a
+//     fixed instruction. Text never decides sign-in and never cancels a
+//     turn. On host sign-in, a link in the program's text that carries two
+//     or more authorization parameters (plain or URL-encoded) or a device
+//     code parameter is shown as SignInLinkPlaceholder in assistant text,
+//     reasoning, tool-call titles and plan entries, and the protocol payload
+//     is not attached to those events; the turn continues. A link with a
+//     single authorization parameter stays. Tool input and output, and the
+//     files the program writes, are the user's work and are untouched.
+//     authenticate is called only for the documented key method on an
+//     own-key session, never for a personal sign-in.
 //  5. Honest identity. initialize sends the embedding binary's own name and
 //     version (Options.ClientInfo); another product's name is refused.
 //  6. No environment tricks. The child environment is the session's
@@ -47,7 +52,9 @@
 //     session environment that sets a home, profile, configuration-location
 //     or code-injection variable is refused with *EnvironmentRefusedError
 //     (see refusedExplicitEnv), and a session PATH entry must be absolute and
-//     outside the session working directory.
+//     outside the session working directory. Working-directory comparisons
+//     use real paths, so a link cannot hide either side, and a path that
+//     cannot be resolved is refused.
 //  7. Agent sessions only. There is no single-completion path: every use
 //     of the program is a session with its tools and prompt intact.
 //  8. One person per sign-in. The adapter has no notion of accounts,
@@ -64,14 +71,17 @@
 // message, thought, tool-call and plan updates mapped to agent events,
 // session/cancel on Stop (repeated until the turn ends, then a kill at the
 // caller's deadline), and exactly one terminal event in every case. Each
-// turn runs under Options.TurnTimeout.
+// turn runs under Options.TurnTimeout. The session never waits on its
+// consumer; once it has ended, each undelivered event waits at most
+// StopGrace for a reader and is then dropped.
 //
 // Quota and suspension end the session with a typed condition and are never
 // retried. They are read from structured signals first: the code and data
 // of an error answer. Message text counts only when the turn's whole
 // content is one short message that is the notice itself, starting with the
-// provider's code or suspension sentence, or a JSON error object carrying
-// the code; that message is then replaced by the condition. Not caught: a
+// provider's suspension sentence, or with the provider's code followed by
+// a colon or nothing, or a JSON error object carrying the code; that
+// message is then replaced by the condition. Not caught: a
 // notice followed by another message in the same turn, a notice split
 // across two message ids, or a notice inside a longer reply; such a turn
 // ends as the program reports it.

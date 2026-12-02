@@ -28,10 +28,9 @@ type mapper struct {
 	other    bool
 	lastText string
 
-	// guardSignIn removes sign-in links from text before it becomes an
-	// event; signIn records that one was removed.
+	// guardSignIn replaces authorization links in the program's text
+	// before it becomes an event.
 	guardSignIn bool
-	signIn      bool
 
 	tools map[string]string // tool call id → tool name
 }
@@ -53,7 +52,6 @@ func (m *mapper) update(n acp.SessionNotification) []agent.Event {
 		}
 		m.textID = u.Chunk.MessageID
 		m.text.WriteString(chunkText(u.Chunk.Content))
-		m.watchSignIn(&m.text)
 		return out
 	case acp.UpdateAgentThoughtChunk:
 		m.other = true
@@ -63,19 +61,18 @@ func (m *mapper) update(n acp.SessionNotification) []agent.Event {
 		}
 		m.thoughtID = u.Chunk.MessageID
 		m.thought.WriteString(chunkText(u.Chunk.Content))
-		m.watchSignIn(&m.thought)
 		return out
 	case acp.UpdateToolCall:
 		m.other = true
 		out := m.flushAll()
 		tc := u.ToolCall
-		name := toolName(tc.Name, tc.Title, tc.Kind)
+		name := m.guard(toolName(tc.Name, tc.Title, tc.Kind))
 		m.tools[tc.ToolCallID] = name
 		out = append(out, agent.ToolUseEvent{
 			ToolName:  name,
 			ToolUseID: tc.ToolCallID,
 			Input:     inputMap(tc.RawInput),
-			Raw:       u.Raw,
+			Raw:       m.raw(u.Raw),
 		})
 		if tc.Status == acp.ToolCompleted || tc.Status == acp.ToolFailed {
 			out = append(out, m.toolResult(tc.ToolCallID, tc.Status, tc.Content, tc.RawOutput, u.Raw))
@@ -94,9 +91,9 @@ func (m *mapper) update(n acp.SessionNotification) []agent.Event {
 		out := m.flushAll()
 		steps := make([]agent.PlanStep, 0, len(u.Plan.Entries))
 		for _, e := range u.Plan.Entries {
-			steps = append(steps, agent.PlanStep{Text: e.Content, Status: planStatus(e.Status)})
+			steps = append(steps, agent.PlanStep{Text: m.guard(e.Content), Status: planStatus(e.Status)})
 		}
-		return append(out, agent.PlanEvent{ItemID: "plan", Steps: steps, Raw: u.Raw})
+		return append(out, agent.PlanEvent{ItemID: "plan", Steps: steps, Raw: m.raw(u.Raw)})
 	default:
 		// Other kinds (user message echoes, available commands, mode,
 		// config and session info, usage) carry nothing this adapter
@@ -111,7 +108,7 @@ func (m *mapper) toolResult(id, status string, content []acp.ToolCallContent, ra
 		ToolUseID: id,
 		Content:   toolContent(content, rawOutput),
 		IsError:   status == acp.ToolFailed,
-		Raw:       raw,
+		Raw:       m.raw(raw),
 	}
 }
 
@@ -127,20 +124,12 @@ type turnSummary struct {
 	messages int
 	other    bool
 	last     string
-	signIn   bool
 }
 
 func (m *mapper) summary() turnSummary {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return turnSummary{messages: m.messages, other: m.other, last: m.lastText, signIn: m.signIn}
-}
-
-// sawSignIn reports whether a sign-in link has been removed so far.
-func (m *mapper) sawSignIn() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.signIn
+	return turnSummary{messages: m.messages, other: m.other, last: m.lastText}
 }
 
 func (m *mapper) flushAll() []agent.Event {
@@ -233,43 +222,40 @@ func planStatus(s string) agent.PlanStepStatus {
 	}
 }
 
-// watchSignIn notices a sign-in link while its message is still streaming,
-// so the turn can be ended before the message completes. Only the tail is
-// scanned; flush redacts the whole message.
-func (m *mapper) watchSignIn(b *strings.Builder) {
-	if !m.guardSignIn || m.signIn {
-		return
+// raw returns the protocol payload to attach to an event. Under the
+// sign-in guard it is omitted: it holds the program's text before the
+// guard replaced links in it.
+func (m *mapper) raw(r json.RawMessage) any {
+	if m.guardSignIn || len(r) == 0 {
+		return nil
 	}
-	s := b.String()
-	if len(s) > 4096 {
-		s = s[len(s)-4096:]
-	}
-	if _, found := redactSignInLinks(s); found {
-		m.signIn = true
-	}
+	return r
 }
 
 func (m *mapper) guard(s string) string {
 	if !m.guardSignIn {
 		return s
 	}
-	out, found := redactSignInLinks(s)
-	if found {
-		m.signIn = true
-	}
+	out, _ := redactSignInLinks(s)
 	return out
 }
 
-// SignInLinkPlaceholder replaces a sign-in link removed from the program's
-// text.
+// SignInLinkPlaceholder replaces an authorization link in the program's
+// text on host sign-in.
 const SignInLinkPlaceholder = "[sign-in link removed]"
 
-// signInLinkMarkers are query parameters of an authorization request. A
-// link carrying two or more of them is treated as sign-in material.
-var signInLinkMarkers = []string{"client_id=", "redirect_uri=", "response_type=", "code_challenge=", "scope="}
+// authorizationParams are query parameters of an authorization request. A
+// word carrying two or more of them, plain or URL-encoded, is an
+// authorization link.
+var authorizationParams = []string{"client_id", "redirect_uri", "response_type", "code_challenge", "scope"}
 
-// redactSignInLinks replaces every whitespace-separated word carrying two
-// or more authorization parameters with SignInLinkPlaceholder.
+// deviceParams mark a device-style sign-in link: one of them as a query
+// parameter is enough.
+var deviceParams = []string{"user_code", "code"}
+
+// redactSignInLinks replaces every whitespace-separated word that is an
+// authorization link with SignInLinkPlaceholder. A link with a single
+// authorization parameter that is not a device code stays.
 func redactSignInLinks(s string) (string, bool) {
 	found := false
 	var b strings.Builder
@@ -298,13 +284,36 @@ func redactSignInLinks(s string) (string, bool) {
 
 func isSignInLink(word string) bool {
 	lower := strings.ToLower(word)
+	// Decode the separators a URL-encoded link carries.
+	for _, r := range [][2]string{{"%3d", "="}, {"%26", "&"}, {"%3f", "?"}} {
+		lower = strings.ReplaceAll(lower, r[0], r[1])
+	}
+	q := strings.IndexByte(lower, '?')
+	if q < 0 {
+		return false
+	}
+	params := map[string]bool{}
+	for _, kv := range strings.FieldsFunc(lower[q+1:], func(r rune) bool { return r == '&' || r == '?' }) {
+		name, _, ok := strings.Cut(kv, "=")
+		if ok {
+			params[name] = true
+		}
+	}
 	n := 0
-	for _, marker := range signInLinkMarkers {
-		if strings.Contains(lower, marker) {
+	for _, p := range authorizationParams {
+		if params[p] {
 			n++
 		}
 	}
-	return n >= 2
+	if n >= 2 {
+		return true
+	}
+	for _, p := range deviceParams {
+		if params[p] {
+			return true
+		}
+	}
+	return false
 }
 
 func isSpace(c byte) bool { return c == ' ' || c == '\n' || c == '\t' || c == '\r' }
