@@ -8,7 +8,13 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
-No unreleased changes.
+### Features
+
+- The token budget takes cache-read and cache-write weights from the session's stage budget (`cacheReadWeight`, `cacheWriteWeight`), and the budget report states the weights used. Invalid weights are rejected and the defaults stand.
+
+### Changes
+
+- Cache-write tokens now count against the token cap in full by default (they were not counted before), so a session that rebuilds its cache reaches its cap sooner. Cache reads keep their default weight of 0.1.
 
 ## v0.73.23 — 2026-12-02
 

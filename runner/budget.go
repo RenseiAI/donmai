@@ -3,6 +3,8 @@ package runner
 import (
 	"context"
 	"fmt"
+	"math"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,15 +53,19 @@ type BudgetReport struct {
 	ObservedSubAgents int `json:"observedSubAgents"`
 
 	// ObservedTokens is the token meter the max-tokens cap is checked
-	// against (meteredTokens): input + output, plus cache reads at one
-	// tenth of their count, observed across all turns — every
+	// against (meteredTokens): input + output, plus cache reads and cache
+	// writes at the weights in CacheWeights, observed across all turns — every
 	// ResultEvent.Cost, counting each token once even when a harness
 	// reports a running total (see BudgetEnforcer.resultIncrementLocked),
 	// plus the per-call usage the harness reported after its last
 	// ResultEvent — the model calls of a turn the runner stopped at the
 	// cap, which no ResultEvent will reconcile. It equals
-	// meteredTokens(Result.Cost).
+	// CacheWeights.metered(Result.Cost).
 	ObservedTokens int64 `json:"observedTokens"`
+
+	// CacheWeights states the weights ObservedTokens used for cache-read
+	// and cache-write tokens, and any supplied weight the runner rejected.
+	CacheWeights CacheWeights `json:"cacheWeights"`
 
 	// ObservedDurationSeconds is the wall-clock the session ran for at
 	// terminal time (or at the breach point).
@@ -108,6 +114,7 @@ type BudgetReport struct {
 type BudgetEnforcer struct {
 	limits  prompt.StageBudget
 	enabled bool
+	weights CacheWeights
 
 	subAgents atomic.Int64
 	startedAt time.Time
@@ -181,10 +188,12 @@ func BudgetDuration(seconds int) time.Duration {
 func NewBudgetEnforcer(b *prompt.StageBudget, now time.Time) *BudgetEnforcer {
 	enf := &BudgetEnforcer{startedAt: now}
 	if b == nil {
+		enf.weights = ResolveCacheWeights(nil, nil)
 		return enf
 	}
 	enf.enabled = true
 	enf.limits = *b
+	enf.weights = ResolveCacheWeights(b.CacheReadWeight, b.CacheWriteWeight)
 	return enf
 }
 
@@ -315,32 +324,103 @@ func wrapUpTokens(limit int64) int64 {
 // observedLocked is the live token meter: the reconciled usage plus the
 // per-call usage reported since the last ResultEvent. Called with e.mu held.
 func (e *BudgetEnforcer) observedLocked() int64 {
-	return meteredTokens(addCost(e.metered, e.pending))
+	return e.weights.metered(addCost(e.metered, e.pending))
 }
 
-// cacheReadMeterDivisor is the weight cache-read tokens carry on the token
-// meter: every tenth cache-read token counts as one. The cap was sized when
-// harnesses that cache (pi, notably) reported their whole prompt as input
-// each turn; once cache reads ride their own bucket (CostData), metering
-// input + output alone would let a session read ten times the context
-// before the cap noticed. A tenth tracks what a cache read costs relative
-// to fresh input on the providers that price it, so the cap keeps bounding
-// the work a session does without treating a cached prefix as new input.
-// The dollar cost (TotalCostUsd, and the platform's own spend controls) is
-// still the binding guard on spend: this weight only keeps the token cap
-// meaningful. Cache writes are not metered: they are a provider's own
-// pricing class for input the meter has no fixed weight for.
-const cacheReadMeterDivisor = 10
+// Defaults the token meter uses for a weight the session does not supply.
+const (
+	// DefaultCacheReadWeight counts every tenth cache-read token. The cap was
+	// sized when harnesses that cache (pi, notably) reported their whole prompt
+	// as input each turn; once cache reads ride their own bucket (CostData),
+	// metering input + output alone would let a session read ten times the
+	// context before the cap noticed. A tenth tracks what a cache read costs
+	// relative to fresh input on the providers that price it.
+	DefaultCacheReadWeight = 0.1
+	// DefaultCacheWriteWeight counts every cache-write token in full: writing
+	// a cache is work done on fresh input, so a cache rebuild is not free
+	// against the cap.
+	DefaultCacheWriteWeight = 1.0
 
-// meteredTokens is the token-cap weight of a usage total: input + output,
-// plus cache reads at one tenth (cacheReadMeterDivisor). Reasoning tokens
-// are a count inside output and cache writes are not metered, so neither
-// moves it.
-func meteredTokens(c agent.CostData) int64 {
-	return c.InputTokens + c.OutputTokens + c.CachedInputTokens/cacheReadMeterDivisor
+	// MaxCacheWeight is the largest weight the runner accepts; a larger
+	// supplied weight is rejected.
+	MaxCacheWeight = 100.0
+
+	// cacheWeightScale is the fixed-point denominator weights are applied
+	// with: a weight is rounded to millionths, so the meter stays an integer
+	// count and a default of 0.1 is exactly one tenth (floor(n/10)).
+	cacheWeightScale = 1_000_000
+)
+
+// CacheWeights are the weights the token meter gives cache-read and
+// cache-write tokens, as resolved for one session, and what it rejected.
+// The dollar cost (TotalCostUsd, and the control plane's own spend controls)
+// stays the binding guard on spend; the weights only decide how the token cap
+// counts cache use.
+type CacheWeights struct {
+	// CacheRead is the weight in force for cache-read tokens.
+	CacheRead float64 `json:"cacheRead"`
+	// CacheWrite is the weight in force for cache-write tokens.
+	CacheWrite float64 `json:"cacheWrite"`
+	// Rejected lists each supplied weight that was invalid and replaced by its
+	// default. Omitted when every supplied weight was accepted.
+	Rejected []string `json:"rejected,omitempty"`
 }
 
-// resultIncrementLocked returns how many NEW metered tokens (meteredTokens) a
+// ResolveCacheWeights returns the weights for a session: each supplied weight
+// when it is a finite number from 0 to MaxCacheWeight, otherwise the default.
+// An absent weight is the default. A weight of 0 is an explicit choice to leave
+// that bucket out of the cap and is accepted. An invalid weight (negative, not
+// a number, infinite, above MaxCacheWeight) is never applied: it would make the
+// cap count less than the operator can have meant, so the default stands and
+// the rejection is named in Rejected.
+func ResolveCacheWeights(read, write *float64) CacheWeights {
+	w := CacheWeights{CacheRead: DefaultCacheReadWeight, CacheWrite: DefaultCacheWriteWeight}
+	pick := func(name string, supplied *float64, into *float64) {
+		if supplied == nil {
+			return
+		}
+		v := *supplied
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > MaxCacheWeight {
+			w.Rejected = append(w.Rejected, fmt.Sprintf("%s=%v is outside 0..%v; using the default %v", name, v, MaxCacheWeight, *into))
+			return
+		}
+		*into = v
+	}
+	pick("cacheReadWeight", read, &w.CacheRead)
+	pick("cacheWriteWeight", write, &w.CacheWrite)
+	return w
+}
+
+// metered is the token-cap weight of a usage total: input + output, plus
+// cache reads and cache writes at their weights. Reasoning tokens are a count
+// inside output, so they do not move it. Each cache bucket is weighted in
+// integer arithmetic and rounded down.
+func (w CacheWeights) metered(c agent.CostData) int64 {
+	return c.InputTokens + c.OutputTokens +
+		weightedTokens(c.CachedInputTokens, w.CacheRead) +
+		weightedTokens(c.CacheWriteTokens, w.CacheWrite)
+}
+
+// weightedTokens returns floor(tokens * weight) with the weight taken to
+// millionths, in 128-bit integer arithmetic that saturates instead of
+// overflowing. Non-positive counts weigh nothing.
+func weightedTokens(tokens int64, weight float64) int64 {
+	scaled := int64(math.Round(weight * cacheWeightScale))
+	if tokens <= 0 || scaled <= 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(uint64(tokens), uint64(scaled))
+	if hi >= cacheWeightScale {
+		return math.MaxInt64
+	}
+	q, _ := bits.Div64(hi, lo, cacheWeightScale)
+	if q > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(q)
+}
+
+// resultIncrementLocked returns how many NEW metered tokens (CacheWeights.metered) a
 // ResultEvent's cost adds to the session, and adds the new usage to the meter. Harnesses differ in
 // what that cost means once a run has more than one ResultEvent: some report
 // the usage since the previous one, others (pi, codex, gemini) report the
@@ -406,12 +486,13 @@ func (e *BudgetEnforcer) resultIncrementLocked(cost *agent.CostData) int64 {
 	}
 	e.metered = addCost(e.metered, increment)
 	e.pending, e.lastResult, e.pendingSplitGap = agent.CostData{}, *cost, false
-	return meteredTokens(increment)
+	return e.weights.metered(increment)
 }
 
 // addCost returns the field-by-field sum of a and b. ReasoningTokens rides
 // along as a count inside OutputTokens; the token cap meters the sum through
-// meteredTokens, where only cache reads move it beyond input + output.
+// CacheWeights.metered, where only cache reads and writes move it beyond
+// input + output.
 func addCost(a, b agent.CostData) agent.CostData {
 	return agent.CostData{
 		InputTokens:        a.InputTokens + b.InputTokens,
@@ -445,7 +526,7 @@ func costDifference(total, previous agent.CostData) agent.CostData {
 // cost is the session's usage as the meter counted it: every ResultEvent
 // increment plus the per-call usage reported since the last one (which has
 // tokens and calls but no dollar amount). nil when nothing was metered. Its
-// metered tokens (meteredTokens) equal Report's ObservedTokens.
+// metered tokens (CacheWeights.metered) equal Report's ObservedTokens.
 func (e *BudgetEnforcer) cost() *agent.CostData {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -525,6 +606,7 @@ func (e *BudgetEnforcer) Report(now time.Time) *BudgetReport {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	rep.ObservedTokens = e.observedLocked()
+	rep.CacheWeights = e.weights
 	if e.breach != nil {
 		rep.CapBreached = e.breach.cap
 		rep.BreachDetail = e.breach.detail

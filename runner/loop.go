@@ -313,6 +313,9 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 			"maxDurationSeconds", qw.StageBudget.MaxDurationSeconds,
 			"maxSubAgents", subAgents,
 			"maxTokens", qw.StageBudget.MaxTokens,
+			"cacheReadWeight", enforcer.weights.CacheRead,
+			"cacheWriteWeight", enforcer.weights.CacheWrite,
+			"rejectedWeights", enforcer.weights.Rejected,
 		)
 	}
 

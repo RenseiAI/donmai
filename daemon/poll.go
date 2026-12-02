@@ -381,6 +381,10 @@ type PollStageBudget struct {
 	MaxDurationSeconds int   `json:"maxDurationSeconds,omitempty"`
 	MaxSubAgents       *int  `json:"maxSubAgents,omitempty"`
 	MaxTokens          int64 `json:"maxTokens,omitempty"`
+	// CacheReadWeight and CacheWriteWeight are optional token-meter weights
+	// for cache reads and writes; absent means the runner defaults.
+	CacheReadWeight  *float64 `json:"cacheReadWeight,omitempty"`
+	CacheWriteWeight *float64 `json:"cacheWriteWeight,omitempty"`
 }
 
 // PollMCPServer mirrors agent.MCPServerConfig for the daemon package so the
