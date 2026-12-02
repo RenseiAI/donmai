@@ -19,6 +19,11 @@ package antigravity
 //	models-mismatch  with models: set_config_option answers with the old
 //	          current value
 //	models-seterror  with models: set_config_option fails
+//	modellist  session/new also lists models the older way (stubListValues,
+//	          current stubListCurrent); session/set_model sets one
+//	modellist-bad  session/new lists models the older way, unreadably
+//	models-bad  session/new offers a model option whose values are unreadable
+//	modellist-seterror  with modellist: session/set_model fails
 //
 // Prompts are scripted by their text:
 //
@@ -47,6 +52,8 @@ package antigravity
 //	announce-root  a child announces the root session as its own child
 //	suspended-elsewhere  an unknown session announces a child that then
 //	          speaks; the root's only message is a suspension notice
+//	subagent-repeat-id  when the client advertised subagents: a child and a
+//	          grandchild whose tool calls repeat their parent's ids
 
 import (
 	"bufio"
@@ -90,6 +97,8 @@ type stubReport struct {
 	Subagents  bool     `json:"subagents"`
 	ConfigSets []string `json:"configSets"`
 	SessionIDs []string `json:"sessionIds"`
+	// ModelSets lists the modelId of every session/set_model.
+	ModelSets []string `json:"modelSets"`
 }
 
 // The stub's offered model values under the models flag: four effort
@@ -359,6 +368,10 @@ func (a *stubAgent) request(m stubMsg) {
 			a.fail(m.ID, -32000, msg)
 			return
 		}
+		if res, ok := stubModelSurfaces(a.flags); ok {
+			a.result(m.ID, res)
+			return
+		}
 		if a.flags["models"] {
 			a.result(m.ID, map[string]any{"sessionId": "stub-session-1", "configOptions": stubConfigOptions(stubModelCurrent)})
 			return
@@ -383,6 +396,8 @@ func (a *stubAgent) request(m stubMsg) {
 		default:
 			a.result(m.ID, map[string]any{"configOptions": stubConfigOptions(p.Value)})
 		}
+	case "session/set_model":
+		a.setModel(m)
 	case "session/prompt":
 		a.prompt(m)
 	default:
@@ -507,6 +522,8 @@ func (a *stubAgent) prompt(m stubMsg) {
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 30, "size": 100, "cost": map[string]any{"amount": 0.4, "currency": "USD"}})
 		a.chunk(sid, "m1", "Done.")
 		end("end_turn")
+	case text == "subagent-repeat-id":
+		a.repeatIDs(sid, end)
 	case text == "cost-eur":
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 0.3, "currency": "USD"}})
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 1, "currency": "EUR"}})

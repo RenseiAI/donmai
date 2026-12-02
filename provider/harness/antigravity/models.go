@@ -3,15 +3,14 @@ package antigravity
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/provider/acp"
 )
 
-// ConditionModelNotEntitled means the program's model option does not
-// offer the requested model on this sign-in. The session ends before its
+// ConditionModelNotEntitled means the program lists its models and does
+// not offer the requested model on this sign-in. The session ends before its
 // turn; no other model is tried and nothing is retried. A program that
 // offers no model selection at all is not a refusal (ModelSelectionUnsupported).
 const ConditionModelNotEntitled ConditionKind = "model_not_entitled"
@@ -21,7 +20,7 @@ const ModelNotEntitledInstruction = "The program does not offer the requested mo
 
 // ModelSelectionUnsupportedNote is the note of a ModelSelectionUnsupported
 // selection record.
-const ModelSelectionUnsupportedNote = "The program offers no model selection through the session's configuration options. The session runs on the program's default model; the requested model and effort were not applied."
+const ModelSelectionUnsupportedNote = "The program offers no readable model selection, neither a model configuration option nor a model list. The session runs on the program's default model; the requested model and effort were not applied."
 
 // SystemSubtypeModelSelection is the SystemEvent subtype carrying the
 // session's ModelSelection as JSON. It follows the launch record whenever
@@ -43,10 +42,12 @@ const (
 	// values. Nothing was sent; the effort is not refused, it has nothing
 	// to apply to.
 	ModelEffortNotApplicable = "effort_not_applicable"
-	// ModelSelectionUnsupported: the program offers no model option among
-	// the session's configuration options. A missing capability is not a
-	// missing entitlement: nothing is sent or refused, and the session runs
-	// on the program's default model and effort.
+	// ModelSelectionUnsupported: the program offers no readable model
+	// selection: no model configuration option and no model list, or only
+	// ones that cannot be read (ReadError). A missing capability is not a
+	// missing entitlement, and an unreadable list says nothing about one:
+	// nothing is sent or refused, and the session runs on the program's
+	// default model and effort.
 	ModelSelectionUnsupported = "unsupported"
 )
 
@@ -56,8 +57,15 @@ const (
 type ModelSelection struct {
 	RequestedModel  string            `json:"requestedModel,omitempty"`
 	RequestedEffort agent.EffortLevel `json:"requestedEffort,omitempty"`
+	// Surface is the surface the model was chosen through
+	// (ModelSurfaceConfigOption or ModelSurfaceModelList); Surfaces lists
+	// every surface the program offered, readable or not; ReadError holds
+	// the read failure of each offered surface that could not be read.
+	Surface   string   `json:"surface,omitempty"`
+	Surfaces  []string `json:"surfaces,omitempty"`
+	ReadError string   `json:"readError,omitempty"`
 	// OptionID is the id of the program's model option; empty when the
-	// program offered none.
+	// model is not chosen through one.
 	OptionID string   `json:"optionId,omitempty"`
 	Offered  []string `json:"offered"`
 	// Current is the program's value before selection.
@@ -236,11 +244,11 @@ func requestedModel(spec agent.Spec) string {
 	return spec.Model
 }
 
-// selectModel applies the session's model and effort through the
-// program's model option, choosing only among the values session/new
-// offered. A model that option does not offer records the
+// selectModel applies the session's model and effort through the surface
+// offeredModels picks, choosing only among the values that surface offered
+// at session/new. A model it does not offer records the
 // ConditionModelNotEntitled condition and returns nil: the session then
-// ends before its turn. Without a model option nothing is chosen or
+// ends before its turn. Without a readable surface nothing is chosen or
 // refused; the selection is recorded as ModelSelectionUnsupported.
 func (h *Handle) selectModel(ctx context.Context, sid string, state acp.SessionState) error {
 	r := &h.model
@@ -249,21 +257,15 @@ func (h *Handle) selectModel(ctx context.Context, sid string, state acp.SessionS
 	}
 	sel := &ModelSelection{RequestedModel: r.model, RequestedEffort: r.effort, Offered: []string{}}
 	r.selection = sel
-	opt, found := modelOption(state.ConfigOptions)
-	if !found {
+	surface, offered, readFailures := offeredModels(state)
+	sel.Surfaces = offered
+	sel.ReadError = strings.Join(readFailures, "; ")
+	if surface == nil {
 		sel.Outcome, sel.Note = ModelSelectionUnsupported, ModelSelectionUnsupportedNote
 		h.logSelection(sel)
 		return nil
 	}
-	sel.OptionID = opt.ID
-	sel.Current, _ = opt.CurrentString()
-	values, err := opt.Values()
-	if err != nil {
-		h.logger.Info("antigravity: the program's model option has unreadable values", "optionId", opt.ID)
-	}
-	for _, v := range values {
-		sel.Offered = append(sel.Offered, v.Value)
-	}
+	sel.Surface, sel.OptionID, sel.Current, sel.Offered = surface.kind, surface.optionID, surface.current, surface.offered
 	model := r.model
 	if model == "" {
 		base, ok := effortOnlyModel(sel.Current, sel.Offered)
@@ -288,14 +290,8 @@ func (h *Handle) selectModel(ctx context.Context, sid string, state acp.SessionS
 		h.logSelection(sel)
 		return nil
 	}
-	answer, err := h.proc.SetConfigOption(ctx, sid, opt.ID, choice.Value)
-	if err != nil {
-		return fmt.Errorf("%w: antigravity: session/set_config_option: %w", agent.ErrSpawnFailed, safeError(err))
-	}
-	if o, ok := modelOption(answer); ok {
-		if cur, _ := o.CurrentString(); cur != choice.Value {
-			return fmt.Errorf("%w: antigravity: the program answered the model selection with another current value", agent.ErrSpawnFailed)
-		}
+	if err := surface.apply(ctx, h.proc, sid, choice.Value); err != nil {
+		return err
 	}
 	sel.Outcome = ModelSelected
 	h.launch.ModelApplied = true
@@ -305,7 +301,7 @@ func (h *Handle) selectModel(ctx context.Context, sid string, state acp.SessionS
 
 func (h *Handle) logSelection(sel *ModelSelection) {
 	h.logger.Info("antigravity: model selection", "requested", sel.RequestedModel, "effort", string(sel.RequestedEffort),
-		"chosen", sel.Chosen, "appliedEffort", string(sel.AppliedEffort), "outcome", sel.Outcome, "offered", len(sel.Offered))
+		"chosen", sel.Chosen, "appliedEffort", string(sel.AppliedEffort), "outcome", sel.Outcome, "surface", sel.Surface, "offered", len(sel.Offered), "readError", sel.ReadError)
 }
 
 // modelEvents returns the events that follow the launch record: the model

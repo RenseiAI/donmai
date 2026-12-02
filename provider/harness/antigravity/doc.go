@@ -95,16 +95,18 @@
 //
 // Model and effort: the program names effort inside the model name. A
 // session that asks for a model or an effort has it mapped by ChooseModel
-// to one of the values the program's model option offered at session/new,
-// set with session/set_config_option when it is not already current, and
-// recorded (SystemSubtypeModelSelection, then the applied effort). Effort
-// clamps to the nearest offered level and is never refused. A model that is
-// not offered by that option ends the session before its turn with
-// ConditionModelNotEntitled; no other model is tried and nothing is
-// retried. A program that offers no model selection through the session's
-// configuration options is not a refusal: the session runs on the
-// program's default and the record says ModelSelectionUnsupported, with
-// what was asked. A model with effort variants asked without an effort
+// to one of the values the program offered at session/new, set when it is
+// not already current, and recorded (SystemSubtypeModelSelection, then the
+// applied effort). The program may offer its models through a model
+// configuration option (session/set_config_option) or the protocol's older
+// model list (session/set_model); a readable configuration option wins
+// when both are offered. Effort clamps to the nearest offered level and is
+// never refused. A model the chosen surface does not offer ends the
+// session before its turn with ConditionModelNotEntitled; no other model is
+// tried and nothing is retried. A program that offers no model selection,
+// or only one that cannot be read, is not a refusal: the session runs on
+// the program's default and the record says ModelSelectionUnsupported,
+// with what was asked and any read failure. A model with effort variants asked without an effort
 // keeps the current variant, else takes the one nearest to medium.
 // Single-completion use stays
 // refused (rule 7), so ChooseModel has no other caller yet.
@@ -112,7 +114,9 @@
 // Sub-agents: the adapter advertises the protocol's subagents capability.
 // A tool call whose content references a child session the program
 // announced becomes a SubagentEvent, and the child's own tool calls carry
-// that call's id as their parent; see subagents. Only the root session's
+// that call's id as their parent. A child's tool-call ids are emitted
+// prefixed with the child's session id, so a child that repeats its
+// parent's ids cannot collide with them; see subagents. Only the root session's
 // own updates feed the turn's text, final message and cost. An
 // announcement counts only when made on the root or an announced
 // descendant and never names the root; updates from any other session are
@@ -125,14 +129,6 @@
 // ends with an agent.SystemSubtypeUsageAccounting record saying which
 // figures were reported. This record is the adapter's evidence for the
 // cost-accuracy support axis.
-//
-// Known limitations: the protocol scopes a tool call's identifier to its
-// session, so a sub-agent's tool call can carry the same identifier as one
-// of its parent's. The event stream then holds two calls with one
-// identifier (told apart only by ParentToolUseID), and a consumer that
-// pairs calls by identifier alone can mispair them. Identifiers are passed
-// through as the program sent them until the event contract decides how
-// such calls are named.
 //
 // Not implemented yet, and declared absent in the manifest: interactive
 // sessions, message injection and steering, resume, MCP servers, tool
