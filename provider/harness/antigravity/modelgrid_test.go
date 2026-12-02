@@ -1,12 +1,14 @@
 package antigravity
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/provider/acp"
 )
 
 // TestModelSurfaces_Grid pins every combination of the two model surfaces,
@@ -137,5 +139,28 @@ func TestModelSurfaces_ReadErrorIsBounded(t *testing.T) {
 	}
 	if got := boundReadError("short"); got != "short" {
 		t.Errorf("short text changed: %q", got)
+	}
+}
+
+// TestModelSurfaces_BlankIDsCountAsOffered pins today's reading of entries
+// whose id is blank: they count as offered, so a surface that offers only
+// them is chosen, and a model asked through it is not offered (the session
+// is refused as model_not_entitled) rather than unsupported.
+func TestModelSurfaces_BlankIDsCountAsOffered(t *testing.T) {
+	t.Parallel()
+	for name, state := range map[string]acp.SessionState{
+		"option": {ConfigOptions: []acp.SessionConfigOption{{
+			ID: "model", Category: "model", Type: "select", CurrentValue: json.RawMessage(`""`),
+			Options: json.RawMessage(`[{"value":"","name":"Blank"}]`),
+		}}},
+		"list": {ModelsRaw: json.RawMessage(`{"currentModelId":"","availableModels":[{"modelId":"","name":"Blank"}]}`)},
+	} {
+		s, _, failures := offeredModels(state)
+		if s == nil || !slices.Equal(s.offered, []string{""}) || len(failures) != 0 {
+			t.Fatalf("%s: surface %+v, read failures %v", name, s, failures)
+		}
+		if c, ok := ChooseModel("gemini-4-neon", agent.EffortHigh, s.offered, s.current); ok {
+			t.Errorf("%s: a blank entry matched the asked model: %+v", name, c)
+		}
 	}
 }

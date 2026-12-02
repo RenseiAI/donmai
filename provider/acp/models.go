@@ -60,10 +60,7 @@ func (s SessionState) Models() (*SessionModelState, error) {
 	if p.Current == nil || p.Available == nil {
 		return nil, errors.New("acp: session model list needs currentModelId and availableModels")
 	}
-	out := &SessionModelState{AvailableModels: make([]ModelInfo, 0, len(*p.Available))}
-	if p.Current != nil {
-		out.CurrentModelID = *p.Current
-	}
+	out := &SessionModelState{CurrentModelID: *p.Current, AvailableModels: make([]ModelInfo, 0, len(*p.Available))}
 	for i, m := range *p.Available {
 		if m.ID == nil || m.Name == nil {
 			return nil, fmt.Errorf("acp: session model list entry %d needs modelId and name", i)
