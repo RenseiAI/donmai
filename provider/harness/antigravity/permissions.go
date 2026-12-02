@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -28,18 +29,28 @@ import (
 //  2. A session started with the program's bypass flag has no entries to
 //     enforce (see skipsPermissions): the program should not ask, and an ask
 //     is allowed.
-//  3. A request the adapter cannot place is refused: no kind it knows and no
-//     tool name, or a path or command pattern it cannot check. A mode switch
-//     is refused, because a mode can change what the program asks about.
-//  4. A deny entry that matches refuses.
-//  5. With an allow list, only a matching request is allowed.
+//  3. A mode switch is refused, because a mode can change what the program
+//     asks about. A kind the protocol does not define is refused, and so is
+//     an "other" request (or one without a kind) that names no tool.
+//  4. A deny entry that matches refuses. A deny entry that applies but
+//     cannot be checked (no command or path, raw input the adapter does not
+//     read, a command with "$", a backslash or non-ASCII text) refuses too.
+//  5. With an allow list, only a request an entry covers whole is allowed:
+//     every path, the whole command.
 //  6. Otherwise the default decision: allow, deny, or ask. A Headless
 //     session has nobody to ask, so ask is refused.
 //
+// A request answers to its tool name, to the grammar names of its kind, and
+// to the names of whatever its input carries that its kind does not account
+// for (a command, a path, an address), so choosing another kind or a tool
+// name does not step around a scoped entry. The files the adapter serves
+// itself (fs/read_text_file) get the decision of a read request.
+//
 // Allowed requests are answered allow_once, never allow_always: the program
 // must keep asking so every call is checked. Residual risk: a call the
-// program runs without asking is not checked, which is why the deny baseline
-// is best effort and no level above bypass is declared.
+// program runs without asking is not checked, which is why the launch record
+// reports the tool policy approximated, the deny baseline is best effort, and
+// no level above bypass is declared.
 
 // permissionDecision is the answer the policy gives one request.
 type permissionDecision string
@@ -66,17 +77,26 @@ const (
 	kindOther      = "other"
 )
 
+// Grammar names by what a request touches.
+var (
+	readToolNames  = []string{"Read", "Grep", "Glob"}
+	writeToolNames = []string{"Edit", "Write", "MultiEdit", "NotebookEdit"}
+	shellToolNames = []string{"Bash"}
+	webToolNames   = []string{"WebFetch", "WebSearch"}
+)
+
 // toolNamesForKind are the names of the shared tool grammar a request of
-// each kind answers to.
+// each kind answers to. A Read entry covers the read-only file tools, search
+// included. think and other are not placed: what such a request answers to
+// comes from its tool name and what its input carries.
 var toolNamesForKind = map[string][]string{
 	kindRead:    {"Read"},
-	kindEdit:    {"Edit", "Write", "MultiEdit", "NotebookEdit"},
-	kindDelete:  {"Edit", "Write", "MultiEdit", "NotebookEdit"},
-	kindMove:    {"Edit", "Write", "MultiEdit", "NotebookEdit"},
-	kindSearch:  {"Grep", "Glob"},
-	kindExecute: {"Bash"},
-	kindThink:   {},
-	kindFetch:   {"WebFetch", "WebSearch"},
+	kindEdit:    writeToolNames,
+	kindDelete:  writeToolNames,
+	kindMove:    writeToolNames,
+	kindSearch:  readToolNames,
+	kindExecute: shellToolNames,
+	kindFetch:   webToolNames,
 }
 
 // toolPolicy is a session's resolved tool policy, compiled once at spawn.
@@ -142,12 +162,41 @@ func parseEntry(raw string) policyEntry {
 
 // toolRequest is what the adapter reads from one permission request.
 type toolRequest struct {
-	kind    string
-	name    string
+	kind string
+	name string
+	// names are the grammar names the request answers to.
+	names   []string
 	command string
-	paths   []string
-	url     string
+	// commandUnsure is set when the raw input carries a second command or
+	// an argument field: the command that runs cannot be read whole.
+	commandUnsure bool
+	paths         []string
+	url           string
+	// unread is set when the raw input carries a key the adapter does not
+	// read, which could name a path, a command or an address.
+	unread bool
 }
+
+// Raw input keys the adapter reads.
+var (
+	commandKeys = []string{"command", "cmd"}
+	argKeys     = []string{"args", "argv", "arguments"}
+	pathKeys    = []string{
+		"path", "paths", "file_path", "filePath", "file", "filename", "absolute_path", "abs_path",
+		"source", "src", "from", "old_path", "oldPath", "source_path",
+		"destination", "dest", "dst", "to", "target", "new_path", "newPath", "destination_path", "target_path",
+		"dir", "directory",
+	}
+	urlKeys = []string{"url"}
+	// contentKeys carry text, flags or numbers, never a path, a command or
+	// an address.
+	contentKeys = []string{
+		"content", "contents", "text", "old_string", "new_string", "old_text", "new_text", "oldText", "newText",
+		"replace_all", "description", "explanation", "instruction", "instructions", "title",
+		"limit", "offset", "line", "timeout", "query", "pattern", "prompt",
+		"cwd", "workdir", "run_in_background", "is_background",
+	}
+)
 
 func readToolRequest(call acp.ToolCallUpdate) toolRequest {
 	var r toolRequest
@@ -162,24 +211,50 @@ func readToolRequest(call acp.ToolCallUpdate) toolRequest {
 			r.paths = append(r.paths, loc.Path)
 		}
 	}
-	var input map[string]json.RawMessage
-	if json.Unmarshal(call.RawInput, &input) != nil {
-		return r
-	}
-	for _, key := range []string{"command", "cmd"} {
-		if cmd, ok := commandText(input[key]); ok {
-			r.command = cmd
-			break
-		}
-	}
-	for _, key := range []string{"path", "file_path", "filePath", "absolute_path", "source", "destination", "target"} {
-		var p string
-		if json.Unmarshal(input[key], &p) == nil && strings.TrimSpace(p) != "" {
-			r.paths = append(r.paths, p)
-		}
-	}
-	_ = json.Unmarshal(input["url"], &r.url)
+	readRawInput(&r, call.RawInput)
+	r.names = requestNames(r)
 	return r
+}
+
+func readRawInput(r *toolRequest, raw json.RawMessage) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return
+	}
+	var input map[string]json.RawMessage
+	if json.Unmarshal(raw, &input) != nil {
+		r.unread = true
+		return
+	}
+	commands := 0
+	for key, value := range input {
+		switch {
+		case slices.Contains(commandKeys, key):
+			commands++
+			if cmd, ok := commandText(value); ok {
+				r.command = cmd
+			} else {
+				r.commandUnsure = true
+			}
+		case slices.Contains(argKeys, key):
+			r.commandUnsure = true
+		case slices.Contains(pathKeys, key):
+			paths, ok := pathText(value)
+			if !ok {
+				r.unread = true
+			}
+			r.paths = append(r.paths, paths...)
+		case slices.Contains(urlKeys, key):
+			if json.Unmarshal(value, &r.url) != nil {
+				r.unread = true
+			}
+		case slices.Contains(contentKeys, key):
+		default:
+			r.unread = true
+		}
+	}
+	if commands > 1 {
+		r.commandUnsure = true
+	}
 }
 
 // commandText reads a command given as a string or as an argument list.
@@ -195,6 +270,52 @@ func commandText(raw json.RawMessage) (string, bool) {
 	return "", false
 }
 
+// pathText reads a path given as a string or a list of strings.
+func pathText(raw json.RawMessage) ([]string, bool) {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		if strings.TrimSpace(s) == "" {
+			return nil, true
+		}
+		return []string{s}, true
+	}
+	var list []string
+	if json.Unmarshal(raw, &list) == nil {
+		return list, true
+	}
+	return nil, false
+}
+
+// requestNames are the grammar names a request answers to: its tool name,
+// the names of its kind, and the names of whatever its input carries that
+// its kind does not account for, so a scoped entry cannot be stepped around
+// by choosing another kind.
+func requestNames(r toolRequest) []string {
+	var names []string
+	if r.name != "" {
+		names = append(names, r.name)
+	}
+	byKind, placed := toolNamesForKind[r.kind]
+	names = append(names, byKind...)
+	if (r.command != "" || r.commandUnsure) && r.kind != kindExecute {
+		names = append(names, shellToolNames...)
+	}
+	if r.url != "" && r.kind != kindFetch {
+		names = append(names, webToolNames...)
+	}
+	if len(r.paths) > 0 && !placed {
+		names = append(names, readToolNames...)
+		names = append(names, writeToolNames...)
+	}
+	if r.unread && !placed {
+		names = append(names, shellToolNames...)
+		names = append(names, readToolNames...)
+		names = append(names, writeToolNames...)
+		names = append(names, webToolNames...)
+	}
+	return names
+}
+
 // decide answers one request.
 func (p toolPolicy) decide(req acp.RequestPermissionRequest) (permissionDecision, string) {
 	if strings.TrimSpace(req.ToolCall.ToolCallID) == "" || len(req.Options) == 0 {
@@ -204,25 +325,39 @@ func (p toolPolicy) decide(req acp.RequestPermissionRequest) (permissionDecision
 		return decisionAllow, "bypass level"
 	}
 	r := readToolRequest(req.ToolCall)
-	names, known := toolNamesForKind[r.kind]
+	_, placed := toolNamesForKind[r.kind]
 	switch {
 	case r.kind == kindSwitchMode:
 		return decisionReject, "a mode switch is never allowed"
-	case !known && r.name == "":
-		return decisionReject, "unknown tool kind"
+	case !placed && r.kind != kindThink && r.kind != kindOther && r.kind != "":
+		return decisionReject, "not a tool kind of the protocol"
+	case !placed && r.kind != kindThink && r.name == "":
+		return decisionReject, "no tool kind or name"
 	}
-	if r.name != "" {
-		names = append([]string{r.name}, names...)
+	return p.decideRequest(r)
+}
+
+// decideFileRead answers a read the adapter serves itself
+// (fs/read_text_file): the same decision as a read request for path.
+func (p toolPolicy) decideFileRead(path string) (permissionDecision, string) {
+	if p.bypass {
+		return decisionAllow, "bypass level"
 	}
+	r := toolRequest{kind: kindRead, paths: []string{path}}
+	r.names = requestNames(r)
+	return p.decideRequest(r)
+}
+
+func (p toolPolicy) decideRequest(r toolRequest) (permissionDecision, string) {
 	for _, e := range p.deny {
-		match, sure := p.matches(e, r, names, true)
+		match, sure := p.matches(e, r, true)
 		if match || !sure {
 			return decisionReject, "deny entry " + e.raw
 		}
 	}
 	if len(p.allow) > 0 {
 		for _, e := range p.allow {
-			if match, sure := p.matches(e, r, names, false); match && sure {
+			if match, sure := p.matches(e, r, false); match && sure {
 				return decisionAllow, "allow entry " + e.raw
 			}
 		}
@@ -231,44 +366,69 @@ func (p toolPolicy) decide(req acp.RequestPermissionRequest) (permissionDecision
 	return p.fallback, "default decision"
 }
 
-// matches reports whether entry e covers request r answering to names. sure
-// is false when e applies to the tool but the request lacks what e's
-// argument needs (no command, no path), so a deny must refuse.
-func (p toolPolicy) matches(e policyEntry, r toolRequest, names []string, deny bool) (match, sure bool) {
-	if !nameMatches(e.name, names) {
+// matches reports whether entry e covers request r. sure is false when e
+// applies to the request's tool but the request does not show what e's
+// argument needs (no command, no path, a command or input the adapter cannot
+// read whole), so a deny must refuse and an allow must not admit. A deny
+// covers the request when any of its paths matches; an allow only when all
+// of them do.
+func (p toolPolicy) matches(e policyEntry, r toolRequest, deny bool) (match, sure bool) {
+	if !nameMatches(e.name, r.names) {
 		return false, true
 	}
 	if !e.scoped || e.arg == "" || e.arg == "*" {
 		return true, true
 	}
+	if r.unread {
+		return false, false
+	}
 	switch {
 	case strings.EqualFold(e.name, "Bash"):
-		if r.command == "" {
+		if r.command == "" || r.commandUnsure || !plainCommand(r.command) {
 			return false, false
 		}
 		return commandMatches(e.arg, r.command, deny), true
 	case strings.EqualFold(e.name, "WebFetch"):
 		domain, ok := strings.CutPrefix(e.arg, "domain:")
 		host := urlHost(r.url)
-		if !ok || host == "" {
+		if !ok || host == "" || strings.ContainsAny(r.url, "\\ \t\n") {
 			return false, false
 		}
-		domain = strings.ToLower(strings.TrimSpace(domain))
+		domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 		return host == domain || strings.HasSuffix(host, "."+domain), true
 	case len(r.paths) > 0:
 		for _, path := range r.paths {
-			if p.pathMatches(e.arg, path, deny) {
+			hit := p.pathMatches(e.arg, path, deny)
+			if deny && hit {
 				return true, true
 			}
+			if !deny && !hit {
+				return false, true
+			}
 		}
-		return false, true
+		return !deny, true
 	default:
 		return false, false
 	}
 }
 
-// urlHost returns the lower-cased host of an address, or "" when it has
-// none. It parses text only; the adapter makes no network call.
+// plainCommand reports whether a command line can be read without
+// expanding anything: no "$" expansion, no backslash escape and no text
+// outside printable ASCII. Anything else is refused under a command entry.
+func plainCommand(command string) bool {
+	for _, c := range command {
+		if c == '$' || c == '\\' || c > '~' || (c < ' ' && c != '\t' && c != '\n') {
+			return false
+		}
+	}
+	return true
+}
+
+// urlHost returns the lower-cased host of an address without a trailing
+// dot, or "" when it has none. It parses text only; the adapter makes no
+// network call. An address with a backslash or white space is never
+// placed under a domain entry (see matches), because clients read it
+// differently.
 func urlHost(address string) string {
 	_, rest, ok := strings.Cut(address, "//")
 	if !ok {
@@ -283,7 +443,7 @@ func urlHost(address string) string {
 	if i := strings.LastIndexByte(rest, ':'); i >= 0 && !strings.Contains(rest[i:], "]") {
 		rest = rest[:i]
 	}
-	return strings.ToLower(strings.Trim(rest, "[]"))
+	return strings.TrimSuffix(strings.ToLower(strings.Trim(rest, "[]")), ".")
 }
 
 // nameMatches compares a grammar name with the request's names, ignoring
@@ -308,15 +468,16 @@ func wildcardRegexp(pattern, star string) *regexp.Regexp {
 
 // commandMatches applies a command pattern. A deny matches when the whole
 // command or any command it chains or wraps matches; an allow needs every
-// chained command to match, so chaining can only make a deny wider.
+// chained command to match, so chaining can only make a deny wider. The
+// program is compared by its base name, ignoring case.
 func commandMatches(pattern, command string, deny bool) bool {
 	prefix, open := strings.CutSuffix(pattern, ":*")
 	if !open {
 		prefix, open = strings.CutSuffix(pattern, "*")
 	}
-	prefix = strings.Join(strings.Fields(prefix), " ")
+	prefix = normalCommand(prefix)
 	one := func(cmd string) bool {
-		cmd = strings.Join(strings.Fields(cmd), " ")
+		cmd = normalCommand(cmd)
 		if !open {
 			return cmd == prefix
 		}
@@ -330,17 +491,37 @@ func commandMatches(pattern, command string, deny bool) bool {
 		if one(command) {
 			return true
 		}
-		for _, s := range segments {
-			if one(s) {
+		for _, stages := range segments {
+			if slices.ContainsFunc(stages, one) {
 				return true
 			}
 		}
 		return false
 	}
-	if len(segments) != 1 {
+	if len(segments) != 1 || !one(command) {
 		return false
 	}
-	return one(segments[0]) && one(command)
+	for _, stage := range segments[0] {
+		if !one(stage) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalCommand collapses white space and reduces the program, the first
+// word, to its lower-cased base name.
+func normalCommand(cmd string) string {
+	words := strings.Fields(cmd)
+	if len(words) == 0 {
+		return ""
+	}
+	first := words[0]
+	if i := strings.LastIndexByte(first, '/'); i >= 0 && i < len(first)-1 {
+		first = first[i+1:]
+	}
+	words[0] = strings.ToLower(first)
+	return strings.Join(words, " ")
 }
 
 // shellSeparators split a command line into the commands it runs. Quotes
@@ -348,23 +529,29 @@ func commandMatches(pattern, command string, deny bool) bool {
 // which can only widen a deny or narrow an allow.
 var shellSeparators = regexp.MustCompile("(?:&&|\\|\\||\\$\\(|[;&|\\n()`])")
 
-// commandWrappers are leading words that run the rest of the line as a
-// command.
-var commandWrappers = regexp.MustCompile(`^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|(?:\S*/)?(?:env|command|exec|nohup|time|nice|xargs|eval|sudo)(?:\s+-\S+)*|(?:\S*/)?timeout(?:\s+-\S+)*\s+\S+|(?:\S*/)?(?:ba|z|da|k)?sh(?:\s+-\S+)*\s+-[A-Za-z]*c)\s+)+`)
+// commandWrappers matches one leading word that runs the rest of the line
+// as a command, or a shell reserved word that starts a command.
+var commandWrappers = regexp.MustCompile(`^(?i:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|[{}!]|(?:if|then|elif|else|do|while|until|fi|done)|(?:\S*/)?(?:env|command|exec|nohup|time|nice|xargs|eval|sudo)(?:\s+-\S+)*|(?:\S*/)?timeout(?:\s+-\S+)*\s+\S+|(?:\S*/)?(?:ba|z|da|k)?sh(?:\s+-\S+)*\s+-[A-Za-z]*c)(?:\s+|$))`)
 
-func chainedCommands(command string) []string {
-	var out []string
+// chainedCommands returns, for each command the line runs, every form of it
+// as its leading words are peeled one at a time: "do sudo ls" gives
+// "do sudo ls", "sudo ls" and "ls", so a deny on the wrapper and a deny on
+// the wrapped program both see it.
+func chainedCommands(command string) [][]string {
+	var out [][]string
 	for _, part := range shellSeparators.Split(command, -1) {
 		part = strings.NewReplacer("'", "", "\"", "").Replace(strings.TrimSpace(part))
-		for {
-			next := strings.TrimSpace(commandWrappers.ReplaceAllString(part, ""))
-			if next == part {
+		var stages []string
+		for part != "" {
+			stages = append(stages, part)
+			loc := commandWrappers.FindStringIndex(part)
+			if loc == nil || loc[1] == 0 {
 				break
 			}
-			part = next
+			part = strings.TrimSpace(part[loc[1]:])
 		}
-		if part != "" {
-			out = append(out, part)
+		if len(stages) > 0 {
+			out = append(out, stages)
 		}
 	}
 	return out
@@ -374,7 +561,9 @@ func chainedCommands(command string) []string {
 // segment. A relative pattern is relative to the session working directory.
 // A pattern starting with "~/" is matched as a suffix anywhere in the path
 // for a deny (the adapter never looks up a home directory) and never for an
-// allow.
+// allow. A deny folds case, because the default file systems of macOS and
+// Windows do, and a deny on "dir/**" also covers "dir" itself, since
+// deleting or moving the directory reaches everything under it.
 func (p toolPolicy) pathMatches(pattern, path string, deny bool) bool {
 	path = filepath.ToSlash(filepath.Clean(path))
 	if !filepath.IsAbs(path) {
@@ -386,26 +575,35 @@ func (p toolPolicy) pathMatches(pattern, path string, deny bool) bool {
 		if !deny {
 			return false
 		}
-		return globRegexp("**/" + strings.TrimPrefix(pattern, "~/")).MatchString(path)
+		pattern = "**/" + strings.TrimPrefix(pattern, "~/")
 	case strings.HasPrefix(pattern, "//"):
 		pattern = strings.TrimPrefix(pattern, "/")
 	case !strings.HasPrefix(pattern, "/"):
 		pattern = filepath.ToSlash(p.cwd) + "/" + pattern
 	}
-	return globRegexp(pattern).MatchString(path)
+	if deny {
+		if trimmed, ok := strings.CutSuffix(pattern, "/**"); ok && trimmed != "" {
+			pattern = trimmed
+		}
+	}
+	return globRegexp(pattern, deny).MatchString(path)
 }
 
-func globRegexp(pattern string) *regexp.Regexp {
+func globRegexp(pattern string, foldCase bool) *regexp.Regexp {
 	var b strings.Builder
+	if foldCase {
+		b.WriteString("(?i)")
+	}
 	b.WriteString("^")
 	for i := 0; i < len(pattern); i++ {
 		switch c := pattern[i]; {
 		case c == '*' && i+1 < len(pattern) && pattern[i+1] == '*':
-			b.WriteString(".*")
 			i++
 			if i+1 < len(pattern) && pattern[i+1] == '/' {
-				b.WriteString("/?")
+				b.WriteString("(?:.*/)?")
 				i++
+			} else {
+				b.WriteString(".*")
 			}
 		case c == '*':
 			b.WriteString("[^/]*")

@@ -432,7 +432,7 @@ func (h *Handle) answerPermission(_ context.Context, req acp.RequestPermissionRe
 }
 
 // readTextFile serves fs/read_text_file inside the session's working
-// directory only.
+// directory only, and only a path the session's tool policy lets it read.
 func (h *Handle) readTextFile(_ context.Context, req acp.ReadTextFileRequest) (string, error) {
 	if !filepath.IsAbs(req.Path) {
 		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: "path must be absolute"}
@@ -440,6 +440,10 @@ func (h *Handle) readTextFile(_ context.Context, req acp.ReadTextFileRequest) (s
 	rel, err := filepath.Rel(h.cwd, filepath.Clean(req.Path))
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errOutsideWorkspace.Error()}
+	}
+	if decision, reason := h.policy.decideFileRead(req.Path); decision != decisionAllow {
+		h.logger.Info("antigravity: file read refused", "decision", string(decision), "reason", reason)
+		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: "the session's tool policy does not allow reading this file"}
 	}
 	b, err := h.p.fsys.ReadFile(h.cwd, rel)
 	if err != nil {

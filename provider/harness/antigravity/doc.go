@@ -94,12 +94,15 @@
 // across two message ids, or a notice inside a longer reply; such a turn
 // ends as the program reports it.
 //
-// Tool policy and context: permission requests are answered from the
-// session's resolved tool policy, deny entries first (permissions.go); the
-// program's --sandbox is passed when the session asks for a sandbox and is
-// reported approximated; MCP servers (when hook_context allows) and
-// appended instructions (when the program advertises the protocol's system
-// prompt append) go through session/new (context.go). The launch record's
+// Tool policy and context: permission requests, and the file reads the
+// adapter serves, are answered from the session's resolved tool policy,
+// deny entries first (permissions.go). Calls the program runs without
+// asking are not checked, so the tool policy is reported approximated
+// unless the session runs at bypass with nothing to enforce. The program's
+// --sandbox is passed when the session asks for a sandbox and is reported
+// approximated; MCP servers (when hook_context allows) and appended
+// instructions (when the program advertises the protocol's system prompt
+// append) go through session/new (context.go). The launch record's
 // Rendering reports each channel applied, approximated or unsupported; the
 // workspace rule file, skills and hooks are unsupported.
 //

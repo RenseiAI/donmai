@@ -145,8 +145,8 @@ func renderingRecord(spec agent.Spec) []ChannelReport {
 		})
 	} else {
 		out = append(out, ChannelReport{
-			Channel: ChannelToolPolicy, Status: ChannelApplied, Mechanism: "session/request_permission answers",
-			Note: "deny entries first; calls the program runs without asking are not checked",
+			Channel: ChannelToolPolicy, Status: ChannelApproximated, Mechanism: "session/request_permission answers",
+			Note: "only calls the program asks about, and the files the adapter serves, are checked; calls the program runs without asking are not",
 		})
 	}
 	if sandboxed(spec) {

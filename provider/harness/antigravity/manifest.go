@@ -11,7 +11,8 @@ var _ agent.HarnessProvider = (*Provider)(nil)
 //     program's permission requests (permissions.go), but only for calls the
 //     program asks about, and no fixture of the exact program version proves
 //     it asks about every call. The deny baseline is therefore best effort,
-//     and deny-list and stronger need an enforced one.
+//     the launch record reports the tool policy approximated, and deny-list
+//     and stronger need an enforced one.
 //   - fileRead, fileWrite, network, credentials and isolation: the
 //     program's --sandbox is passed when the session asks for a sandbox, but
 //     what it confines is not proven, so it is reported approximated and

@@ -290,7 +290,7 @@ func TestPolicy_RenderingRecord(t *testing.T) {
 				s.SystemPromptAppend = "Follow the house rules."
 			},
 			want: map[string]ChannelStatus{
-				ChannelToolPolicy: ChannelApplied, ChannelSandbox: ChannelApproximated, ChannelMCPServers: ChannelApplied,
+				ChannelToolPolicy: ChannelApproximated, ChannelSandbox: ChannelApproximated, ChannelMCPServers: ChannelApplied,
 				ChannelAppend: ChannelApplied, ChannelWorkspaceRuleFile: ChannelUnsupported,
 			},
 		},
@@ -299,7 +299,7 @@ func TestPolicy_RenderingRecord(t *testing.T) {
 			mutate: func(s *agent.Spec) {
 				s.SandboxEnabled, s.SandboxLevel = true, agent.SandboxFullAccess
 			},
-			want:   map[string]ChannelStatus{ChannelToolPolicy: ChannelApplied},
+			want:   map[string]ChannelStatus{ChannelToolPolicy: ChannelApproximated},
 			absent: []string{ChannelSandbox},
 		},
 	} {

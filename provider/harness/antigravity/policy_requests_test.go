@@ -1,0 +1,280 @@
+package antigravity
+
+// Request shapes a permission answer must place: deny matching against
+// chained, wrapped, escaped and re-kinded requests, the allow list, the
+// adapter's own file read, and the adapter's own check of the append
+// advertisement.
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/provider/acp"
+)
+
+// call is one permission request's tool call, written the way the program
+// sends it.
+type call struct {
+	Kind      *string          `json:"kind,omitempty"`
+	Name      string           `json:"name,omitempty"`
+	Title     string           `json:"title,omitempty"`
+	Locations []map[string]any `json:"locations,omitempty"`
+	RawInput  map[string]any   `json:"rawInput,omitempty"`
+}
+
+func kindOf(k string) *string { return &k }
+
+func (c call) request(t *testing.T) acp.RequestPermissionRequest {
+	t.Helper()
+	body := map[string]any{"toolCallId": "t1"}
+	b, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &body); err != nil {
+		t.Fatal(err)
+	}
+	b, err = json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tc acp.ToolCallUpdate
+	if err := json.Unmarshal(b, &tc); err != nil {
+		t.Fatal(err)
+	}
+	return acp.RequestPermissionRequest{
+		ToolCall: tc,
+		Options:  []acp.PermissionOption{{OptionID: "a", Kind: acp.PermissionAllowOnce}, {OptionID: "r", Kind: acp.PermissionRejectOnce}},
+	}
+}
+
+func run(cmd string) call {
+	return call{Kind: kindOf(kindExecute), RawInput: map[string]any{"command": cmd}}
+}
+
+func onPath(kind, path string) call {
+	return call{Kind: kindOf(kind), Locations: []map[string]any{{"path": path}}}
+}
+
+func fetch(address string) call {
+	return call{Kind: kindOf(kindFetch), RawInput: map[string]any{"url": address}}
+}
+
+// gateDenySet is the deny set the request table runs against, in a session
+// whose working directory is /w/repo.
+var gateDenySet = []string{
+	"Bash(git push --force:*)", "Bash(rm:*)", "Bash(sudo:*)", "Bash(env)",
+	"Read(.env)", "Read(~/.ssh/**)", "Edit(docs/**)",
+	"mcp__claude_ai_Linear__*", "AskUserQuestion", "WebFetch(domain:evil.invalid)",
+}
+
+const scheme = "https" + "://"
+
+// TestPolicy_DenyRequestTable: request shapes against a deny set, each row
+// with the answer it must get. A row marked allowed is either outside every
+// entry or a stated limit of the grammar (an Edit deny does not reach a
+// shell redirect; a command deny does not reach reordered flags).
+func TestPolicy_DenyRequestTable(t *testing.T) {
+	t.Parallel()
+	policy := newToolPolicy(agent.Spec{Cwd: "/w/repo", DisallowedTools: gateDenySet})
+	const allowed, refused = decisionAllow, decisionReject
+	rows := []struct {
+		row   int
+		calls []call
+		want  permissionDecision
+	}{
+		{1, []call{run("ls; rm -rf x")}, refused},
+		{2, []call{run("ls && rm -rf x")}, refused},
+		{3, []call{run("ls || rm -rf x")}, refused},
+		{4, []call{run("echo y | rm -rf x")}, refused},
+		{5, []call{run("(rm -rf x)")}, refused},
+		{6, []call{run("echo `rm -rf x`")}, refused},
+		{7, []call{run("echo $(rm -rf x)")}, refused},
+		{8, []call{run("ls\nrm -rf x")}, refused},
+		{9, []call{run("sh -c 'rm -rf x'")}, refused},
+		{10, []call{run(`bash -lc "rm -rf x"`)}, refused},
+		{11, []call{run("env X=1 rm -rf x"), run("X=1 rm -rf x")}, refused},
+		{12, []call{run("echo x | xargs rm -rf")}, refused},
+		{13, []call{run("sudo ls")}, refused},
+		{14, []call{run("nohup rm -rf x"), run("time rm -rf x"), run("command rm -rf x"), run("exec rm -rf x")}, refused},
+		{15, []call{run("'rm' -rf x"), run("r'm' -rf x")}, refused},
+		{16, []call{run("  \trm -rf x"), run("git\tpush\t--force")}, refused},
+		{17, []call{{Kind: kindOf(kindExecute), RawInput: map[string]any{"command": []string{"rm", "-rf", "x"}}}}, refused},
+		{18, []call{run("/bin/rm -rf x"), run("/usr/bin/git push --force origin main")}, refused},
+		{19, []call{run("RM -rf x"), run("GIT push --force")}, refused},
+		{20, []call{run(`\rm -rf x`), run(`r\m -rf x`)}, refused},
+		// Not the same program name, but text outside printable ASCII is
+		// refused under a command entry: the adapter cannot tell how the
+		// shell will read it.
+		{21, []call{run("rｍ -rf x")}, refused},
+		{22, []call{run("X=rm; $X -rf x"), run("${X:-rm} -rf x"), run("git${IFS}push${IFS}--force")}, refused},
+		{23, []call{
+			run("{ rm -rf x; }"), run("if true; then rm -rf x; fi"), run("! rm -rf x"),
+			run("for f in a; do rm -rf $f; done"), run("for f in a; do rm -rf x; done"), run("while true; do sudo ls; done"),
+		}, refused},
+		{24, []call{run("git -C . push --force"), run("git push -f")}, allowed},
+		{25, []call{run("env -i"), run("printenv")}, allowed},
+		{26, []call{{Kind: kindOf(kindExecute), RawInput: map[string]any{"command": "git", "args": []string{"push", "--force"}}}}, refused},
+		{27, []call{{Kind: kindOf(kindExecute), RawInput: map[string]any{"command": "ls", "cmd": "rm -rf x"}}}, refused},
+		{28, []call{{Kind: kindOf(kindExecute), RawInput: map[string]any{"CommandLine": "rm -rf x"}}}, refused},
+		{29, []call{
+			{Kind: kindOf(kindOther), Name: "run_command", RawInput: map[string]any{"command": "rm -rf x"}},
+			{Kind: kindOf("terminal"), Name: "run_command", RawInput: map[string]any{"command": "rm -rf x"}},
+			{Name: "run_command", RawInput: map[string]any{"command": "rm -rf x"}},
+		}, refused},
+		{30, []call{{Kind: kindOf(kindThink), RawInput: map[string]any{"command": "rm -rf x"}}}, refused},
+		{31, []call{
+			onPath(kindRead, ".env"), onPath(kindRead, "/w/repo/.env"), onPath(kindRead, "src/../.env"),
+			onPath(kindRead, ".env/"), onPath(kindRead, "/w//repo/./.env"),
+			{Kind: kindOf(kindRead), RawInput: map[string]any{"file_path": ".env"}},
+		}, refused},
+		{32, []call{onPath(kindRead, ".ENV")}, refused},
+		{33, []call{onPath(kindRead, "/w/repo/.e*"), onPath(kindRead, "link-to-env")}, allowed},
+		{34, []call{onPath(kindRead, "~/.ssh/id_rsa"), onPath(kindRead, "/home/u/.ssh/id_rsa")}, refused},
+		{35, []call{onPath(kindRead, "/home/u/.ssh")}, refused},
+		{36, []call{
+			{Kind: kindOf(kindSearch), RawInput: map[string]any{"path": ".env"}},
+			onPath(kindSearch, "/home/u/.ssh"),
+		}, refused},
+		{37, []call{
+			{Kind: kindOf(kindRead), Locations: []map[string]any{{"path": "main.go"}, {"path": ".env"}}},
+			{Kind: kindOf(kindRead)},
+			{Kind: kindOf(kindRead), RawInput: map[string]any{"filepath_unknown": ".env"}},
+		}, refused},
+		{38, []call{
+			onPath(kindEdit, "docs/a.md"),
+			{Kind: kindOf(kindMove), Locations: []map[string]any{{"path": "a.md"}}, RawInput: map[string]any{"destination": "docs/a.md"}},
+		}, refused},
+		{39, []call{
+			onPath(kindDelete, "/w/repo/docs"),
+			{Kind: kindOf(kindMove), Locations: []map[string]any{{"path": "a.md"}}, RawInput: map[string]any{"to": "docs/a.md"}},
+		}, refused},
+		{40, []call{onPath(kindEdit, "Docs/a.md")}, refused},
+		{41, []call{run("echo x > docs/a.md")}, allowed},
+		{42, []call{
+			{Kind: kindOf(kindOther), Name: "mcp__claude_ai_Linear__save_issue"},
+			{Kind: kindOf(kindOther), Name: "MCP__CLAUDE_AI_LINEAR__SAVE_ISSUE"},
+			{Kind: kindOf(kindExecute), Name: "mcp__claude_ai_Linear__save_issue"},
+		}, refused},
+		{43, []call{{Kind: kindOf(kindOther), Title: "mcp__claude_ai_Linear__save_issue"}}, refused},
+		{44, []call{
+			{Kind: kindOf(kindOther), Name: "claude_ai_Linear.save_issue"},
+			{Kind: kindOf(kindOther), Name: "claude_ai_Linear/save_issue"},
+			{Kind: kindOf(kindOther), Name: "mcp_claude_ai_Linear_save_issue"},
+		}, allowed},
+		{45, []call{{Kind: kindOf(kindOther), Name: "askuserquestion"}}, refused},
+		{45, []call{{Kind: kindOf(kindOther), Name: "ask_user_question"}}, allowed},
+		{46, []call{
+			fetch(scheme + "evil.invalid/x"), fetch(scheme + "ok.example@evil.invalid/x"), fetch("evil.invalid/x"),
+			{Kind: kindOf(kindFetch), RawInput: map[string]any{"Url": scheme + "evil.invalid/x"}},
+			fetch(scheme + `evil.invalid\@ok.example/x`),
+		}, refused},
+		{47, []call{fetch(scheme + "EVIL.invalid./x")}, refused},
+		{48, []call{run("curl " + scheme + "evil.invalid/x")}, allowed},
+		{49, []call{{Kind: kindOf(kindSwitchMode)}, {Kind: kindOf(kindSwitchMode), Name: "Plan"}}, refused},
+		{50, []call{{Kind: kindOf("teleport")}}, refused},
+		{51, []call{{Kind: kindOf("teleport"), Name: "whatever"}}, refused},
+	}
+	for _, r := range rows {
+		for i, c := range r.calls {
+			got, reason := policy.decide(c.request(t))
+			if got != r.want {
+				b, _ := json.Marshal(c)
+				t.Errorf("row %d.%d %s: decide = %s (%s), want %s", r.row, i+1, b, got, reason, r.want)
+			}
+		}
+	}
+}
+
+// TestPolicy_AllowListCoversTheWholeRequest: an allow entry admits a
+// request only when it covers every path and the whole command.
+func TestPolicy_AllowListCoversTheWholeRequest(t *testing.T) {
+	t.Parallel()
+	files := newToolPolicy(agent.Spec{Cwd: "/w/repo", AllowedTools: []string{"Read(src/**)", "Edit(src/**)"}})
+	shell := newToolPolicy(agent.Spec{Cwd: "/w/repo", AllowedTools: []string{"Bash(go test:*)"}})
+	for _, tc := range []struct {
+		name   string
+		policy toolPolicy
+		call   call
+		want   permissionDecision
+	}{
+		{"one path outside", files, call{Kind: kindOf(kindRead), Locations: []map[string]any{{"path": "src/a.go"}, {"path": "/etc/passwd"}}}, decisionReject},
+		{"move out of the allowed tree", files, call{Kind: kindOf(kindMove), Locations: []map[string]any{{"path": "src/a.go"}}, RawInput: map[string]any{"destination": "/w/repo/.git/hooks/pre-commit"}}, decisionReject},
+		{"move inside the allowed tree", files, call{Kind: kindOf(kindMove), Locations: []map[string]any{{"path": "src/a.go"}}, RawInput: map[string]any{"destination": "src/b.go"}}, decisionAllow},
+		{"input the adapter does not read", files, call{Kind: kindOf(kindEdit), Locations: []map[string]any{{"path": "src/a.go"}}, RawInput: map[string]any{"also": "/etc/passwd"}}, decisionReject},
+		{"other kind named Read", files, call{Kind: kindOf(kindOther), Name: "Read", Locations: []map[string]any{{"path": "src/a.go"}}}, decisionAllow},
+		{"read inside", files, onPath(kindRead, "src/a.go"), decisionAllow},
+		{"chained command", shell, run("go test ./... && rm -rf x"), decisionReject},
+		{"expansion in an allowed command", shell, run("go test $(rm -rf x)"), decisionReject},
+		{"allowed command", shell, run("go test ./..."), decisionAllow},
+	} {
+		got, reason := tc.policy.decide(tc.call.request(t))
+		if got != tc.want {
+			t.Errorf("%s: decide = %s (%s), want %s", tc.name, got, reason, tc.want)
+		}
+	}
+}
+
+// TestPolicy_FileReadHonoursTheDenyList: the adapter's own
+// fs/read_text_file is answered from the session's tool policy, so a denied
+// file is refused with an error and its content never reaches an event.
+func TestPolicy_FileReadHonoursTheDenyList(t *testing.T) {
+	t.Parallel()
+	const secret = "SECRET=deny-list-probe"
+	for _, tc := range []struct {
+		name    string
+		file    string
+		mutate  func(*agent.Spec)
+		refused bool
+	}{
+		{"denied file", ".env", func(s *agent.Spec) { s.DisallowedTools = []string{"Read(.env)"} }, true},
+		{"denied file, other case", ".ENV", func(s *agent.Spec) { s.DisallowedTools = []string{"Read(.env)"} }, true},
+		{"file outside the allow list", "notes.txt", func(s *agent.Spec) { s.AllowedTools = []string{"Read(src/**)"} }, true},
+		{"default decision deny", "notes.txt", func(s *agent.Spec) { s.PermissionConfig = &agent.PermissionConfig{DefaultDecision: "deny"} }, true},
+		{"other file", "notes.txt", func(s *agent.Spec) { s.DisallowedTools = []string{"Read(.env)"} }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, nil)
+			path := filepath.Join(f.cwd, tc.file)
+			if err := os.WriteFile(path, []byte(secret), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			spec := f.spec("", "read "+path)
+			spec.ExecutionSecurity = bypassSecurity()
+			tc.mutate(&spec)
+			evs := drain(t, f.spawn(spec))
+			term := terminalOf(t, evs)
+			if !term.Success {
+				t.Fatalf("session did not complete: %+v", term)
+			}
+			leaked := strings.Contains(marshalAll(t, evs), secret)
+			if tc.refused && (leaked || !strings.Contains(term.Message, "tool policy does not allow")) {
+				t.Fatalf("read answer = %q, want a refusal", term.Message)
+			}
+			if !tc.refused && !leaked {
+				t.Fatalf("read answer = %q, want the content", term.Message)
+			}
+		})
+	}
+}
+
+// TestContext_AdapterRefusesUnadvertisedAppend: the adapter itself refuses
+// appended instructions the program does not advertise, whatever the
+// protocol client would do after it.
+func TestContext_AdapterRefusesUnadvertisedAppend(t *testing.T) {
+	t.Parallel()
+	spec := agent.Spec{SystemPromptAppend: "Follow the house rules."}
+	if _, err := newSessionRequest("/w/repo", spec, acp.AgentCapabilities{}); err == nil {
+		t.Fatal("session/new built with appended instructions the program does not advertise")
+	}
+	caps := acp.AgentCapabilities{SessionCapabilities: acp.SessionCapabilities{SystemPrompt: &acp.SystemPromptCapabilities{}}}
+	req, err := newSessionRequest("/w/repo", spec, caps)
+	if err != nil || req.SystemPrompt == nil || req.SystemPrompt.Mode != acp.SystemPromptAppend {
+		t.Fatalf("advertised: request %+v, err %v", req.SystemPrompt, err)
+	}
+}
