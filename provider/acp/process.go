@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"time"
 )
 
 // Process is an agent child process with a Client on its standard input
@@ -33,7 +34,7 @@ type Process struct {
 // that is not an *os.File makes cmd.Wait wait until every holder of the
 // pipe closes it; set cmd.WaitDelay to bound that.
 //
-// End the process with Shutdown. If the agent exits on its own, its output
+// End the process with Shutdown or Close. If the agent exits on its own, its output
 // reaches end of file, calls in flight fail with ErrClosed wrapping io.EOF,
 // and Exited is closed. A grandchild the agent started that keeps the
 // agent's output open delays that end of file: calls in flight then stay
@@ -93,6 +94,21 @@ func (p *Process) ExitErr() error {
 	}
 }
 
+// ProcessCloseGrace is how long Process.Close lets the agent exit on its
+// own after its input closes before killing it. Call Shutdown to choose
+// the time.
+const ProcessCloseGrace = 2 * time.Second
+
+// Close stops the agent and reaps it: it is Shutdown with a deadline of
+// ProcessCloseGrace. The Client's own Close does not touch the process, so
+// a Process must be closed through this method or Shutdown. Safe to call
+// more than once and after Shutdown.
+func (p *Process) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), ProcessCloseGrace)
+	defer cancel()
+	return p.Shutdown(ctx)
+}
+
 // Pid returns the child's process id.
 func (p *Process) Pid() int { return p.cmd.Process.Pid }
 
@@ -112,7 +128,7 @@ func (p *Process) Shutdown(ctx context.Context) error {
 			_ = p.cmd.Process.Kill()
 			<-p.exited
 		}
-		_ = p.Close()
+		_ = p.Client.Close()
 		p.stopErr = p.waitErr
 	})
 	return p.stopErr

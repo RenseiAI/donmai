@@ -42,6 +42,11 @@ var (
 	// agent did not list in initialize.
 	ErrUnknownAuthMethod = errors.New("acp: auth method not advertised by the agent")
 
+	// ErrAbandonedTurnPending is wrapped by the error Prompt returns when
+	// its context ends while it waits for the agent to answer a turn an
+	// earlier Prompt on the same session abandoned.
+	ErrAbandonedTurnPending = errors.New("acp: an abandoned turn on this session has not been answered yet")
+
 	// ErrTerminalAuthMethod is returned by Authenticate for a method the
 	// agent advertised with type "terminal", which the specification says
 	// is never passed to authenticate. Nothing is sent.

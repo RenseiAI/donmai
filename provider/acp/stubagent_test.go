@@ -21,6 +21,7 @@ package acp_test
 //	wait-cancel  a permission request, then waits for session/cancel
 //	exit         one chunk, then the process exits with status 3
 //	steer        waits for a second prompt on the session, which steers it
+//	stall        a permission request, then the agent stops reading input
 //	quota        a quota notice as message text, then end_turn
 //	oversize     a message chunk of 64 KiB
 //	read <path>  asks the client for the file and reports what came back
@@ -127,6 +128,18 @@ func runStubAgent(spec string, in io.Reader, out io.Writer) int {
 			}
 		case m.ID == nil:
 			a.notification(m)
+		case m.Method == "session/prompt" && strings.Contains(string(m.Params), `"text":"stall"`):
+			// Ask permission, then stop reading input for good.
+			var p struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(m.Params, &p)
+			a.send(map[string]any{"jsonrpc": "2.0", "id": "agent-stall", "method": "session/request_permission", "params": map[string]any{
+				"sessionId": p.SessionID, "toolCall": map[string]any{"toolCallId": "t9"},
+				"options": []any{map[string]any{"optionId": "allow", "name": "Allow", "kind": "allow_once"}},
+			}})
+			time.Sleep(30 * time.Second)
+			return 0
 		default:
 			go a.request(m)
 		}

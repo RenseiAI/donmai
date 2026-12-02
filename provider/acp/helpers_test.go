@@ -277,7 +277,8 @@ func waitNoClientGoroutines(t *testing.T) {
 		buf = buf[:runtime.Stack(buf, true)]
 		var leaked []string
 		for _, g := range strings.Split(string(buf), "\n\n") {
-			if strings.Contains(g, "provider/acp.(*Client)") || strings.Contains(g, "provider/acp.(*Process)") {
+			if strings.Contains(g, "provider/acp.(*Client)") || strings.Contains(g, "provider/acp.(*Process)") ||
+				strings.Contains(g, "provider/acp.Start") {
 				leaked = append(leaked, g)
 			}
 		}

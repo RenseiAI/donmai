@@ -177,6 +177,12 @@ func (c *Client) handleResponse(m inbound) {
 		}
 		_, late := c.abandoned[id]
 		delete(c.abandoned, id)
+		// An abandoned prompt's answer ends that turn even if its id was
+		// already evicted from the late set.
+		if sid, ok := c.abandonedByID[id]; ok {
+			c.releaseTurnLocked(sid)
+			late = true
+		}
 		c.mu.Unlock()
 		if ok {
 			p <- m // buffered; never blocks
