@@ -195,6 +195,9 @@ func resolveProgram(fsys fileSystem, configured string) (program, error) {
 		return program{}, fmt.Errorf("%w: program path %q is not absolute; a relative path would resolve against the session's working directory",
 			agent.ErrProviderUnavailable, path)
 	}
+	if hasParentSegment(path) {
+		return program{}, fmt.Errorf("%w: program path %q contains a \"..\" segment", agent.ErrProviderUnavailable, path)
+	}
 	path = filepath.Clean(path)
 	if !allowedProgramName(path) {
 		return program{}, fmt.Errorf("%w: program %q is not named %s; only the installed program is launched, never a renamed copy",
@@ -212,6 +215,19 @@ func resolveProgram(fsys fileSystem, configured string) (program, error) {
 		return program{}, fmt.Errorf("%w: program %q is not a regular file", agent.ErrProviderUnavailable, path)
 	}
 	return program{path: path, resolved: resolved}, nil
+}
+
+// hasParentSegment reports whether the uncleaned path has a ".." segment.
+// Cleaning removes ".." by text alone, while the operating system follows a
+// link before applying it, so such a path can lead somewhere its cleaned
+// form does not; it is refused rather than resolved.
+func hasParentSegment(path string) bool {
+	for _, seg := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == filepath.Separator }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // realPath returns path cleaned and absolute with every symbolic link
@@ -395,6 +411,9 @@ func refuseExplicit(key, value, cwd string, login loginType) *EnvironmentRefused
 		for _, dir := range filepath.SplitList(value) {
 			if dir == "" || !filepath.IsAbs(dir) {
 				return &EnvironmentRefusedError{Variable: key, Reason: "has an entry that is relative"}
+			}
+			if hasParentSegment(dir) {
+				return &EnvironmentRefusedError{Variable: key, Reason: "has an entry with a \"..\" segment"}
 			}
 			if cwd == "" {
 				continue

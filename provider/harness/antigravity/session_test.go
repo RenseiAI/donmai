@@ -356,7 +356,7 @@ func TestCondition_SignInLinkRemoved(t *testing.T) {
 	}
 }
 
-// TestCondition_AuthorizationCodeIsOrdinaryText: the reviewer's probe. An
+// TestCondition_AuthorizationCodeIsOrdinaryText: an
 // answer showing authorization-request code ends normally; the link is a
 // placeholder and the rest of the answer is intact.
 func TestCondition_AuthorizationCodeIsOrdinaryText(t *testing.T) {

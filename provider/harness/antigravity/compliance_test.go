@@ -583,6 +583,34 @@ func TestRule8_EnvironmentCannotMoveTheSignIn(t *testing.T) {
 			t.Fatalf("PATH entry %q (real form of %q) was accepted", realCwd, f.cwd)
 		}
 	})
+	t.Run("PATH entry with a parent segment", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t, nil)
+		if err := os.MkdirAll(filepath.Join(f.cwd, "deep"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		out := t.TempDir()
+		if err := os.Symlink(filepath.Join(f.cwd, "deep"), filepath.Join(out, "deeplink")); err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range []string{
+			out + "/deeplink/../bin", // a link, then up: reaches the working directory
+			"/../usr/bin",            // first segment
+			"/usr/../usr/bin",        // middle segment
+			"/usr/bin/..",            // last segment
+		} {
+			spec := f.spec("", "hello")
+			spec.Env["PATH"] = entry
+			_, err := f.provider.Spawn(context.Background(), spec)
+			var refused *EnvironmentRefusedError
+			if !errors.As(err, &refused) {
+				t.Errorf("PATH entry %q: Spawn = %v, want refused", entry, err)
+			}
+		}
+		if _, err := resolveProgram(osFileSystem{}, out+"/deeplink/../agy"); err == nil || !strings.Contains(err.Error(), `".."`) {
+			t.Errorf("program path with a parent segment: %v, want refused", err)
+		}
+	})
 	t.Run("PATH entry that cannot be resolved", func(t *testing.T) {
 		t.Parallel()
 		f := newFixture(t, nil)
