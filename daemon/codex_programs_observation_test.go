@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -214,5 +215,81 @@ func TestScanObservations_CodexAccessProgramsSentinelsFiltered(t *testing.T) {
 	extraSlot := observation.SlotFor("codex", normalizeCodexProbeHome(a))
 	if len(bySlot[extraSlot]) != 2 {
 		t.Fatalf("filtered extra = %v, want blue plus notEnabled", bySlot[extraSlot])
+	}
+}
+
+// TestScanObservations_DefaultHomeRotationDoesNotMixAccounts pins the symlink
+// rotation hazard: repointing the default home onto an already-probed extra
+// must not mix the previous default identity and quota with the extra's
+// program groups. The default slot keeps the stored default evidence until
+// the next probe replaces it atomically.
+func TestScanObservations_DefaultHomeRotationDoesNotMixAccounts(t *testing.T) {
+	skipWithoutShell(t)
+	root := t.TempDir()
+	realA := filepath.Join(root, "real-a")
+	realB := filepath.Join(root, "real-b")
+	writeCodexHome(t, realA, "home-a")
+	writeCodexHome(t, realB, "home-b")
+	link := filepath.Join(root, "link-home")
+	if err := os.Symlink(realA, link); err != nil {
+		t.Fatalf("symlink default to A: %v", err)
+	}
+	bin := writeCodexCountingCLI(t, filepath.Join(root, "probes.log"))
+	t.Setenv("CODEX_HOME", link)
+	d := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessCodex: bin}})
+	d.config = &Config{QuotaProbeHomes: map[string][]string{agent.UsageHarnessCodex: {realB}}}
+	result, err := d.ScanObservations(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	defSlot := observation.SlotFor("codex", "")
+	bySlot := accessBySlot(t, result.Report)
+	if len(bySlot[defSlot]) != 1 || bySlot[defSlot][0]["state"] != "notEnabled" {
+		t.Fatalf("initial default = %v, want one notEnabled group from A", bySlot[defSlot])
+	}
+	extraSlot := observation.SlotFor("codex", normalizeCodexProbeHome(realB))
+	if len(bySlot[extraSlot]) != 1 || bySlot[extraSlot][0]["state"] != "unknown" {
+		t.Fatalf("initial extra = %v, want one unknown group from B", bySlot[extraSlot])
+	}
+	// Atomically repoint the default symlink onto the already-probed extra.
+	if err := os.Remove(link); err != nil {
+		t.Fatalf("remove link: %v", err)
+	}
+	if err := os.Symlink(realB, link); err != nil {
+		t.Fatalf("repoint link to B: %v", err)
+	}
+	// No new probe runs here: both cached reads must still pair A's identity
+	// and quota with A's groups, never A's identity with B's groups.
+	for _, rep := range []*observation.Report{mustObservationsNow(t, d), d.ObservationReport()} {
+		items, raw := decodeScanItems(t, rep)
+		var defItem map[string]any
+		for _, it := range items {
+			if it["slot"] == defSlot {
+				defItem = it
+			}
+		}
+		if defItem == nil {
+			t.Fatalf("default slot missing after rotation: %s", raw)
+		}
+		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "fixture-codex-a", "")
+		if defItem["itemKey"] != wantKey {
+			t.Fatalf("default itemKey = %v, want A's login %v after rotation: %s", defItem["itemKey"], wantKey, raw)
+		}
+		attrs, _ := defItem["attributes"].(map[string]any)
+		rawGroups, _ := json.Marshal(attrs["accessPrograms"])
+		var groups []map[string]any
+		if err := json.Unmarshal(rawGroups, &groups); err != nil {
+			t.Fatalf("decode groups: %v", err)
+		}
+		if len(groups) != 1 || groups[0]["state"] != "notEnabled" {
+			t.Fatalf("default groups after rotation = %s, want A's notEnabled, not B's unknown", rawGroups)
+		}
+		models, _ := json.Marshal(groups[0]["models"])
+		if string(models) != `["gpt-5.6-sol"]` {
+			t.Fatalf("default models after rotation = %s, want A's [gpt-5.6-sol]", models)
+		}
+		if strings.Contains(string(rawGroups), "gpt-6-sol") {
+			t.Fatalf("mixed B's program into default after rotation: %s", raw)
+		}
 	}
 }

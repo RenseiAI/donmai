@@ -35,6 +35,14 @@ type quotaState struct {
 
 	claudeAttempts map[string]claudeSlotAttempt
 	codexAttempts  map[string]codexSlotAttempt
+	// codexPrograms is the default Codex login's public access-program
+	// evidence, stored atomically with the default quota projection. It is
+	// the only source for the default slot's programs: the default slot
+	// never re-resolves the current default home to look up a different
+	// attempt, so repointing the default home onto an already-probed extra
+	// cannot mix the previous default identity and quota with the extra's
+	// groups.
+	codexPrograms []observation.AccessProgram
 }
 
 type codexSlotAttempt struct {
@@ -153,7 +161,9 @@ func copyAuthCheck(check *agent.UsageAuthCheck) *agent.UsageAuthCheck {
 // a successful probe replaces the published windows outright. Either
 // way the probe is a login check, stamped with the probe time. Every
 // attempt advances the probe clock, so retries stay inside the
-// 5-minute cadence even when the read fails.
+// 5-minute cadence even when the read fails. It carries no catalog
+// evidence, so it clears the default program groups alongside the
+// quota projection.
 func (q *quotaState) noteCodexProbe(accountID, plan string, probed agent.UsageLimits, at time.Time) {
 	if q == nil {
 		return
@@ -171,6 +181,7 @@ func (q *quotaState) noteCodexProbe(accountID, plan string, probed agent.UsageLi
 		q.codexID = accountID
 		q.codexPlan = plan
 	}
+	q.codexPrograms = nil
 }
 
 // noteClaudeProbe records one claude usage-read outcome under the same
@@ -293,7 +304,8 @@ func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed
 	if existing, ok := q.codexAttempts[home]; ok && existing.at.After(at) {
 		return
 	}
-	q.codexAttempts[home] = codexSlotAttempt{at: at, accountID: accountID, plan: plan, limits: probed, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at), programs: mapCodexPrograms(programs)}
+	mapped := mapCodexPrograms(programs)
+	q.codexAttempts[home] = codexSlotAttempt{at: at, accountID: accountID, plan: plan, limits: probed, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at), programs: mapped}
 	if !isDefault {
 		return
 	}
@@ -306,6 +318,7 @@ func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed
 		q.codexID = accountID
 		q.codexPlan = plan
 	}
+	q.codexPrograms = copyAccessPrograms(mapped)
 }
 
 func (q *quotaState) codexSlotAttempt(home string) (codexSlotAttempt, bool) {

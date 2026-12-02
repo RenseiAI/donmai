@@ -31,10 +31,10 @@ var subscriptionProviders = map[string]string{
 }
 
 // observationSlots snapshots every quota slot exactly once under the quota
-// mutex: the default accounts plus the default Codex evidence joined by the
-// default plan key (its public config home is empty), and each declared
-// extra joined by canonical home. Groups ride alongside quota so a scan, a
-// cached read and the heartbeat never observe a torn pairing.
+// mutex: the default accounts plus the default Codex evidence stored with
+// that default projection (its public config home is empty), and each
+// declared extra joined by canonical home. Groups ride alongside quota so a
+// scan, a cached read and the heartbeat never observe a torn pairing.
 func (d *Daemon) observationSlots() []quotaSlot {
 	if d == nil || d.quota == nil {
 		return nil
@@ -66,12 +66,11 @@ func (d *Daemon) observationSlots() []quotaSlot {
 			Limits: copyUsageLimits(q.muse), AuthCheck: copyAuthCheck(q.museAuth),
 		})
 	}
-	var defPrograms []observation.AccessProgram
-	if len(plan) > 0 {
-		if att, ok := q.codexAttempts[plan[0].key]; ok {
-			defPrograms = copyAccessPrograms(att.programs)
-		}
-	}
+	// The default programs ride with the default quota projection recorded
+	// in the same critical section, never with the current default plan key:
+	// repointing the default home onto an already-probed extra must not mix
+	// the previous default identity and quota with the extra's groups.
+	defPrograms := copyAccessPrograms(q.codexPrograms)
 	slots := []quotaSlot{{accounts: accounts, accessPrograms: defPrograms}}
 	if len(plan) <= 1 {
 		return slots
