@@ -342,7 +342,7 @@ func TestBudgetEnforcer_WrapUpPoint(t *testing.T) {
 // reasoning tokens ride the meter into the reported cost: per-call usage
 // accumulates them, a running-total ResultEvent reconciles them by
 // difference, and addCost sums them — while the token-cap meter counts
-// input + output plus cache reads at a tenth, never cache writes or
+// input + output plus cache reads at a tenth and cache writes in full, never
 // reasoning.
 func TestBudgetEnforcer_CarriesEveryTokenClass(t *testing.T) {
 	t.Parallel()
@@ -393,10 +393,15 @@ func TestBudgetEnforcer_CarriesEveryTokenClass(t *testing.T) {
 	if got == nil || *got != want {
 		t.Fatalf("reconciled cost = %+v; want %+v", got, want)
 	}
-	// 10 input + 400 output + 16,526 cache reads / 10 = 2,062; the 2,400
-	// cache writes and 80 reasoning tokens do not move the meter.
-	if rep := enf.Report(time.Now()); rep.ObservedTokens != 2_062 {
-		t.Fatalf("ObservedTokens = %d; want 2062 (input + output + cache reads / 10)", rep.ObservedTokens)
+	// 10 input + 400 output + 16,526 cache reads / 10 (1,652) + 2,400 cache
+	// writes = 4,462; the 80 reasoning tokens do not move the meter. (Before
+	// cache writes were counted the meter read 2,062.)
+	rep := enf.Report(time.Now())
+	if rep.ObservedTokens != 4_462 {
+		t.Fatalf("ObservedTokens = %d; want 4462 (input + output + cache reads / 10 + cache writes)", rep.ObservedTokens)
+	}
+	if rep.CacheWeights.CacheRead != 0.1 || rep.CacheWeights.CacheWrite != 1.0 || rep.CacheWeights.Rejected != nil {
+		t.Fatalf("CacheWeights = %+v; want the defaults 0.1 / 1.0", rep.CacheWeights)
 	}
 }
 
@@ -819,9 +824,15 @@ func TestBudgetEnforcer_CacheReadsMeterAtATenth(t *testing.T) {
 			wantBreach: "max-tokens exceeded: observed=1002 limit=1000",
 		},
 		{
-			name:       "cache writes never move the meter",
+			name:       "cache writes count in full",
 			events:     []agent.Event{call(100, 50, 0, 50_000)},
-			wantTokens: 150,
+			wantTokens: 50_150,
+			wantBreach: "max-tokens exceeded: observed=50150 limit=1000",
+		},
+		{
+			name:       "a few cache writes stay within the cap",
+			events:     []agent.Event{call(100, 50, 0, 800)},
+			wantTokens: 950,
 		},
 		{
 			name: "a running-total result meters its cache reads once",
@@ -1131,4 +1142,79 @@ func TestRun_PreStreamBudgetExpiryReportsBudgetExceeded(t *testing.T) {
 			t.Fatalf("BudgetBreach = %+v; an interactive session must not record a budget breach", res.BudgetBreach)
 		}
 	})
+}
+
+// TestBudgetEnforcer_CacheWeightsFromTheBudget pins the weight contract: the
+// weights ride the stage budget, an absent weight is the default, an explicit
+// weight is applied in integer arithmetic (the default 0.1 stays exactly
+// floor(n/10)), an invalid weight never applies and is named in the report,
+// and the report states the weights used.
+func TestBudgetEnforcer_CacheWeightsFromTheBudget(t *testing.T) {
+	t.Parallel()
+	f := func(v float64) *float64 { return &v }
+	usage := agent.LlmCallEvent{
+		InputTokens: 100, OutputTokens: 50, CachedInputTokens: 1_005, CacheWriteTokens: 300,
+		UsageSource: agent.LlmUsageProvider,
+	}
+	tests := []struct {
+		name         string
+		read, write  *float64
+		wantTokens   int64
+		wantRead     float64
+		wantWrite    float64
+		wantRejected int
+	}{
+		{"defaults", nil, nil, 100 + 50 + 100 + 300, 0.1, 1.0, 0},
+		{"explicit defaults match", f(0.1), f(1), 100 + 50 + 100 + 300, 0.1, 1.0, 0},
+		{"writes free, reads in full", f(1), f(0), 100 + 50 + 1_005, 1, 0, 0},
+		{"fractional write weight rounds down", nil, f(0.25), 100 + 50 + 100 + 75, 0.1, 0.25, 0},
+		{"negative read weight rejected", f(-1), nil, 100 + 50 + 100 + 300, 0.1, 1.0, 1},
+		{"NaN write weight rejected", nil, f(math.NaN()), 100 + 50 + 100 + 300, 0.1, 1.0, 1},
+		{"absurd weights rejected", f(1e9), f(math.Inf(1)), 100 + 50 + 100 + 300, 0.1, 1.0, 2},
+		{"weights of exactly the maximum are accepted", f(100), f(100), 100 + 50 + 100_500 + 30_000, 100, 100, 0},
+		{"a weight just above the maximum is rejected", f(100.0001), f(2.5), 100 + 50 + 100 + 750, 0.1, 2.5, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			enf := NewBudgetEnforcer(&prompt.StageBudget{MaxTokens: 1_000_000, CacheReadWeight: tt.read, CacheWriteWeight: tt.write}, time.Now())
+			if err := enf.ObserveEvent(usage); err != nil {
+				t.Fatalf("ObserveEvent: %v", err)
+			}
+			rep := enf.Report(time.Now())
+			if rep.ObservedTokens != tt.wantTokens {
+				t.Errorf("ObservedTokens = %d; want %d", rep.ObservedTokens, tt.wantTokens)
+			}
+			if rep.CacheWeights.CacheRead != tt.wantRead || rep.CacheWeights.CacheWrite != tt.wantWrite || len(rep.CacheWeights.Rejected) != tt.wantRejected {
+				t.Errorf("CacheWeights = %+v; want read %v write %v and %d rejected", rep.CacheWeights, tt.wantRead, tt.wantWrite, tt.wantRejected)
+			}
+		})
+	}
+}
+
+// TestWeightedTokens_DefaultReadWeightIsIntegerDivision pins that the default
+// 0.1 weight meters exactly as the former integer division by ten did.
+func TestWeightedTokens_DefaultReadWeightIsIntegerDivision(t *testing.T) {
+	t.Parallel()
+	for n := int64(0); n <= 200_000; n++ {
+		if got, want := weightedTokens(n, DefaultCacheReadWeight), n/10; got != want {
+			t.Fatalf("weightedTokens(%d, 0.1) = %d; want %d", n, got, want)
+		}
+	}
+	for _, tt := range []struct {
+		name   string
+		tokens int64
+		weight float64
+		want   int64
+	}{
+		{"saturates when the product overflows 128-bit scale", math.MaxInt64, MaxCacheWeight, math.MaxInt64},
+		{"saturates when the quotient exceeds int64", math.MaxInt64/100 + 1, MaxCacheWeight, math.MaxInt64},
+		{"just below the int64 limit is exact", math.MaxInt64 / 100, MaxCacheWeight, math.MaxInt64 / 100 * 100},
+		{"a scaled weight rounds half away from zero", 1_000_000, 0.0000016, 2},
+		{"a scaled weight below a half rounds to nothing", 1_000_000, 0.0000004, 0},
+	} {
+		if got := weightedTokens(tt.tokens, tt.weight); got != tt.want {
+			t.Errorf("%s: weightedTokens(%d, %v) = %d; want %d", tt.name, tt.tokens, tt.weight, got, tt.want)
+		}
+	}
 }

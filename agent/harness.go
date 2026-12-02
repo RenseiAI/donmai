@@ -51,6 +51,11 @@ const (
 	// anchors no matrix cell (matrix/cells.go) — it exists purely as an
 	// interactive spawn-mode row alongside claude/codex. W4.
 	HarnessShell HarnessName = "shell"
+	// HarnessAntigravity drives the user's installed `agy` program over the
+	// Agent Client Protocol (provider/harness/antigravity), one `agy acp`
+	// child per session. It launches the program only as installed and never
+	// handles its sign-in.
+	HarnessAntigravity HarnessName = "antigravity"
 )
 
 // HarnessCaps = today's flat agent-loop capabilities + the DRIVE surface.
@@ -152,6 +157,11 @@ type HarnessManifest struct {
 	// it can govern repository skills (skill_delivery.go). The zero value is
 	// a prompt-only harness that cannot suppress repository skills.
 	Skills SkillDeliveryProfile `json:"skills,omitzero"`
+	// Stability is the provider stability tier this harness declares
+	// (StabilityStable, StabilityBeta, StabilityUnstable). Empty reads as
+	// stable. A harness whose support cells are not yet proven by a smoke
+	// lane declares the tier the evidence supports, not the default.
+	Stability string `json:"stability,omitempty"`
 }
 
 // SpecAdmissionDenialCode classifies a typed denial of a requested Spec
@@ -290,6 +300,10 @@ func ValidateSpecCapabilities(spec Spec, manifest HarnessManifest) error {
 // to global (a bundled OSS harness applies everywhere). Signature is nil today
 // — signing is deferred for the two-axis manifests per ADR-2026-06-06.
 func (m HarnessManifest) Base() ProviderBase {
+	stability := m.Stability
+	if stability == "" {
+		stability = StabilityStable
+	}
 	return ProviderBase{
 		APIVersion: ProviderAPIVersion,
 		Family:     m.Family,
@@ -297,7 +311,7 @@ func (m HarnessManifest) Base() ProviderBase {
 		Name:       m.HumanLabel,
 		Version:    m.ContractABI,
 		Scope:      GlobalScope(),
-		Stability:  StabilityStable,
+		Stability:  stability,
 	}
 }
 

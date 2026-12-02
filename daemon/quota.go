@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/observation"
 	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 )
 
@@ -34,6 +35,14 @@ type quotaState struct {
 
 	claudeAttempts map[string]claudeSlotAttempt
 	codexAttempts  map[string]codexSlotAttempt
+	// codexPrograms is the default Codex login's public access-program
+	// evidence, stored atomically with the default quota projection. It is
+	// the only source for the default slot's programs: the default slot
+	// never re-resolves the current default home to look up a different
+	// attempt, so repointing the default home onto an already-probed extra
+	// cannot mix the previous default identity and quota with the extra's
+	// groups.
+	codexPrograms []observation.AccessProgram
 }
 
 type codexSlotAttempt struct {
@@ -42,6 +51,7 @@ type codexSlotAttempt struct {
 	plan      string
 	limits    agent.UsageLimits
 	auth      *agent.UsageAuthCheck
+	programs  []observation.AccessProgram
 }
 
 type claudeSlotAttempt struct {
@@ -151,7 +161,9 @@ func copyAuthCheck(check *agent.UsageAuthCheck) *agent.UsageAuthCheck {
 // a successful probe replaces the published windows outright. Either
 // way the probe is a login check, stamped with the probe time. Every
 // attempt advances the probe clock, so retries stay inside the
-// 5-minute cadence even when the read fails.
+// 5-minute cadence even when the read fails. It carries no catalog
+// evidence, so it clears the default program groups alongside the
+// quota projection.
 func (q *quotaState) noteCodexProbe(accountID, plan string, probed agent.UsageLimits, at time.Time) {
 	if q == nil {
 		return
@@ -169,6 +181,7 @@ func (q *quotaState) noteCodexProbe(accountID, plan string, probed agent.UsageLi
 		q.codexID = accountID
 		q.codexPlan = plan
 	}
+	q.codexPrograms = nil
 }
 
 // noteClaudeProbe records one claude usage-read outcome under the same
@@ -240,7 +253,44 @@ func (q *quotaState) claudeSlotAttempt(home string) (claudeSlotAttempt, bool) {
 	return attempt, ok
 }
 
-func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed agent.UsageLimits, at time.Time, isDefault bool) {
+// mapCodexPrograms translates provider program groups into public
+// observation groups, owning every model slice. The observation encoder
+// still allowlists models and tiers, so this mapping only renames fields.
+func mapCodexPrograms(groups []providercodex.AccessProgramGroup) []observation.AccessProgram {
+	if len(groups) == 0 {
+		return nil
+	}
+	out := make([]observation.AccessProgram, 0, len(groups))
+	for _, g := range groups {
+		models := make([]string, len(g.Models))
+		copy(models, g.Models)
+		out = append(out, observation.AccessProgram{
+			ProgramID: g.Program,
+			State:     string(g.State),
+			Tier:      g.Tier,
+			Models:    models,
+		})
+	}
+	return out
+}
+
+func copyAccessPrograms(src []observation.AccessProgram) []observation.AccessProgram {
+	if src == nil {
+		return nil
+	}
+	out := make([]observation.AccessProgram, len(src))
+	for i, g := range src {
+		out[i] = g
+		if g.Models != nil {
+			models := make([]string, len(g.Models))
+			copy(models, g.Models)
+			out[i].Models = models
+		}
+	}
+	return out
+}
+
+func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed agent.UsageLimits, programs []providercodex.AccessProgramGroup, at time.Time, isDefault bool) {
 	if q == nil {
 		return
 	}
@@ -250,12 +300,24 @@ func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed
 		q.codexAttempts = make(map[string]codexSlotAttempt)
 	}
 	// Ordered writes: a late completion from an older attempt never
-	// replaces a newer result, for the slot or the default projection.
+	// replaces a newer result for its slot. The default projection has
+	// its own clock: a stale default attempt that started before a newer
+	// scan published must not regress the default identity, quota and
+	// programs, even when its slot key differs after a home rotation.
+	// The slot write still lands so a re-declared home keeps its latest
+	// reading, but the default stays paired with its own publication.
 	if existing, ok := q.codexAttempts[home]; ok && existing.at.After(at) {
 		return
 	}
-	q.codexAttempts[home] = codexSlotAttempt{at: at, accountID: accountID, plan: plan, limits: probed, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at)}
+	mapped := mapCodexPrograms(programs)
+	q.codexAttempts[home] = codexSlotAttempt{at: at, accountID: accountID, plan: plan, limits: probed, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at), programs: mapped}
 	if !isDefault {
+		return
+	}
+	// Stale default completion: the default already moved forward on a
+	// newer attempt start, so keep the paired identity, quota and
+	// programs instead of republishing the older login alongside them.
+	if !q.codexAt.IsZero() && q.codexAt.After(at) {
 		return
 	}
 	q.codex = agent.ResolveUsageLimitsAfterProbe(q.codex, &probed)
@@ -267,6 +329,7 @@ func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed
 		q.codexID = accountID
 		q.codexPlan = plan
 	}
+	q.codexPrograms = copyAccessPrograms(mapped)
 }
 
 func (q *quotaState) codexSlotAttempt(home string) (codexSlotAttempt, bool) {

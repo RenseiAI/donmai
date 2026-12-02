@@ -1,0 +1,19 @@
+{
+  "candidates": [
+    {
+      "index": 0,
+      "content": {
+        "role": "model",
+        "parts": [{ "text": "{\"answer\":\"fixture\"}" }]
+      },
+      "finishReason": "STOP"
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 40,
+    "candidatesTokenCount": 6,
+    "totalTokenCount": 46
+  },
+  "modelVersion": "gemini-3.5-flash",
+  "responseId": "fixture-structured"
+}

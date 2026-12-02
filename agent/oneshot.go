@@ -173,6 +173,11 @@ drain:
 				if !e.Success {
 					failErr = fmt.Errorf("oneshot: session failed: %s", strings.Join(e.Errors, "; "))
 				}
+				// The terminal result ends the one-shot. A harness that keeps
+				// its event channel open after the result (to accept a steering
+				// message) must not pin the completion until the context ends;
+				// the deferred Stop releases the session.
+				break drain
 			case ErrorEvent:
 				// An error the session continues past is not its failure.
 				if !e.SessionContinues {

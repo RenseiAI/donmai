@@ -385,7 +385,7 @@ jobs:
         uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
 
       # Reject a retry over an already-public release before GoReleaser can
-      # touch it. Pinned v2.17.1 preserves the existing draft flag when the
+      # touch it. Pinned v2.20.3 preserves the existing draft flag when the
       # tag already has a release, so building over a public release would
       # upload missing assets to that public release before inspection
       # despite `--draft`. A missing release ("release not found") and an
@@ -423,12 +423,12 @@ jobs:
       # The draft holds the exact bytes inspection approves: the publish step
       # below only flips the draft flag and never rebuilds, so the recorded
       # digests attest to the public artifacts. A second `release --clean`
-      # would wipe dist and recompile (pinned v2.17.1 has no publish-only
+      # would wipe dist and recompile (pinned v2.20.3 has no publish-only
       # command: its dist pipe fails on a non-empty dist without --clean,
       # and CleanPipe removes dist), discarding the inspected bytes — Apple
       # signing alone can change bytes between runs — so it must never come back.
       # The tap upload is suppressed here (the verified Homebrew policy is
-      # ignored for this one build): pinned v2.17.1 runs the cask publisher
+      # ignored for this one build): pinned v2.20.3 runs the cask publisher
       # even with `--draft`, so an automatic stable build would update the
       # public cask while the referenced release is still private. The cask
       # file is still generated into dist/homebrew for the gated tap step
@@ -439,7 +439,7 @@ jobs:
         with:
           # Keep the verified pipeline order fixed: binary_signs -> archives ->
           # checksums -> signs. Upgrade only with a source/docs re-verification.
-          version: "v2.17.1"
+          version: "v2.20.3"
           args: release --clean --draft --config ${{ runner.temp }}/goreleaser.yaml
 
       - name: Verify release binaries

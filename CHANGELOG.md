@@ -8,7 +8,30 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
-No unreleased changes.
+### Features
+
+- A launch can carry an optional `coordinationGuidance` block that the runner renders verbatim in the system prompt, after the operating rules and before the repository-specific and kit sections. An absent or empty block leaves the system prompt byte-identical. The block has no size limit and is never evaluated as a template. A launch with a receipted operational payload takes the block only from inside that payload.
+- The token budget takes two optional settings from the session's stage budget: `cacheReadWeight` (default 0.1) and `cacheWriteWeight` (default 1.0), each from 0 to 100. The budget report states the weights used. A weight outside that range is rejected and its default stands.
+
+### Changes
+
+- Cache writes now count at full weight toward the token cap by default (`cacheWriteWeight` 1.0); they counted as nothing before, so an existing session that rebuilds its cache reaches the same cap sooner. Cache reads keep their default weight of 0.1 (`cacheReadWeight`).
+
+## v0.73.23 — 2026-12-02
+
+### Chores
+
+- Harness adapters can drive agents over the Agent Client Protocol
+- The Gemini loop runs the shared conformance suite and offers only tools it can run
+- Attach access-program evidence to subscription-login observations
+
+## v0.73.22 — 2026-12-02
+
+### Chores
+
+- Relicense under the Apache License, Version 2.0
+- Adapters report cache writes per lifetime, and the opencode adapter reports cache use
+- The live step heartbeat carries cache reads and both cache-write lifetimes
 
 ## v0.73.21 — 2026-12-01
 

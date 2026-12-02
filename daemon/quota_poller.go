@@ -146,7 +146,7 @@ func codexQuotaProbe(codexBin string, hostAuth bool, extraHomes []string) quotaP
 			if len(plan) > 0 {
 				defKey = plan[0].key
 			}
-			q.recordCodexSlotAttempt(defKey, "", "", agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "Codex did not answer the usage request."), at, true)
+			q.recordCodexSlotAttempt(defKey, "", "", agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "Codex did not answer the usage request."), nil, at, true)
 			return
 		}
 		for _, slot := range buildCodexScanPlan(homes) {
@@ -155,9 +155,9 @@ func codexQuotaProbe(codexBin string, hostAuth bool, extraHomes []string) quotaP
 			}
 			slotCtx, cancel := context.WithTimeout(ctx, quotaProbeTimeout)
 			at := time.Now()
-			accountID, plan, probed := probeCodexSlot(slotCtx, codexBin, hostAuth, slot.dir)
+			res := probeCodexSlot(slotCtx, codexBin, hostAuth, slot.dir)
 			cancel()
-			q.recordCodexSlotAttempt(slot.key, accountID, plan, probed, at, slot.isDefault)
+			q.recordCodexSlotAttempt(slot.key, res.AccountID, res.Plan, res.Limits, res.Programs, at, slot.isDefault)
 			if ctx.Err() != nil {
 				return
 			}
@@ -165,14 +165,16 @@ func codexQuotaProbe(codexBin string, hostAuth bool, extraHomes []string) quotaP
 	}
 }
 
-// probeCodexSlot runs one codex quota read through the probe-owned
-// app-server, bound by ctx from construction through shutdown. An empty
-// homeDir omits the login selector and reads the default login; a
-// non-empty value is an explicit absolute config directory whose auth.json
-// is projected into the probe's isolated home. A missing or unreadable
-// home yields an unanswered failure, never a verdict.
-func probeCodexSlot(ctx context.Context, codexBin string, hostAuth bool, homeDir string) (string, string, agent.UsageLimits) {
-	return providercodex.ProbeQuotaForLogin(ctx, providercodex.Options{
+// probeCodexSlot runs one codex quota read plus its public access-program
+// catalog through the probe-owned app-server, bound by ctx from
+// construction through shutdown. An empty homeDir omits the login selector
+// and reads the default login; a non-empty value is an explicit absolute
+// config directory whose auth.json is projected into the probe's isolated
+// home. A missing or unreadable home yields an unanswered failure, never a
+// verdict. A failed catalog walk preserves successful quota with zero
+// groups; cancellation clears identity, quota and groups together.
+func probeCodexSlot(ctx context.Context, codexBin string, hostAuth bool, homeDir string) providercodex.QuotaAndPrograms {
+	return providercodex.ProbeQuotaAndProgramsForLogin(ctx, providercodex.Options{
 		CodexBin:         codexBin,
 		HostSessionAuth:  hostAuth,
 		HandshakeTimeout: quotaProbeTimeout / 2,

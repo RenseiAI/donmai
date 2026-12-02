@@ -310,6 +310,11 @@ type SessionDetail struct {
 	// not dropped by the strict JSON decoder.
 	MemoryBlock string `json:"memoryBlock,omitempty"`
 
+	// CoordinationGuidance forwards the optional control-plane guidance block
+	// from PollWorkItem onto the runner's QueuedWork. Consumed by
+	// prompt/builder.go, which renders it after the operating rules.
+	CoordinationGuidance string `json:"coordinationGuidance,omitempty"`
+
 	// ── Interactive run-mode fields (Wave 2 donmai wire-plumbing) ─
 	//
 	// Mode forwards the run-mode discriminant from PollWorkItem onto the

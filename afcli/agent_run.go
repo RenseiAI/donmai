@@ -1783,6 +1783,7 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 			McpServers:           detailMCPServers(d.McpServers),
 			Skills:               detailSkills(d.Skills),
 			MemoryBlock:          d.MemoryBlock,
+			CoordinationGuidance: d.CoordinationGuidance,
 			ContinuePullRequest:  detailContinuePullRequest(d.ContinuePullRequest),
 			Delivery:             detailDeliveryPolicy(d.Delivery),
 			Mode:                 d.Mode,

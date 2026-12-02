@@ -251,6 +251,8 @@ func (b *Builder) buildRaymond(qw QueuedWork, hasStagePrompt bool) (system, user
 		"ref":            strings.TrimSpace(qw.Ref),
 		"append":         strings.TrimSpace(b.SystemAppend),
 		"skillAppend":    strings.TrimSpace(b.SkillAppend),
+
+		"coordinationGuidance": strings.TrimSpace(qw.CoordinationGuidance),
 	}
 	systemTmplName := systemTemplateNameRaymond(qw)
 	systemBuf, err := b.Registry.Render(systemTmplName, sysCTX)
@@ -438,6 +440,10 @@ type systemTmplData struct {
 	Repository     string
 	Ref            string
 	Append         string
+	// CoordinationGuidance is the control-plane-supplied guidance block,
+	// rendered verbatim (never evaluated as a template) after the
+	// operating rules. Empty renders nothing.
+	CoordinationGuidance string
 	// SkillAppend carries the kit-provided skill bodies joined by blank
 	// lines (in kit-priority order). Rendered under a "# Kit Skills"
 	// heading when non-empty.
@@ -543,6 +549,8 @@ func systemTemplateData(qw QueuedWork, appendBlock, skillAppend string) systemTm
 		Ref:            strings.TrimSpace(qw.Ref),
 		Append:         strings.TrimSpace(appendBlock),
 		SkillAppend:    strings.TrimSpace(skillAppend),
+
+		CoordinationGuidance: strings.TrimSpace(qw.CoordinationGuidance),
 	}
 }
 

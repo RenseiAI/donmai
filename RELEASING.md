@@ -89,7 +89,7 @@ does not establish public acceptance.
 - A clean, current `main` checkout.
 - Go 1.26.11 or newer. `go.mod` is the canonical toolchain floor used by CI,
   security scanning, E2B builds, and release builds.
-- GoReleaser v2.17.1 for local dry-runs. The release workflow pins this exact
+- GoReleaser v2.20.3 for local dry-runs. The release workflow pins this exact
   version because its verified phase order is part of the signing contract.
 - GitHub CLI authenticated to `RenseiAI/donmai`.
 - A tag-signing key configured for Git (`user.signingkey` and the matching
@@ -712,7 +712,7 @@ release assets. Do not hand-edit the generated cask in this repository.
 ## macOS signing and notarization
 
 The release job runs on macOS and imports the Developer ID Application
-certificate into an ephemeral keychain. GoReleaser v2.17.1 runs the relevant
+certificate into an ephemeral keychain. GoReleaser v2.20.3 runs the relevant
 phases in this order:
 
 ```text

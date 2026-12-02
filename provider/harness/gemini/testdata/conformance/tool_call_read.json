@@ -1,0 +1,21 @@
+{
+  "candidates": [
+    {
+      "index": 0,
+      "content": {
+        "role": "model",
+        "parts": [
+          { "functionCall": { "id": "call-read-1", "name": "Read", "args": { "path": "notes.txt" } } }
+        ]
+      },
+      "finishReason": "STOP"
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 30,
+    "candidatesTokenCount": 8,
+    "totalTokenCount": 38
+  },
+  "modelVersion": "gemini-3.5-flash",
+  "responseId": "fixture-tool-call"
+}

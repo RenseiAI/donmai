@@ -277,6 +277,11 @@ type PollWorkItem struct {
 	// SystemPromptOverride (v0.9.3). Opaque forwarder only.
 	MemoryBlock string `json:"memoryBlock,omitempty"`
 
+	// CoordinationGuidance is the optional control-plane guidance block. The
+	// daemon forwards it opaquely onto SessionDetail; the runner's prompt
+	// builder renders it after the operating rules.
+	CoordinationGuidance string `json:"coordinationGuidance,omitempty"`
+
 	// ── Interactive run-mode fields (Wave 2 donmai wire-plumbing) ─
 	//
 	// Mode is the run-mode discriminant ("" = headless, "interview" =
@@ -385,6 +390,10 @@ type PollStageBudget struct {
 	MaxDurationSeconds int   `json:"maxDurationSeconds,omitempty"`
 	MaxSubAgents       *int  `json:"maxSubAgents,omitempty"`
 	MaxTokens          int64 `json:"maxTokens,omitempty"`
+	// CacheReadWeight and CacheWriteWeight are optional token-meter weights
+	// for cache reads and writes; absent means the runner defaults.
+	CacheReadWeight  *float64 `json:"cacheReadWeight,omitempty"`
+	CacheWriteWeight *float64 `json:"cacheWriteWeight,omitempty"`
 }
 
 // PollMCPServer mirrors agent.MCPServerConfig for the daemon package so the
@@ -1896,6 +1905,7 @@ func PollItemToSessionDetail(item PollWorkItem, projects []ProjectConfig, platfo
 		McpServers:              item.McpServers,
 		Skills:                  item.Skills,
 		MemoryBlock:             item.MemoryBlock,
+		CoordinationGuidance:    item.CoordinationGuidance,
 		ContinuePullRequest:     item.ContinuePullRequest,
 		Delivery:                item.Delivery,
 		Mode:                    item.Mode,

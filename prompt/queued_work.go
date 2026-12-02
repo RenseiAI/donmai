@@ -333,6 +333,20 @@ type QueuedWork struct {
 	// SystemPromptOverride wire-gap precedent (silent-drop hazard).
 	MemoryBlock string `json:"memoryBlock,omitempty"`
 
+	// CoordinationGuidance is an optional block of guidance text supplied by
+	// the control plane. The system templates render it verbatim (surrounding
+	// whitespace trimmed, content never evaluated as a template, no size
+	// bound) immediately after the operating rules, which is the end of the
+	// text that is identical for every session of the same kind, and before
+	// the repository-specific and kit sections. Empty or whitespace-only
+	// renders nothing: the system prompt is byte-identical to one built
+	// without the field. Threaded through every wire hop like MemoryBlock.
+	// A launch that carries a receipted operational payload takes the block
+	// only from inside that payload; a top-level-only copy is dropped.
+	//
+	// Wire shape: "coordinationGuidance" (camelCase, omitempty).
+	CoordinationGuidance string `json:"coordinationGuidance,omitempty"`
+
 	// ── Interactive run-mode fields (Wave 2 donmai wire-plumbing) ─
 	//
 	// Mode is the run-mode discriminant. "" or absent = normal headless
@@ -579,10 +593,22 @@ type StageBudget struct {
 	MaxSubAgents *int `json:"maxSubAgents,omitempty"`
 
 	// MaxTokens is the cap on total token consumption (input + output
-	// across all turns, plus cache-read tokens at one tenth of their
-	// count, summed from per-turn ResultEvent.Cost or the roll-up
+	// across all turns, plus cache-read and cache-write tokens at their
+	// weights, summed from per-turn ResultEvent.Cost or the roll-up
 	// CostData on terminal). 0 = no cap.
 	MaxTokens int64 `json:"maxTokens,omitempty"`
+
+	// CacheReadWeight is the weight a cache-read token carries on the
+	// MaxTokens meter. nil (absent) = the runner default, 0.1. A pointer
+	// because an explicit 0 (cache reads do not count) is meaningful.
+	// A value that is negative, not a number, or above 100 is rejected and
+	// the default stands; the budget report names the rejection.
+	CacheReadWeight *float64 `json:"cacheReadWeight,omitempty"`
+
+	// CacheWriteWeight is the weight a cache-write token carries on the
+	// MaxTokens meter. nil (absent) = the runner default, 1.0. Same rules
+	// as CacheReadWeight.
+	CacheWriteWeight *float64 `json:"cacheWriteWeight,omitempty"`
 }
 
 // SkillSpec is one skill carried by the work item. It is the shared 1.0

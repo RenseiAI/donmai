@@ -445,7 +445,7 @@
         "oneShot": true,
         "nativeJsonMode": true,
         "toolPermissionFormat": "gemini",
-        "streamingTransport": "sse",
+        "streamingTransport": "none",
         "interactivePty": false,
         "noticeDelivery": "in-box-loop",
         "drives": [

@@ -1,0 +1,21 @@
+{
+  "candidates": [
+    {
+      "index": 0,
+      "content": {
+        "role": "model",
+        "parts": [{ "text": "The file says: {{ECHO}}" }]
+      },
+      "finishReason": "STOP"
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 60,
+    "cachedContentTokenCount": 20,
+    "candidatesTokenCount": 10,
+    "thoughtsTokenCount": 5,
+    "totalTokenCount": 75
+  },
+  "modelVersion": "gemini-3.5-flash",
+  "responseId": "fixture-tool-final"
+}

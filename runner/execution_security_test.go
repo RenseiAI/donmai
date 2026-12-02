@@ -393,8 +393,9 @@ func TestRun_ExecutionSecurityReportAndRefusal(t *testing.T) {
 // TestTranslatedSpecOffersGeminiItsNativeTools goes from the runner's
 // translated spec for work with no configured allow list, through the
 // gemini-direct provider, to the request the model receives: removing the
-// runner's hidden allow list must not remove the native tools it used to
-// declare.
+// runner's hidden allow list must not remove the native tools the harness
+// can run: with no configured list the model is offered the harness's whole
+// executable native surface, and nothing it cannot execute.
 func TestTranslatedSpecOffersGeminiItsNativeTools(t *testing.T) {
 	t.Parallel()
 	var (
@@ -444,7 +445,7 @@ func TestTranslatedSpecOffersGeminiItsNativeTools(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if got, want := strings.Join(tools, ","), "Bash,Edit,Write,Read,Grep,Glob,Task"; got != want {
+	if got, want := strings.Join(tools, ","), "Bash,Edit,Write,Read"; got != want {
 		t.Fatalf("declared tools = %s, want %s", got, want)
 	}
 }

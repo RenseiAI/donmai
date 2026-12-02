@@ -1,12 +1,12 @@
 // Package gemini is the agent.Provider implementation for Google's
 // native Gemini API
-// (https://ai.google.dev/api/generate-content#streamgeneratecontent).
+// (https://ai.google.dev/api/generate-content).
 //
 // This is distinct from a "gemini" backend reached via A2A — that
 // route lives in a separate provider package and goes through the A2A
 // JSON-RPC bridge. Here we speak HTTP directly to
-// generativelanguage.googleapis.com using the official server-sent
-// events (SSE) streaming endpoint.
+// generativelanguage.googleapis.com using the generateContent endpoint,
+// one JSON request and response per turn (no streaming).
 //
 // Auth: the constructor probes for GEMINI_API_KEY (preferred) or
 // GOOGLE_API_KEY in the environment. Missing key → wrapped
@@ -23,8 +23,9 @@
 // Per-Spawn credentials resolve from Spec.Env[GEMINI_API_KEY] then
 // Spec.Env[GOOGLE_API_KEY] then the construction-time fallback,
 // supporting per-session BYOK + rotation. TotalCostUsd is computed from
-// dispatcher-supplied per-model prices (Spec.ProviderConfig) with a
-// per-model USD fallback pricing table.
+// dispatcher-supplied per-model prices (Spec.ProviderConfig), with a
+// fallback price table only for the catalogue models; any other model with
+// no supplied price reports zero cost.
 //
 // Conversation model: Gemini's REST endpoint is stateless AND does not
 // execute tools — it returns functionCall parts and expects the caller
@@ -57,6 +58,4 @@
 //   - mcp.go               — in-box MCP bridge (dial, discover, route)
 //   - event_mapping.go     — generateContent response → agent.Event
 //   - handle.go            — Handle impl + multi-turn driver goroutine
-//
-// A native Gemini runner is tracked as follow-up work.
 package gemini

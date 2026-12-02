@@ -161,9 +161,15 @@ homebrew_casks:
     # Clear the quarantine flag on the installed binary so the first launch
     # after `brew install` or `brew upgrade` does not hang on an approval
     # prompt. The hook is brand-neutral and runs only on the installed copy.
+    # Declarative install steps render as `postflight_steps` (Homebrew's
+    # structured stanza). The legacy `install` hook renders as `postflight`,
+    # which Homebrew deprecates, so it must not come back.
     hooks:
       post:
-        install: 'system_command "/usr/bin/xattr", args: ["-d", "com.apple.quarantine", "#{staged_path}/donmai"]'
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/donmai"]
+          end
 
 checksum:
   name_template: "checksums.txt"
