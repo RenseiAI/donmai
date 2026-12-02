@@ -101,6 +101,11 @@ func (p *Provider) CheckLogin(ctx context.Context, dir string) LoginCheck {
 // ReadUsage runs the program's documented usage read once, in dir, and
 // parses its report.
 //
+// dir must be an absolute directory the runner owns for this purpose,
+// never a session's working tree or any repository checkout: the program
+// may read commands and rules from its working directory, and a
+// repository could define its own command under the same name.
+//
 // The read goes through the same path as a session launch: the program
 // resolved in New, launched by its absolute path with the name it was
 // found under as argv[0], refused when it lies inside dir, and given the
@@ -115,9 +120,9 @@ func (p *Provider) CheckLogin(ctx context.Context, dir string) LoginCheck {
 // each call is one run of the program, and how often to call it is the
 // caller's decision.
 func (p *Provider) ReadUsage(ctx context.Context, dir string) UsageReading {
-	at := time.Now()
+	at, started := p.now(), time.Now()
 	failed := func(reason string) UsageReading {
-		p.logger.Info("antigravity: usage read did not finish", "reason", reason, "elapsed", time.Since(at).String())
+		p.logger.Info("antigravity: usage read did not finish", "reason", reason, "elapsed", time.Since(started).String())
 		return usageFailed(at)
 	}
 	if ctx == nil {
@@ -158,14 +163,17 @@ func (p *Provider) ReadUsage(ctx context.Context, dir string) UsageReading {
 		return failed("timed out or cancelled")
 	}
 	var exitErr *exec.ExitError
-	if runErr != nil && !errors.As(runErr, &exitErr) {
+	switch {
+	case errors.Is(runErr, exec.ErrWaitDelay):
+		return failed("the program exited but a process it started kept its output open")
+	case runErr != nil && !errors.As(runErr, &exitErr):
 		return failed("the program did not start")
 	}
 	reading := usageUnrecognized(at)
 	if !out.overflow {
 		reading = parseUsageReport(out.Bytes(), runErr == nil, at)
 	}
-	p.logger.Info("antigravity: usage read", "elapsed", time.Since(at).String(), "exitCode", cmd.ProcessState.ExitCode(),
+	p.logger.Info("antigravity: usage read", "elapsed", time.Since(started).String(), "exitCode", cmd.ProcessState.ExitCode(),
 		"verdict", string(reading.Check.Verdict), "windows", len(reading.Limits.Windows), "skipped", reading.Skipped, "condition", conditionName(reading.Condition))
 	return reading
 }
@@ -237,8 +245,9 @@ func usageCondition(at time.Time, c *ConditionError) UsageReading {
 //     is one window whose id is the bucket id: weekly windows are
 //     agent.UsageWindowWeekly, five-hour windows agent.UsageWindowSession.
 //     A bucket without a remaining fraction in range, with an unknown
-//     window name, with an unreadable reset time or marked disabled is
-//     skipped and counted, never read as zero or as unlimited. At least
+//     window name, with a reset that is unreadable, in the past (less
+//     resetSkew) or further ahead than the window's own length, or marked
+//     disabled is skipped and counted, never read as zero or as unlimited. At least
 //     one bucket must map, else the report is unrecognized.
 //  2. An error: one JSON object, from any exit status, with an "error"
 //     object. A numeric "code" of -32000 (the program's
@@ -291,22 +300,18 @@ func decodeOne(text string, v any) bool {
 	return errors.Is(dec.Decode(&extra), io.EOF)
 }
 
+// classifyUsageError reads the report's error object as a protocol
+// error, whatever the types of its fields: an account refusal anywhere in
+// it first, then a numeric code of -32000 as sign-in required, then any
+// other row of the refusal table.
 func classifyUsageError(raw json.RawMessage) *ConditionError {
-	var e struct {
-		Code    *float64 `json:"code"`
-		Message string   `json:"message"`
-	}
+	var e map[string]any
 	if json.Unmarshal(raw, &e) != nil {
 		return nil
 	}
-	if e.Code != nil && *e.Code == acp.CodeAuthRequired {
+	c := classifyProtocolError("", raw, false)
+	if code, ok := e["code"].(float64); ok && code == acp.CodeAuthRequired && !accountRefusal(c) {
 		return signInRequired(nil)
-	}
-	c := classifyStructured(raw)
-	if c == nil || c.Code == "429" {
-		if t := classifyErrorText(e.Message); t != nil {
-			c = t
-		}
 	}
 	return c
 }
@@ -384,6 +389,12 @@ func quotaWindowFor(id string, body json.RawMessage, at time.Time) (agent.UsageW
 	case b.ResetTime != nil:
 		t, err := time.Parse(time.RFC3339, strings.TrimSpace(*b.ResetTime))
 		if err != nil {
+			return agent.UsageWindow{}, "", false
+		}
+		// A window resets within its own length after the read. A reset
+		// in the past would read a full window as available; one beyond
+		// the window's length is not this window's.
+		if resetInstant(t, at, time.Duration(mins)*time.Minute) == "" {
 			return agent.UsageWindow{}, "", false
 		}
 		w.ResetsAt = agent.ISOTime(t)

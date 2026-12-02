@@ -33,7 +33,9 @@ package antigravity
 //	suspended-error     an error answer whose data carries TOS_VIOLATION
 //	validation-error    an error answer whose data carries VALIDATION_REQUIRED
 //	subscription-error  an error answer whose data carries SUBSCRIPTION_REQUIRED
-//	quota-reset-error   an error answer carrying a quota code and a reset instant
+//	quota-reset-error   an error answer carrying a quota code and a reset
+//	                    instant two hours after the answer
+//	error-json <object> an error answer that is <object> as given
 //	refusal-stop        answers, then ends the turn with stop reason "refusal"
 //	abnormal-error      an error answer with no recognized code
 //
@@ -50,6 +52,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -405,9 +408,11 @@ func (a *stubAgent) prompt(m stubMsg) {
 		a.send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{
 			"code": -32603, "message": "quota",
 			"data": map[string]any{"error": map[string]any{"code": 429, "details": []any{
-				map[string]any{"reason": "QUOTA_EXHAUSTED", "metadata": map[string]any{"quotaResetTimeStamp": "2030-01-02T03:04:05Z"}},
+				map[string]any{"reason": "QUOTA_EXHAUSTED", "metadata": map[string]any{"quotaResetTimeStamp": time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)}},
 			}}},
 		}})
+	case strings.HasPrefix(text, "error-json "):
+		a.send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": json.RawMessage(strings.TrimPrefix(text, "error-json "))})
 	case text == "refusal-stop":
 		a.chunk(sid, "m1", "I can't help with that.")
 		end("refusal")

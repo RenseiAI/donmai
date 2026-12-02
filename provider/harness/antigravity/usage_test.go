@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,11 +21,17 @@ import (
 // The headless stub: what the program does when started as `agy -p ...`.
 // It writes what it saw to stubReportEnv, prints the file named by
 // stubUsageOutEnv and exits with the status in stubUsageExitEnv. With the
-// script flag "usage-hang" it never exits.
+// script flag "usage-hang" it never exits; with "usage-orphan" it first
+// starts a child of its own, writes the child's pid to stubChildPIDEnv,
+// and never exits.
 const (
 	stubUsageOutEnv  = "ACPSTUB_USAGE_OUT"
 	stubUsageExitEnv = "ACPSTUB_USAGE_EXIT"
+	stubChildPIDEnv  = "ACPSTUB_CHILD_PID"
 )
+
+// readTime is the clock every usage fixture is read at.
+var readTime = time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
 
 type headlessReport struct {
 	Argv0   string   `json:"argv0"`
@@ -42,6 +51,13 @@ func runStubHeadless(script string) int {
 	if path := os.Getenv(stubReportEnv); path != "" {
 		b, _ := json.Marshal(r)
 		_ = os.WriteFile(path, b, 0o600) //nolint:gosec // G703: the test names the report path.
+	}
+	if strings.Contains(script, "usage-orphan") {
+		child := exec.Command("/bin/sleep", "300")
+		if child.Start() == nil {
+			_ = os.WriteFile(os.Getenv(stubChildPIDEnv), []byte(strconv.Itoa(child.Process.Pid)), 0o600) //nolint:gosec // G703: the test names the file.
+		}
+		time.Sleep(time.Hour)
 	}
 	if strings.Contains(script, "usage-hang") {
 		time.Sleep(time.Hour)
@@ -80,6 +96,7 @@ func newUsageFixture(t *testing.T, script, out string, exit int, mutate func(*Op
 		u.env = append(u.env, stubUsageOutEnv+"="+abs)
 	}
 	u.fixture = newFixture(t, func(o *Options) {
+		o.now = func() time.Time { return readTime }
 		o.inherited = func() []string {
 			return append(append([]string{}, u.env...), stubReportEnv+"="+u.fixture.report)
 		}
@@ -143,7 +160,11 @@ func TestReadUsage_Fixtures(t *testing.T) {
 			name: "weekly and five-hour per model group", out: "windows.json", verdict: LoginSignedIn,
 			windows: []string{"gemini-five-hour", "gemini-weekly", "orchestrator-weekly"},
 		},
-		{name: "unknown buckets skipped, known kept", out: "partly-known.json", verdict: LoginSignedIn, windows: []string{"gemini-weekly"}, skipped: 6},
+		{name: "unknown buckets skipped, known kept", out: "partly-known.json", verdict: LoginSignedIn, windows: []string{"gemini-weekly"}, skipped: 7},
+		{name: "reset in the past", out: "reset-past.json", verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized, skipped: 1},
+		{name: "reset at the zero instant", out: "reset-zero.json", verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized, skipped: 1},
+		{name: "reset far in the future", out: "reset-far.json", verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized, skipped: 1},
+		{name: "reset beyond the window's length", out: "reset-beyond-window.json", verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized, skipped: 1},
 		{name: "no known bucket", out: "no-known-bucket.json", verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized, skipped: 2},
 		{name: "empty object", out: "empty-object.json", verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized},
 		{name: "empty quota", out: "empty-quota.json", verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized},
@@ -162,6 +183,11 @@ func TestReadUsage_Fixtures(t *testing.T) {
 		{name: "subscription required", out: "subscription-error.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableProbeFailed, condition: ConditionSubscriptionRequired},
 		{name: "quota", out: "quota-error.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableProbeFailed, condition: ConditionQuotaExhausted},
 		{name: "other error", out: "other-error.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized},
+		{name: "quota status and the suspension sentence", out: "mixed-quota-suspension-sentence.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableProbeFailed, condition: ConditionAccessSuspended},
+		{name: "quota status and the suspension code as message", out: "mixed-quota-suspension-code.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableProbeFailed, condition: ConditionAccessSuspended},
+		{name: "quota status and verification in a nested message", out: "mixed-quota-verification-in-details.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableProbeFailed, condition: ConditionVerificationRequired},
+		{name: "sign-in error and a suspension", out: "mixed-auth-suspension.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableProbeFailed, condition: ConditionAccessSuspended},
+		{name: "code and message of other types", out: "odd-types-suspension.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableProbeFailed, condition: ConditionAccessSuspended},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -205,23 +231,19 @@ func TestReadUsage_Fixtures(t *testing.T) {
 func TestReadUsage_Windows(t *testing.T) {
 	t.Parallel()
 	u := newUsageFixture(t, "", "windows.json", 0, nil)
-	before := time.Now()
 	got := u.read()
 	byID := map[string]agent.UsageWindow{}
 	for _, w := range got.Limits.Windows {
 		byID[w.ID] = w
 	}
 	weekly, five := byID["gemini-weekly"], byID["gemini-five-hour"]
-	if weekly.Kind != agent.UsageWindowWeekly || weekly.UsedPercent != 40 || weekly.ResetsAt != "2030-01-05T00:00:00Z" ||
+	if weekly.Kind != agent.UsageWindowWeekly || weekly.UsedPercent != 40 || weekly.ResetsAt != "2026-12-05T00:00:00Z" ||
 		weekly.WindowDurationMins == nil || *weekly.WindowDurationMins != 7*24*60 || weekly.Label != "Weekly · gemini" {
 		t.Errorf("weekly window = %+v", weekly)
 	}
-	if five.Kind != agent.UsageWindowSession || five.UsedPercent != 75 || five.WindowDurationMins == nil || *five.WindowDurationMins != 300 {
-		t.Errorf("five-hour window = %+v", five)
-	}
-	reset, err := time.Parse(time.RFC3339, five.ResetsAt)
-	if err != nil || reset.Before(before.Add(time.Hour-time.Second)) || reset.After(time.Now().Add(time.Hour+time.Second)) {
-		t.Errorf("five-hour reset = %q, want an hour after the read", five.ResetsAt)
+	if five.Kind != agent.UsageWindowSession || five.UsedPercent != 75 || five.WindowDurationMins == nil || *five.WindowDurationMins != 300 ||
+		five.ResetsAt != "2026-12-02T11:00:00Z" {
+		t.Errorf("five-hour window = %+v, want a reset an hour after the read", five)
 	}
 	if o := byID["orchestrator-weekly"]; o.UsedPercent != 0 || o.ResetsAt != "" {
 		t.Errorf("a full window with no reset = %+v", o)
@@ -281,5 +303,38 @@ func TestCheckLogin_IsOneRead(t *testing.T) {
 	}
 	if strings.Join(fields, ",") != "Harness,Verdict,CheckedAt" {
 		t.Errorf("LoginCheck fields = %v; it carries harness, verdict and time only", fields)
+	}
+}
+
+// TestReadUsage_DeadlineKillsWhatTheProgramStarted: at the deadline the
+// whole process group goes, so a process the program started cannot
+// outlive the read.
+func TestReadUsage_DeadlineKillsWhatTheProgramStarted(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("process groups are a unix facility; elsewhere only the program itself is killed")
+	}
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	u := newUsageFixture(t, "usage-orphan", "", 0, func(o *Options) { o.UsageTimeout = 500 * time.Millisecond })
+	u.env = append(u.env, stubChildPIDEnv+"="+pidFile)
+	if got := u.read(); got.Check.Verdict != LoginUnknown {
+		t.Fatalf("reading = %+v", got)
+	}
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("the stub did not start its child: %v", err)
+	}
+	pid, err := strconv.Atoi(string(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, _ := os.FindProcess(pid)
+	t.Cleanup(func() { _ = child.Kill() })
+	deadline := time.Now().Add(5 * time.Second)
+	for child.Signal(syscall.Signal(0)) == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d the program started outlived the read's deadline", pid)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

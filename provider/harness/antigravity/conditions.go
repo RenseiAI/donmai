@@ -100,11 +100,11 @@ var refusalCodes = []struct {
 }
 
 // rateLimitStatus is the numeric status of a rate signal. It counts only
-// as a number in a structured error, never in text, and only when no
-// provider code is present.
+// as a number in a protocol error or its data, never in text and never in
+// a session's reply, and only when no provider code is present.
 const rateLimitStatus = 429
 
-// severity orders the kinds when one report carries several codes: an
+// severity orders the kinds when one report carries several signals: an
 // account refusal outranks a quota condition, and a suspension outranks
 // every other.
 func severity(k ConditionKind) int {
@@ -120,9 +120,105 @@ func severity(k ConditionKind) int {
 	}
 }
 
-// outranks reports whether kind replaces the condition found so far.
-func outranks(kind ConditionKind, found *ConditionError) bool {
-	return found == nil || severity(kind) > severity(found.Kind)
+// codeOrder breaks a tie within one kind: the earlier row of refusalCodes
+// wins, and the numeric 429 comes last.
+func codeOrder(code string) int {
+	for i, rc := range refusalCodes {
+		if rc.code == code {
+			return i
+		}
+	}
+	return len(refusalCodes)
+}
+
+// outranks reports whether c replaces the condition found so far.
+func outranks(c, found *ConditionError) bool {
+	if found == nil {
+		return true
+	}
+	if a, b := severity(c.Kind), severity(found.Kind); a != b {
+		return a > b
+	}
+	return codeOrder(c.Code) < codeOrder(found.Code)
+}
+
+// refusalSignals collects every refusal signal one report carries, from
+// every source the caller reads, and keeps the highest ranked one. The
+// ranking is the same whichever source a signal came from.
+type refusalSignals struct {
+	found *ConditionError
+	rate  bool
+}
+
+func (s *refusalSignals) add(kind ConditionKind, code string) {
+	if c := newCondition(kind, code); outranks(c, s.found) {
+		s.found = c
+	}
+}
+
+// text reads the program's own error text: a provider code as a whole
+// word, or the suspension sentence anywhere in it.
+func (s *refusalSignals) text(t string) {
+	for _, rc := range refusalCodes {
+		if containsWord(t, rc.code) {
+			s.add(rc.kind, rc.code)
+		}
+	}
+	if strings.Contains(t, suspensionSentence) {
+		s.add(ConditionAccessSuspended, "TOS_VIOLATION")
+	}
+}
+
+// structured reads a JSON value at any depth: a provider code as the whole
+// value of a reason, status or code field. For a protocol error and its
+// data (protocol true) it also reads every message field as error text and
+// notes a numeric code field of 429; a session's reply (protocol false)
+// counts named codes only.
+func (s *refusalSignals) structured(raw json.RawMessage, protocol bool) {
+	var v any
+	if len(raw) == 0 || json.Unmarshal(raw, &v) != nil {
+		return
+	}
+	var walk func(any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, val := range x {
+				switch val := val.(type) {
+				case string:
+					if k == "reason" || k == "status" || k == "code" {
+						for _, rc := range refusalCodes {
+							if val == rc.code {
+								s.add(rc.kind, rc.code)
+							}
+						}
+					}
+					if protocol && k == "message" {
+						s.text(val)
+					}
+				case float64:
+					if protocol && k == "code" && val == rateLimitStatus {
+						s.rate = true
+					}
+				}
+				walk(val)
+			}
+		case []any:
+			for _, val := range x {
+				walk(val)
+			}
+		}
+	}
+	walk(v)
+}
+
+// result is the highest ranked signal. A numeric 429 counts only when no
+// provider code was found anywhere.
+func (s *refusalSignals) result() *ConditionError {
+	if s.found == nil && s.rate {
+		return newCondition(ConditionQuotaExhausted, "429")
+	}
+	return s.found
 }
 
 // suspensionSentence is the start of the provider's suspension notice.
@@ -173,66 +269,39 @@ func classifyNotice(text string) *ConditionError {
 		}
 	}
 	if strings.HasPrefix(t, "{") {
-		return classifyStructured(json.RawMessage(t))
+		var sig refusalSignals
+		sig.structured(json.RawMessage(t), false)
+		return sig.result().withReset("", json.RawMessage(t))
 	}
 	return nil
 }
 
-// classifyStructured looks for a provider code in the reason, status or
-// code fields of a JSON value, at any depth. A numeric code field of 429
-// is a quota condition only when no provider code is present.
-func classifyStructured(raw json.RawMessage) *ConditionError {
-	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return nil
-	}
-	var found *ConditionError
-	rateLimited := false
-	var walk func(any)
-	walk = func(v any) {
-		switch x := v.(type) {
-		case map[string]any:
-			for k, val := range x {
-				if s, ok := val.(string); ok && (k == "reason" || k == "status" || k == "code") {
-					for _, rc := range refusalCodes {
-						if s == rc.code && outranks(rc.kind, found) {
-							found = newCondition(rc.kind, rc.code)
-						}
-					}
-				}
-				if n, ok := val.(float64); ok && k == "code" && n == rateLimitStatus {
-					rateLimited = true
-				}
-				walk(val)
-			}
-		case []any:
-			for _, val := range x {
-				walk(val)
-			}
-		}
-	}
-	walk(v)
-	if found == nil && rateLimited {
-		found = newCondition(ConditionQuotaExhausted, "429")
-	}
-	return found.withReset("", raw)
+// classifyErrorText reads an error answer's message: a provider code as a
+// whole word, or the suspension sentence. An error answer is the program's
+// own report, not the session's content.
+func classifyErrorText(text string) *ConditionError {
+	var sig refusalSignals
+	sig.text(text)
+	return sig.result().withReset(text, nil)
 }
 
-// classifyErrorText reads an error answer's message: a provider code as a
-// whole word. An error answer is the program's own report, not the
-// session's content.
-func classifyErrorText(text string) *ConditionError {
-	var found *ConditionError
-	for _, rc := range refusalCodes {
-		if containsWord(text, rc.code) && outranks(rc.kind, found) {
-			found = newCondition(rc.kind, rc.code)
-		}
-	}
-	if strings.Contains(text, suspensionSentence) && outranks(ConditionAccessSuspended, found) {
-		found = newCondition(ConditionAccessSuspended, "TOS_VIOLATION")
-	}
-	return found.withReset(text, nil)
+// classifyProtocolError applies the refusal table to every part of one
+// error the program reported: its structured data (codes, and the text of
+// every message field inside it), its message, and its own numeric code
+// when that is 429 (code429). The highest ranked signal wins, whichever
+// part it came from.
+func classifyProtocolError(message string, data json.RawMessage, code429 bool) *ConditionError {
+	var sig refusalSignals
+	sig.structured(data, true)
+	sig.text(message)
+	sig.rate = sig.rate || code429
+	return sig.result().withReset(message, data)
 }
+
+// accountRefusal reports whether c refuses the account itself
+// (suspension, verification, subscription). Such a refusal outranks the
+// sign-in error when one report carries both.
+func accountRefusal(c *ConditionError) bool { return c != nil && severity(c.Kind) > 0 }
 
 // containsWord reports whether word occurs in s bounded by characters that
 // cannot be part of a code (letters, digits, underscore).
@@ -255,25 +324,17 @@ func codeChar(b byte) bool {
 	return b == '_' || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
 }
 
-// classifyRPCError maps an error answer to a condition: the auth-required
-// code to a sign-in condition, otherwise the refusal table over the
-// data and then the message, and last an answer whose own code is 429.
+// classifyRPCError maps an error answer to a condition: an account
+// refusal anywhere in it first, then the auth-required code as a sign-in
+// condition, then any other row of the refusal table.
 func classifyRPCError(err error, methods []acp.AuthMethod) *ConditionError {
-	if acp.IsAuthRequired(err) {
-		return signInRequired(methods)
-	}
 	var r *acp.RPCError
 	if !errors.As(err, &r) {
 		return nil
 	}
-	c := classifyStructured(r.Data)
-	if c == nil || c.Code == "429" {
-		if t := classifyErrorText(r.Message); t != nil {
-			c = t
-		}
+	c := classifyProtocolError(r.Message, r.Data, r.Code == rateLimitStatus)
+	if !accountRefusal(c) && acp.IsAuthRequired(err) {
+		return signInRequired(methods)
 	}
-	if c == nil && r.Code == rateLimitStatus {
-		c = newCondition(ConditionQuotaExhausted, "429")
-	}
-	return c.withReset(r.Message, r.Data)
+	return c
 }

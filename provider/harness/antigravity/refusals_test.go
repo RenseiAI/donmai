@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/provider/acp"
 )
 
 // TestRule1_UsageReadIsTheDocumentedCommand pins the usage read's argv,
@@ -121,7 +122,10 @@ func TestRule1_UsageReadRefusesProgramInDirectory(t *testing.T) {
 // carries a refusal can name another sign-in.
 func TestRule8_NoSignInSelectedAfterRefusal(t *testing.T) {
 	t.Parallel()
-	for _, prompt := range []string{"suspended", "suspended-error", "validation-error", "subscription-error", "quota", "quota-error", "quota-reset-error", "refusal-stop", "abnormal-error", "crash"} {
+	for _, prompt := range []string{
+		"suspended", "suspended-error", "validation-error", "subscription-error", "quota", "quota-error", "quota-reset-error", "refusal-stop", "abnormal-error", "crash",
+		`error-json {"code":-32603,"message":"TOS_VIOLATION","data":{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}}`,
+	} {
 		t.Run("session "+prompt, func(t *testing.T) {
 			t.Parallel()
 			f := newFixture(t, nil)
@@ -188,6 +192,10 @@ func TestRule8_NoSignInSelectedAfterRefusal(t *testing.T) {
 	}
 }
 
+func protocolErr(message, data string) *ConditionError {
+	return classifyProtocolError(message, json.RawMessage(data), false)
+}
+
 func assertSingleAttempt(t *testing.T, r stubReport, runs int) {
 	t.Helper()
 	count := func(method string) int {
@@ -220,7 +228,16 @@ func TestRefusalTable_Sessions(t *testing.T) {
 		{"subscription-error", "subscription_required", "SUBSCRIPTION_REQUIRED", nil},
 		{"quota", "quota", "RESOURCE_EXHAUSTED", resetWithin(3*time.Hour + 10*time.Minute)},
 		{"quota-error", "quota", "QUOTA_EXHAUSTED", func(s string) bool { return s == "" }},
-		{"quota-reset-error", "quota", "QUOTA_EXHAUSTED", func(s string) bool { return s == "2030-01-02T03:04:05Z" }},
+		{"quota-reset-error", "quota", "QUOTA_EXHAUSTED", resetWithin(2 * time.Hour)},
+		{`error-json {"code":-32603,"message":"quota","data":{"reason":"QUOTA_EXHAUSTED","quotaResetTimeStamp":"2001-01-01T00:00:00Z"}}`, "quota", "QUOTA_EXHAUSTED", noReset},
+		{`error-json {"code":-32603,"message":"quota","data":{"reason":"QUOTA_EXHAUSTED","quotaResetTimeStamp":"0001-01-01T00:00:00Z"}}`, "quota", "QUOTA_EXHAUSTED", noReset},
+		{`error-json {"code":-32603,"message":"quota","data":{"reason":"QUOTA_EXHAUSTED","quotaResetTimeStamp":"9999-12-31T23:59:59Z"}}`, "quota", "QUOTA_EXHAUSTED", noReset},
+		{`error-json {"code":-32603,"message":"QUOTA_EXHAUSTED: resets at 2001-01-01T00:00:00Z"}`, "quota", "QUOTA_EXHAUSTED", noReset},
+		{`error-json {"code":-32603,"message":"TOS_VIOLATION: disabled","data":{"error":{"status":"RESOURCE_EXHAUSTED"}}}`, "suspended", "TOS_VIOLATION", nil},
+		{`error-json {"code":-32603,"message":"This service has been disabled in this account for violation of Terms of Service.","data":{"error":{"status":"RESOURCE_EXHAUSTED"}}}`, "suspended", "TOS_VIOLATION", nil},
+		{`error-json {"code":-32603,"message":"quota","data":{"error":{"code":429,"message":"This service has been disabled in this account for violation of Terms of Service"}}}`, "suspended", "TOS_VIOLATION", nil},
+		{`error-json {"code":429,"message":"rate limited","data":{"error":{"details":[{"reason":"VALIDATION_REQUIRED"}]}}}`, "verification_required", "VALIDATION_REQUIRED", nil},
+		{`error-json {"code":-32603,"message":"RESOURCE_EXHAUSTED","data":{"error":{"details":[{"reason":"SUBSCRIPTION_REQUIRED"}]}}}`, "subscription_required", "SUBSCRIPTION_REQUIRED", nil},
 		{"refusal-stop", "stop_refusal", "", nil},
 		{"abnormal-error", "session_error", "", nil},
 		{"crash", "agent_exited", "", nil},
@@ -230,6 +247,9 @@ func TestRefusalTable_Sessions(t *testing.T) {
 			f := newFixture(t, nil)
 			h := f.spawn(f.spec("", tc.prompt))
 			term := terminalOf(t, drain(t, h))
+			if r := f.readReport(); r.Prompts != 1 || len(r.Authenticate) != 0 {
+				t.Errorf("prompts %d, authenticate %v; want one prompt and no sign-in call", r.Prompts, r.Authenticate)
+			}
 			if term.Success || term.ErrorSubtype != tc.subtype {
 				t.Fatalf("terminal = %+v, want a failure %s", term, tc.subtype)
 			}
@@ -253,6 +273,8 @@ func TestRefusalTable_Sessions(t *testing.T) {
 	}
 }
 
+func noReset(s string) bool { return s == "" }
+
 func resetWithin(d time.Duration) func(string) bool {
 	start := time.Now()
 	return func(s string) bool {
@@ -271,11 +293,20 @@ func TestClassifyRefusal_Table(t *testing.T) {
 		want ConditionKind
 		code string
 	}{
-		{"suspension outranks quota", classifyStructured(json.RawMessage(`{"status":"RESOURCE_EXHAUSTED","details":[{"reason":"TOS_VIOLATION"}]}`)), ConditionAccessSuspended, "TOS_VIOLATION"},
-		{"verification outranks quota", classifyStructured(json.RawMessage(`[{"reason":"QUOTA_EXHAUSTED"},{"reason":"VALIDATION_REQUIRED"}]`)), ConditionVerificationRequired, "VALIDATION_REQUIRED"},
-		{"suspension outranks verification", classifyStructured(json.RawMessage(`[{"reason":"VALIDATION_REQUIRED"},{"reason":"TOS_VIOLATION"}]`)), ConditionAccessSuspended, "TOS_VIOLATION"},
-		{"numeric 429 alone", classifyStructured(json.RawMessage(`{"error":{"code":429}}`)), ConditionQuotaExhausted, "429"},
-		{"a provider code beats 429", classifyStructured(json.RawMessage(`{"error":{"code":429,"details":[{"reason":"SUBSCRIPTION_REQUIRED"}]}}`)), ConditionSubscriptionRequired, "SUBSCRIPTION_REQUIRED"},
+		{"suspension outranks quota", protocolErr("", `{"status":"RESOURCE_EXHAUSTED","details":[{"reason":"TOS_VIOLATION"}]}`), ConditionAccessSuspended, "TOS_VIOLATION"},
+		{"verification outranks quota", protocolErr("", `[{"reason":"QUOTA_EXHAUSTED"},{"reason":"VALIDATION_REQUIRED"}]`), ConditionVerificationRequired, "VALIDATION_REQUIRED"},
+		{"suspension outranks verification", protocolErr("", `[{"reason":"VALIDATION_REQUIRED"},{"reason":"TOS_VIOLATION"}]`), ConditionAccessSuspended, "TOS_VIOLATION"},
+		{"numeric 429 alone", protocolErr("", `{"error":{"code":429}}`), ConditionQuotaExhausted, "429"},
+		{"a provider code beats 429", protocolErr("", `{"error":{"code":429,"details":[{"reason":"SUBSCRIPTION_REQUIRED"}]}}`), ConditionSubscriptionRequired, "SUBSCRIPTION_REQUIRED"},
+		{"suspension sentence in the message beats quota data", protocolErr("This service has been disabled in this account for violation of Terms of Service.", `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`), ConditionAccessSuspended, "TOS_VIOLATION"},
+		{"suspension code in the message beats quota data", protocolErr("TOS_VIOLATION", `{"error":{"status":"RESOURCE_EXHAUSTED"}}`), ConditionAccessSuspended, "TOS_VIOLATION"},
+		{"suspension sentence in a data message beats 429", protocolErr("quota", `{"error":{"code":429,"message":"This service has been disabled in this account for violation of Terms of Service"}}`), ConditionAccessSuspended, "TOS_VIOLATION"},
+		{"verification in the message beats subscription data", protocolErr("VALIDATION_REQUIRED", `{"reason":"SUBSCRIPTION_REQUIRED"}`), ConditionVerificationRequired, "VALIDATION_REQUIRED"},
+		{"quota codes tie by table order", protocolErr("", `{"reason":"QUOTA_EXHAUSTED","status":"RESOURCE_EXHAUSTED"}`), ConditionQuotaExhausted, "RESOURCE_EXHAUSTED"},
+		{"suspension beats the sign-in error", classifyRPCError(&acp.RPCError{Code: acp.CodeAuthRequired, Message: "TOS_VIOLATION"}, nil), ConditionAccessSuspended, "TOS_VIOLATION"},
+		{"the sign-in error beats quota", classifyRPCError(&acp.RPCError{Code: acp.CodeAuthRequired, Message: "RESOURCE_EXHAUSTED"}, nil), ConditionSignInRequired, ""},
+		{"429 in a reply's JSON is text", classifyNotice(`{"code": 429, "meaning": "Too Many Requests"}`), "", ""},
+		{"a named code in a reply's JSON stays a notice", classifyNotice(`{"error":{"status":"RESOURCE_EXHAUSTED"}}`), ConditionQuotaExhausted, "RESOURCE_EXHAUSTED"},
 		{"429 in text is text", classifyErrorText("request failed with 429"), "", ""},
 		{"verification as the whole notice", classifyNotice("VALIDATION_REQUIRED: Verify your account to continue."), ConditionVerificationRequired, "VALIDATION_REQUIRED"},
 		{"subscription as the whole notice", classifyNotice("SUBSCRIPTION_REQUIRED"), ConditionSubscriptionRequired, "SUBSCRIPTION_REQUIRED"},
@@ -320,6 +351,14 @@ func TestQuotaResetAt_Table(t *testing.T) {
 		{"QUOTA_EXHAUSTED: resets tomorrow at noon", "", ""},
 		{"", `{"retryDelay":"-5s"}`, ""},
 		{"", `{"quotaResetTimeStamp":"next week"}`, ""},
+		{"", `{"quotaResetTimeStamp":"2001-01-01T00:00:00Z"}`, ""},
+		{"", `{"quotaResetTimeStamp":"0001-01-01T00:00:00Z"}`, ""},
+		{"", `{"quotaResetTimeStamp":"9999-12-31T23:59:59Z"}`, ""},
+		{"", `{"quotaResetTimeStamp":"2027-01-03T10:00:00Z"}`, ""},
+		{"", `{"quotaResetTimeStamp":"2026-12-02T09:59:30Z"}`, "2026-12-02T09:59:30Z"},
+		{"", `{"quotaResetTimeStamp":"2026-12-02T09:58:00Z"}`, ""},
+		{"QUOTA_EXHAUSTED: resets at 2001-01-01T00:00:00Z", "", ""},
+		{"QUOTA_EXHAUSTED: resets at 9999-12-31T23:59:59Z", "", ""},
 	} {
 		if got := quotaResetAt(tc.text, json.RawMessage(tc.data), at); got != tc.want {
 			t.Errorf("quotaResetAt(%q, %s) = %q, want %q", tc.text, tc.data, got, tc.want)

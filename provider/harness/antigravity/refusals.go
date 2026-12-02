@@ -30,6 +30,22 @@ import (
 // window this adapter knows and is not reported.
 const maxReset = 31 * 24 * time.Hour
 
+// resetSkew is the clock difference allowed between the program and this
+// host when an instant is checked: an instant up to resetSkew before the
+// read still counts.
+const resetSkew = time.Minute
+
+// resetInstant returns t as an RFC 3339 instant in UTC when it lies after
+// at (less resetSkew) and no further than limit after at (plus resetSkew),
+// and "" otherwise. A reset in the past is not a reset time, and a reset
+// beyond the window's own length is not one this adapter knows.
+func resetInstant(t, at time.Time, limit time.Duration) string {
+	if t.Before(at.Add(-resetSkew)) || t.After(at.Add(limit+resetSkew)) {
+		return ""
+	}
+	return instant(t)
+}
+
 // withReset sets ResetAt on a quota condition from the report it was
 // recognized in. Other kinds and a nil condition pass through unchanged.
 func (c *ConditionError) withReset(text string, data json.RawMessage) *ConditionError {
@@ -47,7 +63,9 @@ func (c *ConditionError) withReset(text string, data json.RawMessage) *Condition
 // Then the text: "resets at <RFC 3339 instant>" or "resets in" followed by
 // day, hour, minute and second amounts ("Resets in 3h 10m",
 // "reset in 2 hours and 5 minutes"). at is when the report was seen; a
-// relative reset counts from it.
+// relative reset counts from it. An instant counts only within maxReset
+// after at (resetInstant); a duration only when positive and within
+// maxReset.
 func quotaResetAt(text string, data json.RawMessage, at time.Time) string {
 	if r := structuredReset(data, at); r != "" {
 		return r
@@ -88,7 +106,7 @@ func structuredReset(data json.RawMessage, at time.Time) string {
 	walk(v)
 	if s, ok := fields["quotaResetTimeStamp"]; ok {
 		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(s)); err == nil {
-			return instant(t)
+			return resetInstant(t, at, maxReset)
 		}
 	}
 	for _, k := range []string{"quotaResetDelay", "retryDelay"} {
@@ -110,7 +128,7 @@ var (
 func textReset(text string, at time.Time) string {
 	if m := resetAtPattern.FindStringSubmatch(text); m != nil {
 		if t, err := time.Parse(time.RFC3339, m[1]); err == nil {
-			return instant(t)
+			return resetInstant(t, at, maxReset)
 		}
 	}
 	m := resetInPattern.FindStringSubmatch(text)
