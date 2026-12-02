@@ -42,6 +42,10 @@ var (
 	// agent did not list in initialize.
 	ErrUnknownAuthMethod = errors.New("acp: auth method not advertised by the agent")
 
+	// ErrPromptInProgress is wrapped by the error Prompt returns, without
+	// sending anything, when the session already has a turn in flight.
+	ErrPromptInProgress = errors.New("acp: a prompt turn is already in flight on this session")
+
 	// ErrAbandonedTurnPending is wrapped by the error Prompt returns when
 	// its context ends while it waits for the agent to answer a turn an
 	// earlier Prompt on the same session abandoned.

@@ -180,7 +180,7 @@ func (c *Client) handleResponse(m inbound) {
 		// An abandoned prompt's answer ends that turn even if its id was
 		// already evicted from the late set.
 		if sid, ok := c.abandonedByID[id]; ok {
-			c.releaseTurnLocked(sid)
+			c.endTurnLocked(sid, c.turns[sid])
 			late = true
 		}
 		c.mu.Unlock()
@@ -197,10 +197,19 @@ func (c *Client) handleResponse(m inbound) {
 	c.report(&UnmatchedResponseError{ID: append(json.RawMessage(nil), m.ID...)})
 }
 
+// abandonHooks customise what call does when its context ends before the
+// answer. locked runs inside the same critical section that removes the
+// request from the pending set, so an answer can never arrive between "no
+// longer pending" and whatever locked records. after runs once the lock is
+// released; when hooks are nil, call sends $/cancel_request instead.
+type abandonHooks struct {
+	locked func(id int64)
+	after  func(id int64)
+}
+
 // call sends a request and waits for its answer, the context, or the end
-// of the connection. onAbandon runs when the context ends first; it
-// defaults to sending $/cancel_request for the request.
-func (c *Client) call(ctx context.Context, method string, params, out any, onAbandon func(id int64)) error {
+// of the connection.
+func (c *Client) call(ctx context.Context, method string, params, out any, hooks *abandonHooks) error {
 	if err := c.Err(); err != nil {
 		return err
 	}
@@ -234,14 +243,20 @@ func (c *Client) call(ctx context.Context, method string, params, out any, onAba
 				delete(c.abandoned, c.abandonOrder[0])
 				c.abandonOrder = c.abandonOrder[1:]
 			}
+			if hooks != nil && hooks.locked != nil {
+				hooks.locked(id)
+			}
 		}
 		c.mu.Unlock()
 		if !stillPending {
 			// The answer arrived in the same instant; use it.
 			return decodeAnswer(method, <-ch, out)
 		}
-		if onAbandon != nil {
-			onAbandon(id)
+		if c.testAfterAbandon != nil {
+			c.testAfterAbandon()
+		}
+		if hooks != nil && hooks.after != nil {
+			hooks.after(id)
 		} else {
 			_ = c.notify(MethodCancelRequest, map[string]any{"requestId": id})
 		}
