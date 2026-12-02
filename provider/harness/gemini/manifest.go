@@ -19,6 +19,12 @@ func (*Provider) Manifest() agent.HarnessManifest {
 		Family:            agent.FamilyHarness,
 		ContractABI:       "harness/v2",
 		ExecutionSecurity: geminiExecutionSecurity,
+		// Unstable until a completed turn against the real API is recorded
+		// for a login type: every support cell for this harness reads
+		// experimental (no smoke lane proves it), and a provider tier of
+		// stable would contradict them. The tier follows the derived cells;
+		// it moves to beta or stable when they do.
+		Stability: agent.StabilityUnstable,
 		Caps: agent.HarnessCaps{
 			SupportsMessageInjection: true,
 			SupportsSessionResume:    false,
@@ -31,7 +37,7 @@ func (*Provider) Manifest() agent.HarnessManifest {
 			SupportsOneShot:          true,
 			NativeJSONMode:           true, // responseSchema
 			ToolPermissionFormat:     ToolPermissionFormatGemini,
-			StreamingTransport:       "sse",
+			StreamingTransport:       "none", // one JSON generateContent response per turn; the loop does not stream
 			// The agent loop runs in THIS process, so a message needs no
 			// external channel: Handle.Inject hands it to the driver, which
 			// appends it as a user turn after the current one completes

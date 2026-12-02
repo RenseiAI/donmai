@@ -286,8 +286,10 @@ func (h *Handle) drive(ctx context.Context) {
 		// reached it, terminate regardless of outcome. This prevents
 		// unbounded API spend when a model loops on functionCalls. The
 		// cap applies after the turn's events are emitted so the caller
-		// always sees the model output that consumed the final turn.
-		if h.maxTurns > 0 && h.state.turnCount >= h.maxTurns {
+		// always sees the model output that consumed the final turn. A turn
+		// that finishes the conversation is a completion, not an overrun: only
+		// a turn that still has function calls pending is cut off.
+		if h.maxTurns > 0 && h.state.turnCount >= h.maxTurns && turn.outcome == outcomeContinue {
 			h.sendEvent(agent.ResultEvent{
 				Success:      false,
 				Message:      fmt.Sprintf("provider/gemini: max turns reached (%d)", h.maxTurns),

@@ -1,0 +1,19 @@
+{
+  "candidates": [
+    {
+      "index": 0,
+      "content": {
+        "role": "model",
+        "parts": [{ "text": "Acknowledged: {{ECHO}}" }]
+      },
+      "finishReason": "STOP"
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 24,
+    "candidatesTokenCount": 18,
+    "totalTokenCount": 42
+  },
+  "modelVersion": "gemini-3.5-flash",
+  "responseId": "fixture-echo-final"
+}

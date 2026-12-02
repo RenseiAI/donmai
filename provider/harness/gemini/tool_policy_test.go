@@ -114,8 +114,9 @@ func TestToolsFromSpecOffersTheNativeSurfaceWithoutAnAllowGate(t *testing.T) {
 		spec agent.Spec
 		want []string
 	}{
-		{"bypass without a list offers every native tool", agent.Spec{}, []string{"Bash", "Edit", "Write", "Read", "Grep", "Glob", "Task"}},
-		{"bypass with MCP tools keeps the native tools too", agent.Spec{MCPToolNames: []string{"mcp__code__search"}}, []string{"Bash", "Edit", "Write", "Read", "Grep", "Glob", "Task", "mcp__code__search"}},
+		{"bypass without a list offers every native tool", agent.Spec{}, []string{"Bash", "Edit", "Write", "Read"}},
+		{"bypass with MCP tools keeps the native tools too", agent.Spec{MCPToolNames: []string{"mcp__code__search"}}, []string{"Bash", "Edit", "Write", "Read", "mcp__code__search"}},
+		{"a list naming tools the loop cannot run declares only the runnable ones", agent.Spec{AllowedTools: []string{"Grep", "Glob", "Task", "Read", "mcp__code__search"}}, []string{"Read", "mcp__code__search"}},
 		{"a configured list declares what it names", agent.Spec{AllowedTools: []string{"Read", "Bash(git:*)"}}, []string{"Read", "Bash"}},
 		{"allow-list without a list declares no native tool", agent.Spec{ExecutionSecurity: allowList}, nil},
 	}

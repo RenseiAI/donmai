@@ -22,8 +22,31 @@ const (
 )
 
 // nativeToolNames is the native tool surface this loop offers when no allow
-// list bounds it, in declaration order.
-var nativeToolNames = []string{"Bash", "Edit", "Write", "Read", "Grep", "Glob", "Task"}
+// list bounds it, in declaration order. Every name here is executed by the
+// session-local executor; the model is never offered a tool the loop cannot
+// run.
+var nativeToolNames = []string{"Bash", "Edit", "Write", "Read"}
+
+// nativeToolAliases maps every lower-cased native tool name the executor
+// runs onto its canonical action. It is the single source for both what the
+// executor dispatches and what an allow list may declare to the model.
+var nativeToolAliases = map[string]string{
+	"bash": "bash", "shell": "bash",
+	"read": "read", "view": "read", "cat": "read",
+	"write": "write", "create": "write",
+	"edit": "edit", "str_replace": "edit", "strreplace": "edit",
+}
+
+// executableTool reports whether the session-local executor can run a tool
+// of this name: a native tool it implements, or an mcp__ tool routed through
+// the MCP bridge.
+func executableTool(name string) bool {
+	if strings.HasPrefix(name, "mcp__") {
+		return true
+	}
+	_, ok := nativeToolAliases[strings.ToLower(name)]
+	return ok
+}
 
 // toolsFromSpec builds the request body's tools array from BOTH
 // Spec.AllowedTools and Spec.MCPServers. Every native allowed tool and
@@ -79,7 +102,11 @@ func toolsFromSpec(spec agent.Spec) []requestTool {
 	// tools behind it.
 	if allowListGated(spec) {
 		for _, t := range spec.AllowedTools {
-			add(toolNameFromPattern(t), "Allow-listed tool: "+t)
+			name := toolNameFromPattern(t)
+			if !executableTool(name) {
+				continue // never offer the model a tool the executor cannot run
+			}
+			add(name, "Allow-listed tool: "+t)
 		}
 	} else {
 		for _, name := range nativeToolNames {
@@ -305,16 +332,13 @@ const (
 )
 
 // modelPricing is the per-1M-token USD pricing fallback for the Gemini
-// models donmai exposes. Verified 2026-06-02; the 3.6/3.7/3.8 flash rows
-// carry the current flash rate. A zero cached rate means no cached-input
+// models the model catalogue carries; any other model is priced only from
+// the dispatcher-supplied Spec.ProviderConfig prices. A zero cached rate means no cached-input
 // rate is published for that model — resolution then prices cached tokens
 // at the input rate, preserving the pre-split totals. Unknown models fall
 // through to a zero result (TotalCostUsd stays 0 but the wire path is
 // still exercised).
 var modelPricing = map[string]modelPrice{
-	"gemini-3.8-flash":       {input: 0.75, cached: 0.075, output: 3.75},
-	"gemini-3.7-flash":       {input: 0.75, cached: 0.075, output: 3.75},
-	"gemini-3.6-flash":       {input: 0.75, cached: 0.075, output: 3.75},
 	"gemini-3.5-flash":       {input: 1.50, output: 9.00},
 	"gemini-3.1-pro-preview": {input: 2.00, output: 12.00},
 	"gemini-3.1-flash-lite":  {input: 0.25, output: 1.50},
