@@ -47,6 +47,18 @@ package antigravity
 //	announce-root  a child announces the root session as its own child
 //	suspended-elsewhere  an unknown session announces a child that then
 //	          speaks; the root's only message is a suspension notice
+//	suspended-error     an error answer whose data carries TOS_VIOLATION
+//	validation-error    an error answer whose data carries VALIDATION_REQUIRED
+//	subscription-error  an error answer whose data carries SUBSCRIPTION_REQUIRED
+//	quota-reset-error   an error answer carrying a quota code and a reset
+//	                    instant two hours after the answer
+//	error-json <object> an error answer that is <object> as given
+//	refusal-stop        answers, then ends the turn with stop reason "refusal"
+//	abnormal-error      an error answer with no recognized code
+//
+// Started as `-p ...` instead of `acp`, the stub is the headless program
+// (see runStubHeadless in usage_test.go). When stubRunsEnv names a file,
+// every start of the stub appends one line to it.
 
 import (
 	"bufio"
@@ -57,11 +69,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
 	stubScriptEnv = "ACPSTUB_SCRIPT"
 	stubReportEnv = "ACPSTUB_REPORT"
+	stubRunsEnv   = "ACPSTUB_RUNS"
 	// stubSignInText is what the stub prints during a sign-in failure. No
 	// event, log line or error the adapter produces may carry it.
 	stubSignInText = "visit https://signin.invalid/device?code=ABCD-1234 and enter code ABCD-1234"
@@ -152,6 +166,15 @@ type stubMsg struct {
 }
 
 func runStubAgent(script string) int {
+	if path := os.Getenv(stubRunsEnv); path != "" {
+		if f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil { //nolint:gosec // G304: the test names the file.
+			_, _ = f.WriteString("run\n")
+			_ = f.Close()
+		}
+	}
+	if len(os.Args) > 1 && os.Args[1] == "-p" {
+		return runStubHeadless(script)
+	}
 	a := &stubAgent{
 		flags:     map[string]bool{},
 		out:       os.Stdout,
@@ -543,6 +566,32 @@ func (a *stubAgent) prompt(m stubMsg) {
 		a.update("c1", map[string]any{"sessionUpdate": "subagent_update", "sessionId": sid})
 		a.chunk(sid, "m1", "still here")
 		end("end_turn")
+	case text == "suspended-error":
+		a.send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{
+			"code": -32603, "message": "permission denied",
+			"data": map[string]any{"error": map[string]any{"code": 403, "status": "PERMISSION_DENIED", "details": []any{map[string]any{"reason": "TOS_VIOLATION"}}}},
+		}})
+	case text == "validation-error":
+		a.send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{
+			"code": -32603, "message": "permission denied",
+			"data": map[string]any{"error": map[string]any{"code": 403, "status": "PERMISSION_DENIED", "details": []any{map[string]any{"reason": "VALIDATION_REQUIRED"}}}},
+		}})
+	case text == "subscription-error":
+		a.send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": "SUBSCRIPTION_REQUIRED: this account has no eligible subscription"}})
+	case text == "quota-reset-error":
+		a.send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{
+			"code": -32603, "message": "quota",
+			"data": map[string]any{"error": map[string]any{"code": 429, "details": []any{
+				map[string]any{"reason": "QUOTA_EXHAUSTED", "metadata": map[string]any{"quotaResetTimeStamp": time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)}},
+			}}},
+		}})
+	case strings.HasPrefix(text, "error-json "):
+		a.send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": json.RawMessage(strings.TrimPrefix(text, "error-json "))})
+	case text == "refusal-stop":
+		a.chunk(sid, "m1", "I can't help with that.")
+		end("refusal")
+	case text == "abnormal-error":
+		a.fail(m.ID, -32603, "internal error")
 	case text == "crash":
 		a.chunk(sid, "m1", "about to exit")
 		os.Exit(3)

@@ -1,0 +1,1 @@
+{"quota":{"gemini-weekly":{"remaining_fraction":0.6,"reset_time":"2026-12-05T00:00:00Z"},"gemini-five-hour":{"remaining_fraction":0.25,"reset_in_seconds":3600},"orchestrator-weekly":{"remaining_fraction":1}},"plan_tier":"pro"}
