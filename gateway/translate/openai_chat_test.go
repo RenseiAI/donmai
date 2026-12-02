@@ -2,6 +2,7 @@ package translate
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/RenseiAI/donmai/gateway/ir"
@@ -154,16 +155,62 @@ func TestStreamChunk_DoneSentinel(t *testing.T) {
 	}
 }
 
+// TestFinishReason_Mapping pins the class of every finish value an
+// OpenAI-compatible upstream documents, matched without regard to case or
+// surrounding space. A value no provider documents stays unknown (abnormal).
 func TestFinishReason_Mapping(t *testing.T) {
-	cases := map[string]ir.FinishReason{
-		"stop": ir.FinishStop, "end_turn": ir.FinishStop,
-		"tool_calls": ir.FinishToolCalls, "length": ir.FinishLength,
-		"content_filter": ir.FinishContentFilter, "error": ir.FinishError,
-		"unknown": ir.FinishUnknown, "SAFETY": ir.FinishUnknown,
+	cases := []struct {
+		raw   string
+		want  ir.FinishReason
+		known bool
+	}{
+		{"stop", ir.FinishStop, true},
+		{"end_turn", ir.FinishStop, true},
+		{"stop_sequence", ir.FinishStop, true},
+		{"eos", ir.FinishStop, true},
+		{"STOP", ir.FinishStop, true},
+		{" Stop\n", ir.FinishStop, true},
+		{"tool_calls", ir.FinishToolCalls, true},
+		{"function_call", ir.FinishToolCalls, true},
+		{"tool_use", ir.FinishToolCalls, true},
+		{"length", ir.FinishLength, true},
+		{"max_tokens", ir.FinishLength, true},
+		{"MAX_TOKENS", ir.FinishLength, true},
+		{"model_length", ir.FinishLength, true},
+		{"content_filter", ir.FinishContentFilter, true},
+		{"sensitive", ir.FinishContentFilter, true},
+		{"refusal", ir.FinishContentFilter, true},
+		{"SAFETY", ir.FinishContentFilter, true},
+		{"RECITATION", ir.FinishContentFilter, true},
+		{"BLOCKLIST", ir.FinishContentFilter, true},
+		{"PROHIBITED_CONTENT", ir.FinishContentFilter, true},
+		{"SPII", ir.FinishContentFilter, true},
+		{"error", ir.FinishError, true},
+		{"network_error", ir.FinishError, true},
+		{"insufficient_system_resource", ir.FinishError, true},
+		{"aborted", ir.FinishError, true},
+		{"abort", ir.FinishError, true},
+		{"unknown", ir.FinishUnknown, false},
+		{"pause_turn", ir.FinishUnknown, false},
+		{"model_context_window_exceeded", ir.FinishUnknown, false},
+		{"OTHER", ir.FinishUnknown, false},
+		{"MALFORMED_FUNCTION_CALL", ir.FinishUnknown, false},
+		{"", ir.FinishUnknown, false},
 	}
-	for in, want := range cases {
-		if got := finishToIR(in); got != want {
-			t.Errorf("finishToIR(%q) = %q, want %q", in, got, want)
+	for _, tc := range cases {
+		got, known := chatFinish(tc.raw)
+		if got != tc.want || known != tc.known {
+			t.Errorf("chatFinish(%q) = %q, %v; want %q, %v", tc.raw, got, known, tc.want, tc.known)
+		}
+	}
+	// Every documented value is listed above; a new one needs a case.
+	listed := map[string]bool{}
+	for _, tc := range cases {
+		listed[strings.ToLower(strings.TrimSpace(tc.raw))] = true
+	}
+	for raw := range chatFinishes {
+		if !listed[raw] {
+			t.Errorf("documented finish %q has no case", raw)
 		}
 	}
 }

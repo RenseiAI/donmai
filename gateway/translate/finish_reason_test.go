@@ -1,8 +1,12 @@
 package translate
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/RenseiAI/donmai/gateway/ir"
@@ -23,8 +27,12 @@ func TestFinishDecode_Chat(t *testing.T) {
 		{"known_tool_calls", `{"choices":[{"index":0,"message":{"role":"assistant"},"finish_reason":"tool_calls"}]}`, ir.FinishToolCalls},
 		{"known_length", `{"choices":[{"index":0,"message":{"role":"assistant"},"finish_reason":"length"}]}`, ir.FinishLength},
 		{"known_content_filter", `{"choices":[{"index":0,"message":{"role":"assistant"},"finish_reason":"content_filter"}]}`, ir.FinishContentFilter},
+		{"alias_eos", `{"choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"eos"}]}`, ir.FinishStop},
+		{"alias_model_length", `{"choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"model_length"}]}`, ir.FinishLength},
+		{"alias_tool_use", `{"choices":[{"index":0,"message":{"role":"assistant"},"finish_reason":"tool_use"}]}`, ir.FinishToolCalls},
+		{"upper_case", `{"choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":" STOP "}]}`, ir.FinishStop},
 		{"error", `{"choices":[{"index":0,"message":{"role":"assistant"},"finish_reason":"error"}]}`, ir.FinishError},
-		{"unknown", `{"choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"SAFETY"}]}`, ir.FinishUnknown},
+		{"unknown", `{"choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"vendor_specific_end"}]}`, ir.FinishUnknown},
 		{"missing_null", `{"choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":null}]}`, ir.FinishUnknown},
 		{"missing_key", `{"choices":[{"index":0,"message":{"role":"assistant","content":"a"}}]}`, ir.FinishUnknown},
 		{"missing_empty", `{"choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":""}]}`, ir.FinishUnknown},
@@ -50,6 +58,9 @@ func TestFinishDecode_ChatStream(t *testing.T) {
 	}{
 		{"known_stop", `{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, ir.FinishStop},
 		{"known_length", `{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}`, ir.FinishLength},
+		{"alias_eos", `{"choices":[{"index":0,"delta":{},"finish_reason":"eos"}]}`, ir.FinishStop},
+		{"alias_model_length", `{"choices":[{"index":0,"delta":{},"finish_reason":"model_length"}]}`, ir.FinishLength},
+		{"upper_case", `{"choices":[{"index":0,"delta":{},"finish_reason":"MAX_TOKENS"}]}`, ir.FinishLength},
 		{"error", `{"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`, ir.FinishError},
 		{"unknown", `{"choices":[{"index":0,"delta":{},"finish_reason":"resource_exhausted"}]}`, ir.FinishUnknown},
 		// A chunk without a finish is a mid-stream chunk, not a terminal: the
@@ -215,6 +226,10 @@ func TestFinishEncode_AllTranslators(t *testing.T) {
 			// Responses, non-streaming.
 			body, err = EncodeResponsesResponse(resp, "r")
 			var wire struct {
+				Error *struct {
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
 				Status            string `json:"status"`
 				IncompleteDetails *struct {
 					Reason string `json:"reason"`
@@ -222,6 +237,9 @@ func TestFinishEncode_AllTranslators(t *testing.T) {
 			}
 			if err != nil || json.Unmarshal(body, &wire) != nil || wire.Status != tc.respStatus {
 				t.Errorf("responses EncodeResponsesResponse = %s, %v; want status %q", body, err, tc.respStatus)
+			}
+			if (tc.respStatus == "failed") != (wire.Error != nil) {
+				t.Errorf("responses %s reply error object = %+v", tc.respStatus, wire.Error)
 			}
 			if tc.respIncomplete != "" && (wire.IncompleteDetails == nil || wire.IncompleteDetails.Reason != tc.respIncomplete) {
 				t.Errorf("responses incomplete_details = %+v, want %q", wire.IncompleteDetails, tc.respIncomplete)
@@ -237,5 +255,94 @@ func TestFinishEncode_AllTranslators(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// transientPattern samples the phrases coding-agent clients match to retry a
+// transient stream failure (a dropped or cut-off stream).
+var transientPattern = regexp.MustCompile(`(?i)ended without|terminated|timed? out|timeout|connection|retry|disconnected|cut short|provider finish_reason: error|ended the response before`)
+
+// TestStreamFailureMessages pins which terminal a client may retry: a stream
+// cut off before any finish reads as a transient drop, while a finish the
+// model or upstream reported as abnormal does not.
+func TestStreamFailureMessages(t *testing.T) {
+	var cut, abnormal ChatResponse
+	raw, err := EncodeStreamCutOff("id", "m", 1)
+	if err != nil || json.Unmarshal(raw, &cut) != nil || cut.Error == nil {
+		t.Fatalf("cut-off terminal = %s, %v", raw, err)
+	}
+	if !transientPattern.MatchString(cut.Error.Message) || *cut.Choices[0].FinishReason != "error" {
+		t.Errorf("cut-off terminal %s must read as a transient drop", raw)
+	}
+	for _, f := range []ir.FinishReason{ir.FinishError, ir.FinishUnknown} {
+		raw, err := EncodeStreamChunk(ir.StreamDelta{Finish: f}, "id", "m", 1)
+		if err != nil || json.Unmarshal(raw, &abnormal) != nil || abnormal.Error == nil {
+			t.Fatalf("abnormal terminal = %s, %v", raw, err)
+		}
+		if transientPattern.MatchString(abnormal.Error.Message) {
+			t.Errorf("abnormal %q terminal %s reads as a transient drop", f, raw)
+		}
+	}
+}
+
+// captureLog routes the default logger to a buffer for one test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+func logRecords(t *testing.T, buf *bytes.Buffer) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+// TestUnknownFinishLogIsBounded pins that the raw upstream value is logged
+// once, cut to the bound, and never with the reply around it.
+func TestUnknownFinishLogIsBounded(t *testing.T) {
+	buf := captureLog(t)
+	long := strings.Repeat("x", 5000)
+	if _, err := DecodeResponse([]byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"secret reply text"},"finish_reason":"` + long + `"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	recs := logRecords(t, buf)
+	if len(recs) != 1 {
+		t.Fatalf("%d log records, want 1: %s", len(recs), buf)
+	}
+	if got, _ := recs[0]["finish_reason"].(string); got != long[:maxLoggedFinish] {
+		t.Errorf("logged finish_reason has %d bytes, want the %d-byte bound", len(got), maxLoggedFinish)
+	}
+	if strings.Contains(buf.String(), "secret reply text") {
+		t.Errorf("log carries the reply: %s", buf)
+	}
+}
+
+// TestUnknownFinishLoggedOncePerStream pins that a stream repeating an
+// unknown finish logs it once, so the upstream cannot set the log volume.
+func TestUnknownFinishLoggedOncePerStream(t *testing.T) {
+	buf := captureLog(t)
+	var d ChatStreamDecoder
+	for i := 0; i < 3; i++ {
+		delta, _, err := d.Decode([]byte(`{"choices":[{"index":0,"delta":{},"finish_reason":"vendor_specific_end"}]}`))
+		if err != nil || delta.Finish != ir.FinishUnknown {
+			t.Fatalf("decode: %+v, %v", delta, err)
+		}
+	}
+	if recs := logRecords(t, buf); len(recs) != 1 || recs[0]["finish_reason"] != "vendor_specific_end" {
+		t.Errorf("stream logged %d records, want 1 naming the value: %s", len(recs), buf)
 	}
 }

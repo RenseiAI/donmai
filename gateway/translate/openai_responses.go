@@ -761,6 +761,9 @@ func EncodeResponsesResponse(resp ir.Response, id string) ([]byte, error) {
 		// only completed replies, so it cannot re-check this one.
 		wire.Object = "response"
 		wire.Status = status
+		if status == "failed" {
+			wire.Error = json.RawMessage(`{"code":"server_error","message":"upstream ended the turn abnormally"}`)
+		}
 		if incompleteReason != "" {
 			if wire.IncompleteDetails, err = json.Marshal(map[string]string{"reason": incompleteReason}); err != nil {
 				return nil, err
@@ -1347,10 +1350,14 @@ var chatEnvelopeMetadata = map[string]bool{
 	"provider": true, "x_groq": true,
 }
 
-// chatFinishCarried lists the finish reasons the Chat decoder maps faithfully.
-var chatFinishCarried = map[string]bool{
-	"stop": true, "end_turn": true, "tool_calls": true,
-	"length": true, "max_tokens": true, "content_filter": true,
+// chatFinishCarried reports whether the Chat decoder maps a finish value onto
+// a finish a Responses reply can carry: a normal, truncating or filtered end.
+// An error or unknown finish is refused, which serves the client a failure.
+// The legacy function_call finish is refused too: the call it names travels
+// in a message field the Chat decoder does not read.
+func chatFinishCarried(raw string) bool {
+	finish, known := chatFinish(raw)
+	return known && finish.Normal() && strings.ToLower(strings.TrimSpace(raw)) != "function_call"
 }
 
 func chatFieldRefused(field string) error {
@@ -1379,7 +1386,7 @@ func validateChatChoice(raw json.RawMessage, stream bool) error {
 				return chatFieldRefused("choices[].index")
 			}
 		case "finish_reason":
-			if err := json.Unmarshal(v, &finish); err != nil || finish != nil && *finish != "" && !chatFinishCarried[*finish] {
+			if err := json.Unmarshal(v, &finish); err != nil || finish != nil && *finish != "" && !chatFinishCarried(*finish) {
 				return chatFieldRefused("choices[].finish_reason")
 			}
 		case "native_finish_reason":
@@ -1400,7 +1407,11 @@ func validateChatChoice(raw json.RawMessage, stream bool) error {
 		}
 	}
 	// Filtered output is served only as the content_filter finish it caused.
-	if filtered && (finish == nil || *finish != "content_filter") {
+	var mapped ir.FinishReason
+	if finish != nil {
+		mapped, _ = chatFinish(*finish)
+	}
+	if filtered && mapped != ir.FinishContentFilter {
 		return chatFieldRefused("choices[].content_filter_results")
 	}
 	return nil

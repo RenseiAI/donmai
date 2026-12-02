@@ -65,6 +65,9 @@ func chatFinishReading(t *testing.T, g *gateway.Gateway, upstreamURL string, str
 		Error   json.RawMessage `json:"error"`
 		Choices []struct {
 			FinishReason *string `json:"finish_reason"`
+			Delta        struct {
+				Content string `json:"content"`
+			} `json:"delta"`
 		} `json:"choices"`
 	}
 	payloads := []string{body}
@@ -83,6 +86,15 @@ func chatFinishReading(t *testing.T, g *gateway.Gateway, upstreamURL string, str
 			t.Fatalf("client reply %s: %v", p, err)
 		}
 		if len(r.Error) > 0 && string(r.Error) != "null" {
+			// A client may drop the content of a chunk that carries an error.
+			for _, c := range r.Choices {
+				if c.Delta.Content != "" {
+					t.Errorf("error chunk carries content %q: %s", c.Delta.Content, p)
+				}
+			}
+			if stream && !strings.Contains(body, "partial answer") {
+				t.Errorf("abnormal stream lost the content before it: %s", body)
+			}
 			return finishReading{readAbnormal, "error object: " + p}
 		}
 		for _, c := range r.Choices {
@@ -158,8 +170,13 @@ func TestGatewayAbnormalFinishConformance(t *testing.T) {
 		want          finishOutcome
 	}{
 		{"known_stop", finishReply(`"stop"`), finishStream("stop"), readSuccess},
+		// Documented provider aliases read as the class they document.
+		{"alias_eos", finishReply(`"eos"`), finishStream("eos"), readSuccess},
+		{"alias_model_length", finishReply(`"model_length"`), finishStream("model_length"), readSuccess},
+		{"alias_upper_case", finishReply(`"STOP"`), finishStream("MAX_TOKENS"), readSuccess},
 		{"error", finishReply(`"error"`), finishStream("error"), readAbnormal},
-		{"unknown", finishReply(`"SAFETY"`), finishStream("resource_exhausted"), readAbnormal},
+		{"unknown", finishReply(`"vendor_specific_end"`), finishStream("resource_exhausted"), readAbnormal},
+		{"unknown_on_content", finishReply(`"vendor_specific_end"`), realChatStream(realChatChunk(`{"role":"assistant","content":"partial answer"}`, "vendor_specific_end")), readAbnormal},
 		{"missing", finishReply(`null`), realChatStream(realChatChunk(`{"role":"assistant","content":"partial answer"}`, "null")), readAbnormal},
 		{"cut_off", finishReply(`"stop"`)[:60], realChatChunk(`{"role":"assistant","content":"partial answer"}`, "null"), readAbnormal},
 	}

@@ -110,6 +110,13 @@ var ErrAbnormalFinish = errors.New("gateway/translate: upstream ended the turn a
 // streamed turn that ended abnormally. It names no upstream content.
 var abnormalFinishError = ChatError{Message: "upstream ended the turn abnormally", Type: "upstream_error", Code: "abnormal_finish"}
 
+// streamCutOffError is the error object on the terminal chunk of a stream
+// that ended before any finish reason: a transport cut-off, not a model
+// verdict. Its message says the stream ended without a finish so that a
+// client which retries transient stream drops retries this one; the
+// abnormal-finish message above deliberately reads as no such drop.
+var streamCutOffError = ChatError{Message: "upstream stream ended without a finish reason", Type: "upstream_error", Code: "stream_cut_off"}
+
 // chatAbnormalFinish is the finish_reason on that terminal chunk. It is not
 // in the documented Chat set, so a client that does not know it cannot read
 // it as stop; the chunk's error object is the documented failure signal.
@@ -278,9 +285,13 @@ func DecodeResponse(body []byte) (ir.Response, error) {
 				})
 			}
 		}
-		if ch.FinishReason != nil && *ch.FinishReason != "" {
-			resp.FinishReason = finishToIR(*ch.FinishReason)
+		if ch.FinishReason != nil && strings.TrimSpace(*ch.FinishReason) != "" {
+			var known bool
+			resp.FinishReason, known = chatFinish(*ch.FinishReason)
 			missing = false
+			if !known && cr.Error == nil {
+				logAbnormalFinish("openai-chat", *ch.FinishReason, true)
+			}
 		}
 	}
 	switch {
@@ -336,16 +347,38 @@ func EncodeResponse(resp ir.Response, id string, created int64) ([]byte, error) 
 
 // ─── stream codec ────────────────────────────────────────────────────────────
 
+// ChatStreamDecoder decodes the chunks of one upstream stream. It logs an
+// unrecognized finish reason once per stream, so the upstream cannot set the
+// log volume.
+type ChatStreamDecoder struct{ logged bool }
+
+// Decode is DecodeStreamChunk for the next chunk of this decoder's stream.
+func (d *ChatStreamDecoder) Decode(data []byte) (ir.StreamDelta, bool, error) {
+	delta, raw, done, err := decodeStreamChunk(data)
+	if err == nil && delta.Finish == ir.FinishUnknown && !d.logged {
+		d.logged = true
+		logAbnormalFinish("openai-chat", raw, true)
+	}
+	return delta, done, err
+}
+
 // DecodeStreamChunk maps one SSE `data:` payload from an OpenAI-compatible
 // upstream onto an ir.StreamDelta. done is true for the "[DONE]" sentinel.
+// It logs nothing; a ChatStreamDecoder logs once per stream.
 func DecodeStreamChunk(data []byte) (delta ir.StreamDelta, done bool, err error) {
+	delta, _, done, err = decodeStreamChunk(data)
+	return delta, done, err
+}
+
+// decodeStreamChunk also returns the chunk's raw finish_reason.
+func decodeStreamChunk(data []byte) (delta ir.StreamDelta, rawFinish string, done bool, err error) {
 	trimmed := strings.TrimSpace(string(data))
 	if trimmed == "[DONE]" {
-		return ir.StreamDelta{}, true, nil
+		return ir.StreamDelta{}, "", true, nil
 	}
 	var cr ChatResponse
 	if err := json.Unmarshal(data, &cr); err != nil {
-		return ir.StreamDelta{}, false, fmt.Errorf("gateway/translate: decode openai stream chunk: %w", err)
+		return ir.StreamDelta{}, "", false, fmt.Errorf("gateway/translate: decode openai stream chunk: %w", err)
 	}
 	if len(cr.Choices) > 0 {
 		ch := cr.Choices[0]
@@ -360,8 +393,9 @@ func DecodeStreamChunk(data []byte) (delta ir.StreamDelta, done bool, err error)
 				}
 			}
 		}
-		if ch.FinishReason != nil && *ch.FinishReason != "" {
-			delta.Finish = finishToIR(*ch.FinishReason)
+		if ch.FinishReason != nil && strings.TrimSpace(*ch.FinishReason) != "" {
+			rawFinish = *ch.FinishReason
+			delta.Finish, _ = chatFinish(rawFinish)
 		}
 	}
 	if cr.Error != nil {
@@ -371,14 +405,29 @@ func DecodeStreamChunk(data []byte) (delta ir.StreamDelta, done bool, err error)
 		u := usageToIR(cr.Usage)
 		delta.Usage = &u
 	}
-	return delta, false, nil
+	return delta, rawFinish, false, nil
 }
 
 // EncodeStreamChunk maps an ir.StreamDelta onto one OpenAI-compatible
 // chat.completion.chunk JSON object (the caller wraps it in `data: …\n\n`).
 // A terminal delta whose finish is abnormal carries the error object and the
-// "error" finish_reason, never "stop".
+// "error" finish_reason, never "stop". The caller sends such a terminal on a
+// chunk of its own: a client may drop the content of a chunk that carries an
+// error.
 func EncodeStreamChunk(delta ir.StreamDelta, id, model string, created int64) ([]byte, error) {
+	if delta.Finish != "" && !delta.Finish.Normal() {
+		return encodeStreamChunk(delta, id, model, created, abnormalFinishError)
+	}
+	return encodeStreamChunk(delta, id, model, created, ChatError{})
+}
+
+// EncodeStreamCutOff is the terminal chunk of a stream that ended before
+// any finish reason: the "error" finish_reason with the cut-off error object.
+func EncodeStreamCutOff(id, model string, created int64) ([]byte, error) {
+	return encodeStreamChunk(ir.StreamDelta{Finish: ir.FinishError}, id, model, created, streamCutOffError)
+}
+
+func encodeStreamChunk(delta ir.StreamDelta, id, model string, created int64, failure ChatError) ([]byte, error) {
 	cd := &ChatDelta{}
 	if delta.TextDelta != "" {
 		cd.Content = delta.TextDelta
@@ -403,9 +452,8 @@ func EncodeStreamChunk(delta ir.StreamDelta, id, model string, created int64) ([
 		Model:   model,
 		Choices: []ChatChoice{choice},
 	}
-	if delta.Finish != "" && !delta.Finish.Normal() {
-		e := abnormalFinishError
-		chunk.Error = &e
+	if failure != (ChatError{}) {
+		chunk.Error = &failure
 	}
 	if delta.Usage != nil {
 		chunk.Usage = usageFromIR(*delta.Usage)
@@ -540,22 +588,50 @@ func toolChoiceFromIR(tc ir.ToolChoice) any {
 	return string(tc)
 }
 
-func finishToIR(r string) ir.FinishReason {
-	switch r {
-	case "stop", "end_turn":
-		return ir.FinishStop
-	case "tool_calls", "function_call":
-		return ir.FinishToolCalls
-	case "length", "max_tokens":
-		return ir.FinishLength
-	case "content_filter":
-		return ir.FinishContentFilter
-	case "error":
-		return ir.FinishError
-	default:
-		logAbnormalFinish("openai-chat", r, true)
-		return ir.FinishUnknown
+// chatFinishes maps the finish values OpenAI-compatible upstreams document,
+// lower-cased, onto the canonical finish. Each provider alias sits with the
+// class its documentation gives it; a value not listed is unknown, and so
+// abnormal.
+var chatFinishes = map[string]ir.FinishReason{
+	// A normal end of turn.
+	"stop":          ir.FinishStop,
+	"end_turn":      ir.FinishStop,
+	"stop_sequence": ir.FinishStop,
+	"eos":           ir.FinishStop,
+	// The model called tools.
+	"tool_calls":    ir.FinishToolCalls,
+	"function_call": ir.FinishToolCalls,
+	"tool_use":      ir.FinishToolCalls,
+	// Truncated at an output limit.
+	"length":       ir.FinishLength,
+	"max_tokens":   ir.FinishLength,
+	"model_length": ir.FinishLength,
+	// Filtered or refused on safety grounds.
+	"content_filter":     ir.FinishContentFilter,
+	"sensitive":          ir.FinishContentFilter,
+	"refusal":            ir.FinishContentFilter,
+	"safety":             ir.FinishContentFilter,
+	"recitation":         ir.FinishContentFilter,
+	"blocklist":          ir.FinishContentFilter,
+	"prohibited_content": ir.FinishContentFilter,
+	"spii":               ir.FinishContentFilter,
+	// The upstream failed the turn.
+	"error":                        ir.FinishError,
+	"network_error":                ir.FinishError,
+	"insufficient_system_resource": ir.FinishError,
+	"aborted":                      ir.FinishError,
+	"abort":                        ir.FinishError,
+}
+
+// chatFinish maps an upstream finish value onto the canonical finish,
+// ignoring case and surrounding space. known is false for a value no
+// provider documents; it maps to the unknown finish.
+func chatFinish(raw string) (finish ir.FinishReason, known bool) {
+	finish, known = chatFinishes[strings.ToLower(strings.TrimSpace(raw))]
+	if !known {
+		return ir.FinishUnknown, false
 	}
+	return finish, true
 }
 
 func finishFromIR(r ir.FinishReason) string {

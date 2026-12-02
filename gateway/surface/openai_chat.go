@@ -151,7 +151,7 @@ func (h *OpenAIChat) writeJSON(w http.ResponseWriter, req ir.Request, o Outcome)
 // streamSSE relays the upstream IR stream as OpenAI chat.completion.chunk SSE,
 // accumulating usage/finish for a single terminal Meter call. A stream that
 // ends before any finish reason, cleanly or on a transport failure, was cut
-// off: it closes with an abnormal terminal chunk rather than a bare [DONE].
+// off: it closes with one cut-off terminal chunk rather than a bare [DONE].
 func (h *OpenAIChat) streamSSE(w http.ResponseWriter, req ir.Request, o Outcome) {
 	if o.Stream == nil {
 		writeError(w, http.StatusBadGateway, "empty_stream", "upstream returned no stream")
@@ -174,8 +174,7 @@ func (h *OpenAIChat) streamSSE(w http.ResponseWriter, req ir.Request, o Outcome)
 		usage  ir.Usage
 		finish ir.FinishReason
 	)
-	write := func(delta ir.StreamDelta) {
-		chunk, err := translate.EncodeStreamChunk(delta, id, model, created)
+	send := func(chunk []byte, err error) {
 		if err != nil {
 			return // skip an unencodable chunk rather than tear down the stream
 		}
@@ -191,17 +190,26 @@ func (h *OpenAIChat) streamSSE(w http.ResponseWriter, req ir.Request, o Outcome)
 		if delta.Finish != "" {
 			finish = delta.Finish
 		}
-		write(delta)
+		// An abnormal terminal travels on a chunk of its own, after any
+		// content it arrived with, so no client drops that content.
+		if delta.Finish != "" && !delta.Finish.Normal() && (delta.TextDelta != "" || delta.ToolCallDelta != nil) {
+			content := delta
+			content.Finish, content.Usage = "", nil
+			send(translate.EncodeStreamChunk(content, id, model, created))
+			delta = ir.StreamDelta{Finish: delta.Finish, Usage: delta.Usage}
+		}
+		send(translate.EncodeStreamChunk(delta, id, model, created))
 	}
 	// A finish already relayed stands; a stream that never sent one was cut
-	// off, by a transport failure or by simply ending.
+	// off, by a transport failure or by simply ending, and gets exactly one
+	// cut-off terminal.
 	if finish == "" {
 		finish = ir.FinishUnknown
 		if o.Stream.Err != nil && o.Stream.Err() != nil {
 			finish = ir.FinishError
 		}
 		slog.Warn("gateway: upstream stream ended without a finish reason", "protocol", "openai-chat", "finish", string(finish))
-		write(ir.StreamDelta{Finish: finish})
+		send(translate.EncodeStreamCutOff(id, model, created))
 	}
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if flusher != nil {
