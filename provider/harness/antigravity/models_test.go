@@ -377,3 +377,20 @@ func TestSubagents_OnlyTheRootFeedsTheTurn(t *testing.T) {
 		}
 	}
 }
+
+// TestSubagents_ForeignAnnouncementCannotHideANotice: an announcement made
+// on a session that is neither the root nor a known child is ignored, so
+// the announced session's traffic stays foreign and cannot stop the root's
+// own suspension notice from ending the session.
+func TestSubagents_ForeignAnnouncementCannotHideANotice(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, nil)
+	h := f.spawn(f.spec("", "suspended-elsewhere"))
+	term := terminalOf(t, drain(t, h))
+	if term.Success || term.ErrorSubtype != string(ConditionAccessSuspended) {
+		t.Fatalf("terminal = %+v, want %s", term, ConditionAccessSuspended)
+	}
+	if c := h.Condition(); c == nil || c.Kind != ConditionAccessSuspended {
+		t.Errorf("Condition() = %+v", c)
+	}
+}

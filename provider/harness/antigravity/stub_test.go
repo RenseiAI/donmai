@@ -45,6 +45,8 @@ package antigravity
 //	foreign-child  a child's cost and message before the root announces it
 //	announce-elsewhere  an unknown session announces a child and delegates
 //	announce-root  a child announces the root session as its own child
+//	suspended-elsewhere  an unknown session announces a child that then
+//	          speaks; the root's only message is a suspension notice
 
 import (
 	"bufio"
@@ -530,6 +532,11 @@ func (a *stubAgent) prompt(m stubMsg) {
 		a.update("x9", map[string]any{"sessionUpdate": "tool_call", "toolCallId": "k0", "title": "Delegate", "status": "completed", "content": []any{map[string]any{"type": "session", "sessionId": "x9c"}}})
 		a.chunk("x9", "xm1", "elsewhere")
 		a.chunk(sid, "m1", "ok")
+		end("end_turn")
+	case text == "suspended-elsewhere":
+		a.update("x9", map[string]any{"sessionUpdate": "subagent_update", "sessionId": "x9c"})
+		a.chunk("x9c", "xm1", "elsewhere")
+		a.chunk(sid, "m1", "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.")
 		end("end_turn")
 	case text == "announce-root":
 		a.update(sid, map[string]any{"sessionUpdate": "subagent_update", "sessionId": "c1"})
