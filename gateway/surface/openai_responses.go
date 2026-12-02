@@ -117,12 +117,7 @@ type chatSlot struct {
 // surface can serve: completed (stop, tool_calls) or incomplete (length,
 // content_filter). A stream that ends without one was truncated.
 func chatFinished(finish ir.FinishReason) bool {
-	switch finish {
-	case ir.FinishStop, ir.FinishToolCalls, ir.FinishLength, ir.FinishContentFilter:
-		return true
-	default:
-		return false
-	}
+	return finish.Normal()
 }
 
 func (h *OpenAIResponses) stream(ctx context.Context, w http.ResponseWriter, out Outcome, model string) {

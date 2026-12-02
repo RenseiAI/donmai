@@ -232,7 +232,7 @@ func TestResponsesReasoningDeltaKeepsZeroContentIndex(t *testing.T) {
 }
 
 func TestResponsesZeroUsageIncludesRequiredTotal(t *testing.T) {
-	body, err := EncodeResponsesStreamEvent(ir.ResponsesStreamEvent{Kind: "response.completed", ResponseID: "r", Usage: &ir.Usage{}})
+	body, err := EncodeResponsesStreamEvent(ir.ResponsesStreamEvent{Kind: "response.completed", ResponseID: "r", Usage: &ir.Usage{}, Response: &ir.Response{FinishReason: ir.FinishStop}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -681,8 +681,8 @@ func TestEncodeResponsesResponse_IncompleteLength(t *testing.T) {
 	}
 }
 
-// TestEncodeResponsesResponse_ErrorIsFailed pins the encoder alone: neither
-// upstream path produces an error finish, so production never reaches it.
+// TestEncodeResponsesResponse_ErrorIsFailed pins that an error finish (a Chat
+// upstream that reported one) encodes as failed, never completed.
 func TestEncodeResponsesResponse_ErrorIsFailed(t *testing.T) {
 	obj := encodeStatus(t, ir.Response{Model: "m", FinishReason: ir.FinishError})
 	if obj.Status != "failed" {

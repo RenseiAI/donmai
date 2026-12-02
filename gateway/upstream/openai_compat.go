@@ -144,6 +144,7 @@ func (u *OpenAICompat) readStreamMode(ctx context.Context, resp *http.Response, 
 				billed = u
 			}
 		}
+		var decoder translate.ChatStreamDecoder
 		sc := bufio.NewScanner(resp.Body)
 		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		for sc.Scan() {
@@ -166,7 +167,7 @@ func (u *OpenAICompat) readStreamMode(ctx context.Context, resp *http.Response, 
 					continue
 				}
 			}
-			delta, isDone, derr := translate.DecodeStreamChunk([]byte(payload))
+			delta, isDone, derr := decoder.Decode([]byte(payload))
 			if isDone {
 				return
 			}
