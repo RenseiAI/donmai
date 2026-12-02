@@ -633,15 +633,22 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 	// Own shutdown from construction onward under the attempt budget: the
 	// deferred Shutdown joins the owned group before the private home is
 	// removed, caps grace at the time remaining, and requests zero grace
-	// once the attempt is cancelled or expired. A cancellation that lands
+	// once the attempt is cancelled or expired. An explicit cancellation
 	// at any point — including during shutdown after a successful read or
 	// a live login refusal — supersedes every outcome with unknown: the
 	// daemon must not record a fresh login verdict for an attempt it
-	// cancelled. Only an uncancelled refusal stays answered. Groups clear
-	// together with identity, plan and quota verdict.
+	// cancelled. Only an uncancelled refusal stays answered. A parent
+	// deadline expiry during the optional catalog walk or its shutdown
+	// is not a cancellation: the already-decoded quota reply stays
+	// published with zero groups, so the optional read can never lose
+	// quota the quota-only probe keeps. Groups clear together with
+	// identity, plan and quota verdict on cancellation.
 	defer func() {
 		_ = provider.Shutdown(ctx)
 		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) && result.Limits.CheckedAt != "" && result.Limits.Unavailable == nil {
+				return
+			}
 			result = fail()
 		}
 	}()
@@ -696,7 +703,10 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 	// pages; the per-request RPC timeout still applies per call. Never open
 	// a second provider. Complete groups only: any failure yields zero
 	// groups and preserves the successful quota read while the parent is
-	// live. No catalog payload, error or secret enters diagnostics.
+	// live. A parent deadline expiry during the walk also preserves quota
+	// with zero groups (or the complete groups when the walk finished
+	// before the expiry); only explicit cancellation clears quota.
+	// No catalog payload, error or secret enters diagnostics.
 	walkCtx, walkCancel := context.WithTimeout(ctx, RateLimitsProbeTimeout)
 	groups, walkErr := provider.ProbeAccessPrograms(walkCtx)
 	walkCancel()
@@ -704,6 +714,12 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 		groups = nil
 	}
 	if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && result.Limits.CheckedAt != "" && result.Limits.Unavailable == nil {
+			if walkErr == nil {
+				result.Programs = groups
+			}
+			return result
+		}
 		result = fail()
 		return result
 	}

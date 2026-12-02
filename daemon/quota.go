@@ -300,13 +300,24 @@ func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed
 		q.codexAttempts = make(map[string]codexSlotAttempt)
 	}
 	// Ordered writes: a late completion from an older attempt never
-	// replaces a newer result, for the slot or the default projection.
+	// replaces a newer result for its slot. The default projection has
+	// its own clock: a stale default attempt that started before a newer
+	// scan published must not regress the default identity, quota and
+	// programs, even when its slot key differs after a home rotation.
+	// The slot write still lands so a re-declared home keeps its latest
+	// reading, but the default stays paired with its own publication.
 	if existing, ok := q.codexAttempts[home]; ok && existing.at.After(at) {
 		return
 	}
 	mapped := mapCodexPrograms(programs)
 	q.codexAttempts[home] = codexSlotAttempt{at: at, accountID: accountID, plan: plan, limits: probed, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at), programs: mapped}
 	if !isDefault {
+		return
+	}
+	// Stale default completion: the default already moved forward on a
+	// newer attempt start, so keep the paired identity, quota and
+	// programs instead of republishing the older login alongside them.
+	if !q.codexAt.IsZero() && q.codexAt.After(at) {
 		return
 	}
 	q.codex = agent.ResolveUsageLimitsAfterProbe(q.codex, &probed)
