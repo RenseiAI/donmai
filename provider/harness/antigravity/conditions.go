@@ -157,22 +157,68 @@ func (s *refusalSignals) add(kind ConditionKind, code string) {
 }
 
 // text reads one error message, the program's own or one inside its
-// data. It counts only when the provider's report leads the message: the
-// trimmed message starts with the suspension sentence, or with a provider
-// code that is followed by the end of the message or by a character that
-// cannot be part of a code. A code or the sentence quoted somewhere inside
-// other text (a command line, tool output carried in an error) is ordinary
-// text.
+// data. It counts only what the message reports, not what it quotes: the
+// suspension sentence, or a provider code followed by the end of the
+// message or by a character that cannot be part of a code, counts when it
+// opens the trimmed message or is the first thing after a chain of at
+// most maxLabels short labels (statusLabel), as in
+// "request failed: 403 PERMISSION_DENIED: TOS_VIOLATION". A code or the
+// sentence anywhere else (a command line, tool output, prose quoting it)
+// is ordinary text.
 func (s *refusalSignals) text(t string) {
-	t = strings.TrimSpace(t)
-	if strings.HasPrefix(t, suspensionSentence) {
-		s.add(ConditionAccessSuspended, "TOS_VIOLATION")
+	rest := strings.TrimSpace(t)
+	for i := 0; ; i++ {
+		if strings.HasPrefix(rest, suspensionSentence) {
+			s.add(ConditionAccessSuspended, "TOS_VIOLATION")
+		}
+		for _, rc := range refusalCodes {
+			if leadsWith(rest, rc.code) {
+				s.add(rc.kind, rc.code)
+			}
+		}
+		n := statusLabel(rest)
+		if i == maxLabels || n < 0 {
+			return
+		}
+		rest = strings.TrimLeft(rest[n:], " \t")
 	}
-	for _, rc := range refusalCodes {
-		if leadsWith(t, rc.code) {
-			s.add(rc.kind, rc.code)
+}
+
+// maxLabels bounds the chain of labels a reported code may follow.
+const maxLabels = 3
+
+// statusLabel returns the length of the label s starts with, colon
+// included, or -1. A label is an optional "[", an optional three-digit
+// status, and up to three words of letters or underscores (at least one
+// status or word), separated by spaces, then ":".
+func statusLabel(s string) int {
+	colon := strings.IndexByte(s, ':')
+	if colon < 0 {
+		return -1
+	}
+	fields := strings.Fields(strings.TrimPrefix(s[:colon], "["))
+	status := len(fields) > 0 && len(fields[0]) == 3 && allBytes(fields[0], func(b byte) bool { return b >= '0' && b <= '9' })
+	if status {
+		fields = fields[1:]
+	}
+	if len(fields) > 3 || (len(fields) == 0 && !status) {
+		return -1
+	}
+	for _, w := range fields {
+		if !allBytes(w, func(b byte) bool { return b == '_' || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') }) {
+			return -1
 		}
 	}
+	return colon + 1
+}
+
+func allBytes(s string, ok func(byte) bool) bool {
+	for i := 0; i < len(s); i++ {
+		if !ok(s[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // structured reads a JSON value at any depth: a provider code as the whole
@@ -283,7 +329,7 @@ func classifyNotice(text string) *ConditionError {
 }
 
 // classifyErrorText reads an error answer's message: a provider code or
-// the suspension sentence leading it (refusalSignals.text). An error answer
+// the suspension sentence that the message reports (refusalSignals.text). An error answer
 // is the program's own report, not the session's content.
 func classifyErrorText(text string) *ConditionError {
 	var sig refusalSignals

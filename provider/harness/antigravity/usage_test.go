@@ -188,6 +188,9 @@ func TestReadUsage_Fixtures(t *testing.T) {
 		{name: "quota status and verification in a nested message", out: "mixed-quota-verification-in-details.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableProbeFailed, condition: ConditionVerificationRequired},
 		{name: "sign-in error and a suspension", out: "mixed-auth-suspension.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableProbeFailed, condition: ConditionAccessSuspended},
 		{name: "a code quoted inside the message", out: "quoted-code.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized},
+		{name: "a code after a label", out: "labelled-subscription.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableProbeFailed, condition: ConditionSubscriptionRequired},
+		{name: "a code after a status label", out: "labelled-suspension-code.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableProbeFailed, condition: ConditionAccessSuspended},
+		{name: "the sentence after a label", out: "labelled-suspension-sentence.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableProbeFailed, condition: ConditionAccessSuspended},
 		{name: "code and message of other types", out: "odd-types-suspension.json", exit: 1, verdict: LoginUnknown, reason: agent.UsageUnavailableProbeFailed, condition: ConditionAccessSuspended},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

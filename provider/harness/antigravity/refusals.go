@@ -24,8 +24,8 @@ import (
 //
 // Where each signal counts is in conditions.go (refusalSignals): a code as
 // the whole value of a structured field; in an error's message, or a
-// message inside its data, only a code or the suspension sentence leading
-// that message; and session text only when the whole short message is the
+// message inside its data, only a code or the suspension sentence that
+// opens the message or follows a short status label; and session text only when the whole short message is the
 // notice. The highest ranked signal wins, whichever source it came from.
 
 // maxReset bounds a reset the program reports. A longer one is not a quota
