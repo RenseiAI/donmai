@@ -17,6 +17,8 @@ func TestUsageAuthCheckAfterProbe(t *testing.T) {
 	refused.Unavailable.Answered = true
 	unreached := MakeUnavailableUsageLimits(ISOTime(at), UsageUnavailableProbeFailed, "Codex did not answer the usage request.")
 	unsupported := MakeUnavailableUsageLimits(ISOTime(at), UsageUnavailableUnsupported, "")
+	unrecognized := MakeUnavailableUsageLimits(ISOTime(at), UsageUnavailableUnrecognized, "")
+	unrecognized.Unavailable.Answered = true
 
 	tests := []struct {
 		name    string
@@ -74,6 +76,7 @@ func TestUsageAuthCheckAfterProbe(t *testing.T) {
 			at:      at.In(time.FixedZone("offset", 2*60*60)),
 			want:    &UsageAuthCheck{Harness: "codex", OK: true, CheckedAt: "2026-10-06T12:00:00Z"},
 		},
+		{name: "unrecognized read reports no check", harness: UsageHarnessAntigravity, probed: &unrecognized, at: at, want: nil},
 		{name: "no probe outcome reports no check", harness: UsageHarnessCodex, probed: nil, at: at, want: nil},
 		{name: "no probe time reports no check", harness: UsageHarnessCodex, probed: &live, at: time.Time{}, want: nil},
 	}

@@ -120,6 +120,10 @@ func TestResolveUsageLimitsAfterProbe(t *testing.T) {
 	if got := ResolveUsageLimitsAfterProbe(&published, &failed); got != &published {
 		t.Error("failed probe wiped the last good windows; want them kept")
 	}
+	unrecognized := MakeUnavailableUsageLimits(usageTestCheckedAt(), UsageUnavailableUnrecognized, "")
+	if got := ResolveUsageLimitsAfterProbe(&published, &unrecognized); got != &published {
+		t.Error("unrecognized reading wiped the last good windows; unknown is never zero")
+	}
 	if got := ResolveUsageLimitsAfterProbe(&published, &unsupported); got != &unsupported {
 		t.Error("unsupported reading did not clear the windows; want it authoritative")
 	}

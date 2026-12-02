@@ -222,3 +222,36 @@ func TestSubscriptionLoginEncodesClaudeWindowIDs(t *testing.T) {
 		}
 	}
 }
+
+// TestSubscriptionLoginGoogleAntigravityPlans: the Antigravity harness and
+// its issuer encode with one window per model group and window; a plan
+// slug the provider's plans page does not name is dropped, never guessed.
+func TestSubscriptionLoginGoogleAntigravityPlans(t *testing.T) {
+	for _, tc := range []struct{ plan, want string }{
+		{"pro", `"plan":"pro"`},
+		{"pro-trial", `"plan":"pro-trial"`},
+		{"ultra", `"plan":"ultra"`},
+		{"mystery-tier", ""},
+	} {
+		h, a := sampleLogin()
+		a.Harness, a.Provider, a.Plan = "antigravity", ProviderGoogleAntigravity, tc.plan
+		a.Billing = Billing{Mode: BillingUnknown}
+		a.Allowances = []Allowance{{ID: "gemini", Unit: UnitPercent, Windows: []Window{
+			{ID: "gemini-five-hour", Kind: "session", Used: 25},
+			{ID: "gemini-weekly", Kind: "weekly", Used: 40},
+		}}}
+		out, err := json.Marshal(loginItem(t, h, a))
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if tc.want != "" && !bytes.Contains(out, []byte(tc.want)) {
+			t.Errorf("plan %q: encoded item lacks %s: %s", tc.plan, tc.want, out)
+		}
+		if tc.want == "" && bytes.Contains(out, []byte(tc.plan)) {
+			t.Errorf("plan %q is not on the plans page and was encoded: %s", tc.plan, out)
+		}
+		if !bytes.Contains(out, []byte(`"gemini-weekly"`)) {
+			t.Errorf("encoded item lacks the weekly window: %s", out)
+		}
+	}
+}

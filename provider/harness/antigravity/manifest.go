@@ -13,7 +13,9 @@ var antigravityExecutionSecurity = agent.ExecutionSecurityRendering{}
 // against a stub agent: a Headless session of one turn over the Agent
 // Client Protocol, with model and effort selection and the program's own
 // sub-agents projected as events. Message injection, resume, MCP servers,
-// tool policy, usage reading and the interactive mode are declared absent.
+// tool policy and the interactive mode are declared absent. The usage read
+// and login check (usage.go) are methods of the Provider, not manifest
+// capabilities.
 func (*Provider) Manifest() agent.HarnessManifest {
 	events := []agent.EventKind{
 		agent.EventInit, agent.EventSystem, agent.EventAssistantText, agent.EventReasoning,
