@@ -12,7 +12,7 @@ const KindSubscriptionLogin = "subscription-login"
 // Closed vocabularies of the subscription-login kind. Harness ids and
 // window kinds are the agent package's UsageHarness* and UsageWindow*.
 var (
-	harnesses   = []string{"codex", "claude", "muse"}
+	harnesses   = []string{"codex", "claude", "muse", "antigravity"}
 	windowKinds = []string{"session", "weekly", "monthly", "other"}
 )
 
@@ -21,6 +21,9 @@ const (
 	ProviderOpenAIChatGPT   = "openai-chatgpt"
 	ProviderAnthropicClaude = "anthropic-claude"
 	ProviderMuse            = "muse"
+	// ProviderGoogleAntigravity issues the subscription the Antigravity
+	// program signs in with. Its plans are GoogleAntigravityPlans.
+	ProviderGoogleAntigravity = "google-antigravity"
 
 	UnitPercent = "percent"
 	UnitTokens  = "tokens"
@@ -45,6 +48,13 @@ const (
 	AccessProgramNotEnabled = "notEnabled"
 	AccessProgramUnknown    = "unknown"
 )
+
+// GoogleAntigravityPlans are the plan slugs of ProviderGoogleAntigravity,
+// one per plan named on the provider's public plans page as read on
+// 2026-12-02: Google AI Ultra, Google AI Pro, the Google AI Pro trial,
+// Google AI Plus, Free, and Gemini Enterprise. A plan outside this list is
+// not reported for that provider.
+var GoogleAntigravityPlans = []string{"ultra", "pro", "pro-trial", "plus", "free", "enterprise"}
 
 var accessProgramModels = map[string]bool{
 	"gpt-6.2-sol": true, "gpt-6.2-astra": true, "gpt-6-astra": true, "gpt-6.1-sol": true,
@@ -111,7 +121,7 @@ func (s SubscriptionLogin) normalize() (Attributes, error) {
 	switch {
 	case !oneOf(s.Harness, harnesses...):
 		return nil, fmt.Errorf("harness %q is not allowed", s.Harness)
-	case !oneOf(s.Provider, ProviderOpenAIChatGPT, ProviderAnthropicClaude, ProviderMuse):
+	case !oneOf(s.Provider, ProviderOpenAIChatGPT, ProviderAnthropicClaude, ProviderMuse, ProviderGoogleAntigravity):
 		return nil, fmt.Errorf("provider %q is not allowed", s.Provider)
 	case s.Plan != "" && !slugPattern.MatchString(s.Plan):
 		return nil, errors.New("plan is not a lowercase slug")
@@ -121,6 +131,9 @@ func (s SubscriptionLogin) normalize() (Attributes, error) {
 		return nil, errors.New("credits balance is not a finite non-negative number")
 	}
 	out := s
+	if s.Provider == ProviderGoogleAntigravity && !oneOf(s.Plan, GoogleAntigravityPlans...) {
+		out.Plan = ""
+	}
 	out.Allowances = make([]Allowance, 0, len(s.Allowances))
 	for _, a := range s.Allowances {
 		if !slugPattern.MatchString(a.ID) || !oneOf(a.Unit, UnitPercent, UnitTokens) {

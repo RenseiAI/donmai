@@ -12,8 +12,9 @@ var antigravityExecutionSecurity = agent.ExecutionSecurityRendering{}
 // Manifest declares only what this adapter implements and has tested
 // against a stub agent: a Headless session of one turn over the Agent
 // Client Protocol. Message injection, resume, MCP servers, tool policy,
-// model and effort selection, sub-agent events, usage and the interactive
-// mode are declared absent.
+// model and effort selection, sub-agent events and the interactive mode
+// are declared absent. The usage read and login check (usage.go) are
+// methods of the Provider, not manifest capabilities.
 func (*Provider) Manifest() agent.HarnessManifest {
 	events := []agent.EventKind{
 		agent.EventInit, agent.EventSystem, agent.EventAssistantText, agent.EventReasoning,

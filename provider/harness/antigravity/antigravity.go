@@ -61,6 +61,10 @@ type Options struct {
 	// input closes before it is killed. Zero means DefaultStopGrace.
 	StopGrace time.Duration
 
+	// UsageTimeout bounds one usage read (ReadUsage, CheckLogin). Zero
+	// means DefaultUsageTimeout.
+	UsageTimeout time.Duration
+
 	// Logger receives method names, timings, stop reasons and permission
 	// decisions. Nil means slog.Default().
 	Logger *slog.Logger
@@ -83,6 +87,7 @@ type Provider struct {
 	startTimeout time.Duration
 	turnTimeout  time.Duration
 	stopGrace    time.Duration
+	usageTimeout time.Duration
 	logger       *slog.Logger
 	fsys         fileSystem
 
@@ -110,6 +115,7 @@ func New(opts Options) (*Provider, error) {
 		startTimeout: opts.StartTimeout,
 		turnTimeout:  opts.TurnTimeout,
 		stopGrace:    opts.StopGrace,
+		usageTimeout: opts.UsageTimeout,
 		logger:       opts.Logger,
 		fsys:         fsys,
 
@@ -124,6 +130,9 @@ func New(opts Options) (*Provider, error) {
 	}
 	if p.stopGrace <= 0 {
 		p.stopGrace = DefaultStopGrace
+	}
+	if p.usageTimeout <= 0 {
+		p.usageTimeout = DefaultUsageTimeout
 	}
 	if p.logger == nil {
 		p.logger = slog.Default()

@@ -26,6 +26,12 @@ const (
 	// ConditionAccessSuspended: the program reported the account's access
 	// as suspended.
 	ConditionAccessSuspended ConditionKind = "suspended"
+	// ConditionVerificationRequired: the program reported that the account
+	// must be verified with the provider before it can be used.
+	ConditionVerificationRequired ConditionKind = "verification_required"
+	// ConditionSubscriptionRequired: the program reported that the account
+	// holds no subscription that includes the service.
+	ConditionSubscriptionRequired ConditionKind = "subscription_required"
 )
 
 // Fixed instruction texts. They carry no link, no code and nothing the
@@ -34,6 +40,10 @@ const (
 	SignInInstruction = "Not signed in. Sign in by running `agy` in your own terminal on this machine, then start the session again."
 	QuotaInstruction  = "The program reported that its usage limit is reached. The session was not retried."
 	SuspendedNotice   = "The program reported that this account's access is suspended. The session was not retried and no other sign-in was tried. Use the provider's appeal process."
+	// VerificationNotice and SubscriptionNotice are the instructions for
+	// the two other account refusals.
+	VerificationNotice = "The program reported that this account must be verified with the provider before it can be used. The session was not retried and no other sign-in was tried. Verify the account with the provider, then start the session again."
+	SubscriptionNotice = "The program reported that this account has no subscription that includes this service. The session was not retried and no other sign-in was tried."
 )
 
 // ConditionError is a typed condition. For ConditionSignInRequired it wraps
@@ -48,6 +58,10 @@ type ConditionError struct {
 	Code string
 	// Instruction is the fixed text for the person.
 	Instruction string
+	// ResetAt is when a quota condition ends, as an RFC 3339 instant in
+	// UTC, when the program's report carried one. Empty otherwise: an
+	// unknown reset is never guessed.
+	ResetAt string
 }
 
 func (e *ConditionError) Error() string {
@@ -79,8 +93,36 @@ var refusalCodes = []struct {
 	kind ConditionKind
 }{
 	{"TOS_VIOLATION", ConditionAccessSuspended},
+	{"VALIDATION_REQUIRED", ConditionVerificationRequired},
+	{"SUBSCRIPTION_REQUIRED", ConditionSubscriptionRequired},
 	{"RESOURCE_EXHAUSTED", ConditionQuotaExhausted},
 	{"QUOTA_EXHAUSTED", ConditionQuotaExhausted},
+}
+
+// rateLimitStatus is the numeric status of a rate signal. It counts only
+// as a number in a structured error, never in text, and only when no
+// provider code is present.
+const rateLimitStatus = 429
+
+// severity orders the kinds when one report carries several codes: an
+// account refusal outranks a quota condition, and a suspension outranks
+// every other.
+func severity(k ConditionKind) int {
+	switch k {
+	case ConditionAccessSuspended:
+		return 3
+	case ConditionVerificationRequired:
+		return 2
+	case ConditionSubscriptionRequired:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// outranks reports whether kind replaces the condition found so far.
+func outranks(kind ConditionKind, found *ConditionError) bool {
+	return found == nil || severity(kind) > severity(found.Kind)
 }
 
 // suspensionSentence is the start of the provider's suspension notice.
@@ -92,8 +134,13 @@ const maxNoticeBytes = 600
 
 func newCondition(kind ConditionKind, code string) *ConditionError {
 	c := &ConditionError{Kind: kind, Code: code, Instruction: QuotaInstruction}
-	if kind == ConditionAccessSuspended {
+	switch kind {
+	case ConditionAccessSuspended:
 		c.Instruction = SuspendedNotice
+	case ConditionVerificationRequired:
+		c.Instruction = VerificationNotice
+	case ConditionSubscriptionRequired:
+		c.Instruction = SubscriptionNotice
 	}
 	return c
 }
@@ -121,7 +168,7 @@ func classifyNotice(text string) *ConditionError {
 		if strings.HasPrefix(t, rc.code) {
 			rest := t[len(rc.code):]
 			if rest == "" || rest[0] == ':' {
-				return newCondition(rc.kind, rc.code)
+				return newCondition(rc.kind, rc.code).withReset(t, nil)
 			}
 		}
 	}
@@ -131,14 +178,16 @@ func classifyNotice(text string) *ConditionError {
 	return nil
 }
 
-// classifyStructured looks for a provider code in the reason or status
-// fields of a JSON value, at any depth.
+// classifyStructured looks for a provider code in the reason, status or
+// code fields of a JSON value, at any depth. A numeric code field of 429
+// is a quota condition only when no provider code is present.
 func classifyStructured(raw json.RawMessage) *ConditionError {
 	var v any
 	if err := json.Unmarshal(raw, &v); err != nil {
 		return nil
 	}
 	var found *ConditionError
+	rateLimited := false
 	var walk func(any)
 	walk = func(v any) {
 		switch x := v.(type) {
@@ -146,10 +195,13 @@ func classifyStructured(raw json.RawMessage) *ConditionError {
 			for k, val := range x {
 				if s, ok := val.(string); ok && (k == "reason" || k == "status" || k == "code") {
 					for _, rc := range refusalCodes {
-						if s == rc.code && (found == nil || rc.kind == ConditionAccessSuspended) {
+						if s == rc.code && outranks(rc.kind, found) {
 							found = newCondition(rc.kind, rc.code)
 						}
 					}
+				}
+				if n, ok := val.(float64); ok && k == "code" && n == rateLimitStatus {
+					rateLimited = true
 				}
 				walk(val)
 			}
@@ -160,7 +212,10 @@ func classifyStructured(raw json.RawMessage) *ConditionError {
 		}
 	}
 	walk(v)
-	return found
+	if found == nil && rateLimited {
+		found = newCondition(ConditionQuotaExhausted, "429")
+	}
+	return found.withReset("", raw)
 }
 
 // classifyErrorText reads an error answer's message: a provider code as a
@@ -169,14 +224,14 @@ func classifyStructured(raw json.RawMessage) *ConditionError {
 func classifyErrorText(text string) *ConditionError {
 	var found *ConditionError
 	for _, rc := range refusalCodes {
-		if containsWord(text, rc.code) && (found == nil || rc.kind == ConditionAccessSuspended) {
+		if containsWord(text, rc.code) && outranks(rc.kind, found) {
 			found = newCondition(rc.kind, rc.code)
 		}
 	}
-	if found == nil && strings.Contains(text, suspensionSentence) {
+	if strings.Contains(text, suspensionSentence) && outranks(ConditionAccessSuspended, found) {
 		found = newCondition(ConditionAccessSuspended, "TOS_VIOLATION")
 	}
-	return found
+	return found.withReset(text, nil)
 }
 
 // containsWord reports whether word occurs in s bounded by characters that
@@ -202,7 +257,7 @@ func codeChar(b byte) bool {
 
 // classifyRPCError maps an error answer to a condition: the auth-required
 // code to a sign-in condition, otherwise the refusal table over the
-// message and data.
+// data and then the message, and last an answer whose own code is 429.
 func classifyRPCError(err error, methods []acp.AuthMethod) *ConditionError {
 	if acp.IsAuthRequired(err) {
 		return signInRequired(methods)
@@ -211,8 +266,14 @@ func classifyRPCError(err error, methods []acp.AuthMethod) *ConditionError {
 	if !errors.As(err, &r) {
 		return nil
 	}
-	if c := classifyStructured(r.Data); c != nil {
-		return c
+	c := classifyStructured(r.Data)
+	if c == nil || c.Code == "429" {
+		if t := classifyErrorText(r.Message); t != nil {
+			c = t
+		}
 	}
-	return classifyErrorText(r.Message)
+	if c == nil && r.Code == rateLimitStatus {
+		c = newCondition(ConditionQuotaExhausted, "429")
+	}
+	return c.withReset(r.Message, r.Data)
 }
