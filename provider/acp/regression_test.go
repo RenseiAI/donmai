@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -579,6 +580,182 @@ func TestRootedReaderEscapes(t *testing.T) {
 			if err != nil || got != tc.want {
 				t.Fatalf("read %q: %q, %v", tc.path, got, err)
 			}
+		})
+	}
+}
+
+// TestProcessCloseStopsAndReapsStalledAgent: Close on a Process whose
+// agent stopped reading, with a prompt pending, a permission handler
+// running and a large write blocked, kills and reaps the agent and leaves
+// no goroutines. Not parallel: it counts goroutines.
+func TestProcessCloseStopsAndReapsStalledAgent(t *testing.T) {
+	entered := make(chan struct{})
+	p, _ := startStub(t, "", func(o *acp.Options) {
+		o.RequestPermission = func(ctx context.Context, _ acp.RequestPermissionRequest) (acp.PermissionOutcome, error) {
+			close(entered)
+			<-ctx.Done()
+			return acp.Cancelled(), nil
+		}
+	})
+	_, s := startSession(t, p)
+	promptErr := make(chan error, 1)
+	go func() {
+		_, err := p.Prompt(context.Background(), acp.PromptRequest{SessionID: s.SessionID, Prompt: text("stall")})
+		promptErr <- err
+	}()
+	<-entered
+	writeErr := make(chan error, 1)
+	go func() {
+		writeErr <- p.Call(context.Background(), "_test/big", map[string]string{"b": strings.Repeat("x", 4<<20)}, nil)
+	}()
+	time.Sleep(200 * time.Millisecond) // let the write fill the pipe
+
+	start := time.Now()
+	_ = p.Close()
+	if took := time.Since(start); took > acp.ProcessCloseGrace+5*time.Second {
+		t.Fatalf("Close took %s", took)
+	}
+	select {
+	case <-p.Exited():
+	default:
+		t.Fatal("Close returned before the agent was reaped")
+	}
+	if err := syscall.Kill(p.Pid(), 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("agent process still present after Close: %v", err)
+	}
+	for _, ch := range []chan error{promptErr, writeErr} {
+		if err := <-ch; !errors.Is(err, acp.ErrClosed) {
+			t.Fatalf("call error %v, want ErrClosed", err)
+		}
+	}
+	_ = p.Close() // a second Close returns at once
+	waitNoClientGoroutines(t)
+}
+
+// TestAbandonedTurnStaysCancelled: after a Prompt's context ends, the
+// client sends session/cancel and answers the session's permission
+// requests "cancelled" until the agent answers the abandoned turn; a new
+// Prompt waits for that answer, then runs a normal permission flow.
+func TestAbandonedTurnStaysCancelled(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	pa := newPipeAgent(t, func(o *acp.Options) {
+		o.RequestPermission = func(_ context.Context, req acp.RequestPermissionRequest) (acp.PermissionOutcome, error) {
+			calls.Add(1)
+			return acp.Selected(req.Options[0].OptionID), nil
+		}
+	})
+	pa.initialize(`{}`)
+	perm := func(id string) string {
+		return `{"jsonrpc":"2.0","id":"` + id + `","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t1"},"options":[{"optionId":"ok","name":"OK","kind":"allow_once"}]}}`
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() {
+		_, err := pa.client.Prompt(ctx, acp.PromptRequest{SessionID: "s1", Prompt: text("first")})
+		first <- err
+	}()
+	abandoned := pa.recv()
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatalf("abandoned prompt error %v", err)
+	}
+	if m := pa.recv(); str(m["method"]) != acp.MethodSessionCancel {
+		t.Fatalf("expected session/cancel after the context ended, got %v", m)
+	}
+
+	// The agent is still finishing the stopped turn and asks permission.
+	pa.send(perm("p-a"))
+	if ans := pa.recvWhere(hasID(`"p-a"`)); !strings.Contains(string(ans["result"]), `"cancelled"`) || calls.Load() != 0 {
+		t.Fatalf("permission during abandoned turn answered %s, handler calls %d", ans["result"], calls.Load())
+	}
+
+	// A new prompt waits for the abandoned turn's answer.
+	second := make(chan error, 1)
+	go func() {
+		resp, err := pa.client.Prompt(context.Background(), acp.PromptRequest{SessionID: "s1", Prompt: text("second")})
+		if err == nil && resp.StopReason != acp.StopEndTurn {
+			err = errors.New("stop reason " + resp.StopReason)
+		}
+		second <- err
+	}()
+	pa.expectSilence(100 * time.Millisecond)
+	pa.send(`{"jsonrpc":"2.0","id":` + string(abandoned["id"]) + `,"result":{"stopReason":"cancelled"}}`)
+	next := pa.recv()
+	if str(next["method"]) != acp.MethodSessionPrompt {
+		t.Fatalf("expected the new prompt after the late answer, got %v", next)
+	}
+	pa.send(perm("p-b"))
+	if ans := pa.recvWhere(hasID(`"p-b"`)); !strings.Contains(string(ans["result"]), `"selected"`) || calls.Load() != 1 {
+		t.Fatalf("permission in the new turn answered %s, handler calls %d", ans["result"], calls.Load())
+	}
+	pa.send(`{"jsonrpc":"2.0","id":` + string(next["id"]) + `,"result":{"stopReason":"end_turn"}}`)
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+	if st := pa.client.Stats(); st.LateResponses != 1 || st.UnmatchedResponses != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+// TestPromptAfterAbandonedTurn covers the ways a wait on an abandoned turn
+// ends other than the agent's answer.
+func TestPromptAfterAbandonedTurn(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		run  func(t *testing.T, pa *pipeAgent)
+	}{
+		{"new prompt gives up", func(t *testing.T, pa *pipeAgent) {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			_, err := pa.client.Prompt(ctx, acp.PromptRequest{SessionID: "s1", Prompt: text("again")})
+			if !errors.Is(err, acp.ErrAbandonedTurnPending) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("error %v, want ErrAbandonedTurnPending and DeadlineExceeded", err)
+			}
+			pa.expectSilence(50 * time.Millisecond)
+		}},
+		{"session closed", func(t *testing.T, pa *pipeAgent) {
+			closed := make(chan error, 1)
+			go func() { closed <- pa.client.CloseSession(context.Background(), "s1") }()
+			m := pa.recv()
+			pa.send(`{"jsonrpc":"2.0","id":` + string(m["id"]) + `,"result":{}}`)
+			if err := <-closed; err != nil {
+				t.Fatal(err)
+			}
+			go func() {
+				_, _ = pa.client.Prompt(context.Background(), acp.PromptRequest{SessionID: "s1", Prompt: text("again")})
+			}()
+			if m := pa.recv(); str(m["method"]) != acp.MethodSessionPrompt {
+				t.Fatalf("prompt after close not sent: %v", m)
+			}
+		}},
+		{"other sessions unaffected", func(t *testing.T, pa *pipeAgent) {
+			go func() {
+				_, _ = pa.client.Prompt(context.Background(), acp.PromptRequest{SessionID: "s2", Prompt: text("other")})
+			}()
+			if m := pa.recv(); str(m["method"]) != acp.MethodSessionPrompt {
+				t.Fatalf("prompt on another session not sent: %v", m)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pa := newPipeAgent(t, nil)
+			pa.initialize(`{"sessionCapabilities":{"close":{}}}`)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				_, _ = pa.client.Prompt(ctx, acp.PromptRequest{SessionID: "s1", Prompt: text("first")})
+				close(done)
+			}()
+			pa.recv()
+			cancel()
+			<-done
+			pa.recv() // session/cancel
+			tc.run(t, pa)
 		})
 	}
 }

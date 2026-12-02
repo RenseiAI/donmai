@@ -127,8 +127,12 @@ type Client struct {
 	inflight      map[string]*inflight
 	cancelled     map[string]bool
 	activePrompts map[string]int
-	initialized   *InitializeResponse
-	initStarted   bool
+	// abandonedTurns holds, per session, a prompt whose caller stopped
+	// waiting (its context ended) before the agent answered it.
+	abandonedTurns map[string]*abandonedTurn
+	abandonedByID  map[int64]string
+	initialized    *InitializeResponse
+	initStarted    bool
 
 	handlers sync.WaitGroup
 
@@ -157,17 +161,19 @@ func NewClient(r io.ReadCloser, w io.WriteCloser, opts Options) (*Client, error)
 		maxBytes = DefaultMaxMessageBytes
 	}
 	c := &Client{
-		opts:          opts,
-		maxBytes:      maxBytes,
-		r:             r,
-		w:             w,
-		pending:       make(map[int64]chan inbound),
-		abandoned:     make(map[int64]struct{}),
-		inflight:      make(map[string]*inflight),
-		cancelled:     make(map[string]bool),
-		activePrompts: make(map[string]int),
-		done:          make(chan struct{}),
-		readDone:      make(chan struct{}),
+		opts:           opts,
+		maxBytes:       maxBytes,
+		r:              r,
+		w:              w,
+		pending:        make(map[int64]chan inbound),
+		abandoned:      make(map[int64]struct{}),
+		inflight:       make(map[string]*inflight),
+		cancelled:      make(map[string]bool),
+		activePrompts:  make(map[string]int),
+		abandonedTurns: make(map[string]*abandonedTurn),
+		abandonedByID:  make(map[int64]string),
+		done:           make(chan struct{}),
+		readDone:       make(chan struct{}),
 	}
 	go c.readLoop()
 	return c, nil
@@ -222,9 +228,13 @@ func (c *Client) shutdown(cause error) {
 		c.closeErr = fmt.Errorf("%w: %w", ErrClosed, cause)
 		close(c.done)
 		c.mu.Lock()
-		// Late answers can no longer arrive; forget the abandoned ids.
+		// Late answers can no longer arrive; forget the abandoned ids and
+		// release prompts waiting on abandoned turns.
 		c.abandoned = map[int64]struct{}{}
 		c.abandonOrder = nil
+		for sid := range c.abandonedTurns {
+			c.releaseTurnLocked(sid)
+		}
 		open := make([]*inflight, 0, len(c.inflight))
 		for _, f := range c.inflight {
 			open = append(open, f)
@@ -500,7 +510,12 @@ func (c *Client) CloseSession(ctx context.Context, sessionID string) error {
 	err = c.call(ctx, MethodSessionClose, map[string]string{"sessionId": sessionID}, nil, nil)
 	var r *RPCError
 	if errors.As(err, &r) && r.Code == CodeResourceNotFound {
-		return nil
+		err = nil
+	}
+	if err == nil {
+		c.mu.Lock()
+		c.releaseTurnLocked(sessionID)
+		c.mu.Unlock()
 	}
 	return err
 }
@@ -545,7 +560,18 @@ func (c *Client) setConfig(ctx context.Context, params map[string]any) ([]Sessio
 //
 // To stop a turn gracefully call Cancel and keep waiting: the agent answers
 // with stop reason "cancelled". If ctx ends first, Prompt sends
-// session/cancel itself and returns ctx's error without waiting.
+// session/cancel itself and returns ctx's error without waiting. The turn
+// is then abandoned: until the agent answers it, or CloseSession closes the
+// session, every permission request for the session is answered
+// "cancelled" without calling Options.RequestPermission.
+//
+// A Prompt for a session with an abandoned turn waits, before sending
+// anything, for the agent's answer to that turn. The specification lets a
+// client send the next prompt "once a prompt turn completes", and requires
+// the agent, after session/cancel, to send its remaining updates and then
+// answer the original session/prompt with the cancelled stop reason; so the
+// new turn starts only after that answer. If ctx ends while waiting,
+// Prompt returns an error wrapping ErrAbandonedTurnPending and ctx's error.
 func (c *Client) Prompt(ctx context.Context, req PromptRequest) (PromptResponse, error) {
 	a, err := c.agent()
 	if err != nil {
@@ -566,6 +592,9 @@ func (c *Client) Prompt(ctx context.Context, req PromptRequest) (PromptResponse,
 		}
 	}
 
+	if err := c.awaitAbandonedTurn(ctx, req.SessionID); err != nil {
+		return PromptResponse{}, err
+	}
 	c.mu.Lock()
 	c.activePrompts[req.SessionID]++
 	c.mu.Unlock()
@@ -580,7 +609,16 @@ func (c *Client) Prompt(ctx context.Context, req PromptRequest) (PromptResponse,
 	}()
 
 	var raw json.RawMessage
-	err = c.call(ctx, MethodSessionPrompt, req, &raw, func(int64) { _ = c.Cancel(req.SessionID) })
+	err = c.call(ctx, MethodSessionPrompt, req, &raw, func(id int64) {
+		c.mu.Lock()
+		if old := c.abandonedTurns[req.SessionID]; old != nil {
+			delete(c.abandonedByID, old.id)
+		}
+		c.abandonedTurns[req.SessionID] = &abandonedTurn{id: id, done: make(chan struct{})}
+		c.abandonedByID[id] = req.SessionID
+		c.mu.Unlock()
+		_ = c.Cancel(req.SessionID)
+	})
 	if err != nil {
 		return PromptResponse{}, err
 	}
@@ -631,4 +669,47 @@ func (c *Client) Call(ctx context.Context, method string, params, result any) er
 // Notify sends any notification, such as an extension notification.
 func (c *Client) Notify(method string, params any) error {
 	return c.notify(method, params)
+}
+
+// abandonedTurn is a prompt the caller stopped waiting for; done closes
+// when the agent answers it, the session is closed or the connection ends.
+type abandonedTurn struct {
+	id   int64
+	done chan struct{}
+}
+
+// awaitAbandonedTurn waits until the session has no abandoned turn.
+func (c *Client) awaitAbandonedTurn(ctx context.Context, sessionID string) error {
+	for {
+		c.mu.Lock()
+		t := c.abandonedTurns[sessionID]
+		c.mu.Unlock()
+		if t == nil {
+			return nil
+		}
+		select {
+		case <-t.done:
+		case <-ctx.Done():
+			return fmt.Errorf("acp: session/prompt: %w: %w", ErrAbandonedTurnPending, ctx.Err())
+		case <-c.done:
+			return c.closeErr
+		}
+	}
+}
+
+// releaseTurnLocked ends the session's abandoned turn. c.mu must be held.
+func (c *Client) releaseTurnLocked(sessionID string) {
+	t := c.abandonedTurns[sessionID]
+	if t == nil {
+		return
+	}
+	delete(c.abandonedTurns, sessionID)
+	delete(c.abandonedByID, t.id)
+	close(t.done)
+}
+
+// hasAbandonedTurnLocked reports whether the session has an abandoned
+// turn. c.mu must be held.
+func (c *Client) hasAbandonedTurnLocked(sessionID string) bool {
+	return c.abandonedTurns[sessionID] != nil
 }

@@ -93,7 +93,8 @@ func (c *Client) handleRequest(m inbound) {
 	key := idKey(m.ID)
 
 	c.mu.Lock()
-	preCancelled := m.Method == MethodSessionRequestPermission && c.cancelled[f.sessionID]
+	preCancelled := m.Method == MethodSessionRequestPermission &&
+		(c.cancelled[f.sessionID] || c.hasAbandonedTurnLocked(f.sessionID))
 	if !preCancelled {
 		c.inflight[key] = f
 	}
