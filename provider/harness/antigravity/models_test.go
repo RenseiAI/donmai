@@ -1,7 +1,9 @@
 package antigravity
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -172,7 +174,7 @@ func TestModelSelection_Fixtures(t *testing.T) {
 // was offered.
 func TestModelSelection_NotOffered(t *testing.T) {
 	t.Parallel()
-	for _, script := range []string{"models", ""} {
+	for script, reason := range map[string]string{"models": ModelNotEntitledInstruction, "": ModelSelectionUnavailableNotice} {
 		f := newFixture(t, nil)
 		spec := f.spec(script, "echo ran")
 		spec.Model, spec.Effort = "gemini-4-flash", agent.EffortHigh
@@ -182,10 +184,10 @@ func TestModelSelection_NotOffered(t *testing.T) {
 			t.Fatalf("event contract: %v; kinds %v", err, kinds(evs))
 		}
 		term := terminalOf(t, evs)
-		if term.Success || term.ErrorSubtype != string(ConditionModelNotEntitled) || len(term.Errors) != 1 || term.Errors[0] != ModelNotEntitledInstruction {
+		if term.Success || term.ErrorSubtype != string(ConditionModelNotEntitled) || len(term.Errors) != 1 || term.Errors[0] != reason {
 			t.Fatalf("%q: terminal = %+v", script, term)
 		}
-		if c := h.Condition(); c == nil || c.Kind != ConditionModelNotEntitled {
+		if c := h.Condition(); c == nil || c.Kind != ConditionModelNotEntitled || c.Instruction != reason {
 			t.Errorf("%q: condition = %+v", script, c)
 		}
 		sel, applied := selectionOf(t, evs)
@@ -293,6 +295,9 @@ func TestAccounting_OnlyWhatTheProgramReports(t *testing.T) {
 		{"signin-link", nil},
 		{"subagent", usd(0.4)},
 		{"cost-eur", nil},
+		{"cost-noamount", nil},
+		{"cost-zero", usd(0)},
+		{"foreign-child", nil},
 	} {
 		f := newFixture(t, nil)
 		evs := drain(t, f.spawn(f.spec("", tc.prompt)))
@@ -314,6 +319,61 @@ func TestAccounting_OnlyWhatTheProgramReports(t *testing.T) {
 		want := agent.NewUsageAccounting(false, tc.cost != nil)
 		if acc != want || acc.Tokens != agent.UsageNotReported {
 			t.Errorf("%s: accounting = %+v, want %+v", tc.prompt, acc, want)
+		}
+	}
+}
+
+// TestModelSelection_SetFails: a program that refuses the selection, or
+// answers it with another current value, fails the spawn; no prompt is
+// sent.
+func TestModelSelection_SetFails(t *testing.T) {
+	t.Parallel()
+	for _, script := range []string{"models,models-seterror", "models,models-mismatch"} {
+		f := newFixture(t, nil)
+		spec := f.spec(script, "echo ran")
+		spec.Model, spec.Effort = "gemini-4-neon", agent.EffortHigh
+		ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+		_, err := f.provider.Spawn(ctx, spec)
+		cancel()
+		if err == nil || !errors.Is(err, agent.ErrSpawnFailed) {
+			t.Fatalf("%s: Spawn = %v; want a spawn failure", script, err)
+		}
+		if r := f.readReport(); r.Prompts != 0 || !slices.Equal(r.ConfigSets, []string{"model=gemini-4-neon-high"}) {
+			t.Errorf("%s: prompts %d, config sets %v", script, r.Prompts, r.ConfigSets)
+		}
+	}
+}
+
+// TestSubagents_OnlyTheRootFeedsTheTurn: updates from a session that is
+// neither the root nor an announced descendant are never the root's, an
+// announcement made elsewhere is ignored, and no child can claim the root.
+func TestSubagents_OnlyTheRootFeedsTheTurn(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		prompt, message string
+	}{
+		{"foreign-child", ""},
+		{"announce-elsewhere", "ok"},
+		{"announce-root", "still here"},
+	} {
+		f := newFixture(t, nil)
+		evs := drain(t, f.spawn(f.spec("", tc.prompt)))
+		if err := conformance.CheckEventContract(evs); err != nil {
+			t.Fatalf("%s: event contract: %v; kinds %v", tc.prompt, err, kinds(evs))
+		}
+		term := terminalOf(t, evs)
+		if !term.Success || term.Message != tc.message || term.ObservedCostUsd != nil {
+			t.Errorf("%s: terminal = %+v", tc.prompt, term)
+		}
+		for _, ev := range evs {
+			switch e := ev.(type) {
+			case agent.AssistantTextEvent:
+				if e.Text != tc.message {
+					t.Errorf("%s: another session's text became the root's: %q", tc.prompt, e.Text)
+				}
+			case agent.ToolUseEvent, agent.ToolResultEvent, agent.SubagentEvent:
+				t.Errorf("%s: another session's work was projected: %+v", tc.prompt, e)
+			}
 		}
 	}
 }

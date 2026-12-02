@@ -36,6 +36,29 @@ type mapper struct {
 
 	subs *subagents
 	cost costMeter
+
+	// root is the session session/new created. Only its own updates feed
+	// the turn's text, final message and cost; until it is known, and for
+	// a session that is neither it nor an announced descendant, updates
+	// are dropped and counted in foreign.
+	root    string
+	rootSet bool
+	foreign int
+}
+
+// setRoot names the session's root session id.
+func (m *mapper) setRoot(id string) {
+	m.mu.Lock()
+	m.root, m.rootSet = id, true
+	m.mu.Unlock()
+}
+
+// dropped reports how many updates came from neither the root session nor
+// an announced descendant, and how many cost reports were malformed.
+func (m *mapper) dropped() (foreign, malformedCost int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.foreign, m.cost.malformed
 }
 
 func newMapper(guardSignIn bool) *mapper {
@@ -47,11 +70,17 @@ func (m *mapper) update(n acp.SessionNotification) []agent.Event {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	u := n.Update
-	if u.Kind == acp.UpdateSubagent {
-		m.subs.announce(n.SessionID, u.Subagent)
+	root := m.rootSet && n.SessionID == m.root
+	child := m.rootSet && m.subs.isChild(n.SessionID)
+	if !root && !child {
+		m.foreign++
 		return nil
 	}
-	if m.subs.isChild(n.SessionID) {
+	if u.Kind == acp.UpdateSubagent {
+		m.subs.announce(m.root, n.SessionID, u.Subagent)
+		return nil
+	}
+	if child {
 		// A sub-agent's work is other content of the turn; it never joins
 		// the parent's messages.
 		m.other = true

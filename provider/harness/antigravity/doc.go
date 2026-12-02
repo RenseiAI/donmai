@@ -99,15 +99,21 @@
 // set with session/set_config_option when it is not already current, and
 // recorded (SystemSubtypeModelSelection, then the applied effort). Effort
 // clamps to the nearest offered level and is never refused. A model that is
-// not offered, including by a program that offers no model option, ends
-// the session before its turn with ConditionModelNotEntitled; no other
-// model is tried and nothing is retried. Single-completion use stays
+// not offered ends the session before its turn with
+// ConditionModelNotEntitled (ModelNotEntitledInstruction); so does a model
+// asked of a program that offers no model option, with the reason
+// ModelSelectionUnavailableNotice. No other model is tried and nothing is
+// retried. Single-completion use stays
 // refused (rule 7), so ChooseModel has no other caller yet.
 //
 // Sub-agents: the adapter advertises the protocol's subagents capability.
 // A tool call whose content references a child session the program
 // announced becomes a SubagentEvent, and the child's own tool calls carry
-// that call's id as their parent; see subagents.
+// that call's id as their parent; see subagents. Only the root session's
+// own updates feed the turn's text, final message and cost. An
+// announcement counts only when made on the root or an announced
+// descendant and never names the root; updates from any other session are
+// dropped and counted, never mapped as the root's.
 //
 // Accounting: the protocol carries no usage counts, so they are never
 // reported. The cost is the root session's latest cumulative cost when the
@@ -116,6 +122,14 @@
 // ends with an agent.SystemSubtypeUsageAccounting record saying which
 // figures were reported. This record is the adapter's evidence for the
 // cost-accuracy support axis.
+//
+// Known limitations: the protocol scopes a tool call's identifier to its
+// session, so a sub-agent's tool call can carry the same identifier as one
+// of its parent's. The event stream then holds two calls with one
+// identifier (told apart only by ParentToolUseID), and a consumer that
+// pairs calls by identifier alone can mispair them. Identifiers are passed
+// through as the program sent them until the event contract decides how
+// such calls are named.
 //
 // Not implemented yet, and declared absent in the manifest: interactive
 // sessions, message injection and steering, resume, MCP servers, tool

@@ -47,8 +47,8 @@
 //     the caller supplies a handler, and advertises each capability only
 //     then;
 //   - advertises the subagents capability only when [Options.Subagents] is
-//     set, and then types the agent's subagent_update announcements and
-//     the "session" content of its tool calls;
+//     set, and types the agent's subagent_update announcements and the
+//     "session" content of its tool calls whether or not it was advertised;
 //   - answers any other agent request with "method not found", reports
 //     unknown notifications and malformed frames, and keeps running.
 //

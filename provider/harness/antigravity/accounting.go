@@ -16,14 +16,24 @@ import (
 // one in US dollars. A root session's cost already includes its
 // sub-agents', so a child session's cost is never added. Nothing is
 // estimated: a missing, non-dollar or invalid cost leaves the cost not
-// reported.
+// reported. A cost object without an amount (acp.UsageUpdate.CostMalformed)
+// is invalid, never a zero; a later invalid report replaces an earlier one.
 type costMeter struct {
-	usd *float64
+	usd       *float64
+	malformed int
 }
 
 // observe takes one usage_update of the root session.
 func (c *costMeter) observe(u *acp.UsageUpdate) {
-	if u == nil || u.Cost == nil {
+	if u == nil {
+		return
+	}
+	if u.CostMalformed {
+		c.malformed++
+		c.usd = nil
+		return
+	}
+	if u.Cost == nil {
 		return
 	}
 	amount := u.Cost.Amount

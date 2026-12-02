@@ -16,6 +16,9 @@ package antigravity
 //	models    session/new offers a model option (stubModelValues, current
 //	          stubModelCurrent) and a mode option; session/set_config_option
 //	          sets the model
+//	models-mismatch  with models: set_config_option answers with the old
+//	          current value
+//	models-seterror  with models: set_config_option fails
 //
 // Prompts are scripted by their text:
 //
@@ -37,6 +40,11 @@ package antigravity
 //	             delegates to it, runs the child's tool calls and a nested
 //	             delegation, reports costs on the child and the root
 //	cost-eur     reports a cost in a currency other than US dollars
+//	cost-noamount reports a cost without an amount, then one with a null amount
+//	cost-zero    reports a cost of 0 US dollars
+//	foreign-child  a child's cost and message before the root announces it
+//	announce-elsewhere  an unknown session announces a child and delegates
+//	announce-root  a child announces the root session as its own child
 
 import (
 	"bufio"
@@ -365,7 +373,14 @@ func (a *stubAgent) request(m stubMsg) {
 			a.fail(m.ID, -32602, "unknown option")
 			return
 		}
-		a.result(m.ID, map[string]any{"configOptions": stubConfigOptions(p.Value)})
+		switch {
+		case a.flags["models-seterror"]:
+			a.fail(m.ID, -32603, "cannot set the model")
+		case a.flags["models-mismatch"]:
+			a.result(m.ID, map[string]any{"configOptions": stubConfigOptions(stubModelCurrent)})
+		default:
+			a.result(m.ID, map[string]any{"configOptions": stubConfigOptions(p.Value)})
+		}
 	case "session/prompt":
 		a.prompt(m)
 	default:
@@ -494,6 +509,32 @@ func (a *stubAgent) prompt(m stubMsg) {
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 0.3, "currency": "USD"}})
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 1, "currency": "EUR"}})
 		a.chunk(sid, "m1", "ok")
+		end("end_turn")
+	case text == "cost-noamount":
+		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 0.3, "currency": "USD"}})
+		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"currency": "USD"}})
+		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": nil, "currency": "USD"}})
+		a.chunk(sid, "m1", "ok")
+		end("end_turn")
+	case text == "cost-zero":
+		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 0, "currency": "USD"}})
+		a.chunk(sid, "m1", "ok")
+		end("end_turn")
+	case text == "foreign-child":
+		a.update("c2", map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 9, "currency": "USD"}})
+		a.chunk("c2", "cm1", "child says hi")
+		a.update(sid, map[string]any{"sessionUpdate": "subagent_update", "sessionId": "c2"})
+		end("end_turn")
+	case text == "announce-elsewhere":
+		a.update("x9", map[string]any{"sessionUpdate": "subagent_update", "sessionId": "x9c"})
+		a.update("x9", map[string]any{"sessionUpdate": "tool_call", "toolCallId": "k0", "title": "Delegate", "status": "completed", "content": []any{map[string]any{"type": "session", "sessionId": "x9c"}}})
+		a.chunk("x9", "xm1", "elsewhere")
+		a.chunk(sid, "m1", "ok")
+		end("end_turn")
+	case text == "announce-root":
+		a.update(sid, map[string]any{"sessionUpdate": "subagent_update", "sessionId": "c1"})
+		a.update("c1", map[string]any{"sessionUpdate": "subagent_update", "sessionId": sid})
+		a.chunk(sid, "m1", "still here")
 		end("end_turn")
 	case text == "crash":
 		a.chunk(sid, "m1", "about to exit")

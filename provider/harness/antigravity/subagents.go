@@ -53,9 +53,11 @@ func newSubagents() *subagents {
 	}
 }
 
-// announce records a child session the program announced on session.
-func (s *subagents) announce(session string, u *acp.SubagentUpdate) {
-	if u == nil || u.SessionID == "" || u.SessionID == session {
+// announce records a child session the program announced on session, the
+// root session or an already announced descendant (the caller checks). A
+// child that names the root or the announcing session is refused.
+func (s *subagents) announce(root, session string, u *acp.SubagentUpdate) {
+	if u == nil || u.SessionID == "" || u.SessionID == session || u.SessionID == root {
 		return
 	}
 	if _, known := s.parent[u.SessionID]; known {

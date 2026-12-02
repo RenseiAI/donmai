@@ -559,17 +559,61 @@ type AvailableCommand struct {
 	Input       json.RawMessage `json:"input,omitempty"`
 }
 
-// Cost is a cumulative session cost.
+// Cost is a cumulative session cost. The schema requires both fields; a
+// cost object without a number amount or a string currency does not
+// decode, so a missing amount is never read as zero.
 type Cost struct {
 	Amount   float64 `json:"amount"`
 	Currency string  `json:"currency"`
 }
 
+// UnmarshalJSON requires a number amount and a string currency.
+func (c *Cost) UnmarshalJSON(b []byte) error {
+	var p struct {
+		Amount   *float64 `json:"amount"`
+		Currency *string  `json:"currency"`
+	}
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	if p.Amount == nil || p.Currency == nil {
+		return errors.New("cost needs an amount and a currency")
+	}
+	*c = Cost{Amount: *p.Amount, Currency: *p.Currency}
+	return nil
+}
+
 // UsageUpdate is the usage_update update: context use and optional cost.
+// As the schema directs, a cost that does not decode is dropped and the
+// update is kept: Cost is then nil and CostMalformed is set, and the
+// client counts the update in Stats.MalformedFrames.
 type UsageUpdate struct {
-	Used int64 `json:"used"`
-	Size int64 `json:"size"`
-	Cost *Cost `json:"cost,omitempty"`
+	Used          int64 `json:"used"`
+	Size          int64 `json:"size"`
+	Cost          *Cost `json:"cost,omitempty"`
+	CostMalformed bool  `json:"-"`
+}
+
+// UnmarshalJSON decodes the update, dropping a malformed cost.
+func (u *UsageUpdate) UnmarshalJSON(b []byte) error {
+	var p struct {
+		Used int64           `json:"used"`
+		Size int64           `json:"size"`
+		Cost json.RawMessage `json:"cost"`
+	}
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	*u = UsageUpdate{Used: p.Used, Size: p.Size}
+	if present(p.Cost) {
+		var c Cost
+		if err := json.Unmarshal(p.Cost, &c); err != nil {
+			u.CostMalformed = true
+		} else {
+			u.Cost = &c
+		}
+	}
+	return nil
 }
 
 // SubagentUpdate is the subagent_update update. Sent on a parent session,

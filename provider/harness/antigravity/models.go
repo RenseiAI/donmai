@@ -15,8 +15,13 @@ import (
 // tried and nothing is retried.
 const ConditionModelNotEntitled ConditionKind = "model_not_entitled"
 
-// ModelNotEntitledInstruction is the fixed text of a model refusal.
-const ModelNotEntitledInstruction = "The program does not offer the requested model on this sign-in. The session was not started; no other model was tried and nothing was retried."
+// Fixed texts of a model refusal: the program's model option does not
+// offer the model, or the program offers no model selection at all. Both
+// end the session as ConditionModelNotEntitled.
+const (
+	ModelNotEntitledInstruction     = "The program does not offer the requested model on this sign-in. The session was not started; no other model was tried and nothing was retried."
+	ModelSelectionUnavailableNotice = "The program offers no model selection, so the requested model cannot be chosen. The session was not started; no other model was tried and nothing was retried."
+)
 
 // SystemSubtypeModelSelection is the SystemEvent subtype carrying the
 // session's ModelSelection as JSON. It follows the launch record whenever
@@ -259,7 +264,11 @@ func (h *Handle) selectModel(ctx context.Context, sid string, state acp.SessionS
 	choice, ok := ChooseModel(model, r.effort, sel.Offered, sel.Current)
 	if !ok {
 		sel.Outcome = ModelNotOffered
-		h.setCondition(&ConditionError{Kind: ConditionModelNotEntitled, Instruction: ModelNotEntitledInstruction})
+		reason := ModelNotEntitledInstruction
+		if !found {
+			reason = ModelSelectionUnavailableNotice
+		}
+		h.setCondition(&ConditionError{Kind: ConditionModelNotEntitled, Instruction: reason})
 		h.logSelection(sel)
 		return nil
 	}
@@ -302,10 +311,10 @@ func (h *Handle) modelEvents() (events []agent.Event, refused *agent.ResultEvent
 	if b, err := json.Marshal(sel); err == nil {
 		events = append(events, agent.SystemEvent{Subtype: SystemSubtypeModelSelection, Message: string(b)})
 	}
-	if sel.Outcome == ModelNotOffered {
+	if cond := h.Condition(); sel.Outcome == ModelNotOffered && cond != nil {
 		return events, &agent.ResultEvent{
-			Success: false, ErrorSubtype: string(ConditionModelNotEntitled),
-			Errors: []string{ModelNotEntitledInstruction},
+			Success: false, ErrorSubtype: string(cond.Kind),
+			Errors: []string{cond.Instruction},
 		}
 	}
 	return append(events, agent.AppliedReasoningEffortEvent(sel.AppliedEffort)), nil

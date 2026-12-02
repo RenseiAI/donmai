@@ -218,6 +218,7 @@ func (h *Handle) handshake(ctx context.Context, login loginType) error {
 		return fmt.Errorf("%w: antigravity: session/new: %w", agent.ErrSpawnFailed, safeError(err))
 	}
 	h.sessionID.Store(sess.SessionID)
+	h.mapper.setRoot(sess.SessionID)
 	return h.selectModel(ctx, sess.SessionID, sess.SessionState)
 }
 
@@ -288,6 +289,9 @@ func (h *Handle) run(prompt string) {
 // end pushes the session's usage accounting record and its one terminal
 // event, then closes the queue.
 func (h *Handle) end(terminal agent.ResultEvent) {
+	if foreign, malformed := h.mapper.dropped(); foreign > 0 || malformed > 0 {
+		h.logger.Info("antigravity: updates not projected", "otherSessions", foreign, "malformedCost", malformed)
+	}
 	h.q.push(h.mapper.accounting(&terminal).Event())
 	h.q.push(terminal)
 	h.q.close()
