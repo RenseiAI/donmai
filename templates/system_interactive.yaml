@@ -27,7 +27,9 @@ prompt: |
   {{#if coordinationGuidance}}
 
   {{{coordinationGuidance}}}
-  {{/if}}{{#if append}}
+
+  {{/if}}
+  {{#if append}}
   # Repository-specific instructions
 
   {{append}}

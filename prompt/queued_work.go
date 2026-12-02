@@ -341,6 +341,8 @@ type QueuedWork struct {
 	// the repository-specific and kit sections. Empty or whitespace-only
 	// renders nothing: the system prompt is byte-identical to one built
 	// without the field. Threaded through every wire hop like MemoryBlock.
+	// A launch that carries a receipted operational payload takes the block
+	// only from inside that payload; a top-level-only copy is dropped.
 	//
 	// Wire shape: "coordinationGuidance" (camelCase, omitempty).
 	CoordinationGuidance string `json:"coordinationGuidance,omitempty"`

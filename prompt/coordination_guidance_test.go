@@ -13,8 +13,15 @@ import (
 const guidanceFixture = "Guidance block (fixture)\n- verb {{.Append}} <here> & {{{there}}}"
 
 func guidanceWork(interactive bool) prompt.QueuedWork {
-	qw := fixtureSession()
-	qw.WorkType = string(prompt.WorkTypeDevelopment)
+	qw := prompt.QueuedWork{
+		SessionID:       "session-fixture",
+		IssueIdentifier: "ISSUE-1",
+		ProjectName:     "project-fixture",
+		OrganizationID:  "org-fixture",
+		Repository:      "example.invalid/owner/repo",
+		Ref:             "main",
+		WorkType:        string(prompt.WorkTypeDevelopment),
+	}
 	qw.CoordinationGuidance = guidanceFixture
 	qw.SystemPromptOverride = "role-intent-fixture"
 	qw.MemoryBlock = "memory-fixture"
@@ -113,5 +120,35 @@ func TestCoordinationGuidance_RegistryPathMatchesLegacy(t *testing.T) {
 		if !strings.Contains(raymond, "\n\n"+guidanceFixture) {
 			t.Errorf("interactive=%v: registry output lacks the verbatim block:\n%s", interactive, raymond)
 		}
+	}
+}
+
+// TestCoordinationGuidance_RegistryAbsentMatchesRecordedBytes pins the
+// registry-path system prompt, with a repository append and no guidance, to
+// bytes recorded from the templates as they were before the slot existed. It
+// fails if the absent case ever drifts from those bytes.
+func TestCoordinationGuidance_RegistryAbsentMatchesRecordedBytes(t *testing.T) {
+	t.Parallel()
+	reg, err := templates.New()
+	if err != nil {
+		t.Fatalf("templates.New: %v", err)
+	}
+	for _, tc := range []struct {
+		name        string
+		interactive bool
+	}{
+		{"registry-append-no-guidance-headless", false},
+		{"registry-append-no-guidance-interactive", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			qw := guidanceWork(tc.interactive)
+			qw.CoordinationGuidance = ""
+			system, _, err := (&prompt.Builder{Registry: reg, SystemAppend: "append-fixture", SkillAppend: "skill-fixture"}).Build(qw)
+			if err != nil {
+				t.Fatalf("Build: %v", err)
+			}
+			assertGolden(t, tc.name+".system", system)
+		})
 	}
 }

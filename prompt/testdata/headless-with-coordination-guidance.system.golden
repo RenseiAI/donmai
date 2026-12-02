@@ -17,10 +17,10 @@ You are an autonomous Donmai agent operating without an interactive user.
 
 # Identity
 
-- Session: 0b5e88d9-32d0-4aca-9f8c-caf82f2b399c
-- Organization: org_ejkmv9ojdyifipydw5l1
-- Project: smoke-alpha
-- Repository: github.com/RenseiAI/rensei-smokes-alpha
+- Session: session-fixture
+- Organization: org-fixture
+- Project: project-fixture
+- Repository: example.invalid/owner/repo
 - Base ref: main
 
 # Operating rules

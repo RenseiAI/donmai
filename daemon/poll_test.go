@@ -2600,7 +2600,7 @@ func TestNackRejectedWork_ProjectsAcceptDefect(t *testing.T) {
 }
 
 // TestPollWorkItem_CoordinationGuidanceDecodedAndForwarded proves the guidance
-// block survives the strict poll decode and the PollWorkItem to SessionDetail
+// block survives the poll JSON decode and the PollWorkItem to SessionDetail
 // forwarding step.
 func TestPollWorkItem_CoordinationGuidanceDecodedAndForwarded(t *testing.T) {
 	var resp PollResponse
