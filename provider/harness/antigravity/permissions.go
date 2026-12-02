@@ -338,12 +338,14 @@ func (p toolPolicy) decide(req acp.RequestPermissionRequest) (permissionDecision
 }
 
 // decideFileRead answers a read the adapter serves itself
-// (fs/read_text_file): the same decision as a read request for path.
-func (p toolPolicy) decideFileRead(path string) (permissionDecision, string) {
+// (fs/read_text_file): the same decision as a read request naming every
+// form of the path, so a deny on any form refuses and an allow must cover
+// them all.
+func (p toolPolicy) decideFileRead(paths ...string) (permissionDecision, string) {
 	if p.bypass {
 		return decisionAllow, "bypass level"
 	}
-	r := toolRequest{kind: kindRead, paths: []string{path}}
+	r := toolRequest{kind: kindRead, paths: paths}
 	r.names = requestNames(r)
 	return p.decideRequest(r)
 }

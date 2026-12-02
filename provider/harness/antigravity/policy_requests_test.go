@@ -77,7 +77,10 @@ const scheme = "https" + "://"
 // TestPolicy_DenyRequestTable: request shapes against a deny set, each row
 // with the answer it must get. A row marked allowed is either outside every
 // entry or a stated limit of the grammar (an Edit deny does not reach a
-// shell redirect; a command deny does not reach reordered flags).
+// shell redirect; a command deny does not reach reordered flags). Rows that
+// match on the request's name (29, 42 to 45, 51) are unproven against the
+// real program: name is not a field the protocol defines, and how the
+// program names shell calls and MCP tools is not known yet.
 func TestPolicy_DenyRequestTable(t *testing.T) {
 	t.Parallel()
 	policy := newToolPolicy(agent.Spec{Cwd: "/w/repo", DisallowedTools: gateDenySet})
@@ -206,7 +209,7 @@ func TestPolicy_AllowListCoversTheWholeRequest(t *testing.T) {
 		{"move out of the allowed tree", files, call{Kind: kindOf(kindMove), Locations: []map[string]any{{"path": "src/a.go"}}, RawInput: map[string]any{"destination": "/w/repo/.git/hooks/pre-commit"}}, decisionReject},
 		{"move inside the allowed tree", files, call{Kind: kindOf(kindMove), Locations: []map[string]any{{"path": "src/a.go"}}, RawInput: map[string]any{"destination": "src/b.go"}}, decisionAllow},
 		{"input the adapter does not read", files, call{Kind: kindOf(kindEdit), Locations: []map[string]any{{"path": "src/a.go"}}, RawInput: map[string]any{"also": "/etc/passwd"}}, decisionReject},
-		{"other kind named Read", files, call{Kind: kindOf(kindOther), Name: "Read", Locations: []map[string]any{{"path": "src/a.go"}}}, decisionAllow},
+		{"other kind named Read (name: unproven against the real program)", files, call{Kind: kindOf(kindOther), Name: "Read", Locations: []map[string]any{{"path": "src/a.go"}}}, decisionAllow},
 		{"read inside", files, onPath(kindRead, "src/a.go"), decisionAllow},
 		{"chained command", shell, run("go test ./... && rm -rf x"), decisionReject},
 		{"expansion in an allowed command", shell, run("go test $(rm -rf x)"), decisionReject},
@@ -258,6 +261,51 @@ func TestPolicy_FileReadHonoursTheDenyList(t *testing.T) {
 			}
 			if !tc.refused && !leaked {
 				t.Fatalf("read answer = %q, want the content", term.Message)
+			}
+		})
+	}
+}
+
+// TestPolicy_FileReadResolvesLinks: the adapter resolves symbolic links in
+// the reads it serves before checking them. A link to a denied file, a link
+// leading outside the working directory and a dangling link are refused,
+// each with its own reason; a link to an allowed file is served.
+func TestPolicy_FileReadResolvesLinks(t *testing.T) {
+	t.Parallel()
+	const secret = "SECRET=link-probe"
+	for _, tc := range []struct {
+		name   string
+		target func(f *fixture, outside string) string
+		want   string
+	}{
+		{"link to a denied file", func(f *fixture, _ string) string { return filepath.Join(f.cwd, ".env") }, errReadDenied.Error()},
+		{"link outside the working directory", func(_ *fixture, outside string) string { return outside }, errOutsideWorkspace.Error()},
+		{"dangling link", func(f *fixture, _ string) string { return filepath.Join(f.cwd, "missing.txt") }, errReadUnresolved.Error()},
+		{"link to an allowed file", func(f *fixture, _ string) string { return filepath.Join(f.cwd, "notes.txt") }, secret},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, nil)
+			outside := filepath.Join(t.TempDir(), "outside.txt")
+			for _, p := range []string{filepath.Join(f.cwd, ".env"), filepath.Join(f.cwd, "notes.txt"), outside} {
+				if err := os.WriteFile(p, []byte(secret), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			link := filepath.Join(f.cwd, "link.txt")
+			if err := os.Symlink(tc.target(f, outside), link); err != nil {
+				t.Fatal(err)
+			}
+			spec := f.spec("", "read "+link)
+			spec.ExecutionSecurity = bypassSecurity()
+			spec.DisallowedTools = []string{"Read(.env)"}
+			evs := drain(t, f.spawn(spec))
+			term := terminalOf(t, evs)
+			if !term.Success || !strings.Contains(term.Message, tc.want) {
+				t.Fatalf("read answer = %q, want %q", term.Message, tc.want)
+			}
+			if tc.want != secret && strings.Contains(marshalAll(t, evs), secret) {
+				t.Fatal("the file's content reached an event")
 			}
 		})
 	}

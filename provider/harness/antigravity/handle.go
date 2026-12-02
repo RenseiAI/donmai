@@ -432,7 +432,11 @@ func (h *Handle) answerPermission(_ context.Context, req acp.RequestPermissionRe
 }
 
 // readTextFile serves fs/read_text_file inside the session's working
-// directory only, and only a path the session's tool policy lets it read.
+// directory only, and only a file the session's tool policy lets it read.
+// The path is checked lexically first, so a path outside the working
+// directory is refused before the file system is touched; then its symbolic
+// links are resolved, and the resolved file must also be inside the working
+// directory and allowed.
 func (h *Handle) readTextFile(_ context.Context, req acp.ReadTextFileRequest) (string, error) {
 	if !filepath.IsAbs(req.Path) {
 		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: "path must be absolute"}
@@ -441,11 +445,18 @@ func (h *Handle) readTextFile(_ context.Context, req acp.ReadTextFileRequest) (s
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errOutsideWorkspace.Error()}
 	}
-	if decision, reason := h.policy.decideFileRead(req.Path); decision != decisionAllow {
-		h.logger.Info("antigravity: file read refused", "decision", string(decision), "reason", reason)
-		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: "the session's tool policy does not allow reading this file"}
+	resolvedRel, err := h.resolveInWorkspace(rel)
+	if err != nil {
+		return "", err
 	}
-	b, err := h.p.fsys.ReadFile(h.cwd, rel)
+	// The policy sees the path as asked and the file it leads to, both as
+	// asked inside the session's working directory and as resolved.
+	resolved := filepath.Join(h.cwd, resolvedRel)
+	if decision, reason := h.policy.decideFileRead(filepath.Clean(req.Path), resolved); decision != decisionAllow {
+		h.logger.Info("antigravity: file read refused", "decision", string(decision), "reason", reason)
+		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errReadDenied.Error()}
+	}
+	b, err := h.p.fsys.ReadFile(h.cwd, resolvedRel)
 	if err != nil {
 		return "", err
 	}
@@ -453,6 +464,32 @@ func (h *Handle) readTextFile(_ context.Context, req acp.ReadTextFileRequest) (s
 		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: "file is too large to return"}
 	}
 	return sliceLines(string(b), req.Line, req.Limit), nil
+}
+
+// Refusals of a file read the adapter serves.
+var (
+	errReadDenied     = errors.New("the session's tool policy does not allow reading this file")
+	errReadUnresolved = errors.New("the path cannot be resolved")
+)
+
+// resolveInWorkspace resolves every symbolic link of rel inside the session's
+// working directory and returns the result relative to the resolved working
+// directory. A path that cannot be resolved (a dangling link, a missing file)
+// or that resolves outside the working directory is refused.
+func (h *Handle) resolveInWorkspace(rel string) (string, error) {
+	root, err := h.p.fsys.EvalSymlinks(h.cwd)
+	if err != nil {
+		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errReadUnresolved.Error()}
+	}
+	target, err := h.p.fsys.EvalSymlinks(filepath.Join(h.cwd, rel))
+	if err != nil {
+		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errReadUnresolved.Error()}
+	}
+	out, err := filepath.Rel(root, target)
+	if err != nil || out == ".." || strings.HasPrefix(out, ".."+string(filepath.Separator)) || filepath.IsAbs(out) {
+		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errOutsideWorkspace.Error()}
+	}
+	return out, nil
 }
 
 func sliceLines(s string, line, limit *int) string {

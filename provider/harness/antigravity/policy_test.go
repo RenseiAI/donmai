@@ -96,6 +96,9 @@ func sessionMessage(t *testing.T, f *fixture, spec agent.Spec) string {
 // TestPolicy_DefaultDisallowedToolsLaunchAndHold: a session carrying the
 // default disallowed tools and a deny baseline launches, the program runs
 // without its bypass flag, and every request is answered from the entries.
+// Cases matched on the request's name are unproven against the real
+// program: name is not a field the protocol defines, and how the program
+// names shell calls and MCP tools is not known yet.
 func TestPolicy_DefaultDisallowedToolsLaunchAndHold(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -107,9 +110,9 @@ func TestPolicy_DefaultDisallowedToolsLaunchAndHold(t *testing.T) {
 		{"denied command", execCall("git push --force origin main"), "reject-once"},
 		{"denied command chained", execCall("go vet && git push --force"), "reject-once"},
 		{"denied command wrapped", execCall("env FOO=1 bash -c 'git push --force'"), "reject-once"},
-		{"default disallowed tool by name", map[string]any{"toolCallId": "t1", "title": "Ask", "kind": "other", "name": "AskUserQuestion"}, "reject-once"},
-		{"default disallowed MCP tool", map[string]any{"toolCallId": "t1", "title": "Issue", "kind": "other", "name": "mcp__claude_ai_Linear__save_issue"}, "reject-once"},
-		{"other MCP tool", map[string]any{"toolCallId": "t1", "title": "Search", "kind": "other", "name": "mcp__code__search"}, "allow-once"},
+		{"default disallowed tool by name (name: unproven against the real program)", map[string]any{"toolCallId": "t1", "title": "Ask", "kind": "other", "name": "AskUserQuestion"}, "reject-once"},
+		{"default disallowed MCP tool (name: unproven against the real program)", map[string]any{"toolCallId": "t1", "title": "Issue", "kind": "other", "name": "mcp__claude_ai_Linear__save_issue"}, "reject-once"},
+		{"other MCP tool (name: unproven against the real program)", map[string]any{"toolCallId": "t1", "title": "Search", "kind": "other", "name": "mcp__code__search"}, "allow-once"},
 		{"denied path", map[string]any{"toolCallId": "t1", "title": "Read", "kind": "read", "locations": []any{map[string]any{"path": ".env"}}}, "reject-once"},
 		{"read without a path under a path deny", map[string]any{"toolCallId": "t1", "title": "Read", "kind": "read"}, "reject-once"},
 		{"other path", map[string]any{"toolCallId": "t1", "title": "Read", "kind": "read", "locations": []any{map[string]any{"path": "main.go"}}}, "allow-once"},

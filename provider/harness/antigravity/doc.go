@@ -98,7 +98,14 @@
 // adapter serves, are answered from the session's resolved tool policy,
 // deny entries first (permissions.go). Calls the program runs without
 // asking are not checked, so the tool policy is reported approximated
-// unless the session runs at bypass with nothing to enforce. The program's
+// unless the session runs at bypass with nothing to enforce. Entries
+// matched on a tool name rely on a field the protocol does not define, so
+// they are unproven against the real program. The adapter resolves
+// symbolic links in the file reads it serves before checking them; it does
+// not resolve them in the program's own requests, which is an accepted
+// residual risk. Every permission request is answered from the tool policy,
+// because the protocol carries no marker for "the provider wants a person";
+// such a marker is a condition of adding any provider-key cell. The program's
 // --sandbox is passed when the session asks for a sandbox and is reported
 // approximated; MCP servers (when hook_context allows) and appended
 // instructions (when the program advertises the protocol's system prompt
