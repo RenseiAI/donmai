@@ -1,0 +1,663 @@
+package antigravity
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/provider/acp"
+)
+
+// SystemSubtypeLaunch is the SystemEvent subtype carrying the session's
+// LaunchRecord as JSON. It follows the InitEvent.
+const SystemSubtypeLaunch = "harness_launch"
+
+// LaunchRecord is what the session was started with. It carries names and
+// identities only, never a value from the environment.
+type LaunchRecord struct {
+	Program          string   `json:"program"`
+	ProgramResolved  string   `json:"programResolved"`
+	Args             []string `json:"args"`
+	LoginType        string   `json:"loginType"`
+	EnvSet           []string `json:"envSet"`
+	EnvRemoved       []string `json:"envRemoved"`
+	SkipsPermissions bool     `json:"skipsPermissions"`
+	ClientName       string   `json:"clientName"`
+	ClientVersion    string   `json:"clientVersion"`
+	ProtocolVersion  int      `json:"protocolVersion"`
+	AgentName        string   `json:"agentName,omitempty"`
+	AgentVersion     string   `json:"agentVersion,omitempty"`
+	AuthMethods      []string `json:"authMethods"`
+	Authenticated    string   `json:"authenticatedMethod,omitempty"`
+	// ModelRequested is set when the session asked for a model. Model
+	// selection is not implemented yet, so the program's own default runs.
+	ModelRequested string `json:"modelRequested,omitempty"`
+	ModelApplied   bool   `json:"modelApplied"`
+}
+
+// Handle is one session: one program process, one ACP session, one turn.
+type Handle struct {
+	p       *Provider
+	logger  *slog.Logger
+	proc    *acp.Process
+	mapper  *mapper
+	cwd     string
+	skip    bool
+	launch  LaunchRecord
+	methods []acp.AuthMethod
+	stderr  *stderrTail
+
+	sessionID atomic.Value // string
+
+	// turnMu guards the turn's start against Stop.
+	turnMu        sync.Mutex
+	prompting     bool
+	stopRequested bool
+
+	q        *eventQueue
+	events   chan agent.Event
+	done     chan struct{} // closed when the session has ended
+	pumpDone chan struct{} // closed when the event channel has closed
+
+	stopOnce sync.Once
+	stopErr  error
+
+	condMu    sync.Mutex
+	condition *ConditionError
+
+	// defect is set when one of the adapter's own callbacks panicked. The
+	// session then ends as a failure, whatever the turn's outcome.
+	defect atomic.Bool
+}
+
+// start launches the program and completes the handshake. On failure the
+// process is gone before it returns.
+func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) {
+	if !filepath.IsAbs(spec.Cwd) {
+		return nil, fmt.Errorf("%w: antigravity: the session working directory %q must be absolute", agent.ErrSpawnFailed, spec.Cwd)
+	}
+	login, err := loginTypeFor(spec.AuthMode)
+	if err != nil {
+		return nil, fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, err)
+	}
+	if err := p.program.checkOutsideWorkspace(spec.Cwd); err != nil {
+		return nil, fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, err)
+	}
+	inherited := os.Environ
+	if p.inherited != nil {
+		inherited = p.inherited
+	}
+	env, removed, err := childEnv(inherited(), spec, login)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+	}
+	logFile := sessionLogFile(spec.Cwd)
+	if err := p.fsys.MkdirAll(filepath.Dir(logFile), 0o700); err != nil {
+		return nil, fmt.Errorf("%w: antigravity: session state directory: %w", agent.ErrSpawnFailed, err)
+	}
+	args := launchArgs(logFile, spec)
+
+	h := &Handle{
+		p:        p,
+		logger:   p.logger.With("cwd", spec.Cwd),
+		mapper:   newMapper(login == loginHost),
+		cwd:      filepath.Clean(spec.Cwd),
+		skip:     skipsPermissions(spec),
+		stderr:   &stderrTail{max: 4096},
+		q:        newEventQueue(),
+		events:   make(chan agent.Event),
+		done:     make(chan struct{}),
+		pumpDone: make(chan struct{}),
+		launch: LaunchRecord{
+			Program:          p.program.path,
+			ProgramResolved:  p.program.resolved,
+			Args:             args,
+			LoginType:        string(login),
+			EnvSet:           []string{},
+			EnvRemoved:       append([]string{}, removed...),
+			SkipsPermissions: skipsPermissions(spec),
+			ClientName:       p.clientInfo.Name,
+			ClientVersion:    p.clientInfo.Version,
+			ModelRequested:   spec.Model,
+		},
+	}
+	h.sessionID.Store("")
+
+	// Launch exactly the file resolved in New, by absolute path, with the
+	// name it was found under as argv[0].
+	cmd := exec.Command(p.program.resolved, args...) //nolint:gosec // G204: the user's installed program, resolved in New; arguments are fixed flags.
+	cmd.Args[0] = p.program.path
+	cmd.Dir = spec.Cwd
+	cmd.Env = env
+	cmd.Stderr = h.stderr
+
+	started := time.Now()
+	proc, err := acp.Start(cmd, acp.Options{
+		ClientInfo:        p.clientInfo,
+		RequestPermission: h.answerPermission,
+		OnUpdate:          h.onUpdate,
+		ReadTextFile:      h.readTextFile,
+		OnProtocolError:   h.onProtocolError,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: antigravity: start program: %w", agent.ErrSpawnFailed, err)
+	}
+	h.proc = proc
+	if spec.OnProcessSpawned != nil {
+		spec.OnProcessSpawned(proc.Pid())
+	}
+
+	hctx, cancel := context.WithTimeout(ctx, p.startTimeout)
+	defer cancel()
+	if err := h.handshake(hctx, login); err != nil {
+		h.shutdownProcess()
+		h.logger.Info("antigravity: session start refused", "elapsed", time.Since(started).String(), "reason", safeReason(err))
+		return nil, err
+	}
+	h.logger.Info("antigravity: session started",
+		"elapsed", time.Since(started).String(),
+		"protocolVersion", h.launch.ProtocolVersion,
+		"agentVersion", h.launch.AgentVersion,
+		"client", h.launch.ClientName,
+		"skipsPermissions", h.launch.SkipsPermissions)
+
+	go h.pump()
+	go h.run(spec.Prompt) //nolint:gosec // G118: the session outlives the spawn context; Stop ends it.
+	return h, nil
+}
+
+func (h *Handle) handshake(ctx context.Context, login loginType) error {
+	ir, err := h.proc.Initialize(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: antigravity: initialize: %w", agent.ErrSpawnFailed, safeError(err))
+	}
+	h.methods = ir.AuthMethods
+	h.launch.ProtocolVersion = ir.ProtocolVersion
+	if ir.AgentInfo != nil {
+		h.launch.AgentName = ir.AgentInfo.Name
+		h.launch.AgentVersion = ir.AgentInfo.Version
+	}
+	h.launch.AuthMethods = make([]string, 0, len(ir.AuthMethods))
+	for _, m := range ir.AuthMethods {
+		h.launch.AuthMethods = append(h.launch.AuthMethods, m.ID)
+	}
+	if login == loginOwnKey {
+		// The key reached the program through the session's environment;
+		// the adapter only names the method that reads it. A host sign-in
+		// never calls authenticate.
+		if !advertises(ir.AuthMethods, ownKeyMethod) {
+			return fmt.Errorf("%w: antigravity: the program does not offer the %q sign-in method this session's login type needs",
+				agent.ErrSpawnFailed, ownKeyMethod)
+		}
+		if err := h.proc.Authenticate(ctx, ownKeyMethod); err != nil {
+			return fmt.Errorf("%w: antigravity: authenticate %s: %w", agent.ErrSpawnFailed, ownKeyMethod, safeError(err))
+		}
+		h.launch.Authenticated = ownKeyMethod
+	}
+	sess, err := h.proc.NewSession(ctx, acp.NewSessionRequest{Cwd: h.cwd})
+	if err != nil {
+		if cond := classifyRPCError(err, h.methods); cond != nil {
+			h.setCondition(cond)
+			return fmt.Errorf("%w: %w", agent.ErrSpawnFailed, cond)
+		}
+		return fmt.Errorf("%w: antigravity: session/new: %w", agent.ErrSpawnFailed, safeError(err))
+	}
+	h.sessionID.Store(sess.SessionID)
+	return nil
+}
+
+func advertises(methods []acp.AuthMethod, id string) bool {
+	for _, m := range methods {
+		if m.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// run drives the one turn and ends the session with exactly one terminal
+// event, whatever happens: the turn ends, fails, times out, is stopped
+// before it starts, or the program is killed.
+func (h *Handle) run(prompt string) {
+	defer close(h.done)
+	sid := h.SessionID()
+	h.q.push(agent.InitEvent{SessionID: sid})
+	if b, err := json.Marshal(h.launch); err == nil {
+		h.q.push(agent.SystemEvent{Subtype: SystemSubtypeLaunch, Message: string(b)})
+	}
+
+	h.turnMu.Lock()
+	if h.stopRequested {
+		h.turnMu.Unlock()
+		h.shutdownProcess()
+		h.q.push(agent.ResultEvent{Success: false, ErrorSubtype: "cancelled", Errors: []string{"the session was stopped before its turn started"}})
+		h.q.close()
+		return
+	}
+	h.prompting = true
+	h.turnMu.Unlock()
+
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), h.p.turnTimeout)
+	resp, err := h.proc.Prompt(ctx, acp.PromptRequest{SessionID: sid, Prompt: []acp.ContentBlock{acp.TextBlock(prompt)}})
+	timedOut := ctx.Err() != nil
+	cancel()
+	h.turnMu.Lock()
+	h.prompting = false
+	h.turnMu.Unlock()
+
+	events := h.mapper.finish()
+	terminal, dropLast := h.terminal(resp, err, timedOut)
+	if dropLast && len(events) > 0 {
+		// The turn's only content was the provider's notice: the condition
+		// replaces it, and its text stays out of the events.
+		events = events[:len(events)-1]
+	}
+	for _, ev := range events {
+		h.q.push(ev)
+	}
+	h.logger.Info("antigravity: turn ended", "elapsed", time.Since(started).String(),
+		"stopReason", resp.StopReason, "outcome", terminalOutcome(terminal))
+	h.shutdownProcess()
+	h.q.push(terminal)
+	h.q.close()
+}
+
+// terminal builds the session's terminal event. dropLast reports that the
+// last flushed event is a provider notice the condition replaces.
+func (h *Handle) terminal(resp acp.PromptResponse, err error, timedOut bool) (agent.ResultEvent, bool) {
+	turn := h.mapper.summary()
+	if h.defect.Load() {
+		return agent.ResultEvent{Success: false, ErrorSubtype: "adapter_defect", Errors: []string{"an adapter callback failed; the turn's outcome is not trusted"}}, false
+	}
+	// Structured signals first: the error answer, including the program's
+	// authentication-required error. Message text never decides sign-in;
+	// for quota and suspension it counts only when the turn's whole content
+	// is one short message that is the provider's notice.
+	var cond *ConditionError
+	dropLast := false
+	switch {
+	case err != nil:
+		cond = classifyRPCError(err, h.methods)
+	case turn.messages == 1 && !turn.other:
+		if cond = classifyNotice(turn.last); cond != nil {
+			dropLast = true
+		}
+	}
+	if cond != nil {
+		h.setCondition(cond)
+		res := agent.ResultEvent{Success: false, ErrorSubtype: string(cond.Kind), Errors: []string{cond.Instruction}}
+		if cond.Code != "" {
+			res.Upstream = &agent.UpstreamError{ProviderCode: cond.Code}
+		}
+		return res, dropLast
+	}
+	h.turnMu.Lock()
+	stopped := h.stopRequested
+	h.turnMu.Unlock()
+	if err != nil {
+		switch {
+		case stopped:
+			return agent.ResultEvent{Success: false, ErrorSubtype: "stopped", Errors: []string{"the session was stopped"}}, false
+		case timedOut:
+			return agent.ResultEvent{Success: false, ErrorSubtype: "turn_timeout", Errors: []string{"the turn did not end within the turn timeout"}}, false
+		case errors.Is(err, acp.ErrClosed):
+			return agent.ResultEvent{Success: false, ErrorSubtype: "agent_exited", Errors: []string{"the program ended before the turn finished"}}, false
+		default:
+			return agent.ResultEvent{Success: false, ErrorSubtype: "session_error", Errors: []string{safeReason(err)}}, false
+		}
+	}
+	switch resp.StopReason {
+	case acp.StopEndTurn:
+		return agent.ResultEvent{Success: true, Message: turn.last}, false
+	case acp.StopCancelled:
+		return agent.ResultEvent{Success: false, ErrorSubtype: "cancelled", Errors: []string{"the turn was cancelled"}}, false
+	default:
+		return agent.ResultEvent{Success: false, ErrorSubtype: "stop_" + resp.StopReason, Errors: []string{"the turn ended with stop reason " + resp.StopReason}}, false
+	}
+}
+
+func terminalOutcome(r agent.ResultEvent) string {
+	if r.Success {
+		return "success"
+	}
+	return r.ErrorSubtype
+}
+
+func (h *Handle) setCondition(c *ConditionError) {
+	h.condMu.Lock()
+	defer h.condMu.Unlock()
+	h.condition = c
+}
+
+// Condition returns the typed condition the session ended with, or nil.
+func (h *Handle) Condition() *ConditionError {
+	h.condMu.Lock()
+	defer h.condMu.Unlock()
+	return h.condition
+}
+
+// Launch returns the session's launch record.
+func (h *Handle) Launch() LaunchRecord { return h.launch }
+
+func (h *Handle) shutdownProcess() {
+	ctx, cancel := context.WithTimeout(context.Background(), h.p.stopGrace)
+	defer cancel()
+	_ = h.proc.Shutdown(ctx)
+}
+
+// onProtocolError runs on the protocol client's read goroutine. Protocol
+// faults can carry the program's text, so they are counted, never logged
+// with their message. A panic in one of the adapter's own callbacks is a
+// defect: it is logged by callback name and fails the session.
+func (h *Handle) onProtocolError(err error) {
+	var panicked *acp.CallbackPanicError
+	if errors.As(err, &panicked) {
+		h.defect.Store(true)
+		h.logger.Error("antigravity: adapter callback panicked", "callback", panicked.Callback)
+		return
+	}
+	h.logger.Debug("antigravity: protocol fault tolerated", "type", fmt.Sprintf("%T", err))
+}
+
+// onUpdate runs on the protocol client's read goroutine; it maps and
+// queues without blocking.
+func (h *Handle) onUpdate(n acp.SessionNotification) {
+	for _, ev := range h.mapper.update(n) {
+		h.q.push(ev)
+	}
+}
+
+// answerPermission answers a permission request. At the bypass level the
+// program is started with its own bypass flag and should not ask; if it
+// does, the request is allowed. At every other level, until policy
+// rendering is implemented, the request is refused.
+func (h *Handle) answerPermission(_ context.Context, req acp.RequestPermissionRequest) (acp.PermissionOutcome, error) {
+	if h.p.beforePermission != nil {
+		h.p.beforePermission()
+	}
+	want := []string{acp.PermissionRejectOnce, acp.PermissionRejectAlways}
+	if h.skip {
+		want = []string{acp.PermissionAllowOnce, acp.PermissionAllowAlways}
+	}
+	for _, kind := range want {
+		for _, o := range req.Options {
+			if o.Kind == kind {
+				h.logger.Info("antigravity: permission answered", "toolCallId", req.ToolCall.ToolCallID, "decision", kind)
+				return acp.Selected(o.OptionID), nil
+			}
+		}
+	}
+	h.logger.Info("antigravity: permission answered", "toolCallId", req.ToolCall.ToolCallID, "decision", "cancelled")
+	return acp.Cancelled(), nil
+}
+
+// readTextFile serves fs/read_text_file inside the session's working
+// directory only.
+func (h *Handle) readTextFile(_ context.Context, req acp.ReadTextFileRequest) (string, error) {
+	if !filepath.IsAbs(req.Path) {
+		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: "path must be absolute"}
+	}
+	rel, err := filepath.Rel(h.cwd, filepath.Clean(req.Path))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errOutsideWorkspace.Error()}
+	}
+	b, err := h.p.fsys.ReadFile(h.cwd, rel)
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxReadBytes {
+		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: "file is too large to return"}
+	}
+	return sliceLines(string(b), req.Line, req.Limit), nil
+}
+
+func sliceLines(s string, line, limit *int) string {
+	if line == nil && limit == nil {
+		return s
+	}
+	lines := strings.SplitAfter(s, "\n")
+	if lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	start := 0
+	if line != nil && *line > 1 {
+		start = *line - 1
+	}
+	if start >= len(lines) {
+		return ""
+	}
+	lines = lines[start:]
+	if limit != nil && *limit >= 0 && *limit < len(lines) {
+		lines = lines[:*limit]
+	}
+	return strings.Join(lines, "")
+}
+
+// SessionID returns the program's session id.
+func (h *Handle) SessionID() string {
+	s, _ := h.sessionID.Load().(string)
+	return s
+}
+
+// Events returns the event channel. It closes after the terminal event.
+func (h *Handle) Events() <-chan agent.Event { return h.events }
+
+// Inject is not implemented yet.
+func (*Handle) Inject(context.Context, string) error {
+	return fmt.Errorf("antigravity: Inject: %w", agent.ErrUnsupported)
+}
+
+// Stop cancels the running turn with session/cancel and waits for it to
+// end, then for the program to exit. If ctx ends first, the program is
+// killed. Idempotent.
+func (h *Handle) Stop(ctx context.Context) error {
+	h.stopOnce.Do(func() { h.stopErr = h.stop(ctx) })
+	return h.stopErr
+}
+
+func (h *Handle) stop(ctx context.Context) error {
+	select {
+	case <-h.done:
+		return nil
+	default:
+	}
+	h.turnMu.Lock()
+	h.stopRequested = true
+	h.turnMu.Unlock()
+	// Send session/cancel while the turn runs, and again until it ends: a
+	// cancel that reaches the program before the turn's own request is
+	// ignored by it.
+	tick := time.NewTicker(cancelRepeat)
+	defer tick.Stop()
+	for {
+		h.turnMu.Lock()
+		prompting := h.prompting
+		h.turnMu.Unlock()
+		if prompting {
+			_ = h.proc.Cancel(h.SessionID())
+		}
+		select {
+		case <-h.done:
+			return nil
+		case <-ctx.Done():
+			// The program did not end the turn in time: kill it. The
+			// turn then fails as closed and run still emits the one
+			// terminal event.
+			killed, cancel := context.WithCancel(context.Background())
+			cancel()
+			_ = h.proc.Shutdown(killed)
+			select {
+			case <-h.done:
+			case <-time.After(h.p.stopGrace):
+			}
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
+// cancelRepeat is how often Stop repeats session/cancel until the turn
+// ends.
+const cancelRepeat = 250 * time.Millisecond
+
+// eventQueue is an unbounded FIFO between producers that must not block
+// and the single pump goroutine.
+type eventQueue struct {
+	mu     sync.Mutex
+	items  []agent.Event
+	closed bool
+	signal chan struct{}
+}
+
+func newEventQueue() *eventQueue { return &eventQueue{signal: make(chan struct{}, 1)} }
+
+func (q *eventQueue) push(ev agent.Event) {
+	q.mu.Lock()
+	if !q.closed {
+		q.items = append(q.items, ev)
+	}
+	q.mu.Unlock()
+	q.poke()
+}
+
+func (q *eventQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	q.poke()
+}
+
+func (q *eventQueue) poke() {
+	select {
+	case q.signal <- struct{}{}:
+	default:
+	}
+}
+
+func (q *eventQueue) take() ([]agent.Event, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	items := q.items
+	q.items = nil
+	return items, q.closed
+}
+
+// pump delivers queued events in order and closes the channel after the
+// queue closes. While the session runs it waits for the consumer as long as
+// it takes (the queue is unbounded, so the session itself never waits on
+// the consumer and still reaches its terminal event and stops its program).
+// Once the session has ended, each delivery waits at most StopGrace: a
+// consumer that stopped reading does not keep this goroutine alive, and the
+// undelivered events are dropped and counted.
+func (h *Handle) pump() {
+	defer close(h.pumpDone)
+	defer close(h.events)
+	for {
+		items, closed := h.q.take()
+		for i, ev := range items {
+			if !h.deliver(ev) {
+				h.logger.Warn("antigravity: the consumer stopped reading; undelivered events dropped", "dropped", len(items)-i)
+				return
+			}
+		}
+		if closed && len(items) == 0 {
+			if rest, _ := h.q.take(); len(rest) == 0 {
+				return
+			}
+			continue
+		}
+		if len(items) == 0 {
+			<-h.q.signal
+		}
+	}
+}
+
+// deliver sends one event, waiting without limit while the session runs and
+// at most StopGrace after it has ended.
+func (h *Handle) deliver(ev agent.Event) bool {
+	select {
+	case h.events <- ev:
+		return true
+	case <-h.done:
+	}
+	timer := time.NewTimer(h.p.stopGrace)
+	defer timer.Stop()
+	select {
+	case h.events <- ev:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// stderrTail keeps a bounded tail of the program's standard error for
+// diagnostics, dropping every line that could carry a sign-in address. It
+// is never placed in an event.
+type stderrTail struct {
+	mu   sync.Mutex
+	max  int
+	buf  []byte
+	part []byte
+}
+
+func (s *stderrTail) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.part = append(s.part, p...)
+	for {
+		i := strings.IndexByte(string(s.part), '\n')
+		if i < 0 {
+			break
+		}
+		line := s.part[:i+1]
+		if !strings.Contains(strings.ToLower(string(line)), "http") {
+			s.buf = append(s.buf, line...)
+		}
+		s.part = s.part[i+1:]
+	}
+	if len(s.part) > s.max {
+		s.part = s.part[len(s.part)-s.max:]
+	}
+	if len(s.buf) > s.max {
+		s.buf = s.buf[len(s.buf)-s.max:]
+	}
+	return len(p), nil
+}
+
+// Tail returns the kept tail.
+func (s *stderrTail) Tail() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return string(s.buf)
+}
+
+var _ io.Writer = (*stderrTail)(nil)
+
+// safeError drops text the program supplied from an error before it is
+// wrapped into anything the session reports: an error answer keeps only
+// its method and code.
+func safeError(err error) error {
+	var r *acp.RPCError
+	if errors.As(err, &r) {
+		return fmt.Errorf("%s failed with code %d", r.Method, r.Code)
+	}
+	var f *acp.FrameError
+	if errors.As(err, &f) {
+		return errors.New("malformed protocol frame")
+	}
+	return err
+}
+
+func safeReason(err error) string { return safeError(err).Error() }

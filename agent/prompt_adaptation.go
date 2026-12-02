@@ -132,6 +132,9 @@ const (
 	// PromptDeliveryMusePTYSeed seeds the muse TUI via its positional
 	// prompt argument (the bare `muse` spawn mode has no turn/start frame).
 	PromptDeliveryMusePTYSeed PromptDeliveryKind = "muse_cli_pty_seed"
+	// PromptDeliveryACPSessionPrompt uses the Agent Client Protocol's
+	// session/prompt content blocks.
+	PromptDeliveryACPSessionPrompt PromptDeliveryKind = "acp_session_prompt"
 )
 
 // PromptContent is one source-addressed semantic contribution. Text is the
@@ -593,6 +596,7 @@ func knownPromptDelivery(delivery PromptDeliveryKind) bool {
 		PromptDeliveryMuseTurnInput,
 		PromptDeliveryMuseTurnSteer,
 		PromptDeliveryMusePTYSeed,
+		PromptDeliveryACPSessionPrompt,
 		PromptDeliveryAuthorizedUserDowngrade:
 		return true
 	default:

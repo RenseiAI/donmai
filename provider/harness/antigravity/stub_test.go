@@ -1,0 +1,379 @@
+package antigravity
+
+// A scripted ACP agent standing in for the program. The test binary runs
+// it as a child process when stubScriptEnv is set (see TestMain), reached
+// through a symbolic link named agy, so the adapter drives a real process
+// over real pipes. The stub writes what it observed (argv, environment
+// variable names, client identity, the methods called) to the file named by
+// stubReportEnv after every message.
+//
+// Flags (comma-separated in stubScriptEnv):
+//
+//	auth      advertise sign-in methods; session/new fails with -32000
+//	          until authenticate("gemini-api-key") succeeds
+//	authurl   like auth, and the -32000 message, a non-JSON stdout line and
+//	          a standard error line all carry a sign-in address and code
+//
+// Prompts are scripted by their text:
+//
+//	hello        plan, thought, a message in two chunks, a tool call and its result
+//	echo <x>     answers x
+//	permission   a permission request; answers with the outcome
+//	wait-cancel  answers "working", then waits for session/cancel
+//	quota        a quota notice as message text, then end_turn
+//	say <x>      answers x
+//	signin-link  a message whose authorization link is split across chunks,
+//	             then a plan entry with a device link
+//	ignore-cancel answers nothing, ever
+//	suspended    a suspension notice as message text, then end_turn
+//	quota-error  an error answer carrying a quota code
+//	url-error    an error answer and a non-JSON line carrying a sign-in address
+//	read <path>  asks for the file and answers with what came back
+//	crash        exits with status 3 mid-turn
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+)
+
+const (
+	stubScriptEnv = "ACPSTUB_SCRIPT"
+	stubReportEnv = "ACPSTUB_REPORT"
+	// stubSignInText is what the stub prints during a sign-in failure. No
+	// event, log line or error the adapter produces may carry it.
+	stubSignInText = "visit https://signin.invalid/device?code=ABCD-1234 and enter code ABCD-1234"
+)
+
+// stubWatchedEnv are variable names the stub reports present or absent.
+var stubWatchedEnv = []string{
+	"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
+	"GOOGLE_CLOUD_LOCATION", "GOOGLE_GENAI_USE_VERTEXAI", "SSH_CONNECTION", "SSH_CLIENT", "GEMINI_HOME", "HOME",
+}
+
+type stubReport struct {
+	Argv          []string          `json:"argv"`
+	Env           map[string]bool   `json:"env"`
+	AgyPrefixed   []string          `json:"agyPrefixed"`
+	ClientInfo    map[string]string `json:"clientInfo"`
+	Methods       []string          `json:"methods"`
+	Authenticate  []string          `json:"authenticate"`
+	NewSessionKey []string          `json:"newSessionKeys"`
+	Prompts       int               `json:"prompts"`
+	Cancels       int               `json:"cancels"`
+}
+
+type stubAgent struct {
+	flags map[string]bool
+	out   io.Writer
+	wmu   sync.Mutex
+
+	mu        sync.Mutex
+	nextID    int
+	waiting   map[string]chan json.RawMessage
+	cancelled chan struct{}
+	authed    bool
+	report    stubReport
+}
+
+type stubMsg struct {
+	ID     json.RawMessage `json:"id,omitempty"`
+	Method string          `json:"method,omitempty"`
+	Params json.RawMessage `json:"params,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  json.RawMessage `json:"error,omitempty"`
+}
+
+func runStubAgent(script string) int {
+	a := &stubAgent{
+		flags:     map[string]bool{},
+		out:       os.Stdout,
+		waiting:   map[string]chan json.RawMessage{},
+		cancelled: make(chan struct{}),
+	}
+	for _, f := range strings.Split(script, ",") {
+		a.flags[f] = true
+	}
+	a.report.Argv = append([]string{}, os.Args[1:]...)
+	a.report.Env = map[string]bool{}
+	for _, k := range stubWatchedEnv {
+		_, a.report.Env[k] = os.LookupEnv(k)
+	}
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "AGY_") {
+			a.report.AgyPrefixed = append(a.report.AgyPrefixed, k)
+		}
+	}
+	// Like the program, write the protocol log where --log-file says.
+	for i, arg := range os.Args {
+		if arg == "--log-file" && i+1 < len(os.Args) {
+			_ = os.WriteFile(os.Args[i+1], []byte("stub log\n"), 0o600) //nolint:gosec // G703: the stub writes where the adapter told the program to log.
+		}
+	}
+	a.save()
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		var m stubMsg
+		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+			continue
+		}
+		switch {
+		case m.Method == "" && m.ID != nil:
+			var id string
+			_ = json.Unmarshal(m.ID, &id)
+			a.mu.Lock()
+			ch := a.waiting[id]
+			delete(a.waiting, id)
+			a.mu.Unlock()
+			if ch != nil {
+				body := m.Result
+				if m.Error != nil {
+					body = m.Error
+				}
+				ch <- body
+			}
+		case m.ID == nil:
+			if m.Method == "session/cancel" {
+				a.mu.Lock()
+				a.report.Cancels++
+				select {
+				case <-a.cancelled:
+				default:
+					close(a.cancelled)
+				}
+				a.mu.Unlock()
+				a.save()
+			}
+		default:
+			go a.request(m)
+		}
+	}
+	return 0
+}
+
+func (a *stubAgent) save() {
+	path := os.Getenv(stubReportEnv)
+	if path == "" {
+		return
+	}
+	a.mu.Lock()
+	b, _ := json.Marshal(a.report)
+	a.mu.Unlock()
+	tmp := path + ".tmp"
+	if os.WriteFile(tmp, b, 0o600) == nil { //nolint:gosec // G703: the test names the report path.
+		_ = os.Rename(tmp, path) //nolint:gosec // G703: as above.
+	}
+}
+
+func (a *stubAgent) send(v any) {
+	b, _ := json.Marshal(v)
+	a.wmu.Lock()
+	defer a.wmu.Unlock()
+	_, _ = a.out.Write(append(b, '\n'))
+}
+
+func (a *stubAgent) raw(line string) {
+	a.wmu.Lock()
+	defer a.wmu.Unlock()
+	_, _ = io.WriteString(a.out, line+"\n")
+}
+
+func (a *stubAgent) result(id json.RawMessage, v any) {
+	a.send(map[string]any{"jsonrpc": "2.0", "id": id, "result": v})
+}
+
+func (a *stubAgent) fail(id json.RawMessage, code int, msg string) {
+	a.send(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": code, "message": msg, "data": map[string]any{"detail": msg}}})
+}
+
+func (a *stubAgent) update(sid string, u map[string]any) {
+	a.send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": u}})
+}
+
+func (a *stubAgent) chunk(sid, id, text string) {
+	a.update(sid, map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": id, "content": map[string]any{"type": "text", "text": text}})
+}
+
+func (a *stubAgent) ask(method string, params any) json.RawMessage {
+	a.mu.Lock()
+	a.nextID++
+	id := fmt.Sprintf("agent-%d", a.nextID)
+	ch := make(chan json.RawMessage, 1)
+	a.waiting[id] = ch
+	a.mu.Unlock()
+	a.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+	return <-ch
+}
+
+func (a *stubAgent) record(f func(r *stubReport)) {
+	a.mu.Lock()
+	f(&a.report)
+	a.mu.Unlock()
+	a.save()
+}
+
+func (a *stubAgent) request(m stubMsg) {
+	a.record(func(r *stubReport) { r.Methods = append(r.Methods, m.Method) })
+	switch m.Method {
+	case "initialize":
+		var p struct {
+			ClientInfo map[string]string `json:"clientInfo"`
+		}
+		_ = json.Unmarshal(m.Params, &p)
+		a.record(func(r *stubReport) { r.ClientInfo = p.ClientInfo })
+		var methods []any
+		if a.flags["auth"] || a.flags["authurl"] {
+			methods = []any{
+				map[string]any{"id": "oauth-personal", "name": "Log in with Google"},
+				map[string]any{"id": ownKeyMethod, "name": "Key"},
+			}
+		}
+		if a.flags["authurl"] {
+			a.raw(stubSignInText)
+			_, _ = fmt.Fprintln(os.Stderr, stubSignInText)
+		}
+		a.result(m.ID, map[string]any{
+			"protocolVersion":   1,
+			"agentCapabilities": map[string]any{"loadSession": false, "promptCapabilities": map[string]any{}},
+			"authMethods":       methods,
+			"agentInfo":         map[string]any{"name": "stub-agent", "version": "0.0.1"},
+		})
+	case "authenticate":
+		var p struct {
+			MethodID string `json:"methodId"`
+		}
+		_ = json.Unmarshal(m.Params, &p)
+		a.record(func(r *stubReport) { r.Authenticate = append(r.Authenticate, p.MethodID) })
+		if p.MethodID == ownKeyMethod && os.Getenv("GEMINI_API_KEY") != "" {
+			a.mu.Lock()
+			a.authed = true
+			a.mu.Unlock()
+			a.result(m.ID, map[string]any{})
+			return
+		}
+		a.fail(m.ID, -32000, "Authentication required")
+	case "session/new":
+		var p map[string]json.RawMessage
+		_ = json.Unmarshal(m.Params, &p)
+		keys := make([]string, 0, len(p))
+		for k := range p {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		a.record(func(r *stubReport) { r.NewSessionKey = keys })
+		a.mu.Lock()
+		authed := a.authed
+		a.mu.Unlock()
+		if (a.flags["auth"] || a.flags["authurl"]) && !authed {
+			msg := "Authentication required"
+			if a.flags["authurl"] {
+				msg += ": " + stubSignInText
+			}
+			a.fail(m.ID, -32000, msg)
+			return
+		}
+		a.result(m.ID, map[string]any{"sessionId": "stub-session-1"})
+	case "session/prompt":
+		a.prompt(m)
+	default:
+		a.fail(m.ID, -32601, "method not found")
+	}
+}
+
+func (a *stubAgent) prompt(m stubMsg) {
+	a.record(func(r *stubReport) { r.Prompts++ })
+	var p struct {
+		SessionID string `json:"sessionId"`
+		Prompt    []struct {
+			Text string `json:"text"`
+		} `json:"prompt"`
+	}
+	_ = json.Unmarshal(m.Params, &p)
+	text := ""
+	if len(p.Prompt) > 0 {
+		text = p.Prompt[0].Text
+	}
+	sid := p.SessionID
+	end := func(reason string) { a.result(m.ID, map[string]any{"stopReason": reason}) }
+	switch {
+	case text == "hello":
+		a.update(sid, map[string]any{"sessionUpdate": "plan", "entries": []any{map[string]any{"content": "say hello", "priority": "high", "status": "in_progress"}}})
+		a.update(sid, map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "think"}})
+		a.update(sid, map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "ing"}})
+		a.chunk(sid, "m1", "Hel")
+		a.chunk(sid, "m1", "lo")
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read file", "kind": "read", "status": "pending", "rawInput": map[string]any{"path": "a.go"}})
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed", "content": []any{
+			map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "package a"}},
+		}})
+		a.chunk(sid, "m2", "Done.")
+		end("end_turn")
+	case strings.HasPrefix(text, "echo "):
+		a.chunk(sid, "m1", strings.TrimPrefix(text, "echo "))
+		end("end_turn")
+	case text == "permission":
+		body := a.ask("session/request_permission", map[string]any{
+			"sessionId": sid,
+			"toolCall":  map[string]any{"toolCallId": "t2", "title": "Run tests"},
+			"options": []any{
+				map[string]any{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+				map[string]any{"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+			},
+		})
+		var ans struct {
+			Outcome struct {
+				OptionID string `json:"optionId"`
+			} `json:"outcome"`
+		}
+		_ = json.Unmarshal(body, &ans)
+		a.chunk(sid, "m1", "permission: "+ans.Outcome.OptionID)
+		end("end_turn")
+	case text == "wait-cancel":
+		a.chunk(sid, "m1", "working")
+		<-a.cancelled
+		end("cancelled")
+	case text == "quota":
+		a.chunk(sid, "m1", "RESOURCE_EXHAUSTED: You have exhausted your capacity on this model. Resets in 3h 10m.")
+		end("end_turn")
+	case strings.HasPrefix(text, "say "):
+		// An ordinary answer, sent as given.
+		a.chunk(sid, "m1", strings.TrimPrefix(text, "say "))
+		end("end_turn")
+	case text == "signin-link":
+		// A sign-in link split across two chunks of one message, then
+		// wait for the client to cancel.
+		a.chunk(sid, "m1", "Open https://accounts.invalid/o/auth?client_id=abc&redirect_u")
+		a.chunk(sid, "m1", "ri=http%3A%2F%2Flocalhost&response_type=code&scope=x to continue.")
+		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2})
+		a.update(sid, map[string]any{"sessionUpdate": "plan", "entries": []any{map[string]any{"content": "visit https://x.invalid/device?user_code=WXYZ", "priority": "high", "status": "pending"}}})
+		end("end_turn")
+	case text == "ignore-cancel":
+		// Never answers the turn, whatever the client sends.
+		a.chunk(sid, "m1", "busy")
+		select {}
+	case text == "suspended":
+		a.chunk(sid, "m1", "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.")
+		end("end_turn")
+	case text == "quota-error":
+		a.fail(m.ID, -32603, "QUOTA_EXHAUSTED: usage limit reached")
+	case text == "url-error":
+		a.raw(stubSignInText)
+		a.fail(m.ID, -32603, "internal error: "+stubSignInText)
+	case strings.HasPrefix(text, "read "):
+		body := a.ask("fs/read_text_file", map[string]any{"sessionId": sid, "path": strings.TrimPrefix(text, "read ")})
+		a.chunk(sid, "m1", "read: "+string(body))
+		end("end_turn")
+	case text == "crash":
+		a.chunk(sid, "m1", "about to exit")
+		os.Exit(3)
+	default:
+		a.chunk(sid, "m1", text)
+		end("end_turn")
+	}
+}

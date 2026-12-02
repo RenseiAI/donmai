@@ -51,6 +51,11 @@ const (
 	// anchors no matrix cell (matrix/cells.go) — it exists purely as an
 	// interactive spawn-mode row alongside claude/codex. W4.
 	HarnessShell HarnessName = "shell"
+	// HarnessAntigravity drives the user's installed `agy` program over the
+	// Agent Client Protocol (provider/harness/antigravity), one `agy acp`
+	// child per session. It launches the program only as installed and never
+	// handles its sign-in.
+	HarnessAntigravity HarnessName = "antigravity"
 )
 
 // HarnessCaps = today's flat agent-loop capabilities + the DRIVE surface.
