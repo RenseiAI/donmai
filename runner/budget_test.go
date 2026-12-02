@@ -1171,6 +1171,8 @@ func TestBudgetEnforcer_CacheWeightsFromTheBudget(t *testing.T) {
 		{"negative read weight rejected", f(-1), nil, 100 + 50 + 100 + 300, 0.1, 1.0, 1},
 		{"NaN write weight rejected", nil, f(math.NaN()), 100 + 50 + 100 + 300, 0.1, 1.0, 1},
 		{"absurd weights rejected", f(1e9), f(math.Inf(1)), 100 + 50 + 100 + 300, 0.1, 1.0, 2},
+		{"weights of exactly the maximum are accepted", f(100), f(100), 100 + 50 + 100_500 + 30_000, 100, 100, 0},
+		{"a weight just above the maximum is rejected", f(100.0001), f(2.5), 100 + 50 + 100 + 750, 0.1, 2.5, 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1199,7 +1201,20 @@ func TestWeightedTokens_DefaultReadWeightIsIntegerDivision(t *testing.T) {
 			t.Fatalf("weightedTokens(%d, 0.1) = %d; want %d", n, got, want)
 		}
 	}
-	if got := weightedTokens(math.MaxInt64, MaxCacheWeight); got != math.MaxInt64 {
-		t.Errorf("weightedTokens saturation = %d; want MaxInt64", got)
+	for _, tt := range []struct {
+		name   string
+		tokens int64
+		weight float64
+		want   int64
+	}{
+		{"saturates when the product overflows 128-bit scale", math.MaxInt64, MaxCacheWeight, math.MaxInt64},
+		{"saturates when the quotient exceeds int64", math.MaxInt64/100 + 1, MaxCacheWeight, math.MaxInt64},
+		{"just below the int64 limit is exact", math.MaxInt64 / 100, MaxCacheWeight, math.MaxInt64 / 100 * 100},
+		{"a scaled weight rounds half away from zero", 1_000_000, 0.0000016, 2},
+		{"a scaled weight below a half rounds to nothing", 1_000_000, 0.0000004, 0},
+	} {
+		if got := weightedTokens(tt.tokens, tt.weight); got != tt.want {
+			t.Errorf("%s: weightedTokens(%d, %v) = %d; want %d", tt.name, tt.tokens, tt.weight, got, tt.want)
+		}
 	}
 }

@@ -53,7 +53,7 @@ type BudgetReport struct {
 	ObservedSubAgents int `json:"observedSubAgents"`
 
 	// ObservedTokens is the token meter the max-tokens cap is checked
-	// against (meteredTokens): input + output, plus cache reads and cache
+	// against (CacheWeights.metered): input + output, plus cache reads and cache
 	// writes at the weights in CacheWeights, observed across all turns — every
 	// ResultEvent.Cost, counting each token once even when a harness
 	// reports a running total (see BudgetEnforcer.resultIncrementLocked),
@@ -370,9 +370,10 @@ type CacheWeights struct {
 // when it is a finite number from 0 to MaxCacheWeight, otherwise the default.
 // An absent weight is the default. A weight of 0 is an explicit choice to leave
 // that bucket out of the cap and is accepted. An invalid weight (negative, not
-// a number, infinite, above MaxCacheWeight) is never applied: it would make the
-// cap count less than the operator can have meant, so the default stands and
-// the rejection is named in Rejected.
+// a number, infinite, above MaxCacheWeight) is never applied: it has no
+// meaning as a weight, and applying it could silently switch the cap off or
+// make it count absurdly, so the default for that weight stands and the
+// rejection is named in Rejected.
 func ResolveCacheWeights(read, write *float64) CacheWeights {
 	w := CacheWeights{CacheRead: DefaultCacheReadWeight, CacheWrite: DefaultCacheWriteWeight}
 	pick := func(name string, supplied *float64, into *float64) {
