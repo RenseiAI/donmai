@@ -137,6 +137,15 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		ensureHeadlessFailureEvidence(res)
 	}()
 
+	// 0. Parse the provider policy block before any side effect. A malformed
+	// block fails the launch closed; no block is the legacy behaviour.
+	policy, policyErr := agent.ParseProviderPolicy(qw.ProviderPolicy, r.logger)
+	if policyErr != nil {
+		res.Status, res.FailureMode, res.Error = "failed", FailureProviderPolicy, policyErr.Error()
+		return res, policyErr
+	}
+	qw.providerPolicy = policy
+
 	// 1. Resolve exactly one harness/provider pair before any posterior network
 	// request, worktree creation, credential delivery, or provider spawn.
 	selection, err := r.admittedHarnessSelection(ctx, qw, admission)
@@ -1513,6 +1522,12 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		defer func() { eventSink.Close(res) }()
 	}
 
+	// Report a skills refusal decided at planning time now that the session's
+	// event sink exists.
+	if skills.refusal != nil {
+		r.reportPolicyRefusal(ctx, sink, qw, skills.refusal)
+	}
+
 	// 9b.2 Drain the session's signal-guard refusal log into typed
 	// activity events on every terminal path below. The pkill/killall
 	// guards appended one line per refused pattern kill; each becomes a
@@ -1940,6 +1955,9 @@ tailRecovery:
 		case tailSteer:
 			followUps.steered = true
 			res.SteeringTriggered = true
+			if !r.refuseBySwitch(ctx, sink, qw, agent.SwitchWakeInject) {
+				break tailRecovery
+			}
 			beacons.Report(ctx, StatusBeaconSteering)
 			newHandle, err := r.attemptSteering(ctx, provider, handle, spec, caps, qw, steerView, res)
 			if err != nil {
@@ -2028,6 +2046,12 @@ tailRecovery:
 				"narrationNudge", narration.sent+1,
 				"limit", narration.limit,
 			)
+		}
+		// A follow-up starts a turn in an idle session: the wake_inject
+		// switch must allow it. A refusal ends tail recovery like an
+		// undelivered prompt.
+		if !r.refuseBySwitch(ctx, sink, qw, agent.SwitchWakeInject) {
+			break tailRecovery
 		}
 		newHandle, delivered, err := r.deliverFollowUp(ctx, provider, handle, spec, caps, qw, prompt)
 		handle = newHandle

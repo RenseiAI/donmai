@@ -54,6 +54,15 @@ func buildPreparedSourceSpec(qw QueuedWork, selection harnessSelection, decorate
 	}
 	working := qw
 	working.runtimeTransport = selection.runtimeTransport
+	if working.providerPolicy == nil {
+		// Host-side compile sites hand over the raw block; the launch path
+		// has already parsed it. Both must see the same policy.
+		policy, err := agent.ParseProviderPolicy(working.ProviderPolicy, nil)
+		if err != nil {
+			return agent.Spec{}, nil, err
+		}
+		working.providerPolicy = policy
+	}
 	if isLocalRuntimeTransport(working.runtimeTransport) && (working.AuthToken != "" || working.McpAuthToken != "") {
 		return agent.Spec{}, nil, errors.New("runner: local transport cannot consume controller runtime credentials")
 	}
@@ -291,6 +300,7 @@ func applyPreparedSourceAuthority(target, source agent.Spec, plan *agent.Prepare
 	target.PermissionConfig = source.PermissionConfig
 	target.ProviderConfig = source.ProviderConfig
 	target.PromptPlan = source.PromptPlan
+	target.ProviderPolicy = source.ProviderPolicy.Clone()
 	target.ToolLifecyclePlan = source.ToolLifecyclePlan
 	target.AdditionalExtensions = boundRuntimeExtensionDeliveries(source)
 	target.Skills = source.Skills.Clone()

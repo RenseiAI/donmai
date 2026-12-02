@@ -30,6 +30,15 @@ type QueuedWork struct {
 	// runtimeTransport is derived solely from trusted registry configuration.
 	runtimeTransport RuntimeTransportMode
 
+	// ProviderPolicy is the optional provider policy block (version
+	// "provider-policy/v1"). Raw until the runner parses it at launch; a
+	// malformed block fails the launch. Absent means no policy.
+	ProviderPolicy json.RawMessage `json:"providerPolicy,omitempty"`
+
+	// providerPolicy is the parsed ProviderPolicy, set once at launch. Never
+	// on the wire.
+	providerPolicy *agent.ProviderPolicy
+
 	// RepositoryDeclaration is emitted only after exact session-root-v1
 	// negotiation. Nil preserves the legacy singular flat worktree path.
 	RepositoryDeclaration *workarea.RepositoryDeclarationV1 `json:"repositoryDeclaration,omitempty"`

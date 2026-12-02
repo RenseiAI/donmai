@@ -83,6 +83,7 @@ func TestSpecFieldCoverage(t *testing.T) {
 		"PromptMode",        // selects the exact profile before NewSpawnPlan
 		"PreparedHarness",   // consumed as sole authority by agent.PrepareHarness
 		"PromptPlan",        // consumed by agent.PreparePrompt before NewSpawnPlan
+		"ProviderPolicy",    // consumed by agent.PreparePrompt before NewSpawnPlan
 		"PromptReceipt",     // populated by agent.PreparePrompt; not a JSON-RPC param
 		"OnPromptAdapted",   // invoked by agent.PreparePrompt before NewSpawnPlan
 		"ToolLifecyclePlan", // consumed by agent.PrepareHarness before NewSpawnPlan

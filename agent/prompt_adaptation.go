@@ -256,9 +256,15 @@ type PromptAdaptationError struct {
 	Code    PromptDenialCode
 	Channel PromptChannel
 	Detail  string
+	// Switch names the provider policy switch whose "off" value caused the
+	// denial. Empty when the denial has no policy cause.
+	Switch PolicySwitch
 }
 
 func (e *PromptAdaptationError) Error() string {
+	if e.Switch != "" {
+		return fmt.Sprintf("prompt adaptation denied (%s, channel=%s, policy switch=%s): %s", e.Code, e.Channel, e.Switch, e.Detail)
+	}
 	return fmt.Sprintf("prompt adaptation denied (%s, channel=%s): %s", e.Code, e.Channel, e.Detail)
 }
 
@@ -344,6 +350,69 @@ func emitPromptReceipt(spec Spec, receipt PromptDeliveryReceipt) error {
 // AdaptPrompt is the pure conformance compiler used by provider adapters and
 // exact-wire tests.
 func AdaptPrompt(spec Spec, profile PromptDeliveryProfile) (Spec, PromptDeliveryReceipt, error) {
+	if spec.ProviderPolicy == nil {
+		return adaptPrompt(spec, profile)
+	}
+	narrowed, appendOff, replaceOff := narrowPromptProfile(spec.ProviderPolicy, profile)
+	adapted, receipt, err := adaptPrompt(spec, narrowed)
+	var denial *PromptAdaptationError
+	if errors.As(err, &denial) && denial.Switch == "" {
+		switch {
+		case replaceOff && denial.Channel == PromptChannelBaseInstructions && EnsurePromptPlan(spec).BaseInstructions.Strategy == BaseInstructionsReplace:
+			denial.Switch = SwitchLeanProfile
+		case appendOff && denial.Code == PromptDenialDeliveryUnsupported && isSystemPromptChannel(denial.Channel):
+			denial.Switch = SwitchAppend
+		}
+	}
+	return adapted, receipt, err
+}
+
+// isAppendDelivery reports a delivery kind that is a harness's documented
+// system-prompt append option (not a user-turn or seed surface).
+func isAppendDelivery(kind PromptDeliveryKind) bool {
+	switch kind {
+	case PromptDeliveryUnsupported, PromptDeliveryPreserveExisting,
+		PromptDeliveryClaudeUserStdin, PromptDeliveryClaudePTYSeed,
+		PromptDeliveryCodexTurnInput, PromptDeliveryCodexPTYSeed,
+		PromptDeliveryGeminiUserContent, PromptDeliveryOllamaUserMessage,
+		PromptDeliveryOpenCodePrompt, PromptDeliveryPiRPCPrompt, PromptDeliveryPiPTYSeed,
+		PromptDeliveryShellPTYSeed, PromptDeliveryStubPTYSeed,
+		PromptDeliveryAuthorizedUserDowngrade, PromptDeliveryMuseTurnInput,
+		PromptDeliveryMuseTurnSteer, PromptDeliveryMusePTYSeed:
+		return false
+	}
+	return true
+}
+
+func isSystemPromptChannel(channel PromptChannel) bool {
+	switch channel {
+	case PromptChannelHarnessProtocol, PromptChannelBaseInstructions, PromptChannelRoleIntent, PromptChannelInitialContext:
+		return true
+	}
+	return false
+}
+
+// narrowPromptProfile removes from profile every system-side delivery the
+// policy switches forbid: with append off, the documented append options;
+// with lean_profile off, the replace option. It only ever narrows, so the
+// existing downgrade and denial rules decide what happens to the content.
+func narrowPromptProfile(policy *ProviderPolicy, profile PromptDeliveryProfile) (out PromptDeliveryProfile, appendOff, replaceOff bool) {
+	out = profile
+	if !policy.Allows(SwitchAppend) {
+		if isAppendDelivery(out.SystemDelivery) {
+			out.SystemDelivery, appendOff = PromptDeliveryUnsupported, true
+		}
+		if isAppendDelivery(out.BaseAppendDelivery) {
+			out.BaseAppendDelivery, appendOff = PromptDeliveryUnsupported, true
+		}
+	}
+	if !policy.Allows(SwitchLeanProfile) && out.BaseReplaceDelivery != PromptDeliveryUnsupported {
+		out.BaseReplaceDelivery, replaceOff = PromptDeliveryUnsupported, true
+	}
+	return out, appendOff, replaceOff
+}
+
+func adaptPrompt(spec Spec, profile PromptDeliveryProfile) (Spec, PromptDeliveryReceipt, error) {
 	plan := EnsurePromptPlan(spec)
 	receipt := PromptDeliveryReceipt{
 		ContractVersion: PromptContractVersion,
