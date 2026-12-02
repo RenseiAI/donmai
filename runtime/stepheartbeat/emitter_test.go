@@ -782,12 +782,21 @@ func TestBeatsCarryCacheUsage(t *testing.T) {
 			},
 		},
 		{
-			name: "a gap after a valid split never reports a stale split",
-			seq:  []stepheartbeat.UsageSnapshot{snap(0, 30, 30, 0), snap(0, 100, 0, 0), snap(0, 130, 130, 0)},
+			name: "a gap after a valid split withdraws the split",
+			seq:  []stepheartbeat.UsageSnapshot{snap(0, 30, 30, 0), snap(0, 100, 0, 0), snap(0, 130, 0, 0)},
 			want: []string{
 				head + `"inputTokens":300,"outputTokens":100,"cacheWriteTokens":30,"cacheWrite5mTokens":30,"totalCostUsd":0.01}}`,
 				head + `"inputTokens":300,"outputTokens":100,"cacheWriteTokens":100,"totalCostUsd":0.01}}`,
 				head + `"inputTokens":300,"outputTokens":100,"cacheWriteTokens":130,"totalCostUsd":0.01}}`,
+			},
+		},
+		{
+			name: "a gap then a valid final result restores the split",
+			seq:  []stepheartbeat.UsageSnapshot{snap(0, 148, 48, 100), snap(0, 278, 0, 0), snap(0, 278, 168, 110)},
+			want: []string{
+				head + `"inputTokens":300,"outputTokens":100,"cacheWriteTokens":148,"cacheWrite5mTokens":48,"cacheWrite1hTokens":100,"totalCostUsd":0.01}}`,
+				head + `"inputTokens":300,"outputTokens":100,"cacheWriteTokens":278,"totalCostUsd":0.01}}`,
+				head + `"inputTokens":300,"outputTokens":100,"cacheWriteTokens":278,"cacheWrite5mTokens":168,"cacheWrite1hTokens":110,"totalCostUsd":0.01}}`,
 			},
 		},
 	} {

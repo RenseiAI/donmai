@@ -176,9 +176,10 @@ func (u *interactiveUsageTotals) heartbeatSnapshot() stepheartbeat.UsageSnapshot
 }
 
 // heartbeatUsage maps a running cost total to the step-heartbeat wire
-// shape. The cache-write split arrives already reported unset when any
-// counted call lacked one (the meters apply agent.CacheWriteSplitMissing),
-// so the beat carries the same figures as the terminal report.
+// shape. The cache-write split is whatever the meter reports at that
+// moment: unset while a counted call lacks one (agent.CacheWriteSplitMissing),
+// and set again once a final result's valid split is accepted. The beat does
+// not decide this itself.
 func heartbeatUsage(cost agent.CostData) stepheartbeat.UsageSnapshot {
 	return stepheartbeat.UsageSnapshot{
 		InputTokens:        cost.InputTokens,

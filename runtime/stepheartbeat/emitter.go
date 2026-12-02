@@ -43,8 +43,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/RenseiAI/donmai/agent"
 )
 
 // DefaultInterval is the step-heartbeat cadence. Calibrated against the
@@ -190,9 +188,14 @@ func (c Config) credentials(ctx context.Context) RuntimeCredentials {
 // CacheWrite1hTokens are subsets of it by cache lifetime. Invariant, the
 // same as the cost record's: when either subset is set the two sum to the
 // total; when both are zero and the total is not, the split was not
-// reported and is left unset, never inferred. The provider decides this
-// (see agent.CacheWriteSplit and agent.CacheWriteSplitMissing); the emitter
-// preserves it. The names match the final result body's cache fields.
+// reported and is not inferred. The provider's meter decides this (see
+// agent.CacheWriteSplit and agent.CacheWriteSplitMissing); the emitter
+// passes it through. The split can therefore be absent on a later beat
+// (a call with writes and no valid split arrives) and present again on a
+// still later one (a final result carrying a valid split is authoritative).
+// A receiver must treat an absent split as "not reported" and must not
+// carry an earlier split forward. The names match the final result body's
+// cache fields.
 type UsageSnapshot struct {
 	InputTokens        int64   `json:"inputTokens,omitempty"`
 	OutputTokens       int64   `json:"outputTokens,omitempty"`
@@ -215,8 +218,9 @@ func (u UsageSnapshot) isZero() bool { return u == UsageSnapshot{} }
 // field of prev, so reported usage never decreases within a session. The
 // cache-write total and its split move together so the split invariant
 // holds: a snapshot whose total is below prev's is replaced by prev's
-// write fields as a unit, and once a beat has reported cache writes
-// without a split the split stays unset.
+// write fields as a unit. Otherwise the provider's write fields pass
+// through untouched: the meters behind it already decide when a split is
+// unset or restored, and the emitter keeps no second notion of a gap.
 func (u UsageSnapshot) clampFloor(prev UsageSnapshot) UsageSnapshot {
 	out := UsageSnapshot{
 		InputTokens:        max(u.InputTokens, prev.InputTokens),
@@ -231,8 +235,6 @@ func (u UsageSnapshot) clampFloor(prev UsageSnapshot) UsageSnapshot {
 		out.CacheWriteTokens = prev.CacheWriteTokens
 		out.CacheWrite5mTokens = prev.CacheWrite5mTokens
 		out.CacheWrite1hTokens = prev.CacheWrite1hTokens
-	} else if agent.CacheWriteSplitMissing(prev.CacheWriteTokens, prev.CacheWrite5mTokens, prev.CacheWrite1hTokens) {
-		out.CacheWrite5mTokens, out.CacheWrite1hTokens = 0, 0
 	}
 	return out
 }
