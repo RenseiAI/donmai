@@ -2,6 +2,7 @@ package antigravity
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/provider/acp"
@@ -18,7 +19,12 @@ import (
 //
 // The delegating call becomes a SubagentEvent (started, then completed or
 // failed with the call). A child's own tool calls become tool events whose
-// ParentToolUseID is the delegating call's id; a child the program has not
+// ParentToolUseID is the delegating call's id. The protocol scopes a tool
+// call's id to its session, so a child may repeat its parent's ids: every
+// id of a child's call is emitted namespaced, as the child's escaped
+// session id, "/", then the program's id (see eventID), and parent ids name the
+// delegating call by that emitted id. The root session's ids are emitted
+// as the program sent them; a child the program has not
 // yet referenced from a tool call has no known parent, and its updates are
 // not projected (no parent is invented). Children's messages, thoughts and
 // plans are not projected, and never join the parent's text. The adapter
@@ -71,6 +77,19 @@ func (s *subagents) isChild(session string) bool {
 	return ok
 }
 
+// eventID is the id a tool call of session is emitted with: the program's
+// id for the root session, and for a child the child's session id with "%"
+// and "/" percent-escaped, then "/", then the program's id unchanged. The
+// child part holds no "/", so two children's calls never share an id.
+func (s *subagents) eventID(session, id string) string {
+	if s.isChild(session) {
+		return childIDEscaper.Replace(session) + "/" + id
+	}
+	return id
+}
+
+var childIDEscaper = strings.NewReplacer("%", "%25", "/", "%2F")
+
 // call returns the sub-agent lifecycle events of one tool call update in
 // session: started when its content first references an announced child of
 // session, ended (completed or failed) when the call ends. The caller emits
@@ -85,8 +104,8 @@ func (s *subagents) call(session, id, name string, status *string, content []acp
 		}
 		c = &subagentCall{name: name, child: child}
 		s.calls[key] = c
-		s.delegation[child] = id
-		started = []agent.Event{agent.SubagentEvent{ToolName: name, ToolUseID: id, Phase: agent.SubagentStarted, ChildSessionID: child, Raw: raw}}
+		s.delegation[child] = s.eventID(session, id)
+		started = []agent.Event{agent.SubagentEvent{ToolName: name, ToolUseID: s.eventID(session, id), Phase: agent.SubagentStarted, ChildSessionID: child, Raw: raw}}
 	}
 	if status != nil && !c.ended && (*status == acp.ToolCompleted || *status == acp.ToolFailed) {
 		c.ended = true
@@ -94,7 +113,7 @@ func (s *subagents) call(session, id, name string, status *string, content []acp
 		if *status == acp.ToolFailed {
 			phase = agent.SubagentFailed
 		}
-		ended = []agent.Event{agent.SubagentEvent{ToolName: c.name, ToolUseID: id, Phase: phase, ChildSessionID: c.child, Raw: raw}}
+		ended = []agent.Event{agent.SubagentEvent{ToolName: c.name, ToolUseID: s.eventID(session, id), Phase: phase, ChildSessionID: c.child, Raw: raw}}
 	}
 	return started, ended
 }
@@ -125,7 +144,7 @@ func (m *mapper) childUpdate(n acp.SessionNotification) []agent.Event {
 		status := tc.Status
 		started, ended := m.subs.call(n.SessionID, tc.ToolCallID, name, &status, tc.Content, m.raw(u.Raw))
 		out := []agent.Event{agent.ToolUseEvent{
-			ToolName: name, ToolUseID: tc.ToolCallID, ParentToolUseID: parent,
+			ToolName: name, ToolUseID: m.subs.eventID(n.SessionID, tc.ToolCallID), ParentToolUseID: parent,
 			Input: inputMap(tc.RawInput), Raw: m.raw(u.Raw),
 		}}
 		out = append(out, started...)
@@ -149,7 +168,7 @@ func (m *mapper) childUpdate(n acp.SessionNotification) []agent.Event {
 func (m *mapper) childResult(session, parent, id, status string, content []acp.ToolCallContent, rawOutput, raw json.RawMessage) agent.Event {
 	return agent.ToolResultEvent{
 		ToolName:        m.subs.tools[callKey{session, id}],
-		ToolUseID:       id,
+		ToolUseID:       m.subs.eventID(session, id),
 		ParentToolUseID: parent,
 		Content:         toolContent(content, rawOutput),
 		IsError:         status == acp.ToolFailed,
