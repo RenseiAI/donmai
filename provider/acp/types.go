@@ -2,6 +2,7 @@ package acp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -53,12 +54,20 @@ type AuthCapabilities struct {
 	Terminal bool `json:"terminal"`
 }
 
+// SubagentCapabilities is the client's subagents capability marker. Sent
+// as an empty object, it lets the agent announce the child sessions it
+// delegates to (subagent_update) and reference them from tool calls
+// ([ToolContentSession]). A client that sends it sends nothing for a
+// child session except answers to the agent's requests.
+type SubagentCapabilities struct{}
+
 // ClientCapabilities is what the client advertises in initialize. The
-// client builds it from the handlers in [Options]; callers do not set it.
+// client builds it from [Options]; callers do not set it.
 type ClientCapabilities struct {
-	FS       FileSystemCapabilities `json:"fs"`
-	Terminal bool                   `json:"terminal"`
-	Auth     AuthCapabilities       `json:"auth"`
+	FS        FileSystemCapabilities `json:"fs"`
+	Terminal  bool                   `json:"terminal"`
+	Auth      AuthCapabilities       `json:"auth"`
+	Subagents *SubagentCapabilities  `json:"subagents,omitempty"`
 }
 
 // InitializeRequest is the initialize params.
@@ -465,9 +474,21 @@ type ToolCallLocation struct {
 	Line *int   `json:"line,omitempty"`
 }
 
+// Tool call content types.
+const (
+	ToolContentContent  = "content"
+	ToolContentDiff     = "diff"
+	ToolContentTerminal = "terminal"
+	// ToolContentSession references another session the tool call
+	// operates on, such as a subagent it created or delegated to. Agents
+	// send it only to a client that advertised the subagents capability.
+	ToolContentSession = "session"
+)
+
 // ToolCallContent is the ToolCallContent union: "content" (Content),
-// "diff" (Path, OldText, NewText) or "terminal" (TerminalID). Raw keeps
-// the whole item, including variants this package does not type.
+// "diff" (Path, OldText, NewText), "terminal" (TerminalID) or "session"
+// (SessionID). Raw keeps the whole item, including variants this package
+// does not type.
 type ToolCallContent struct {
 	Type       string          `json:"type"`
 	Content    *ContentBlock   `json:"content,omitempty"`
@@ -475,6 +496,7 @@ type ToolCallContent struct {
 	OldText    *string         `json:"oldText,omitempty"`
 	NewText    string          `json:"newText,omitempty"`
 	TerminalID string          `json:"terminalId,omitempty"`
+	SessionID  string          `json:"sessionId,omitempty"`
 	Raw        json.RawMessage `json:"-"`
 }
 
@@ -550,6 +572,16 @@ type UsageUpdate struct {
 	Cost *Cost `json:"cost,omitempty"`
 }
 
+// SubagentUpdate is the subagent_update update. Sent on a parent session,
+// it announces (first time) or patches the child session SessionID that
+// the parent created and owns. Title and Description are the parent's
+// display labels; nil means not sent.
+type SubagentUpdate struct {
+	SessionID   string  `json:"sessionId"`
+	Title       *string `json:"title,omitempty"`
+	Description *string `json:"description,omitempty"`
+}
+
 // SessionInfoUpdate is the session_info_update update.
 type SessionInfoUpdate struct {
 	Title     *string `json:"title,omitempty"`
@@ -569,6 +601,7 @@ const (
 	UpdateConfigOption      = "config_option_update"
 	UpdateSessionInfo       = "session_info_update"
 	UpdateUsage             = "usage_update"
+	UpdateSubagent          = "subagent_update"
 )
 
 // SessionUpdate is one session/update payload. Kind is the sessionUpdate
@@ -596,6 +629,8 @@ type SessionUpdate struct {
 	SessionInfo *SessionInfoUpdate
 	// Usage is set for usage_update.
 	Usage *UsageUpdate
+	// Subagent is set for subagent_update.
+	Subagent *SubagentUpdate
 
 	Raw json.RawMessage
 }
@@ -605,7 +640,7 @@ func (u SessionUpdate) Known() bool {
 	switch u.Kind {
 	case UpdateUserMessageChunk, UpdateAgentMessageChunk, UpdateAgentThoughtChunk,
 		UpdateToolCall, UpdateToolCallUpdate, UpdatePlan, UpdateAvailableCommands,
-		UpdateCurrentMode, UpdateConfigOption, UpdateSessionInfo, UpdateUsage:
+		UpdateCurrentMode, UpdateConfigOption, UpdateSessionInfo, UpdateUsage, UpdateSubagent:
 		return true
 	}
 	return false
@@ -672,6 +707,12 @@ func decodeSessionUpdate(raw json.RawMessage) (SessionUpdate, error) {
 	case UpdateUsage:
 		u.Usage = &UsageUpdate{}
 		err = json.Unmarshal(raw, u.Usage)
+	case UpdateSubagent:
+		u.Subagent = &SubagentUpdate{}
+		err = json.Unmarshal(raw, u.Subagent)
+		if err == nil && u.Subagent.SessionID == "" {
+			err = errors.New("no child sessionId")
+		}
 	}
 	if err != nil {
 		return SessionUpdate{}, fmt.Errorf("acp: decode %s update: %w", head.Kind, err)

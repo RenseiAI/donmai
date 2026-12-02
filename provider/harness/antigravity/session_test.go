@@ -28,7 +28,7 @@ func TestSession_FullTurn(t *testing.T) {
 	}
 	want := []agent.EventKind{
 		agent.EventInit, agent.EventSystem, agent.EventPlan, agent.EventReasoning, agent.EventAssistantText,
-		agent.EventToolUse, agent.EventToolResult, agent.EventAssistantText, agent.EventResult,
+		agent.EventToolUse, agent.EventToolResult, agent.EventAssistantText, agent.EventSystem, agent.EventResult,
 	}
 	if got := kinds(evs); !equalKinds(got, want) {
 		t.Fatalf("kinds = %v, want %v", got, want)

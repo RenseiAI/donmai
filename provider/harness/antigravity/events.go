@@ -33,10 +33,13 @@ type mapper struct {
 	guardSignIn bool
 
 	tools map[string]string // tool call id → tool name
+
+	subs *subagents
+	cost costMeter
 }
 
 func newMapper(guardSignIn bool) *mapper {
-	return &mapper{tools: map[string]string{}, guardSignIn: guardSignIn}
+	return &mapper{tools: map[string]string{}, guardSignIn: guardSignIn, subs: newSubagents()}
 }
 
 // update maps one notification. It never blocks.
@@ -44,6 +47,16 @@ func (m *mapper) update(n acp.SessionNotification) []agent.Event {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	u := n.Update
+	if u.Kind == acp.UpdateSubagent {
+		m.subs.announce(n.SessionID, u.Subagent)
+		return nil
+	}
+	if m.subs.isChild(n.SessionID) {
+		// A sub-agent's work is other content of the turn; it never joins
+		// the parent's messages.
+		m.other = true
+		return m.childUpdate(n)
+	}
 	switch u.Kind {
 	case acp.UpdateAgentMessageChunk:
 		out := m.flushThought()
@@ -68,24 +81,30 @@ func (m *mapper) update(n acp.SessionNotification) []agent.Event {
 		tc := u.ToolCall
 		name := m.guard(toolName(tc.Name, tc.Title, tc.Kind))
 		m.tools[tc.ToolCallID] = name
+		status := tc.Status
+		started, ended := m.subs.call(n.SessionID, tc.ToolCallID, name, &status, tc.Content, m.raw(u.Raw))
 		out = append(out, agent.ToolUseEvent{
 			ToolName:  name,
 			ToolUseID: tc.ToolCallID,
 			Input:     inputMap(tc.RawInput),
 			Raw:       m.raw(u.Raw),
 		})
+		out = append(out, started...)
 		if tc.Status == acp.ToolCompleted || tc.Status == acp.ToolFailed {
 			out = append(out, m.toolResult(tc.ToolCallID, tc.Status, tc.Content, tc.RawOutput, u.Raw))
 		}
-		return out
+		return append(out, ended...)
 	case acp.UpdateToolCallUpdate:
 		m.other = true
 		out := m.flushAll()
 		tu := u.ToolCallUpdate
+		started, ended := m.subs.call(n.SessionID, tu.ToolCallID, m.tools[tu.ToolCallID], tu.Status, tu.Content, m.raw(u.Raw))
+		out = append(out, started...)
 		if tu.Status == nil || (*tu.Status != acp.ToolCompleted && *tu.Status != acp.ToolFailed) {
 			return out
 		}
-		return append(out, m.toolResult(tu.ToolCallID, *tu.Status, tu.Content, tu.RawOutput, u.Raw))
+		out = append(out, m.toolResult(tu.ToolCallID, *tu.Status, tu.Content, tu.RawOutput, u.Raw))
+		return append(out, ended...)
 	case acp.UpdatePlan:
 		m.other = true
 		out := m.flushAll()
@@ -94,10 +113,13 @@ func (m *mapper) update(n acp.SessionNotification) []agent.Event {
 			steps = append(steps, agent.PlanStep{Text: m.guard(e.Content), Status: planStatus(e.Status)})
 		}
 		return append(out, agent.PlanEvent{ItemID: "plan", Steps: steps, Raw: m.raw(u.Raw)})
+	case acp.UpdateUsage:
+		m.cost.observe(u.Usage)
+		return nil
 	default:
 		// Other kinds (user message echoes, available commands, mode,
-		// config and session info, usage) carry nothing this adapter
-		// reports yet; unknown kinds are counted by the protocol client.
+		// config and session info) carry nothing this adapter reports
+		// yet; unknown kinds are counted by the protocol client.
 		return nil
 	}
 }
@@ -124,6 +146,14 @@ type turnSummary struct {
 	messages int
 	other    bool
 	last     string
+}
+
+// accounting sets the terminal event's observed cost and returns the
+// session's usage accounting record.
+func (m *mapper) accounting(terminal *agent.ResultEvent) agent.UsageAccounting {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cost.apply(terminal)
 }
 
 func (m *mapper) summary() turnSummary {

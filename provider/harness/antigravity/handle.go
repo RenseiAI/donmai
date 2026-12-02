@@ -40,8 +40,9 @@ type LaunchRecord struct {
 	AgentVersion     string   `json:"agentVersion,omitempty"`
 	AuthMethods      []string `json:"authMethods"`
 	Authenticated    string   `json:"authenticatedMethod,omitempty"`
-	// ModelRequested is set when the session asked for a model. Model
-	// selection is not implemented yet, so the program's own default runs.
+	// ModelRequested is set when the session asked for a model.
+	// ModelApplied reports that the chosen model is the program's current
+	// value; SystemSubtypeModelSelection carries the whole selection.
 	ModelRequested string `json:"modelRequested,omitempty"`
 	ModelApplied   bool   `json:"modelApplied"`
 }
@@ -57,6 +58,7 @@ type Handle struct {
 	launch  LaunchRecord
 	methods []acp.AuthMethod
 	stderr  *stderrTail
+	model   modelRequest
 
 	sessionID atomic.Value // string
 
@@ -129,8 +131,9 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) 
 			SkipsPermissions: skipsPermissions(spec),
 			ClientName:       p.clientInfo.Name,
 			ClientVersion:    p.clientInfo.Version,
-			ModelRequested:   spec.Model,
+			ModelRequested:   requestedModel(spec),
 		},
+		model: modelRequest{model: requestedModel(spec), effort: spec.Effort},
 	}
 	h.sessionID.Store("")
 
@@ -149,6 +152,7 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) 
 		OnUpdate:          h.onUpdate,
 		ReadTextFile:      h.readTextFile,
 		OnProtocolError:   h.onProtocolError,
+		Subagents:         true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%w: antigravity: start program: %w", agent.ErrSpawnFailed, err)
@@ -214,7 +218,7 @@ func (h *Handle) handshake(ctx context.Context, login loginType) error {
 		return fmt.Errorf("%w: antigravity: session/new: %w", agent.ErrSpawnFailed, safeError(err))
 	}
 	h.sessionID.Store(sess.SessionID)
-	return nil
+	return h.selectModel(ctx, sess.SessionID, sess.SessionState)
 }
 
 func advertises(methods []acp.AuthMethod, id string) bool {
@@ -236,13 +240,21 @@ func (h *Handle) run(prompt string) {
 	if b, err := json.Marshal(h.launch); err == nil {
 		h.q.push(agent.SystemEvent{Subtype: SystemSubtypeLaunch, Message: string(b)})
 	}
+	modelEvents, refused := h.modelEvents()
+	for _, ev := range modelEvents {
+		h.q.push(ev)
+	}
+	if refused != nil {
+		h.shutdownProcess()
+		h.end(*refused)
+		return
+	}
 
 	h.turnMu.Lock()
 	if h.stopRequested {
 		h.turnMu.Unlock()
 		h.shutdownProcess()
-		h.q.push(agent.ResultEvent{Success: false, ErrorSubtype: "cancelled", Errors: []string{"the session was stopped before its turn started"}})
-		h.q.close()
+		h.end(agent.ResultEvent{Success: false, ErrorSubtype: "cancelled", Errors: []string{"the session was stopped before its turn started"}})
 		return
 	}
 	h.prompting = true
@@ -270,6 +282,13 @@ func (h *Handle) run(prompt string) {
 	h.logger.Info("antigravity: turn ended", "elapsed", time.Since(started).String(),
 		"stopReason", resp.StopReason, "outcome", terminalOutcome(terminal))
 	h.shutdownProcess()
+	h.end(terminal)
+}
+
+// end pushes the session's usage accounting record and its one terminal
+// event, then closes the queue.
+func (h *Handle) end(terminal agent.ResultEvent) {
+	h.q.push(h.mapper.accounting(&terminal).Event())
 	h.q.push(terminal)
 	h.q.close()
 }

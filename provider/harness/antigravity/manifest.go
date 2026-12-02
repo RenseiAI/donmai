@@ -11,13 +11,13 @@ var antigravityExecutionSecurity = agent.ExecutionSecurityRendering{}
 
 // Manifest declares only what this adapter implements and has tested
 // against a stub agent: a Headless session of one turn over the Agent
-// Client Protocol. Message injection, resume, MCP servers, tool policy,
-// model and effort selection, sub-agent events, usage and the interactive
-// mode are declared absent.
+// Client Protocol, with model and effort selection and the program's own
+// sub-agents projected as events. Message injection, resume, MCP servers,
+// tool policy, usage reading and the interactive mode are declared absent.
 func (*Provider) Manifest() agent.HarnessManifest {
 	events := []agent.EventKind{
 		agent.EventInit, agent.EventSystem, agent.EventAssistantText, agent.EventReasoning,
-		agent.EventToolUse, agent.EventToolResult, agent.EventPlan, agent.EventResult,
+		agent.EventToolUse, agent.EventToolResult, agent.EventPlan, agent.EventSubagent, agent.EventResult,
 	}
 	return agent.HarnessManifest{
 		Name:              agent.HarnessAntigravity,
@@ -31,9 +31,11 @@ func (*Provider) Manifest() agent.HarnessManifest {
 			SupportsToolPlugins:      false,
 			AcceptsMcpServerSpec:     false,
 			AcceptsAllowedToolsList:  false,
-			EmitsSubagentEvents:      false,
-			SetsParentToolUseID:      false,
-			SupportsReasoningEffort:  false,
+			EmitsSubagentEvents:      true,
+			// A sub-agent's tool calls carry the delegating call's id once
+			// the program has referenced the child from that call.
+			SetsParentToolUseID:     true,
+			SupportsReasoningEffort: true,
 			// Never a single-completion backend: every use of the program
 			// is an agent session with its tools and prompt intact.
 			SupportsOneShot:      false,

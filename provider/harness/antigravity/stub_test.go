@@ -13,6 +13,9 @@ package antigravity
 //	          until authenticate("gemini-api-key") succeeds
 //	authurl   like auth, and the -32000 message, a non-JSON stdout line and
 //	          a standard error line all carry a sign-in address and code
+//	models    session/new offers a model option (stubModelValues, current
+//	          stubModelCurrent) and a mode option; session/set_config_option
+//	          sets the model
 //
 // Prompts are scripted by their text:
 //
@@ -30,6 +33,10 @@ package antigravity
 //	url-error    an error answer and a non-JSON line carrying a sign-in address
 //	read <path>  asks for the file and answers with what came back
 //	crash        exits with status 3 mid-turn
+//	subagent     when the client advertised subagents: announces a child,
+//	             delegates to it, runs the child's tool calls and a nested
+//	             delegation, reports costs on the child and the root
+//	cost-eur     reports a cost in a currency other than US dollars
 
 import (
 	"bufio"
@@ -66,6 +73,50 @@ type stubReport struct {
 	NewSessionKey []string          `json:"newSessionKeys"`
 	Prompts       int               `json:"prompts"`
 	Cancels       int               `json:"cancels"`
+	// Subagents reports that initialize advertised the subagents
+	// capability; ConfigSets lists "<configId>=<value>" per
+	// session/set_config_option; SessionIDs lists the sessionId of every
+	// client request and notification that carried one.
+	Subagents  bool     `json:"subagents"`
+	ConfigSets []string `json:"configSets"`
+	SessionIDs []string `json:"sessionIds"`
+}
+
+// The stub's offered model values under the models flag: four effort
+// variants of one model, in the program's own order, a model with no
+// effort variants, and a value whose suffix is no effort level.
+var stubModelValues = []string{
+	"gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low",
+	"gemini-pro-orchestrator-neon", "gemini-4-neon-turbo",
+}
+
+const stubModelCurrent = "gemini-4-neon-medium"
+
+// stubConfigOptions is the stub's option set with model as the current
+// model value: a mode option first, then the model option with its values
+// in two groups.
+func stubConfigOptions(model string) []any {
+	return []any{
+		map[string]any{
+			"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default",
+			"options": []any{map[string]any{"value": "default", "name": "Default"}},
+		},
+		map[string]any{
+			"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
+			"options": []any{
+				map[string]any{"group": "neon", "name": "Neon", "options": []any{
+					map[string]any{"value": stubModelValues[0], "name": "xhigh"},
+					map[string]any{"value": stubModelValues[1], "name": "high"},
+					map[string]any{"value": stubModelValues[2], "name": "medium"},
+					map[string]any{"value": stubModelValues[3], "name": "low"},
+				}},
+				map[string]any{"group": "other", "name": "Other", "options": []any{
+					map[string]any{"value": stubModelValues[4], "name": "Orchestrator (Neon)"},
+					map[string]any{"value": stubModelValues[5], "name": "Turbo"},
+				}},
+			},
+		},
+	}
 }
 
 type stubAgent struct {
@@ -78,6 +129,7 @@ type stubAgent struct {
 	waiting   map[string]chan json.RawMessage
 	cancelled chan struct{}
 	authed    bool
+	subagents bool
 	report    stubReport
 }
 
@@ -139,6 +191,7 @@ func runStubAgent(script string) int {
 				ch <- body
 			}
 		case m.ID == nil:
+			a.noteSession(m.Params)
 			if m.Method == "session/cancel" {
 				a.mu.Lock()
 				a.report.Cancels++
@@ -218,15 +271,33 @@ func (a *stubAgent) record(f func(r *stubReport)) {
 	a.save()
 }
 
+// noteSession records the sessionId a client message carried, if any.
+func (a *stubAgent) noteSession(params json.RawMessage) {
+	var p struct {
+		SessionID string `json:"sessionId"`
+	}
+	if json.Unmarshal(params, &p) == nil && p.SessionID != "" {
+		a.record(func(r *stubReport) { r.SessionIDs = append(r.SessionIDs, p.SessionID) })
+	}
+}
+
 func (a *stubAgent) request(m stubMsg) {
 	a.record(func(r *stubReport) { r.Methods = append(r.Methods, m.Method) })
+	a.noteSession(m.Params)
 	switch m.Method {
 	case "initialize":
 		var p struct {
-			ClientInfo map[string]string `json:"clientInfo"`
+			ClientInfo   map[string]string `json:"clientInfo"`
+			Capabilities struct {
+				Subagents json.RawMessage `json:"subagents"`
+			} `json:"clientCapabilities"`
 		}
 		_ = json.Unmarshal(m.Params, &p)
-		a.record(func(r *stubReport) { r.ClientInfo = p.ClientInfo })
+		subagents := len(p.Capabilities.Subagents) > 0 && string(p.Capabilities.Subagents) != "null"
+		a.mu.Lock()
+		a.subagents = subagents
+		a.mu.Unlock()
+		a.record(func(r *stubReport) { r.ClientInfo = p.ClientInfo; r.Subagents = subagents })
 		var methods []any
 		if a.flags["auth"] || a.flags["authurl"] {
 			methods = []any{
@@ -278,7 +349,23 @@ func (a *stubAgent) request(m stubMsg) {
 			a.fail(m.ID, -32000, msg)
 			return
 		}
+		if a.flags["models"] {
+			a.result(m.ID, map[string]any{"sessionId": "stub-session-1", "configOptions": stubConfigOptions(stubModelCurrent)})
+			return
+		}
 		a.result(m.ID, map[string]any{"sessionId": "stub-session-1"})
+	case "session/set_config_option":
+		var p struct {
+			ConfigID string `json:"configId"`
+			Value    string `json:"value"`
+		}
+		_ = json.Unmarshal(m.Params, &p)
+		a.record(func(r *stubReport) { r.ConfigSets = append(r.ConfigSets, p.ConfigID+"="+p.Value) })
+		if !a.flags["models"] || p.ConfigID != "model" {
+			a.fail(m.ID, -32602, "unknown option")
+			return
+		}
+		a.result(m.ID, map[string]any{"configOptions": stubConfigOptions(p.Value)})
 	case "session/prompt":
 		a.prompt(m)
 	default:
@@ -368,6 +455,45 @@ func (a *stubAgent) prompt(m stubMsg) {
 	case strings.HasPrefix(text, "read "):
 		body := a.ask("fs/read_text_file", map[string]any{"sessionId": sid, "path": strings.TrimPrefix(text, "read ")})
 		a.chunk(sid, "m1", "read: "+string(body))
+		end("end_turn")
+	case text == "subagent":
+		a.mu.Lock()
+		advertised := a.subagents
+		a.mu.Unlock()
+		if !advertised {
+			a.chunk(sid, "m1", "no subagents")
+			end("end_turn")
+			return
+		}
+		const child, grandchild = "stub-child-1", "stub-grandchild-1"
+		session := func(id string) []any { return []any{map[string]any{"type": "session", "sessionId": id}} }
+		a.update(sid, map[string]any{"sessionUpdate": "subagent_update", "sessionId": child, "title": "Investigator"})
+		// Child work before any tool call references the child: no parent
+		// is known yet.
+		a.update(child, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "c0", "title": "Early", "status": "completed"})
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Delegate", "kind": "other", "status": "in_progress", "content": session(child)})
+		a.update(child, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Run tests", "kind": "execute", "status": "pending", "rawInput": map[string]any{"cmd": "go test"}})
+		a.chunk(child, "cm1", "child text")
+		a.update(child, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed", "content": []any{
+			map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "ok"}},
+		}})
+		a.update(child, map[string]any{"sessionUpdate": "subagent_update", "sessionId": grandchild})
+		a.update(child, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "Nested", "status": "completed", "content": session(grandchild)})
+		a.update(child, map[string]any{"sessionUpdate": "usage_update", "used": 10, "size": 100, "cost": map[string]any{"amount": 9, "currency": "USD"}})
+		// A session reference to a session never announced as a child is
+		// not a delegation.
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t2", "title": "Wait", "status": "completed", "content": session("stub-other")})
+		a.update(sid, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed", "content": []any{
+			map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "child done"}},
+		}})
+		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 20, "size": 100, "cost": map[string]any{"amount": 0.25, "currency": "USD"}})
+		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 30, "size": 100, "cost": map[string]any{"amount": 0.4, "currency": "USD"}})
+		a.chunk(sid, "m1", "Done.")
+		end("end_turn")
+	case text == "cost-eur":
+		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 0.3, "currency": "USD"}})
+		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 1, "currency": "EUR"}})
+		a.chunk(sid, "m1", "ok")
 		end("end_turn")
 	case text == "crash":
 		a.chunk(sid, "m1", "about to exit")
