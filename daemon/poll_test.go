@@ -2620,3 +2620,21 @@ func TestPollItem_LoginSlotForwarded(t *testing.T) {
 		t.Fatalf("legacy LoginSlot = %q, want empty", legacy.LoginSlot)
 	}
 }
+
+// TestPollWorkItem_CoordinationGuidanceDecodedAndForwarded proves the guidance
+// block survives the poll JSON decode and the PollWorkItem to SessionDetail
+// forwarding step.
+func TestPollWorkItem_CoordinationGuidanceDecodedAndForwarded(t *testing.T) {
+	var resp PollResponse
+	body := []byte(`{"work":[{"sessionId":"g-1","workType":"development","coordinationGuidance":"guidance fixture"}]}`)
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode wire shape: %v", err)
+	}
+	if got := resp.Work[0].CoordinationGuidance; got != "guidance fixture" {
+		t.Fatalf("PollWorkItem.CoordinationGuidance = %q", got)
+	}
+	detail := PollItemToSessionDetail(resp.Work[0], nil, "", "", "")
+	if detail.CoordinationGuidance != "guidance fixture" {
+		t.Errorf("SessionDetail.CoordinationGuidance = %q", detail.CoordinationGuidance)
+	}
+}
