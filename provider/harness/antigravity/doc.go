@@ -65,8 +65,12 @@
 //     profiles or rotation, and a session cannot point the program at
 //     another sign-in through its environment (rule 6).
 //  9. The program's bypass flag is passed only when the session's
-//     effective tool approval level is bypass, and the launch record
-//     (SystemSubtypeLaunch) shows it.
+//     effective tool approval level is bypass and its tool policy carries
+//     no entry, and the launch record (SystemSubtypeLaunch) shows it. The
+//     deny entries are answered first on every permission request, a
+//     request the policy would ask a person about is refused, and no level
+//     above bypass is declared until a fixture of the exact program proves
+//     one.
 //
 // # What is implemented
 //
@@ -90,8 +94,14 @@
 // across two message ids, or a notice inside a longer reply; such a turn
 // ends as the program reports it.
 //
-// Permission requests are refused unless the session runs at the bypass
-// level.
+// Tool policy and context: permission requests are answered from the
+// session's resolved tool policy, deny entries first (permissions.go); the
+// program's --sandbox is passed when the session asks for a sandbox and is
+// reported approximated; MCP servers (when hook_context allows) and
+// appended instructions (when the program advertises the protocol's system
+// prompt append) go through session/new (context.go). The launch record's
+// Rendering reports each channel applied, approximated or unsupported; the
+// workspace rule file, skills and hooks are unsupported.
 //
 // Model and effort: the program names effort inside the model name. A
 // session that asks for a model or an effort has it mapped by ChooseModel
@@ -135,6 +145,5 @@
 // such calls are named.
 //
 // Not implemented yet, and declared absent in the manifest: interactive
-// sessions, message injection and steering, resume, MCP servers, tool
-// policy rendering and usage reading.
+// sessions, message injection and steering, resume and usage reading.
 package antigravity

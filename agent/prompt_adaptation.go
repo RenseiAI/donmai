@@ -135,6 +135,11 @@ const (
 	// PromptDeliveryACPSessionPrompt uses the Agent Client Protocol's
 	// session/prompt content blocks.
 	PromptDeliveryACPSessionPrompt PromptDeliveryKind = "acp_session_prompt"
+	// PromptDeliveryACPSystemPromptAppend uses the systemPrompt field of the
+	// Agent Client Protocol's session/new in append mode. An adapter uses it
+	// only when the agent advertised sessionCapabilities.systemPrompt at
+	// initialize, and refuses the session otherwise.
+	PromptDeliveryACPSystemPromptAppend PromptDeliveryKind = "acp_session_system_prompt_append"
 )
 
 // PromptContent is one source-addressed semantic contribution. Text is the
@@ -665,6 +670,7 @@ func knownPromptDelivery(delivery PromptDeliveryKind) bool {
 		PromptDeliveryMuseTurnSteer,
 		PromptDeliveryMusePTYSeed,
 		PromptDeliveryACPSessionPrompt,
+		PromptDeliveryACPSystemPromptAppend,
 		PromptDeliveryAuthorizedUserDowngrade:
 		return true
 	default:

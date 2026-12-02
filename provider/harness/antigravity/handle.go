@@ -45,6 +45,9 @@ type LaunchRecord struct {
 	// value; SystemSubtypeModelSelection carries the whole selection.
 	ModelRequested string `json:"modelRequested,omitempty"`
 	ModelApplied   bool   `json:"modelApplied"`
+	// Rendering says how the session's tool policy, sandbox and context
+	// reached the program, channel by channel (context.go).
+	Rendering []ChannelReport `json:"rendering"`
 }
 
 // Handle is one session: one program process, one ACP session, one turn.
@@ -59,6 +62,7 @@ type Handle struct {
 	methods []acp.AuthMethod
 	stderr  *stderrTail
 	model   modelRequest
+	policy  toolPolicy
 
 	sessionID atomic.Value // string
 
@@ -94,6 +98,9 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) 
 		return nil, fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, err)
 	}
 	if err := p.program.checkOutsideWorkspace(spec.Cwd); err != nil {
+		return nil, fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, err)
+	}
+	if err := checkContextPolicy(spec); err != nil {
 		return nil, fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, err)
 	}
 	inherited := os.Environ
@@ -132,8 +139,10 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) 
 			ClientName:       p.clientInfo.Name,
 			ClientVersion:    p.clientInfo.Version,
 			ModelRequested:   requestedModel(spec),
+			Rendering:        renderingRecord(spec),
 		},
-		model: modelRequest{model: requestedModel(spec), effort: spec.Effort},
+		model:  modelRequest{model: requestedModel(spec), effort: spec.Effort},
+		policy: newToolPolicy(spec),
 	}
 	h.sessionID.Store("")
 
@@ -164,7 +173,7 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) 
 
 	hctx, cancel := context.WithTimeout(ctx, p.startTimeout)
 	defer cancel()
-	if err := h.handshake(hctx, login); err != nil {
+	if err := h.handshake(hctx, login, spec); err != nil {
 		h.shutdownProcess()
 		h.logger.Info("antigravity: session start refused", "elapsed", time.Since(started).String(), "reason", safeReason(err))
 		return nil, err
@@ -181,7 +190,7 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) 
 	return h, nil
 }
 
-func (h *Handle) handshake(ctx context.Context, login loginType) error {
+func (h *Handle) handshake(ctx context.Context, login loginType, spec agent.Spec) error {
 	ir, err := h.proc.Initialize(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: antigravity: initialize: %w", agent.ErrSpawnFailed, safeError(err))
@@ -209,7 +218,11 @@ func (h *Handle) handshake(ctx context.Context, login loginType) error {
 		}
 		h.launch.Authenticated = ownKeyMethod
 	}
-	sess, err := h.proc.NewSession(ctx, acp.NewSessionRequest{Cwd: h.cwd})
+	req, err := newSessionRequest(h.cwd, spec, ir.AgentCapabilities)
+	if err != nil {
+		return fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, err)
+	}
+	sess, err := h.proc.NewSession(ctx, req)
 	if err != nil {
 		if cond := classifyRPCError(err, h.methods); cond != nil {
 			h.setCondition(cond)
@@ -402,28 +415,20 @@ func (h *Handle) onUpdate(n acp.SessionNotification) {
 	}
 }
 
-// answerPermission answers a permission request. At the bypass level the
-// program is started with its own bypass flag and should not ask; if it
-// does, the request is allowed. At every other level, until policy
-// rendering is implemented, the request is refused.
+// answerPermission answers a permission request from the session's tool
+// policy (permissions.go). Nobody attends a Headless session, so a request
+// the policy would ask a person about is refused.
 func (h *Handle) answerPermission(_ context.Context, req acp.RequestPermissionRequest) (acp.PermissionOutcome, error) {
 	if h.p.beforePermission != nil {
 		h.p.beforePermission()
 	}
-	want := []string{acp.PermissionRejectOnce, acp.PermissionRejectAlways}
-	if h.skip {
-		want = []string{acp.PermissionAllowOnce, acp.PermissionAllowAlways}
+	decision, reason := h.policy.decide(req)
+	if decision == decisionAsk {
+		reason = "nobody attends this session to ask"
 	}
-	for _, kind := range want {
-		for _, o := range req.Options {
-			if o.Kind == kind {
-				h.logger.Info("antigravity: permission answered", "toolCallId", req.ToolCall.ToolCallID, "decision", kind)
-				return acp.Selected(o.OptionID), nil
-			}
-		}
-	}
-	h.logger.Info("antigravity: permission answered", "toolCallId", req.ToolCall.ToolCallID, "decision", "cancelled")
-	return acp.Cancelled(), nil
+	outcome, chosen := answer(decision, req.Options)
+	h.logger.Info("antigravity: permission answered", "toolCallId", req.ToolCall.ToolCallID, "decision", chosen, "policy", string(decision), "reason", reason)
+	return outcome, nil
 }
 
 // readTextFile serves fs/read_text_file inside the session's working
