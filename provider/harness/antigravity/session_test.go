@@ -28,7 +28,7 @@ func TestSession_FullTurn(t *testing.T) {
 	}
 	want := []agent.EventKind{
 		agent.EventInit, agent.EventSystem, agent.EventPlan, agent.EventReasoning, agent.EventAssistantText,
-		agent.EventToolUse, agent.EventToolResult, agent.EventAssistantText, agent.EventResult,
+		agent.EventToolUse, agent.EventToolResult, agent.EventAssistantText, agent.EventSystem, agent.EventResult,
 	}
 	if got := kinds(evs); !equalKinds(got, want) {
 		t.Fatalf("kinds = %v, want %v", got, want)
@@ -401,6 +401,7 @@ func TestMapper_RedactsTitlesAndPlansNotToolContent(t *testing.T) {
 	t.Parallel()
 	link := "https://a.invalid/auth?client_id=1&redirect_uri=2"
 	m := newMapper(true)
+	m.setRoot("")
 	evs := m.update(acp.SessionNotification{Update: acp.SessionUpdate{Kind: acp.UpdateToolCall, ToolCall: &acp.ToolCall{
 		ToolCallID: "t", Title: "Open " + link, Status: acp.ToolCompleted, RawInput: json.RawMessage(`{"url":"` + link + `"}`),
 		Content: []acp.ToolCallContent{{Type: "content", Content: &acp.ContentBlock{Type: acp.ContentText, Text: link}}},

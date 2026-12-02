@@ -43,6 +43,9 @@ func (c *Client) handleNotification(m inbound) {
 		if !u.Known() {
 			c.stats.unknownUpdates.Add(1)
 		}
+		if u.Usage != nil && u.Usage.CostMalformed {
+			c.stats.malformed.Add(1)
+		}
 		if c.opts.OnUpdate != nil {
 			n := SessionNotification{SessionID: p.SessionID, Update: u}
 			c.guard("OnUpdate", func() { c.opts.OnUpdate(n) })

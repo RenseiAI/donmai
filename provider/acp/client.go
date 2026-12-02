@@ -76,6 +76,14 @@ type Options struct {
 	// or a code: do not log them at default levels.
 	OnProtocolError func(error)
 
+	// Subagents advertises the subagents client capability: the agent may
+	// then announce the child sessions it delegates to and send their
+	// updates and requests with the child's session id. The client sends
+	// nothing for a child except answers to the agent's requests; the
+	// caller must not prompt, configure, load, resume, close or cancel a
+	// child session.
+	Subagents bool
+
 	// MaxMessageBytes bounds one inbound message. Zero means
 	// DefaultMaxMessageBytes. A longer message ends the connection with a
 	// *MessageTooLargeError.
@@ -282,6 +290,9 @@ func (c *Client) Initialize(ctx context.Context) (InitializeResponse, error) {
 			Terminal: c.opts.Terminal != nil,
 		},
 		ClientInfo: c.opts.ClientInfo,
+	}
+	if c.opts.Subagents {
+		req.ClientCapabilities.Subagents = &SubagentCapabilities{}
 	}
 	var raw json.RawMessage
 	if err := c.call(ctx, MethodInitialize, req, &raw, nil); err != nil {
