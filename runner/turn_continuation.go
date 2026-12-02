@@ -660,6 +660,11 @@ func (r *Runner) deliverFollowUp(
 	qw QueuedWork,
 	text string,
 ) (agent.Handle, bool, error) {
+	// A follow-up starts a turn in an idle session, so it is a wake. A
+	// refusal reads as an undelivered prompt: tail recovery ends.
+	if !qw.allow(ctx, agent.SwitchWakeInject) {
+		return handle, false, nil
+	}
 	switch err := handle.Inject(ctx, text); {
 	case err == nil:
 		return handle, true, nil
