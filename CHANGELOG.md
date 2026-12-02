@@ -10,6 +10,14 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.23 — 2026-12-02
+
+### Chores
+
+- Harness adapters can drive agents over the Agent Client Protocol
+- The Gemini loop runs the shared conformance suite and offers only tools it can run
+- Attach access-program evidence to subscription-login observations
+
 ## v0.73.22 — 2026-12-02
 
 ### Chores
