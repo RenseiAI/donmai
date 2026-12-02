@@ -172,11 +172,23 @@ func (u *interactiveUsageTotals) heartbeatSnapshot() stepheartbeat.UsageSnapshot
 	if !ok {
 		return stepheartbeat.UsageSnapshot{}
 	}
+	return heartbeatUsage(cost)
+}
+
+// heartbeatUsage maps a running cost total to the step-heartbeat wire
+// shape. The cache-write split is whatever the meter reports at that
+// moment: unset while a counted call lacks one (agent.CacheWriteSplitMissing),
+// and set again once a final result's valid split is accepted. The beat does
+// not decide this itself.
+func heartbeatUsage(cost agent.CostData) stepheartbeat.UsageSnapshot {
 	return stepheartbeat.UsageSnapshot{
-		InputTokens:       cost.InputTokens,
-		OutputTokens:      cost.OutputTokens,
-		CachedInputTokens: cost.CachedInputTokens,
-		TotalCostUsd:      cost.TotalCostUsd,
+		InputTokens:        cost.InputTokens,
+		OutputTokens:       cost.OutputTokens,
+		CachedInputTokens:  cost.CachedInputTokens,
+		CacheWriteTokens:   cost.CacheWriteTokens,
+		CacheWrite5mTokens: cost.CacheWrite5mTokens,
+		CacheWrite1hTokens: cost.CacheWrite1hTokens,
+		TotalCostUsd:       cost.TotalCostUsd,
 	}
 }
 
@@ -191,12 +203,10 @@ func (r *Runner) stepHeartbeatUsage(qw QueuedWork, enforcer *BudgetEnforcer) ste
 		if qw.isInteractive() {
 			return r.interactiveUsageForSession(qw.SessionID).heartbeatSnapshot()
 		}
-		in, out, cached, usd := enforcer.usageSnapshot()
-		return stepheartbeat.UsageSnapshot{
-			InputTokens:       in,
-			OutputTokens:      out,
-			CachedInputTokens: cached,
-			TotalCostUsd:      usd,
+		cost := enforcer.cost()
+		if cost == nil {
+			return stepheartbeat.UsageSnapshot{}
 		}
+		return heartbeatUsage(*cost)
 	}
 }

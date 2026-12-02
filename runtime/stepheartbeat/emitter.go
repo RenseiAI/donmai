@@ -103,9 +103,10 @@ type Config struct {
 	// reported values so they never decrease within the session: a
 	// regressed snapshot is reported as the previous beat's values.
 	//
-	// The accumulator behind this has no cache-write token field, so the
-	// beat carries none either (absent keeps today's behaviour); a
-	// companion producer change adds it when a source field exists.
+	// The beat also carries cache-write tokens (the total plus the
+	// five-minute and one-hour subsets) when the snapshot has them. The
+	// emitter keeps no cache counts of its own: they are exactly the
+	// provider's snapshot, floored so they never decrease.
 	UsageProvider UsageProvider
 
 	// Interval overrides DefaultInterval. Zero falls back to the 15s
@@ -181,15 +182,28 @@ func (c Config) credentials(ctx context.Context) RuntimeCredentials {
 // shape. Values never decrease within a session — the emitter clamps a
 // regressed snapshot up to the previous beat's values.
 //
-// There is no cache-write token field: the accumulator the runner reads
-// has no cache-write source field, so the beat carries none (absent keeps
-// today's behaviour); a companion producer change adds it when a source
-// field exists.
+// Like the other counters, the cache fields are cumulative for the session
+// (not per beat). CachedInputTokens is the cache-read count.
+// CacheWriteTokens is the cache-write total; CacheWrite5mTokens and
+// CacheWrite1hTokens are subsets of it by cache lifetime. Invariant, the
+// same as the cost record's: when either subset is set the two sum to the
+// total; when both are zero and the total is not, the split was not
+// reported and is not inferred. The provider's meter decides this (see
+// agent.CacheWriteSplit and agent.CacheWriteSplitMissing); the emitter
+// passes it through. The split can therefore be absent on a later beat
+// (a call with writes and no valid split arrives) and present again on a
+// still later one (a final result carrying a valid split is authoritative).
+// A receiver must treat an absent split as "not reported" and must not
+// carry an earlier split forward. The names match the final result body's
+// cache fields.
 type UsageSnapshot struct {
-	InputTokens       int64   `json:"inputTokens,omitempty"`
-	OutputTokens      int64   `json:"outputTokens,omitempty"`
-	CachedInputTokens int64   `json:"cachedInputTokens,omitempty"`
-	TotalCostUsd      float64 `json:"totalCostUsd,omitempty"`
+	InputTokens        int64   `json:"inputTokens,omitempty"`
+	OutputTokens       int64   `json:"outputTokens,omitempty"`
+	CachedInputTokens  int64   `json:"cachedInputTokens,omitempty"`
+	CacheWriteTokens   int64   `json:"cacheWriteTokens,omitempty"`
+	CacheWrite5mTokens int64   `json:"cacheWrite5mTokens,omitempty"`
+	CacheWrite1hTokens int64   `json:"cacheWrite1hTokens,omitempty"`
+	TotalCostUsd       float64 `json:"totalCostUsd,omitempty"`
 }
 
 // UsageProvider returns the session's current cumulative usage total.
@@ -201,21 +215,36 @@ type UsageProvider func(context.Context) UsageSnapshot
 func (u UsageSnapshot) isZero() bool { return u == UsageSnapshot{} }
 
 // clampFloor returns u with every field raised to at least the matching
-// field of prev, so reported usage never decreases within a session.
+// field of prev, so reported usage never decreases within a session. The
+// cache-write total and its split move together so the split invariant
+// holds: a snapshot whose total is below prev's is replaced by prev's
+// write fields as a unit. Otherwise the provider's write fields pass
+// through untouched: the meters behind it already decide when a split is
+// unset or restored, and the emitter keeps no second notion of a gap.
 func (u UsageSnapshot) clampFloor(prev UsageSnapshot) UsageSnapshot {
-	return UsageSnapshot{
-		InputTokens:       max(u.InputTokens, prev.InputTokens),
-		OutputTokens:      max(u.OutputTokens, prev.OutputTokens),
-		CachedInputTokens: max(u.CachedInputTokens, prev.CachedInputTokens),
-		TotalCostUsd:      max(u.TotalCostUsd, prev.TotalCostUsd),
+	out := UsageSnapshot{
+		InputTokens:        max(u.InputTokens, prev.InputTokens),
+		OutputTokens:       max(u.OutputTokens, prev.OutputTokens),
+		CachedInputTokens:  max(u.CachedInputTokens, prev.CachedInputTokens),
+		CacheWriteTokens:   u.CacheWriteTokens,
+		CacheWrite5mTokens: u.CacheWrite5mTokens,
+		CacheWrite1hTokens: u.CacheWrite1hTokens,
+		TotalCostUsd:       max(u.TotalCostUsd, prev.TotalCostUsd),
 	}
+	if u.CacheWriteTokens < prev.CacheWriteTokens {
+		out.CacheWriteTokens = prev.CacheWriteTokens
+		out.CacheWrite5mTokens = prev.CacheWrite5mTokens
+		out.CacheWrite1hTokens = prev.CacheWrite1hTokens
+	}
+	return out
 }
 
 // stepHeartbeatBody is the request body sent to
 // POST /api/sessions/<id>/step-heartbeat. WorkerID attributes the beat;
 // EmittedAt is a monotonic RFC3339 timestamp the platform stamps onto
 // agent_sessions.last_step_heartbeat + last_progress_at. Usage carries the
-// session's cumulative usage total when the runner has metered any; it is
+// session's cumulative usage total (tokens, cache reads and writes, cost)
+// when the runner has metered any; it is
 // omitted while nothing is metered and on builds without a UsageProvider,
 // so older readers see no change.
 type stepHeartbeatBody struct {
