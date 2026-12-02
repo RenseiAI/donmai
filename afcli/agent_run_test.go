@@ -2884,3 +2884,20 @@ func TestAgentRunCmd_MaxToolOutputBytesFlag(t *testing.T) {
 		})
 	}
 }
+
+// TestDetailToQueuedWork_CoordinationGuidanceForwarded verifies the guidance
+// block survives the SessionDetail to QueuedWork translation.
+func TestDetailToQueuedWork_CoordinationGuidanceForwarded(t *testing.T) {
+	d := &daemon.SessionDetail{
+		SessionID:            "sess-guidance",
+		CoordinationGuidance: "guidance fixture",
+		ResolvedProfile:      &daemon.SessionResolvedProfile{Provider: "stub"},
+	}
+	qw, err := detailToQueuedWork(d)
+	if err != nil {
+		t.Fatalf("detailToQueuedWork: %v", err)
+	}
+	if qw.CoordinationGuidance != "guidance fixture" {
+		t.Errorf("CoordinationGuidance = %q", qw.CoordinationGuidance)
+	}
+}
