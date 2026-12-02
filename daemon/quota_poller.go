@@ -2,15 +2,19 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/observation"
 	providerclaude "github.com/RenseiAI/donmai/provider/harness/claude"
 	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 	providermuse "github.com/RenseiAI/donmai/provider/harness/muse"
@@ -572,4 +576,109 @@ func (p *quotaPoller) probeDue(ctx context.Context) {
 		}
 		slog.Debug("daemon: quota probe attempted", "harness", harness)
 	}
+}
+
+// selectedLoginSlotUnavailable is the credential-free refusal for an unservable slot.
+const selectedLoginSlotUnavailable = "selected login slot is unavailable on this host"
+
+var extraLoginSlotPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+func isLoginSlotFormat(s string) bool {
+	if s == observation.DefaultSlot {
+		return true
+	}
+	return extraLoginSlotPattern.MatchString(s)
+}
+
+func loginSlotFromOperationalPayload(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &members); err != nil {
+		return "", false
+	}
+	encoded, present := members["loginSlot"]
+	if !present {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal(encoded, &value); err != nil {
+		return "", true
+	}
+	return value, true
+}
+
+func (d *Daemon) resolveCodexLoginHome(loginSlot string) (string, error) {
+	if !isLoginSlotFormat(loginSlot) {
+		return "", errors.New(selectedLoginSlotUnavailable)
+	}
+	var extras []string
+	if d != nil {
+		if cfg := d.Config(); cfg != nil {
+			extras = cfg.QuotaProbeHomes[agent.UsageHarnessCodex]
+		}
+	}
+	plan := buildCodexScanPlan(extras)
+	matched := -1
+	for i, slot := range plan {
+		if observation.SlotFor(agent.UsageHarnessCodex, slot.dir) == loginSlot {
+			if matched >= 0 {
+				return "", errors.New(selectedLoginSlotUnavailable)
+			}
+			matched = i
+		}
+	}
+	if matched < 0 {
+		return "", errors.New(selectedLoginSlotUnavailable)
+	}
+	return plan[matched].dir, nil
+}
+
+func isCodexHostSessionDetail(detail *SessionDetail) bool {
+	if detail == nil || detail.ResolvedProfile == nil || detail.ResolvedProfile.AuthMode != string(agent.AuthHostSession) {
+		return false
+	}
+	if detail.ModelProfile != nil {
+		if detail.ModelProfile.Harness != "" {
+			return detail.ModelProfile.Harness == string(agent.HarnessCodex)
+		}
+		return detail.ModelProfile.ProviderID == string(agent.ProviderCodex)
+	}
+	if detail.ResolvedProfile.Harness != "" {
+		return detail.ResolvedProfile.Harness == string(agent.HarnessCodex)
+	}
+	if detail.ResolvedProfile.Provider != "" {
+		return detail.ResolvedProfile.Provider == string(agent.ProviderCodex)
+	}
+	return detail.ResolvedProfile.Runner == string(agent.ProviderCodex)
+}
+
+func (d *Daemon) applyCodexLoginSlotSelection(detail *SessionDetail) error {
+	if detail == nil {
+		return nil
+	}
+	detail.CodexHostSessionHome = ""
+	slot := detail.LoginSlot
+	if slot == "" {
+		if _, present := loginSlotFromOperationalPayload(detail.OperationalPayload); present {
+			return errors.New(selectedLoginSlotUnavailable)
+		}
+		return nil
+	}
+	if !isLoginSlotFormat(slot) {
+		return errors.New(selectedLoginSlotUnavailable)
+	}
+	if payloadSlot, present := loginSlotFromOperationalPayload(detail.OperationalPayload); !present || payloadSlot != slot {
+		return errors.New(selectedLoginSlotUnavailable)
+	}
+	if detail.Mode != "" || !isCodexHostSessionDetail(detail) {
+		return errors.New(selectedLoginSlotUnavailable)
+	}
+	home, err := d.resolveCodexLoginHome(slot)
+	if err != nil {
+		return err
+	}
+	detail.CodexHostSessionHome = home
+	return nil
 }

@@ -303,6 +303,9 @@ type PollWorkItem struct {
 	// Mode / InitialPrompt / MemoryBlock).
 	RecordingEnabled *bool `json:"recordingEnabled,omitempty"`
 
+	// LoginSlot is the requested slot verbatim ("default" or 16 hex); empty retains legacy.
+	LoginSlot string `json:"loginSlot,omitempty"`
+
 	// TerminalWorkareaLease is the optional provider-neutral request to retain a
 	// successful terminal workarea until semantic acknowledgement or bounded
 	// expiry. Nil preserves the legacy immediate-teardown behavior.
@@ -1902,6 +1905,7 @@ func PollItemToSessionDetail(item PollWorkItem, projects []ProjectConfig, platfo
 		Mode:                    item.Mode,
 		InitialPrompt:           item.InitialPrompt,
 		RecordingEnabled:        item.RecordingEnabled,
+		LoginSlot:               item.LoginSlot,
 		TerminalWorkareaLease:   item.TerminalWorkareaLease,
 		InterviewBudget:         item.InterviewBudget,
 		InterviewDefinition:     item.InterviewDefinition,

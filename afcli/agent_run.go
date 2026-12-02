@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -518,6 +519,12 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 		}
 	}
 	hints.PiTrustedExtensions = append([]providerpi.TrustedExtensionIdentity(nil), opts.piTrustedExtensions...)
+	if opts.localRuntime && hints.LoginSlot != "" {
+		return preflightErr("selected login slot is unavailable on this host")
+	}
+	if err := validateCodexLoginSlotGate(detail, hints); err != nil {
+		return preflightErr(err.Error())
+	}
 	var reg *runner.Registry
 	if opts.localRuntime {
 		reg, err = localAgentRegistry(logger, hints, agentBin, localWorkerTransport(opts.localRuntimeContract), selectedLocalHarness)
@@ -1225,6 +1232,12 @@ type agentRunCtorHints struct {
 	// session selected the codex provider and resolved authMode=host-session.
 	CodexHostSessionAuth bool
 
+	// CodexHostSessionHome is the daemon-resolved home for LoginSlot.
+	CodexHostSessionHome string
+
+	// LoginSlot is the requested slot verbatim; empty means legacy.
+	LoginSlot string
+
 	// PiTrustedExtensions comes only from afcli.Config in the compiled
 	// embedder. It is never derived from SessionDetail or ProviderConfig.
 	PiTrustedExtensions []providerpi.TrustedExtensionIdentity
@@ -1266,8 +1279,78 @@ func agentRunHints(d *daemon.SessionDetail) agentRunCtorHints {
 	h.PiHandshakeMaxAttempts = piHandshakeMaxAttemptsHint(d)
 	if d != nil {
 		h.ControlTokenPath = strings.TrimSpace(d.ControlTokenPath)
+		h.LoginSlot = d.LoginSlot
+		h.CodexHostSessionHome = strings.TrimSpace(d.CodexHostSessionHome)
 	}
 	return h
+}
+
+// validateCodexLoginSlotGate refuses a selected slot before credential use.
+func validateCodexLoginSlotGate(d *daemon.SessionDetail, h agentRunCtorHints) error {
+	if h.LoginSlot == "" {
+		if h.CodexHostSessionHome != "" {
+			return errors.New("selected login slot is unavailable on this host")
+		}
+		if d != nil && len(d.OperationalPayload) > 0 {
+			if _, present := codexLoginSlotFromPayload(d.OperationalPayload); present {
+				return errors.New("selected login slot is unavailable on this host")
+			}
+		}
+		return nil
+	}
+	if h.LoginSlot != "default" && !isExtraCodexLoginSlot(h.LoginSlot) {
+		return errors.New("selected login slot is unavailable on this host")
+	}
+	if d == nil || d.Mode != "" {
+		return errors.New("selected login slot is unavailable on this host")
+	}
+	if !h.CodexHostSessionAuth {
+		return errors.New("selected login slot is unavailable on this host")
+	}
+	if slot, present := codexLoginSlotFromPayload(d.OperationalPayload); len(d.OperationalPayload) > 0 && (!present || slot != h.LoginSlot) {
+		return errors.New("selected login slot is unavailable on this host")
+	}
+	if h.LoginSlot == "default" {
+		if h.CodexHostSessionHome != "" {
+			return errors.New("selected login slot is unavailable on this host")
+		}
+		return nil
+	}
+	if h.CodexHostSessionHome == "" || !filepath.IsAbs(h.CodexHostSessionHome) {
+		return errors.New("selected login slot is unavailable on this host")
+	}
+	return nil
+}
+
+func codexLoginSlotFromPayload(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &members); err != nil {
+		return "", false
+	}
+	encoded, present := members["loginSlot"]
+	if !present {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal(encoded, &value); err != nil {
+		return "", true
+	}
+	return value, true
+}
+
+func isExtraCodexLoginSlot(s string) bool {
+	if len(s) != 16 {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func codexHostSessionCtorHint(d *daemon.SessionDetail) bool {
@@ -1432,7 +1515,7 @@ func opencodeCtorOptions(h agentRunCtorHints) provideropencode.Options {
 }
 
 func codexCtorOptions(h agentRunCtorHints) providercodex.Options {
-	return providercodex.Options{HostSessionAuth: h.CodexHostSessionAuth}
+	return providercodex.Options{HostSessionAuth: h.CodexHostSessionAuth, HostSessionHome: h.CodexHostSessionHome}
 }
 
 // piHandshakeTimeoutHint derives the pi per-session handshake deadline
@@ -1840,6 +1923,13 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 		}
 		if d.AgentCardID != admitted.AgentCardID || d.AgentCardName != admitted.AgentCardName {
 			return runner.QueuedWork{}, errors.New("operational payload agent card annotation differs from compatibility mirror")
+		}
+		if d.LoginSlot == "" {
+			if _, present := codexLoginSlotFromPayload(d.OperationalPayload); present {
+				return runner.QueuedWork{}, errors.New("operational payload login slot differs from compatibility mirror")
+			}
+		} else if slot, present := codexLoginSlotFromPayload(d.OperationalPayload); !present || slot != d.LoginSlot {
+			return runner.QueuedWork{}, errors.New("operational payload login slot differs from compatibility mirror")
 		}
 		if err := applyResolvedRepositoryCompatibility(d, &admitted); err != nil {
 			return runner.QueuedWork{}, err

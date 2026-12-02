@@ -338,6 +338,12 @@ type SessionDetail struct {
 	// Mode / InitialPrompt.
 	RecordingEnabled *bool `json:"recordingEnabled,omitempty"`
 
+	// LoginSlot is the requested slot verbatim; empty retains legacy.
+	LoginSlot string `json:"loginSlot,omitempty"`
+
+	// CodexHostSessionHome is the daemon-resolved home for LoginSlot; empty means default.
+	CodexHostSessionHome string `json:"codexHostSessionHome,omitempty"`
+
 	// ContinuePullRequest forwards the named pull request to continue from
 	// PollWorkItem onto the runner's QueuedWork. nil/absent preserves
 	// today's new-PR behaviour. Opaque forwarder only.
@@ -1019,6 +1025,8 @@ func redactSessionDetail(d *SessionDetail) *SessionDetail {
 	// runtime credentials: it names the host file the seat confinement
 	// denies, so a credential-free local read must not carry it.
 	out.ControlTokenPath = ""
+	// Resolved home selects a credential file: redacted reads omit it.
+	out.CodexHostSessionHome = ""
 	// The redacted copy answers credential-free local reads, so the
 	// operator-configured repository URL is served userinfo-redacted: a
 	// user:token@ authority would otherwise be readable by anything on

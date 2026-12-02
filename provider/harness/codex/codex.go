@@ -160,6 +160,9 @@ type Options struct {
 	// and MCP servers remain private.
 	HostSessionAuth bool
 
+	// HostSessionHome is the daemon-resolved explicit home; empty means default.
+	HostSessionHome string
+
 	// HandshakeTimeout caps the JSON-RPC initialize handshake.
 	// Defaults to 30s.
 	HandshakeTimeout time.Duration
@@ -220,7 +223,16 @@ type Options struct {
 // state. See startLocked / ensureHeadlessReady.
 func New(opts Options) (*Provider, error) {
 	hostAuthFile := ""
-	if opts.HostSessionAuth {
+	if strings.TrimSpace(opts.HostSessionHome) != "" {
+		if !opts.HostSessionAuth {
+			return nil, fmt.Errorf("%w: explicit Codex login home requires host-session auth", agent.ErrProviderUnavailable)
+		}
+		resolved, err := explicitHostSessionAuthFile(strings.TrimSpace(opts.HostSessionHome))
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", agent.ErrProviderUnavailable, err)
+		}
+		hostAuthFile = resolved
+	} else if opts.HostSessionAuth {
 		var err error
 		hostAuthFile, err = resolveHostSessionAuthFile()
 		if err != nil {
@@ -514,6 +526,9 @@ func (p *Provider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, er
 	// SupportsInteractivePTY back to false silently falls through to the
 	// headless app-server path instead of a hardcoded branch always firing.
 	if spec.Interactive != nil && p.Manifest().Caps.SupportsInteractivePTY {
+		if strings.TrimSpace(p.opts.HostSessionHome) != "" {
+			return nil, fmt.Errorf("%w: explicit Codex login home does not support interactive sessions", agent.ErrSpawnFailed)
+		}
 		return spawnInteractivePrepared(ctx, p.opts, spec)
 	}
 

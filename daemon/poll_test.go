@@ -2599,6 +2599,28 @@ func TestNackRejectedWork_ProjectsAcceptDefect(t *testing.T) {
 	}
 }
 
+func TestPollItem_LoginSlotForwarded(t *testing.T) {
+	raw := []byte(`{"sessionId":"slot-1","repository":"github.com/foo/bar","ref":"main","loginSlot":"0123456789abcdef"}`)
+	var item PollWorkItem
+	if err := json.Unmarshal(raw, &item); err != nil {
+		t.Fatalf("decode poll item: %v", err)
+	}
+	if item.LoginSlot != "0123456789abcdef" {
+		t.Fatalf("LoginSlot = %q, want slot", item.LoginSlot)
+	}
+	if !strings.Contains(string(item.OperationalPayload), "0123456789abcdef") {
+		t.Fatalf("operational payload lost loginSlot: %s", item.OperationalPayload)
+	}
+	detail := PollItemToSessionDetail(item, nil, "", "", "")
+	if detail.LoginSlot != "0123456789abcdef" {
+		t.Fatalf("detail LoginSlot = %q, want slot", detail.LoginSlot)
+	}
+	legacy := PollItemToSessionDetail(PollWorkItem{SessionID: "s"}, nil, "", "", "")
+	if legacy.LoginSlot != "" {
+		t.Fatalf("legacy LoginSlot = %q, want empty", legacy.LoginSlot)
+	}
+}
+
 // TestPollWorkItem_CoordinationGuidanceDecodedAndForwarded proves the guidance
 // block survives the poll JSON decode and the PollWorkItem to SessionDetail
 // forwarding step.

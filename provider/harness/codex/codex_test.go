@@ -1227,3 +1227,102 @@ func TestMCPConfigReadbackRequiresHeadlessMCPApprovalSeed(t *testing.T) {
 		t.Fatal("readback without the requested MCP approval seed was accepted")
 	}
 }
+
+func TestHostSessionHome_SelectsExplicitLogin(t *testing.T) {
+	root := t.TempDir()
+	defHome, extraHome, bounds := root+"/def", root+"/extra", root+"/bounds"
+	for _, dir := range []string{defHome, extraHome, bounds} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defAuth, extraAuth := defHome+"/"+codexAuthFileName, extraHome+"/"+codexAuthFileName
+	for _, f := range []string{defAuth, extraAuth} {
+		if err := os.WriteFile(f, []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("CODEX_HOME", defHome)
+	spawn := func(t *testing.T, home string) (*Provider, os.FileInfo) {
+		t.Helper()
+		fs, stdinW, stdoutR := newFakeServer()
+		opts := Options{HostSessionAuth: true, skipProcess: true, stdinOverride: stdinW, stdoutOverride: stdoutR, configTempDir: bounds, HandshakeTimeout: 200 * time.Millisecond}
+		if home != "" {
+			opts.HostSessionHome = home
+		}
+		p, err := New(opts)
+		if err != nil {
+			fs.close()
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = p.Shutdown(context.Background()); fs.close() })
+		go fs.run(t, "thread-slot")
+		h, err := p.Spawn(t.Context(), agent.Spec{Prompt: "x", Cwd: t.TempDir()})
+		if err != nil {
+			t.Fatalf("Spawn: %v", err)
+		}
+		defer func() { _ = h.Stop(context.Background()) }()
+		linked, err := os.Stat(p.config.authPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p, linked
+	}
+	_, linked := spawn(t, extraHome)
+	extraInfo, _ := os.Stat(extraAuth)
+	defInfo, _ := os.Stat(defAuth)
+	if !os.SameFile(linked, extraInfo) || os.SameFile(linked, defInfo) {
+		t.Fatal("explicit home did not project B")
+	}
+	_, legacyLinked := spawn(t, "")
+	if !os.SameFile(legacyLinked, defInfo) || os.SameFile(legacyLinked, extraInfo) {
+		t.Fatal("legacy did not use default")
+	}
+}
+
+func TestHostSessionHome_RefusesBeforeStart(t *testing.T) {
+	root := t.TempDir()
+	extraHome := root + "/extra"
+	if err := os.MkdirAll(extraHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	extraAuth := extraHome + "/" + codexAuthFileName
+	if err := os.WriteFile(extraAuth, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mk := func() (Options, func()) {
+		fs, stdinW, stdoutR := newFakeServer()
+		return Options{HostSessionAuth: true, HostSessionHome: extraHome, skipProcess: true, stdinOverride: stdinW, stdoutOverride: stdoutR, configTempDir: t.TempDir(), HandshakeTimeout: 200 * time.Millisecond}, fs.close
+	}
+	opts, closeFS := mk()
+	p, err := New(opts)
+	if err != nil {
+		closeFS()
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Shutdown(context.Background()); closeFS() }()
+	if err := os.Remove(extraAuth); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Spawn(t.Context(), agent.Spec{Prompt: "x", Cwd: t.TempDir()}); !errors.Is(err, agent.ErrSpawnFailed) {
+		t.Fatalf("removed file err = %v", err)
+	}
+	if p.client != nil || p.started {
+		t.Fatal("removed file started app-server")
+	}
+	fs2, w2, r2 := newFakeServer()
+	defer fs2.close()
+	if _, err := New(Options{HostSessionHome: extraHome, skipProcess: true, stdinOverride: w2, stdoutOverride: r2}); !errors.Is(err, agent.ErrProviderUnavailable) {
+		t.Fatalf("home without auth err = %v", err)
+	}
+	fs3, w3, r3 := newFakeServer()
+	defer fs3.close()
+	pi, err := New(Options{HostSessionAuth: true, HostSessionHome: extraHome, skipProcess: true, stdinOverride: w3, stdoutOverride: r3, configTempDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pi.Shutdown(context.Background()) }()
+	if _, err := pi.Spawn(t.Context(), agent.Spec{Prompt: "x", Cwd: t.TempDir(), Interactive: &agent.InteractiveSpec{}}); !errors.Is(err, agent.ErrSpawnFailed) {
+		t.Fatalf("interactive err = %v", err)
+	}
+}
