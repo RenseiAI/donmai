@@ -10,6 +10,14 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.22 — 2026-12-02
+
+### Chores
+
+- Relicense under the Apache License, Version 2.0
+- Adapters report cache writes per lifetime, and the opencode adapter reports cache use
+- The live step heartbeat carries cache reads and both cache-write lifetimes
+
 ## v0.73.21 — 2026-12-01
 
 ### Features
