@@ -1329,6 +1329,21 @@ func shouldTeardown(res *Result, preserveOnFail, preserveAlways bool) bool {
 	return true
 }
 
+// sessionSpecEnv composes Spec.Env for the selected harness. A harness whose
+// manifest declares InheritsProcessEnv starts its program with this process's
+// environment itself, so it receives only the runner's own session layer
+// (filtered exactly as the composed form filters it) and no copy of the host
+// environment: a home or configuration location would otherwise ride
+// Spec.Env and point its program at another sign-in. Every other harness
+// receives the historical composition of host and session layers.
+func sessionSpecEnv(c *env.Composer, provider agent.Provider, session map[string]string) map[string]string {
+	base := hostEnv()
+	if hp, ok := provider.(agent.HarnessProvider); ok && hp.Manifest().InheritsProcessEnv {
+		base = nil
+	}
+	return envToMap(c.Compose(base, agent.Spec{Env: session}))
+}
+
 // hostEnv returns os.Environ() parsed into a key→value map. Used by
 // runLoop to seed the env composer with the daemon's host env.
 func hostEnv() map[string]string {

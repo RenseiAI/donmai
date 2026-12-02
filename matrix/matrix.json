@@ -4,6 +4,29 @@
   "generatedFrom": "donmai/matrix (go generate ./matrix/...)",
   "cells": [
     {
+      "harness": "antigravity",
+      "endpoint": "google",
+      "host": "oauth-cli",
+      "protocol": "acp",
+      "transport": "subprocess-jsonrpc",
+      "authModes": [
+        "host-session"
+      ],
+      "bringsOwnAuth": true,
+      "needsApiKey": false,
+      "costModel": "host-subscription",
+      "oneShot": false,
+      "nativeJsonMode": false,
+      "structuredVia": "none",
+      "legacyProviderId": "antigravity",
+      "provingLanes": [
+        "TestAntigravityHarnessSmoke_StubAgent_CompletedTurn"
+      ],
+      "stability": "experimental",
+      "smoked": false,
+      "emitsSubagentEvents": false
+    },
+    {
       "harness": "claude-code",
       "endpoint": "anthropic",
       "host": "bedrock",
@@ -386,6 +409,14 @@
   "denylist": [],
   "legacyAliases": [
     {
+      "providerName": "antigravity",
+      "cell": {
+        "harness": "antigravity",
+        "endpoint": "google",
+        "host": "oauth-cli"
+      }
+    },
+    {
       "providerName": "claude",
       "cell": {
         "harness": "claude-code",
@@ -626,6 +657,124 @@
             "allowance",
             "overage",
             "api-metered"
+          ],
+          "defaults": {
+            "allowApiBilledFallback": false,
+            "allowCredits": false,
+            "allowOverage": false,
+            "guardPercent": 0,
+            "warnAtPercent": [
+              80
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "google-antigravity",
+      "kind": "direct",
+      "displayName": "Antigravity",
+      "loginKinds": [
+        "subscription-login"
+      ],
+      "plans": [
+        {
+          "slug": "free",
+          "displayName": "Free",
+          "allowanceShape": "percent windows",
+          "lowCap": true,
+          "reachableModels": [
+            {
+              "modelProvider": "google",
+              "modelId": "gemini-2.5-pro"
+            }
+          ],
+          "compatibleHarnesses": [
+            "antigravity"
+          ],
+          "billingModes": [
+            "allowance"
+          ],
+          "defaults": {
+            "allowApiBilledFallback": false,
+            "allowCredits": false,
+            "allowOverage": false,
+            "guardPercent": 50,
+            "warnAtPercent": [
+              80
+            ]
+          }
+        },
+        {
+          "slug": "plus",
+          "displayName": "Plus",
+          "allowanceShape": "percent windows",
+          "lowCap": true,
+          "reachableModels": [
+            {
+              "modelProvider": "google",
+              "modelId": "gemini-2.5-pro"
+            }
+          ],
+          "compatibleHarnesses": [
+            "antigravity"
+          ],
+          "billingModes": [
+            "allowance"
+          ],
+          "defaults": {
+            "allowApiBilledFallback": false,
+            "allowCredits": false,
+            "allowOverage": false,
+            "guardPercent": 50,
+            "warnAtPercent": [
+              80
+            ]
+          }
+        },
+        {
+          "slug": "pro",
+          "displayName": "Pro",
+          "allowanceShape": "percent windows",
+          "lowCap": false,
+          "reachableModels": [
+            {
+              "modelProvider": "google",
+              "modelId": "gemini-2.5-pro"
+            }
+          ],
+          "compatibleHarnesses": [
+            "antigravity"
+          ],
+          "billingModes": [
+            "allowance"
+          ],
+          "defaults": {
+            "allowApiBilledFallback": false,
+            "allowCredits": false,
+            "allowOverage": false,
+            "guardPercent": 0,
+            "warnAtPercent": [
+              80
+            ]
+          }
+        },
+        {
+          "slug": "ultra",
+          "displayName": "Ultra",
+          "allowanceShape": "percent windows",
+          "lowCap": false,
+          "reachableModels": [
+            {
+              "modelProvider": "google",
+              "modelId": "gemini-2.5-pro"
+            }
+          ],
+          "compatibleHarnesses": [
+            "antigravity"
+          ],
+          "billingModes": [
+            "allowance"
           ],
           "defaults": {
             "allowApiBilledFallback": false,

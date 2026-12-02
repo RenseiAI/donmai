@@ -4,6 +4,149 @@
   "generatedFrom": "donmai/matrix (go generate ./matrix/...)",
   "harnesses": [
     {
+      "name": "antigravity",
+      "humanLabel": "Antigravity",
+      "family": "agent-runtime",
+      "contractAbi": "harness/v2",
+      "capabilities": {
+        "inject": false,
+        "resume": false,
+        "tools": false,
+        "mcp": false,
+        "allowedToolsList": false,
+        "subagents": false,
+        "parentToolUseId": true,
+        "reasoningEffort": true,
+        "oneShot": false,
+        "nativeJsonMode": false,
+        "toolPermissionFormat": "claude",
+        "streamingTransport": "ndjson",
+        "interactivePty": false,
+        "noticeDelivery": "none",
+        "drives": [
+          "acp"
+        ],
+        "drivesHosts": [
+          "oauth-cli"
+        ],
+        "transport": "subprocess-jsonrpc"
+      },
+      "drives": [
+        "acp"
+      ],
+      "drivesHosts": [
+        "oauth-cli"
+      ],
+      "promptDelivery": [
+        {
+          "id": "antigravity/acp/prompt-v1",
+          "mode": "autonomous",
+          "systemDelivery": "unsupported",
+          "baseAppendDelivery": "unsupported",
+          "baseReplaceDelivery": "unsupported",
+          "contextDelivery": "unsupported",
+          "userDelivery": "acp_session_prompt",
+          "amendmentDelivery": "acp_session_prompt"
+        }
+      ],
+      "toolLifecycle": [
+        {
+          "id": "antigravity/acp/tool-lifecycle-v1",
+          "mode": "autonomous",
+          "toolPluginDelivery": "unsupported",
+          "mcpDelivery": "unsupported",
+          "nativeToolPolicyDelivery": "unsupported",
+          "permissionConfigDelivery": "unsupported",
+          "mcpToolPolicyDelivery": "unsupported",
+          "toolHookDelivery": "unsupported",
+          "lifecycleDelivery": "structured_provider_events",
+          "lifecycleFidelity": "structured",
+          "lifecycleEvents": [
+            "init",
+            "system",
+            "assistant_text",
+            "reasoning",
+            "tool_use",
+            "tool_result",
+            "plan",
+            "subagent",
+            "result"
+          ],
+          "replayDelivery": "structured_event_replay",
+          "replayFidelity": "structured",
+          "replayEvents": [
+            "init",
+            "system",
+            "assistant_text",
+            "reasoning",
+            "tool_use",
+            "tool_result",
+            "plan",
+            "subagent",
+            "result"
+          ],
+          "cleanupDelivery": "handle_stop_and_resource_cleanup",
+          "evidenceTier": "unit_verified",
+          "productionEligible": false
+        }
+      ],
+      "executionSecurity": [
+        {
+          "mode": "autonomous",
+          "toolDenyBaseline": "unavailable",
+          "networkDenyBaseline": "unavailable"
+        }
+      ],
+      "supportV2": {
+        "contractVersion": "harness-support/v2",
+        "axes": [
+          {
+            "axis": "a2a",
+            "level": "unverified"
+          },
+          {
+            "axis": "architecture_intelligence",
+            "level": "unverified"
+          },
+          {
+            "axis": "code_intelligence",
+            "level": "unverified"
+          },
+          {
+            "axis": "credential_delivery",
+            "level": "unverified"
+          },
+          {
+            "axis": "headless_dispatch",
+            "level": "unverified"
+          },
+          {
+            "axis": "interactive_use",
+            "level": "unverified"
+          },
+          {
+            "axis": "local_auth",
+            "level": "unverified"
+          },
+          {
+            "axis": "subagent_control",
+            "dispatchSpawnedWorkspaces": {
+              "level": "unverified",
+              "evidence": null
+            },
+            "harnessNativeControls": {
+              "level": "unverified",
+              "evidence": null
+            }
+          },
+          {
+            "axis": "token_cost_accuracy",
+            "level": "unverified"
+          }
+        ]
+      }
+    },
+    {
       "name": "claude-code",
       "humanLabel": "Claude Code",
       "family": "agent-runtime",

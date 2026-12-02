@@ -289,13 +289,13 @@ func TestParity_CapsNarrowingOnly(t *testing.T) {
 }
 
 // TestParity_ManifestAgreesWithCapabilities is rule 7 (the P1 additive-safety
-// guard): for each of the 8 harness providers, the Manifest().Caps agent-loop
+// guard): for each of the 10 harness providers, the Manifest().Caps agent-loop
 // fields equal the corresponding Capabilities() fields — proving the manifest
 // is a faithful additive projection, not a divergent second source of truth.
 func TestParity_ManifestAgreesWithCapabilities(t *testing.T) {
 	providers := HarnessProvidersForParity()
-	if len(providers) != 9 {
-		t.Fatalf("expected 9 harness providers, got %d", len(providers))
+	if len(providers) != 10 {
+		t.Fatalf("expected 10 harness providers, got %d", len(providers))
 	}
 	for _, p := range providers {
 		if p == nil {
@@ -440,29 +440,65 @@ func TestParity_NoCrossProtocolOpencodeAnthropic(t *testing.T) {
 	}
 }
 
-// TestParity_NoRetiredAntigravityCell is the retirement guard: the removed
-// harness must not reappear as a harvested row, a valid cell, or a legacy
-// alias. Re-adding the harvest entry, the cell, or the provider anchor flips
-// this test red — see the retirement revert proof in the PR description.
-func TestParity_NoRetiredAntigravityCell(t *testing.T) {
+// TestParity_AntigravityOnlyUnderItsContractName holds the harness's return
+// to the contract: the adapter's own manifest is harvested under the one
+// name the contract gives it, and the retired wrapper's names ("agy",
+// "agy-cli") stay absent from every harvested harness, cell and legacy
+// alias. Every cell it anchors is an agent session on the user's own
+// sign-in over the Agent Client Protocol: never a single-completion backend,
+// never a terminal wrapper of the program, and never a key.
+func TestParity_AntigravityOnlyUnderItsContractName(t *testing.T) {
 	t.Parallel()
 	built, err := Build()
 	if err != nil {
 		t.Fatalf("Build(): %v", err)
 	}
+	retired := map[string]bool{"agy": true, "agy-cli": true}
+	harvested := false
 	for _, h := range built.Harnesses {
-		if h.Name == agent.HarnessName("antigravity") {
-			t.Errorf("retired antigravity harness present in generated harnesses")
+		if retired[string(h.Name)] {
+			t.Errorf("retired harness name %q present in generated harnesses", h.Name)
+		}
+		if h.Name != agent.HarnessAntigravity {
+			continue
+		}
+		harvested = true
+		if h.Caps.SupportsOneShot || h.Caps.SupportsInteractivePTY || h.Caps.Transport != agent.TransportSubprocessRPC {
+			t.Errorf("antigravity row = oneShot %v interactivePty %v transport %q; want an ACP session harness only",
+				h.Caps.SupportsOneShot, h.Caps.SupportsInteractivePTY, h.Caps.Transport)
 		}
 	}
+	if !harvested {
+		t.Fatal("antigravity harness missing from generated harnesses")
+	}
+	cells := 0
 	for _, c := range built.Matrix.Cells {
-		if c.Harness == agent.HarnessName("antigravity") {
-			t.Errorf("retired antigravity cell present: %+v", c.Key())
+		if retired[string(c.Harness)] {
+			t.Errorf("retired harness cell present: %+v", c.Key())
 		}
+		if c.Harness != agent.HarnessAntigravity {
+			continue
+		}
+		cells++
+		if c.OneShot || c.Protocol != agent.ProtoACP || c.Transport != agent.TransportSubprocessRPC ||
+			c.NeedsAPIKey || !c.BringsOwnAuth || !reflect.DeepEqual(c.AuthModes, []agent.AuthMode{agent.AuthHostSession}) {
+			t.Errorf("antigravity cell %+v = %+v; want an acp session on the host sign-in, no key, no one-shot", c.Key(), c)
+		}
+	}
+	if cells == 0 {
+		t.Fatal("antigravity anchors no cell")
 	}
 	for _, a := range built.AliasMap {
-		if a.ProviderName == agent.ProviderName("agy-cli") {
-			t.Errorf("retired agy-cli legacy alias present: %+v", a.Cell)
+		if retired[string(a.ProviderName)] {
+			t.Errorf("retired legacy alias %q present: %+v", a.ProviderName, a.Cell)
+		}
+	}
+	// The program finds its sign-in through the environment it inherits, so
+	// the runner never composes a home or configuration location into its
+	// session environment; every other harness keeps the composed one.
+	for _, h := range HarnessHarvestList() {
+		if got, want := h.Manifest().InheritsProcessEnv, h.Name == agent.HarnessAntigravity; got != want {
+			t.Errorf("%s InheritsProcessEnv = %v, want %v", h.Name, got, want)
 		}
 	}
 }

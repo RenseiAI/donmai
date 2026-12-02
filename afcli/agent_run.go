@@ -30,6 +30,8 @@ import (
 	"github.com/RenseiAI/donmai/internal/statepath"
 	"github.com/RenseiAI/donmai/matrix"
 	"github.com/RenseiAI/donmai/prompt"
+	"github.com/RenseiAI/donmai/provider/acp"
+	providerantigravity "github.com/RenseiAI/donmai/provider/harness/antigravity"
 	providerclaude "github.com/RenseiAI/donmai/provider/harness/claude"
 	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 	providergemini "github.com/RenseiAI/donmai/provider/harness/gemini"
@@ -93,6 +95,9 @@ type agentRunOpts struct {
 	protectedRuntimeMCPV2Selector          runner.ProtectedRuntimeMCPV2Selector
 	protectedRuntimeMCPDualSelectionPolicy runner.ProtectedRuntimeMCPDualSelectionPolicy
 	piTrustedExtensions                    []providerpi.TrustedExtensionIdentity
+	// hostVersion is cfg.HostBinaryVersion: the embedding binary's version,
+	// sent with bin as the client identity of harnesses that announce one.
+	hostVersion string
 }
 
 // bindWorkerGatewayForAgentRun is the production gateway-binding seam. Tests
@@ -227,6 +232,7 @@ func agentRunOptions(cfg Config, bin string) *agentRunOpts {
 		protectedRuntimeMCPV2Selector:          cfg.ProtectedRuntimeMCPV2Selector,
 		protectedRuntimeMCPDualSelectionPolicy: cfg.ProtectedRuntimeMCPDualSelectionPolicy,
 		piTrustedExtensions:                    append([]providerpi.TrustedExtensionIdentity(nil), cfg.PiTrustedExtensions...),
+		hostVersion:                            cfg.HostBinaryVersion,
 	}
 }
 
@@ -518,6 +524,7 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 		}
 	}
 	hints.PiTrustedExtensions = append([]providerpi.TrustedExtensionIdentity(nil), opts.piTrustedExtensions...)
+	hints.ClientName, hints.ClientVersion = agentBin, opts.hostVersion
 	var reg *runner.Registry
 	if opts.localRuntime {
 		reg, err = localAgentRegistry(logger, hints, agentBin, localWorkerTransport(opts.localRuntimeContract), selectedLocalHarness)
@@ -1254,6 +1261,13 @@ type agentRunCtorHints struct {
 	// means present-but-invalid: it is preserved so provider construction
 	// rejects it loudly instead of silently falling back to the default.
 	PiHandshakeMaxAttempts int
+
+	// ClientName and ClientVersion are the embedding binary's own name and
+	// version (Config.BinaryName, Config.HostBinaryVersion), the identity a
+	// harness that announces its client sends. Empty means this binary's
+	// default name and the daemon package version.
+	ClientName    string
+	ClientVersion string
 }
 
 // agentRunHints collects every per-session constructor signal in one pass.
@@ -1530,6 +1544,21 @@ func piHandshakeMaxAttemptsHint(d *daemon.SessionDetail) int {
 	return invalidHandshakeMaxAttempts
 }
 
+// antigravityCtorOptions builds the Antigravity provider's Options: the
+// embedding binary's own client identity (never another product's), and the
+// program found as `agy` on PATH. Construction resolves the program and never
+// runs it; a host without it warns and skips like every other harness.
+func antigravityCtorOptions(h agentRunCtorHints) providerantigravity.Options {
+	name, version := h.ClientName, h.ClientVersion
+	if name == "" {
+		name = "donmai"
+	}
+	if version == "" {
+		version = daemon.Version
+	}
+	return providerantigravity.Options{ClientInfo: acp.Implementation{Name: name, Version: version}}
+}
+
 func piCtorOptions(h agentRunCtorHints) providerpi.Options {
 	opts := providerpi.Options{
 		TrustedExtensions: append([]providerpi.TrustedExtensionIdentity(nil), h.PiTrustedExtensions...),
@@ -1615,6 +1644,13 @@ func agentRunProviderCtors(hints ...agentRunCtorHints) []providerCtor {
 		// sessions): spawns ${SHELL:-/bin/sh} under ptyhost. Headless
 		// Spawn (Spec.Interactive == nil) fails loudly by design.
 		{name: "shell", new: func() (agent.Provider, error) { return providershell.New() }},
+		// antigravity drives the user's own installed agy program over the
+		// Agent Client Protocol, on the sign-in the user made by running it.
+		// The constructor finds the program and never runs it; absent, it
+		// warns and skips.
+		{name: "antigravity", new: func() (agent.Provider, error) {
+			return providerantigravity.New(antigravityCtorOptions(h))
+		}},
 	}
 }
 

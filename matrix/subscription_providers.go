@@ -70,6 +70,14 @@ var subscriptionIssuers = []issuerSpec{
 		// so these rows apply once one does; any other slug is uncatalogued.
 		plans: []string{"pro", "max", "team", "enterprise"}, lowCap: []string{"pro"},
 	},
+	{
+		id: "google-antigravity", kind: "direct", name: "Antigravity",
+		harnesses: []agent.HarnessName{agent.HarnessAntigravity}, billingModes: []string{"allowance"}, endpoints: []agent.Company{agent.CompanyGoogle},
+		// The program's own sign-in, made by the user. No scanner reports a
+		// plan yet; matching is by reported slug, so these rows apply once
+		// one does and any other slug is uncatalogued.
+		plans: []string{"free", "plus", "pro", "ultra"}, lowCap: []string{"free", "plus"},
+	},
 }
 
 var (

@@ -1,7 +1,8 @@
 // Package google declares the Google model-endpoint family (Family B) for the
-// two-axis provider model. Gemini (direct/vertex, gemini-generate) and the
-// opencode×google cell (local /v1, openai-chat) share one company with three
-// distinct host cells. Resolve is pure (no network); no vendor SDK is imported.
+// two-axis provider model. Gemini (direct/vertex, gemini-generate), the
+// antigravity host sign-in (oauth-cli, acp) and the opencode×google cell
+// (local /v1, openai-chat) share one company with four distinct host cells.
+// Resolve is pure (no network); no vendor SDK is imported.
 package google
 
 import (

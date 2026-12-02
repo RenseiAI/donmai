@@ -205,3 +205,33 @@ func TestSmokeEvidence_ProvenCellsDeriveBetaOrStable(t *testing.T) {
 		t.Fatalf("missing proven cells: %+v", want)
 	}
 }
+
+// TestSmokeEvidence_StandInLanesNeverProveHostSignIn pins that the
+// Antigravity stand-in lanes cannot make the host sign-in cell stable: even
+// with every registered lane passing, the cell derives at most beta, because
+// no lane has driven a completed turn on a person's own sign-in.
+func TestSmokeEvidence_StandInLanesNeverProveHostSignIn(t *testing.T) {
+	t.Parallel()
+	gate := make(SmokeGateOutcomes, len(lastSmokeGateOutcomes))
+	for lane := range lastSmokeGateOutcomes {
+		gate[lane] = true
+	}
+	cells, err := applySmokeEvidence(validCells, cellSmokeProofs, gate)
+	if err != nil {
+		t.Fatalf("applySmokeEvidence(): %v", err)
+	}
+	key := CellKey{Harness: agent.HarnessAntigravity, Endpoint: agent.CompanyGoogle, Host: agent.HostOAuthCLI}
+	for _, c := range cells {
+		if c.Key() != key {
+			continue
+		}
+		if c.Stability == "stable" {
+			t.Fatalf("host sign-in cell = stable on lanes %v; a stand-in program proves no sign-in", c.ProvingLanes)
+		}
+		if len(c.ProvingLanes) != 3 {
+			t.Fatalf("host sign-in cell lanes = %v; want the three stand-in lanes", c.ProvingLanes)
+		}
+		return
+	}
+	t.Fatal("antigravity host sign-in cell missing")
+}

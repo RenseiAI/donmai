@@ -162,6 +162,16 @@ type HarnessManifest struct {
 	// stable. A harness whose support cells are not yet proven by a smoke
 	// lane declares the tier the evidence supports, not the default.
 	Stability string `json:"stability,omitempty"`
+	// InheritsProcessEnv declares that the adapter starts its program with
+	// the environment of the process it runs in and layers Spec.Env over it
+	// itself. The runner then fills Spec.Env with its own session variables
+	// only, never with a copy of its process environment, so no home,
+	// profile or configuration-location variable reaches the program through
+	// Spec.Env. A harness whose program keeps its sign-in under such a
+	// location declares it, because setting one would point the program at
+	// another sign-in. False keeps the historical contract: Spec.Env carries
+	// the runner's whole composed environment.
+	InheritsProcessEnv bool `json:"inheritsProcessEnv,omitempty"`
 }
 
 // SpecAdmissionDenialCode classifies a typed denial of a requested Spec

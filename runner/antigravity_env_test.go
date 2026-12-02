@@ -1,0 +1,284 @@
+package runner
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/provider/acp"
+	"github.com/RenseiAI/donmai/provider/harness/antigravity"
+	"github.com/RenseiAI/donmai/provider/harness/stub"
+	"github.com/RenseiAI/donmai/runtime/env"
+)
+
+// The test binary doubles as a stand-in for the user's agy program: run
+// under the name agy with testRoleEnv=acp-agent it speaks just enough of the
+// Agent Client Protocol for one turn. It never reads a configuration folder
+// and makes no network call. acpAgentReportEnv names the file it records
+// what it saw in.
+const acpAgentReportEnv = "DONMAI_RUNNER_TEST_ACP_REPORT"
+
+// acpAgentReport is what the stand-in program saw.
+type acpAgentReport struct {
+	Methods []string `json:"methods"`
+	Home    string   `json:"home"`
+	HasHome bool     `json:"hasHome"`
+}
+
+// acpAgentChild answers initialize, session/new and session/prompt; the
+// prompt's turn is one message and a normal end.
+func acpAgentChild() {
+	report := acpAgentReport{}
+	report.Home, report.HasHome = os.LookupEnv("HOME")
+	save := func() {
+		if path := os.Getenv(acpAgentReportEnv); path != "" {
+			b, _ := json.Marshal(report)
+			_ = os.WriteFile(path, b, 0o600) //nolint:gosec // G703: the test names the report path.
+		}
+	}
+	save()
+	out := json.NewEncoder(os.Stdout)
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(make([]byte, 64<<10), 4<<20)
+	for in.Scan() {
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				SessionID string `json:"sessionId"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(in.Bytes(), &msg) != nil || msg.ID == nil || msg.Method == "" {
+			continue
+		}
+		report.Methods = append(report.Methods, msg.Method)
+		save()
+		reply := func(result any) {
+			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": result})
+		}
+		switch msg.Method {
+		case "initialize":
+			reply(map[string]any{
+				"protocolVersion":   acp.ProtocolVersion,
+				"agentCapabilities": map[string]any{"loadSession": false, "promptCapabilities": map[string]any{}},
+				"authMethods":       []any{},
+				"agentInfo":         map[string]any{"name": "runner-test-agent", "version": "0.0.1"},
+			})
+		case "session/new":
+			reply(map[string]any{"sessionId": "runner-test-session"})
+		case "session/prompt":
+			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+				"sessionId": msg.Params.SessionID,
+				"update": map[string]any{
+					"sessionUpdate": "agent_message_chunk", "messageId": "m1",
+					"content": map[string]any{"type": "text", "text": "WORK_RESULT: passed\nREVIEW_VERDICT: APPROVE"},
+				},
+			}})
+			reply(map[string]any{"stopReason": "end_turn"})
+		default:
+			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32601, "message": "method not found"}})
+		}
+	}
+	os.Exit(0)
+}
+
+// antigravityThroughRunner registers the real Antigravity adapter under the
+// stub provider's name, so the scripted session resolves it, and records the
+// Spec the runner handed it and the adapter's answer.
+type antigravityThroughRunner struct {
+	agent.HarnessProvider
+	real *antigravity.Provider
+	// clearToolPolicy drops the session's tool denials before the adapter
+	// sees them, standing in for the tool policy rendering the adapter does
+	// not have yet; without it the adapter refuses the session for them.
+	clearToolPolicy bool
+
+	mu       sync.Mutex
+	spec     agent.Spec
+	spawnErr error
+	spawned  bool
+}
+
+func (p *antigravityThroughRunner) Manifest() agent.HarnessManifest  { return p.real.Manifest() }
+func (p *antigravityThroughRunner) Capabilities() agent.Capabilities { return p.real.Capabilities() }
+
+func (p *antigravityThroughRunner) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, error) {
+	if p.clearToolPolicy {
+		spec.DisallowedTools = nil
+	}
+	h, err := p.real.Spawn(ctx, spec)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.spec, p.spawnErr, p.spawned = spec, err, true
+	return h, err
+}
+
+func (p *antigravityThroughRunner) Resume(ctx context.Context, id string, spec agent.Spec) (agent.Handle, error) {
+	return p.real.Resume(ctx, id, spec)
+}
+
+// newAntigravityThroughRunner installs the stand-in program as agy outside
+// any session directory and builds the real adapter over it. The program
+// inherits this test process's environment, which is how the stand-in learns
+// its role: nothing reaches it through the session's own variables.
+func newAntigravityThroughRunner(t *testing.T, base agent.HarnessProvider, clearToolPolicy bool) (*antigravityThroughRunner, string) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	program := filepath.Join(t.TempDir(), "agy")
+	if err := os.Symlink(exe, program); err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(t.TempDir(), "acp-report.json")
+	t.Setenv(testRoleEnv, "acp-agent")
+	t.Setenv(acpAgentReportEnv, report)
+	real, err := antigravity.New(antigravity.Options{
+		ClientInfo: acp.Implementation{Name: "donmai", Version: "0.0.0-test"},
+		BinaryPath: program,
+	})
+	if err != nil {
+		t.Fatalf("antigravity.New: %v", err)
+	}
+	return &antigravityThroughRunner{HarnessProvider: base, real: real, clearToolPolicy: clearToolPolicy}, report
+}
+
+func readACPAgentReport(t *testing.T, path string) acpAgentReport {
+	t.Helper()
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the test's own report path.
+	if err != nil {
+		t.Fatalf("the program never started: %v", err)
+	}
+	var r acpAgentReport
+	if err := json.Unmarshal(b, &r); err != nil {
+		t.Fatalf("decode report: %v", err)
+	}
+	return r
+}
+
+// sessionLocationKeys are the variables of the runner's own environment that
+// place a home or configuration directory; none may reach the Antigravity
+// adapter through Spec.Env.
+func sessionLocationKeys(specEnv map[string]string) []string {
+	var found []string
+	for key := range specEnv {
+		upper := strings.ToUpper(key)
+		if upper == "HOME" || upper == "USERPROFILE" || upper == "APPDATA" || upper == "LOCALAPPDATA" || strings.HasPrefix(upper, "XDG_") {
+			found = append(found, key)
+		}
+	}
+	return found
+}
+
+// TestAntigravitySessionSpawnsThroughRunnerEnvironment drives a Headless
+// session through Run with the real Antigravity adapter and the stand-in
+// program: the runner's own environment composition must leave every home
+// and configuration location out of Spec.Env (the adapter refuses a session
+// that sets one), and the program must start with the home of the process it
+// inherits. The tool denials every `agent run` session carries are cleared
+// before the adapter sees them; the adapter does not render tool policy yet.
+func TestAntigravitySessionSpawnsThroughRunnerEnvironment(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	var provider *antigravityThroughRunner
+	var report string
+	res, _ := runScriptedSession(t, scriptedSession{
+		workType: "qa", skipSteering: true,
+		provider: func(base agent.HarnessProvider) agent.Provider {
+			provider, report = newAntigravityThroughRunner(t, base, true)
+			return provider
+		},
+	})
+	provider.mu.Lock()
+	spec, spawnErr, spawned := provider.spec, provider.spawnErr, provider.spawned
+	provider.mu.Unlock()
+	if !spawned {
+		t.Fatalf("the runner never reached the adapter: status %q (%s: %s)", res.Status, res.FailureMode, res.Error)
+	}
+	if keys := sessionLocationKeys(spec.Env); len(keys) != 0 {
+		t.Errorf("Spec.Env sets %v; the runner must leave home and configuration locations to the inherited environment", keys)
+	}
+	if spawnErr != nil {
+		t.Fatalf("the adapter refused the session the runner composed: %v", spawnErr)
+	}
+	if spec.Env["DONMAI_SESSION_ID"] == "" {
+		t.Errorf("Spec.Env = %v; want the runner's session variables", spec.Env)
+	}
+	r := readACPAgentReport(t, report)
+	if !r.HasHome || r.Home != home {
+		t.Errorf("the program's HOME = %q (set %v); want the inherited %q", r.Home, r.HasHome, home)
+	}
+	if got := strings.Join(r.Methods, ","); got != "initialize,session/new,session/prompt" {
+		t.Errorf("protocol methods = %s; want initialize,session/new,session/prompt", got)
+	}
+	if res.Status != "completed" {
+		t.Errorf("Status = %q (%s: %s); want completed", res.Status, res.FailureMode, res.Error)
+	}
+}
+
+// TestAntigravitySessionRefusedForToolPolicyAsMerged pins what a session
+// through `agent run` meets today: the runner composes an environment the
+// adapter accepts, and the adapter refuses the session only because it
+// cannot enforce the tool denials every session carries.
+func TestAntigravitySessionRefusedForToolPolicyAsMerged(t *testing.T) {
+	var provider *antigravityThroughRunner
+	var report string
+	res, _ := runScriptedSession(t, scriptedSession{
+		workType: "qa", skipSteering: true,
+		provider: func(base agent.HarnessProvider) agent.Provider {
+			provider, report = newAntigravityThroughRunner(t, base, false)
+			return provider
+		},
+	})
+	provider.mu.Lock()
+	spec, spawnErr, spawned := provider.spec, provider.spawnErr, provider.spawned
+	provider.mu.Unlock()
+	if !spawned {
+		t.Fatalf("the runner never reached the adapter: status %q (%s: %s)", res.Status, res.FailureMode, res.Error)
+	}
+	if len(spec.DisallowedTools) == 0 {
+		t.Fatal("Spec.DisallowedTools is empty; want the default tool denials")
+	}
+	var refused *antigravity.EnvironmentRefusedError
+	if spawnErr == nil || errors.As(spawnErr, &refused) {
+		t.Fatalf("adapter answer = %v; want a refusal for tool policy, not for the environment", spawnErr)
+	}
+	t.Logf("adapter refusal: %v", spawnErr)
+	if _, err := os.Stat(report); err == nil {
+		t.Errorf("the program started; a refused session must not start it")
+	}
+	if res.Status == "completed" {
+		t.Errorf("Status = completed; want the refusal to fail the session")
+	}
+}
+
+// TestSessionSpecEnvUnchangedForOtherHarnesses pins that a harness which does
+// not declare InheritsProcessEnv receives exactly the historical Spec.Env:
+// the host environment composed with the session layer.
+func TestSessionSpecEnvUnchangedForOtherHarnesses(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	session := map[string]string{"DONMAI_SESSION_ID": "s1", "PATH": "/guard:/usr/bin"}
+	base, err := stub.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	composer := env.NewComposer()
+	got := sessionSpecEnv(composer, base, session)
+	want := envToMap(composer.Compose(hostEnv(), agent.Spec{Env: session}))
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Spec.Env for a harness without InheritsProcessEnv differs from the historical composition")
+	}
+	if got["HOME"] != os.Getenv("HOME") {
+		t.Fatalf("Spec.Env HOME = %q; want the host's %q", got["HOME"], os.Getenv("HOME"))
+	}
+}

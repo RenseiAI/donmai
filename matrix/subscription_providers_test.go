@@ -36,8 +36,16 @@ func TestSubscriptionProviders_Rules(t *testing.T) {
 		}
 		return rows
 	}
-	plan := func(p *spRows) *SubscriptionPlan { return &(*p)[1].Plans[0] } // openai-chatgpt "free" (low-cap)
-	openai := func(p *spRows) *SubscriptionIssuer { return &(*p)[1] }
+	openai := func(p *spRows) *SubscriptionIssuer {
+		for i := range *p {
+			if (*p)[i].ID == "openai-chatgpt" {
+				return &(*p)[i]
+			}
+		}
+		t.Fatal("openai-chatgpt issuer missing")
+		return nil
+	}
+	plan := func(p *spRows) *SubscriptionPlan { return &openai(p).Plans[0] } // openai-chatgpt "free" (low-cap)
 	cases := []struct {
 		name   string
 		mutate func(*spRows)

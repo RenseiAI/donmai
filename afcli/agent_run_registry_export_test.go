@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/daemon"
+	"github.com/RenseiAI/donmai/provider/acp"
 )
 
 // canonicalAgentRunProviders is the canonical provider set the agent-run
@@ -27,6 +29,7 @@ var canonicalAgentRunProviders = []agent.ProviderName{
 	agent.ProviderOpenCode,
 	agent.ProviderPi,
 	agent.ProviderShell,
+	agent.ProviderAntigravity,
 }
 
 // TestBuildAgentRunRegistry_DeclaresAllCanonicalProviders is the host-independent
@@ -135,5 +138,24 @@ func TestBuildAgentRunRegistry_ForcedSuccessResolvesAllCanonical(t *testing.T) {
 	}
 	if got := len(reg.Names()); got != len(canonicalAgentRunProviders) {
 		t.Errorf("registry size = %d; want %d", got, len(canonicalAgentRunProviders))
+	}
+}
+
+// TestAntigravityCtorSendsTheEmbeddersIdentity pins the client identity the
+// Antigravity adapter announces: the embedding binary's own name and
+// version, else this binary's default name and the daemon version. It is
+// never another product's, and the session cannot choose it.
+func TestAntigravityCtorSendsTheEmbeddersIdentity(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		hints agentRunCtorHints
+		want  acp.Implementation
+	}{
+		{agentRunCtorHints{ClientName: "embedder", ClientVersion: "1.2.3"}, acp.Implementation{Name: "embedder", Version: "1.2.3"}},
+		{agentRunCtorHints{}, acp.Implementation{Name: "donmai", Version: daemon.Version}},
+	} {
+		if got := antigravityCtorOptions(tc.hints); got.ClientInfo != tc.want || got.BinaryPath != "" {
+			t.Errorf("antigravityCtorOptions(%+v) = %+v; want client %+v and the program found on PATH", tc.hints, got, tc.want)
+		}
 	}
 }

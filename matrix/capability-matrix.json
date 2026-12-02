@@ -4,6 +4,149 @@
   "generatedFrom": "donmai/matrix (go generate ./matrix/...)",
   "harnesses": [
     {
+      "name": "antigravity",
+      "humanLabel": "Antigravity",
+      "family": "agent-runtime",
+      "contractAbi": "harness/v2",
+      "capabilities": {
+        "inject": false,
+        "resume": false,
+        "tools": false,
+        "mcp": false,
+        "allowedToolsList": false,
+        "subagents": false,
+        "parentToolUseId": true,
+        "reasoningEffort": true,
+        "oneShot": false,
+        "nativeJsonMode": false,
+        "toolPermissionFormat": "claude",
+        "streamingTransport": "ndjson",
+        "interactivePty": false,
+        "noticeDelivery": "none",
+        "drives": [
+          "acp"
+        ],
+        "drivesHosts": [
+          "oauth-cli"
+        ],
+        "transport": "subprocess-jsonrpc"
+      },
+      "drives": [
+        "acp"
+      ],
+      "drivesHosts": [
+        "oauth-cli"
+      ],
+      "promptDelivery": [
+        {
+          "id": "antigravity/acp/prompt-v1",
+          "mode": "autonomous",
+          "systemDelivery": "unsupported",
+          "baseAppendDelivery": "unsupported",
+          "baseReplaceDelivery": "unsupported",
+          "contextDelivery": "unsupported",
+          "userDelivery": "acp_session_prompt",
+          "amendmentDelivery": "acp_session_prompt"
+        }
+      ],
+      "toolLifecycle": [
+        {
+          "id": "antigravity/acp/tool-lifecycle-v1",
+          "mode": "autonomous",
+          "toolPluginDelivery": "unsupported",
+          "mcpDelivery": "unsupported",
+          "nativeToolPolicyDelivery": "unsupported",
+          "permissionConfigDelivery": "unsupported",
+          "mcpToolPolicyDelivery": "unsupported",
+          "toolHookDelivery": "unsupported",
+          "lifecycleDelivery": "structured_provider_events",
+          "lifecycleFidelity": "structured",
+          "lifecycleEvents": [
+            "init",
+            "system",
+            "assistant_text",
+            "reasoning",
+            "tool_use",
+            "tool_result",
+            "plan",
+            "subagent",
+            "result"
+          ],
+          "replayDelivery": "structured_event_replay",
+          "replayFidelity": "structured",
+          "replayEvents": [
+            "init",
+            "system",
+            "assistant_text",
+            "reasoning",
+            "tool_use",
+            "tool_result",
+            "plan",
+            "subagent",
+            "result"
+          ],
+          "cleanupDelivery": "handle_stop_and_resource_cleanup",
+          "evidenceTier": "unit_verified",
+          "productionEligible": false
+        }
+      ],
+      "executionSecurity": [
+        {
+          "mode": "autonomous",
+          "toolDenyBaseline": "unavailable",
+          "networkDenyBaseline": "unavailable"
+        }
+      ],
+      "supportV2": {
+        "contractVersion": "harness-support/v2",
+        "axes": [
+          {
+            "axis": "a2a",
+            "level": "unverified"
+          },
+          {
+            "axis": "architecture_intelligence",
+            "level": "unverified"
+          },
+          {
+            "axis": "code_intelligence",
+            "level": "unverified"
+          },
+          {
+            "axis": "credential_delivery",
+            "level": "unverified"
+          },
+          {
+            "axis": "headless_dispatch",
+            "level": "unverified"
+          },
+          {
+            "axis": "interactive_use",
+            "level": "unverified"
+          },
+          {
+            "axis": "local_auth",
+            "level": "unverified"
+          },
+          {
+            "axis": "subagent_control",
+            "dispatchSpawnedWorkspaces": {
+              "level": "unverified",
+              "evidence": null
+            },
+            "harnessNativeControls": {
+              "level": "unverified",
+              "evidence": null
+            }
+          },
+          {
+            "axis": "token_cost_accuracy",
+            "level": "unverified"
+          }
+        ]
+      }
+    },
+    {
       "name": "claude-code",
       "humanLabel": "Claude Code",
       "family": "agent-runtime",
@@ -1670,6 +1813,7 @@
       "contractAbi": "model-endpoint/v1",
       "speaks": [
         "gemini-generate",
+        "acp",
         "openai-chat"
       ],
       "hosts": [
@@ -1704,6 +1848,18 @@
             "GOOGLE_APPLICATION_CREDENTIALS",
             "GOOGLE_VERTEX_PROJECT_ID"
           ]
+        },
+        {
+          "host": "oauth-cli",
+          "protocol": "acp",
+          "authModes": [
+            "host-session"
+          ],
+          "bringsOwnAuth": true,
+          "needsApiKey": false,
+          "costModel": "host-subscription",
+          "baseUrlTmpl": "",
+          "envKeys": []
         },
         {
           "host": "local",
@@ -1970,6 +2126,29 @@
     }
   ],
   "cells": [
+    {
+      "harness": "antigravity",
+      "endpoint": "google",
+      "host": "oauth-cli",
+      "protocol": "acp",
+      "transport": "subprocess-jsonrpc",
+      "authModes": [
+        "host-session"
+      ],
+      "bringsOwnAuth": true,
+      "needsApiKey": false,
+      "costModel": "host-subscription",
+      "oneShot": false,
+      "nativeJsonMode": false,
+      "structuredVia": "none",
+      "legacyProviderId": "antigravity",
+      "provingLanes": [
+        "TestAntigravityHarnessSmoke_StubAgent_CompletedTurn"
+      ],
+      "stability": "experimental",
+      "smoked": false,
+      "emitsSubagentEvents": false
+    },
     {
       "harness": "claude-code",
       "endpoint": "anthropic",
@@ -2353,6 +2532,14 @@
   "denylist": [],
   "legacyAliases": [
     {
+      "providerName": "antigravity",
+      "cell": {
+        "harness": "antigravity",
+        "endpoint": "google",
+        "host": "oauth-cli"
+      }
+    },
+    {
       "providerName": "claude",
       "cell": {
         "harness": "claude-code",
@@ -2445,6 +2632,12 @@
   "realizations": [],
   "capabilities": [],
   "resumeQualification": [
+    {
+      "harness": "antigravity",
+      "adapterVersion": "antigravity/acp/tool-lifecycle-v1",
+      "mode": "autonomous",
+      "resumeQualified": false
+    },
     {
       "harness": "claude-code",
       "adapterVersion": "claude-code/headless/tool-lifecycle-v1",
@@ -2692,6 +2885,124 @@
             "allowance",
             "overage",
             "api-metered"
+          ],
+          "defaults": {
+            "allowApiBilledFallback": false,
+            "allowCredits": false,
+            "allowOverage": false,
+            "guardPercent": 0,
+            "warnAtPercent": [
+              80
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "google-antigravity",
+      "kind": "direct",
+      "displayName": "Antigravity",
+      "loginKinds": [
+        "subscription-login"
+      ],
+      "plans": [
+        {
+          "slug": "free",
+          "displayName": "Free",
+          "allowanceShape": "percent windows",
+          "lowCap": true,
+          "reachableModels": [
+            {
+              "modelProvider": "google",
+              "modelId": "gemini-2.5-pro"
+            }
+          ],
+          "compatibleHarnesses": [
+            "antigravity"
+          ],
+          "billingModes": [
+            "allowance"
+          ],
+          "defaults": {
+            "allowApiBilledFallback": false,
+            "allowCredits": false,
+            "allowOverage": false,
+            "guardPercent": 50,
+            "warnAtPercent": [
+              80
+            ]
+          }
+        },
+        {
+          "slug": "plus",
+          "displayName": "Plus",
+          "allowanceShape": "percent windows",
+          "lowCap": true,
+          "reachableModels": [
+            {
+              "modelProvider": "google",
+              "modelId": "gemini-2.5-pro"
+            }
+          ],
+          "compatibleHarnesses": [
+            "antigravity"
+          ],
+          "billingModes": [
+            "allowance"
+          ],
+          "defaults": {
+            "allowApiBilledFallback": false,
+            "allowCredits": false,
+            "allowOverage": false,
+            "guardPercent": 50,
+            "warnAtPercent": [
+              80
+            ]
+          }
+        },
+        {
+          "slug": "pro",
+          "displayName": "Pro",
+          "allowanceShape": "percent windows",
+          "lowCap": false,
+          "reachableModels": [
+            {
+              "modelProvider": "google",
+              "modelId": "gemini-2.5-pro"
+            }
+          ],
+          "compatibleHarnesses": [
+            "antigravity"
+          ],
+          "billingModes": [
+            "allowance"
+          ],
+          "defaults": {
+            "allowApiBilledFallback": false,
+            "allowCredits": false,
+            "allowOverage": false,
+            "guardPercent": 0,
+            "warnAtPercent": [
+              80
+            ]
+          }
+        },
+        {
+          "slug": "ultra",
+          "displayName": "Ultra",
+          "allowanceShape": "percent windows",
+          "lowCap": false,
+          "reachableModels": [
+            {
+              "modelProvider": "google",
+              "modelId": "gemini-2.5-pro"
+            }
+          ],
+          "compatibleHarnesses": [
+            "antigravity"
+          ],
+          "billingModes": [
+            "allowance"
           ],
           "defaults": {
             "allowApiBilledFallback": false,

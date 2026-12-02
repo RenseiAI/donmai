@@ -361,25 +361,27 @@ func TestExplicitHarnessDenialPrecedesAllSideEffects(t *testing.T) {
 
 // TestRetiredHarnessTokenIsUnknown is the retirement guard: each removed
 // harness token must fail closed as an unknown harness rather than
-// resolving to any registered runtime. "amp" and "agy"/"antigravity" are
-// the literal wire tokens recognizedHarnessToken used to accept; a generic
-// placeholder token would pass this test whether or not those cases were
-// ever restored, so this pins the exact retired strings. Restoring any token
-// (or its provider mapping) flips this test red — see the retirement guard
-// revert proof in the PR description.
+// resolving to any registered runtime, even while the returning
+// "antigravity" runtime is registered. "amp" and "agy" are the literal wire
+// tokens recognizedHarnessToken used to accept and "agy-cli" the retired
+// wrapper's provider name; a generic placeholder token would pass this test
+// whether or not those cases were ever restored, so this pins the exact
+// retired strings.
 func TestRetiredHarnessTokenIsUnknown(t *testing.T) {
 	t.Parallel()
 	registry := selectorRegistry(t,
 		&selectorFakeProvider{name: agent.ProviderCodex, harness: agent.HarnessCodex},
 		&selectorFakeProvider{name: agent.ProviderGemini, harness: agent.HarnessGeminiDirect},
+		&selectorFakeProvider{name: agent.ProviderAntigravity, harness: agent.HarnessAntigravity},
 	)
 	for _, profile := range []ResolvedProfile{
 		{Harness: "amp"},
 		{Harness: "amp", Provider: agent.ProviderName("amp")},
 		{Harness: "agy"},
 		{Harness: "agy", Provider: agent.ProviderGemini},
-		{Harness: "antigravity"},
-		{Harness: "antigravity", Provider: agent.ProviderName("agy-cli")},
+		{Harness: "agy", Provider: agent.ProviderAntigravity},
+		{Harness: "agy-cli"},
+		{Harness: "agy-cli", Provider: agent.ProviderName("agy-cli")},
 		{Harness: "retired-harness"},
 		{Harness: "retired-harness", Provider: "retired-harness"},
 	} {
@@ -388,5 +390,48 @@ func TestRetiredHarnessTokenIsUnknown(t *testing.T) {
 		if !errors.As(err, &denial) || denial.Code != executioncell.DenialUnknownHarness {
 			t.Fatalf("selectExplicitHarness(%+v) error = %v, want HarnessAdmissionError code %q", profile, err, executioncell.DenialUnknownHarness)
 		}
+	}
+	// The retired provider name reaches no runtime through the legacy
+	// provider mapping either.
+	_, err := registry.legacyHarnessSelectionAdapter(ResolvedProfile{Provider: agent.ProviderName("agy-cli")}, "")
+	var denial *HarnessAdmissionError
+	if !errors.As(err, &denial) || denial.Code != executioncell.DenialHarnessUnavailable {
+		t.Fatalf("legacy provider agy-cli error = %v, want HarnessAdmissionError code %q", err, executioncell.DenialHarnessUnavailable)
+	}
+}
+
+// TestAntigravityHarnessTokenResolves pins the returning harness: the
+// contract's name "antigravity" resolves to exactly the registered runtime
+// whose manifest carries that name, whatever the profile's provider says,
+// and is known but unavailable (never unknown) on a host without it.
+func TestAntigravityHarnessTokenResolves(t *testing.T) {
+	t.Parallel()
+	antigravity := &selectorFakeProvider{name: agent.ProviderAntigravity, harness: agent.HarnessAntigravity}
+	registry := selectorRegistry(t,
+		&selectorFakeProvider{name: agent.ProviderGemini, harness: agent.HarnessGeminiDirect},
+		antigravity,
+	)
+	for _, profile := range []ResolvedProfile{
+		{Harness: "antigravity"},
+		{Harness: "antigravity", Provider: agent.ProviderGemini},
+		{Harness: "antigravity", Provider: agent.ProviderName("agy-cli")},
+	} {
+		selection, err := registry.selectExplicitHarness(profile)
+		if err != nil {
+			t.Fatalf("selectExplicitHarness(%+v) error = %v", profile, err)
+		}
+		if selection.Provider != antigravity || selection.Harness.ID != string(agent.HarnessAntigravity) {
+			t.Fatalf("selectExplicitHarness(%+v) = %+v, want the antigravity runtime", profile, selection.Harness)
+		}
+	}
+	legacy, err := registry.legacyHarnessSelectionAdapter(ResolvedProfile{Provider: agent.ProviderAntigravity}, "")
+	if err != nil || legacy.Provider != antigravity {
+		t.Fatalf("legacy provider antigravity = %+v, %v; want the antigravity runtime", legacy.Harness, err)
+	}
+	empty := selectorRegistry(t, &selectorFakeProvider{name: agent.ProviderGemini, harness: agent.HarnessGeminiDirect})
+	_, err = empty.selectExplicitHarness(ResolvedProfile{Harness: "antigravity"})
+	var denial *HarnessAdmissionError
+	if !errors.As(err, &denial) || denial.Code != executioncell.DenialHarnessUnavailable {
+		t.Fatalf("antigravity without a runtime error = %v, want HarnessAdmissionError code %q", err, executioncell.DenialHarnessUnavailable)
 	}
 }
