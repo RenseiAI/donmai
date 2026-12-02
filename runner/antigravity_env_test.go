@@ -31,6 +31,8 @@ type acpAgentReport struct {
 	Methods []string `json:"methods"`
 	Home    string   `json:"home"`
 	HasHome bool     `json:"hasHome"`
+	// EnvKeys are the names (never the values) in the program's environment.
+	EnvKeys []string `json:"envKeys"`
 }
 
 // acpAgentChild answers initialize, session/new and session/prompt; the
@@ -38,6 +40,10 @@ type acpAgentReport struct {
 func acpAgentChild() {
 	report := acpAgentReport{}
 	report.Home, report.HasHome = os.LookupEnv("HOME")
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		report.EnvKeys = append(report.EnvKeys, key)
+	}
 	save := func() {
 		if path := os.Getenv(acpAgentReportEnv); path != "" {
 			b, _ := json.Marshal(report)
@@ -95,7 +101,7 @@ func acpAgentChild() {
 // Spec the runner handed it and the adapter's answer.
 type antigravityThroughRunner struct {
 	agent.HarnessProvider
-	real *antigravity.Provider
+	adapter *antigravity.Provider
 	// clearToolPolicy drops the session's tool denials before the adapter
 	// sees them, standing in for the tool policy rendering the adapter does
 	// not have yet; without it the adapter refuses the session for them.
@@ -107,14 +113,14 @@ type antigravityThroughRunner struct {
 	spawned  bool
 }
 
-func (p *antigravityThroughRunner) Manifest() agent.HarnessManifest  { return p.real.Manifest() }
-func (p *antigravityThroughRunner) Capabilities() agent.Capabilities { return p.real.Capabilities() }
+func (p *antigravityThroughRunner) Manifest() agent.HarnessManifest  { return p.adapter.Manifest() }
+func (p *antigravityThroughRunner) Capabilities() agent.Capabilities { return p.adapter.Capabilities() }
 
 func (p *antigravityThroughRunner) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, error) {
 	if p.clearToolPolicy {
 		spec.DisallowedTools = nil
 	}
-	h, err := p.real.Spawn(ctx, spec)
+	h, err := p.adapter.Spawn(ctx, spec)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.spec, p.spawnErr, p.spawned = spec, err, true
@@ -122,7 +128,7 @@ func (p *antigravityThroughRunner) Spawn(ctx context.Context, spec agent.Spec) (
 }
 
 func (p *antigravityThroughRunner) Resume(ctx context.Context, id string, spec agent.Spec) (agent.Handle, error) {
-	return p.real.Resume(ctx, id, spec)
+	return p.adapter.Resume(ctx, id, spec)
 }
 
 // newAntigravityThroughRunner installs the stand-in program as agy outside
@@ -142,14 +148,14 @@ func newAntigravityThroughRunner(t *testing.T, base agent.HarnessProvider, clear
 	report := filepath.Join(t.TempDir(), "acp-report.json")
 	t.Setenv(testRoleEnv, "acp-agent")
 	t.Setenv(acpAgentReportEnv, report)
-	real, err := antigravity.New(antigravity.Options{
+	adapter, err := antigravity.New(antigravity.Options{
 		ClientInfo: acp.Implementation{Name: "donmai", Version: "0.0.0-test"},
 		BinaryPath: program,
 	})
 	if err != nil {
 		t.Fatalf("antigravity.New: %v", err)
 	}
-	return &antigravityThroughRunner{HarnessProvider: base, real: real, clearToolPolicy: clearToolPolicy}, report
+	return &antigravityThroughRunner{HarnessProvider: base, adapter: adapter, clearToolPolicy: clearToolPolicy}, report
 }
 
 func readACPAgentReport(t *testing.T, path string) acpAgentReport {
@@ -223,6 +229,57 @@ func TestAntigravitySessionSpawnsThroughRunnerEnvironment(t *testing.T) {
 	}
 	if res.Status != "completed" {
 		t.Errorf("Status = %q (%s: %s); want completed", res.Status, res.FailureMode, res.Error)
+	}
+}
+
+// TestAntigravityProgramInheritsOnlyTheFilteredEnvironment pins the
+// inherited layer on this harness's path. The runner composes no host
+// environment for it, so the adapter's own composition is the only filter
+// between the worker's environment and the program: another provider's keys,
+// the control credential and the session read credential never reach the
+// program, a Google key never replaces the host sign-in, and an ordinary
+// variable of the worker still does.
+func TestAntigravityProgramInheritsOnlyTheFilteredEnvironment(t *testing.T) {
+	const ordinary = "DONMAI_RUNNER_TEST_ORDINARY"
+	withheld := []string{
+		"ANTHROPIC_API_KEY", "OPENAI_API_KEY", // two other providers
+		"DONMAI_CONTROL_TOKEN",  // the control credential
+		env.SessionReadTokenEnv, // the session read credential
+		"GEMINI_API_KEY",        // a Google key, withheld for every harness
+		// A Google credential the shared filter passes and only the host
+		// sign-in strip removes.
+		"GOOGLE_APPLICATION_CREDENTIALS",
+	}
+	for _, key := range withheld {
+		t.Setenv(key, "runner-test-withheld")
+	}
+	t.Setenv(ordinary, "inherited")
+	var provider *antigravityThroughRunner
+	var report string
+	res, _ := runScriptedSession(t, scriptedSession{
+		workType: "qa", skipSteering: true,
+		provider: func(base agent.HarnessProvider) agent.Provider {
+			provider, report = newAntigravityThroughRunner(t, base, true)
+			return provider
+		},
+	})
+	provider.mu.Lock()
+	spawnErr := provider.spawnErr
+	provider.mu.Unlock()
+	if spawnErr != nil {
+		t.Fatalf("the adapter refused the session: %v (status %q)", spawnErr, res.Status)
+	}
+	seen := map[string]bool{}
+	for _, key := range readACPAgentReport(t, report).EnvKeys {
+		seen[key] = true
+	}
+	for _, key := range withheld {
+		if seen[key] {
+			t.Errorf("the program's environment carries %s; the inherited layer must withhold it", key)
+		}
+	}
+	if !seen[ordinary] {
+		t.Errorf("the program's environment lacks %s; an ordinary variable of the worker must be inherited", ordinary)
 	}
 }
 

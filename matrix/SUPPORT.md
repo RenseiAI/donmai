@@ -145,10 +145,12 @@ Defaults that never grant; harnesses are a ceiling; unlisted plans are uncatalog
 | anthropic-claude | direct | max | percent windows | no | 0% | claude-code | anthropic/claude-sonnet-5 | allowance > overage > api-metered |
 | anthropic-claude | direct | team | percent windows | no | 0% | claude-code | anthropic/claude-sonnet-5 | allowance > overage > api-metered |
 | anthropic-claude | direct | enterprise | percent windows | no | 0% | claude-code | anthropic/claude-sonnet-5 | allowance > overage > api-metered |
-| google-antigravity | direct | free | percent windows | yes | 50% | antigravity | google/gemini-2.5-pro | allowance |
-| google-antigravity | direct | plus | percent windows | yes | 50% | antigravity | google/gemini-2.5-pro | allowance |
-| google-antigravity | direct | pro | percent windows | no | 0% | antigravity | google/gemini-2.5-pro | allowance |
 | google-antigravity | direct | ultra | percent windows | no | 0% | antigravity | google/gemini-2.5-pro | allowance |
+| google-antigravity | direct | pro | percent windows | no | 0% | antigravity | google/gemini-2.5-pro | allowance |
+| google-antigravity | direct | pro-trial | percent windows | no | 0% | antigravity | google/gemini-2.5-pro | allowance |
+| google-antigravity | direct | plus | percent windows | yes | 50% | antigravity | google/gemini-2.5-pro | allowance |
+| google-antigravity | direct | free | percent windows | yes | 50% | antigravity | google/gemini-2.5-pro | allowance |
+| google-antigravity | direct | enterprise | percent windows | no | 0% | antigravity | google/gemini-2.5-pro | allowance |
 | openai-chatgpt | direct | free | monthly percent | yes | 50% | codex | openai/gpt-6-sol | allowance > credits |
 | openai-chatgpt | direct | go | monthly percent | yes | 50% | codex | openai/gpt-6-sol | allowance > credits |
 | openai-chatgpt | direct | plus | percent windows | yes | 50% | codex | openai/gpt-6-sol | allowance > credits |

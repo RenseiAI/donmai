@@ -1548,6 +1548,11 @@ func piHandshakeMaxAttemptsHint(d *daemon.SessionDetail) int {
 // embedding binary's own client identity (never another product's), and the
 // program found as `agy` on PATH. Construction resolves the program and never
 // runs it; a host without it warns and skips like every other harness.
+// newAntigravityProvider constructs the Antigravity provider. The package's
+// tests replace it, so no test can resolve a program installed on the
+// machine it runs on.
+var newAntigravityProvider = providerantigravity.New
+
 func antigravityCtorOptions(h agentRunCtorHints) providerantigravity.Options {
 	name, version := h.ClientName, h.ClientVersion
 	if name == "" {
@@ -1649,7 +1654,7 @@ func agentRunProviderCtors(hints ...agentRunCtorHints) []providerCtor {
 		// The constructor finds the program and never runs it; absent, it
 		// warns and skips.
 		{name: "antigravity", new: func() (agent.Provider, error) {
-			return providerantigravity.New(antigravityCtorOptions(h))
+			return newAntigravityProvider(antigravityCtorOptions(h))
 		}},
 	}
 }

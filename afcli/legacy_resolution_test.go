@@ -16,7 +16,7 @@ import (
 // identity matches the matrix's LegacyAliasMap. The package move changed
 // import paths only — the resolution behaviour is byte-identical.
 //
-// The eight force-constructed providers come from
+// The ten force-constructed providers come from
 // matrix.HarnessProvidersForParity() (zero-value / New(), no probe), the
 // same set the matrix is harvested from, so the assertion is against the
 // exact instances the matrix is built on.
@@ -38,7 +38,7 @@ func TestLegacyAlias_ProvidersResolveToTheirHarness(t *testing.T) {
 	}
 
 	// The back-compat ProviderNames that must keep resolving (the six P2
-	// names + pi + muse).
+	// names + pi, muse and antigravity).
 	wantNames := []agent.ProviderName{
 		agent.ProviderAntigravity,
 		agent.ProviderClaude,

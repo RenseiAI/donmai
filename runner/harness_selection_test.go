@@ -384,6 +384,16 @@ func TestRetiredHarnessTokenIsUnknown(t *testing.T) {
 		{Harness: "agy-cli", Provider: agent.ProviderName("agy-cli")},
 		{Harness: "retired-harness"},
 		{Harness: "retired-harness", Provider: "retired-harness"},
+		// Only the exact contract name resolves: no case variant, no
+		// surrounding whitespace, and no other name sharing its prefix.
+		{Harness: "Antigravity"},
+		{Harness: "ANTIGRAVITY"},
+		{Harness: " antigravity"},
+		{Harness: "antigravity "},
+		{Harness: "antigravity-x"},
+		{Harness: "antigravity-cli"},
+		{Harness: "antigravityfoo"},
+		{Harness: "antigravityfoo", Provider: agent.ProviderAntigravity},
 	} {
 		_, err := registry.selectExplicitHarness(profile)
 		var denial *HarnessAdmissionError

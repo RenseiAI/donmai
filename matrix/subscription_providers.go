@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/observation"
 )
 
 // SubscriptionIssuer is one subscriptionProviders row: a company or gateway
@@ -71,12 +72,12 @@ var subscriptionIssuers = []issuerSpec{
 		plans: []string{"pro", "max", "team", "enterprise"}, lowCap: []string{"pro"},
 	},
 	{
-		id: "google-antigravity", kind: "direct", name: "Antigravity",
+		id: observation.ProviderGoogleAntigravity, kind: "direct", name: "Antigravity",
 		harnesses: []agent.HarnessName{agent.HarnessAntigravity}, billingModes: []string{"allowance"}, endpoints: []agent.Company{agent.CompanyGoogle},
-		// The program's own sign-in, made by the user. No scanner reports a
-		// plan yet; matching is by reported slug, so these rows apply once
-		// one does and any other slug is uncatalogued.
-		plans: []string{"free", "plus", "pro", "ultra"}, lowCap: []string{"free", "plus"},
+		// The program's own sign-in, made by the user. The plans are the
+		// ones the observation vocabulary accepts for this issuer, so a
+		// reported plan always has a catalogue row.
+		plans: slices.Clone(observation.GoogleAntigravityPlans), lowCap: []string{"free", "plus"},
 	},
 }
 

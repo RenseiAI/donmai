@@ -119,3 +119,39 @@ func TestSubscriptionProviders_MatrixJSONMatchesFullDocument(t *testing.T) {
 		t.Fatalf("subscriptionProviders = %s (err %v); want a non-empty array, every issuer with plans, no nulls", arrays[0].String(), err)
 	}
 }
+
+// TestSubscriptionIssuers_EveryHostSignInCellHasAnIssuer pins the direction
+// the issuer validation does not check: a cell driven on the user's own
+// sign-in has an issuer naming its harness and endpoint, so a reported plan
+// of that sign-in always finds its catalogue row.
+func TestSubscriptionIssuers_EveryHostSignInCellHasAnIssuer(t *testing.T) {
+	t.Parallel()
+	built, err := Build()
+	if err != nil {
+		t.Fatalf("Build(): %v", err)
+	}
+	issued := map[CellKey]bool{}
+	for _, spec := range subscriptionIssuers {
+		for _, c := range built.Matrix.Cells {
+			if slices.Contains(spec.harnesses, c.Harness) && slices.Contains(spec.endpoints, c.Endpoint) {
+				issued[c.Key()] = true
+			}
+		}
+	}
+	// Muse's sign-in has no catalogued issuer yet; the exception is named
+	// here so a new host sign-in cell cannot join it silently.
+	noIssuerYet := map[agent.HarnessName]bool{agent.HarnessMuse: true}
+	checked := 0
+	for _, c := range built.Matrix.Cells {
+		if c.Host != agent.HostOAuthCLI || !slices.Equal(c.AuthModes, []agent.AuthMode{agent.AuthHostSession}) || noIssuerYet[c.Harness] {
+			continue
+		}
+		checked++
+		if !issued[c.Key()] {
+			t.Errorf("host sign-in cell %+v has no subscription issuer", c.Key())
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no host sign-in cell checked")
+	}
+}

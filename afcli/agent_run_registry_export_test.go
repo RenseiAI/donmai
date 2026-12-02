@@ -1,6 +1,8 @@
 package afcli
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"testing"
@@ -36,7 +38,7 @@ var canonicalAgentRunProviders = []agent.ProviderName{
 // no-behavior-change proof: the single-source ctor list (agentRunProviderCtors)
 // enumerates EXACTLY the canonical ProviderNames — no more, no fewer —
 // regardless of what is probe-available on this host. Every embedder that
-// calls BuildAgentRunRegistry gets the same nine providers with no forked
+// calls BuildAgentRunRegistry gets the same ten providers with no forked
 // list to drift.
 func TestBuildAgentRunRegistry_DeclaresAllCanonicalProviders(t *testing.T) {
 	t.Parallel()
@@ -95,7 +97,7 @@ func TestBuildAgentRunRegistry_PublicEqualsInternal(t *testing.T) {
 			pub, internal)
 	}
 
-	// Every resolved provider must be one of the canonical nine — the
+	// Every resolved provider must be one of the canonical ten — the
 	// registry never resolves a name outside the single-source set.
 	canon := map[agent.ProviderName]bool{}
 	for _, p := range canonicalAgentRunProviders {
@@ -103,7 +105,7 @@ func TestBuildAgentRunRegistry_PublicEqualsInternal(t *testing.T) {
 	}
 	for _, n := range pub {
 		if !canon[n] {
-			t.Errorf("registry resolved unexpected provider %q (not in the canonical eight)", n)
+			t.Errorf("registry resolved unexpected provider %q (not in the canonical set)", n)
 		}
 	}
 }
@@ -156,6 +158,29 @@ func TestAntigravityCtorSendsTheEmbeddersIdentity(t *testing.T) {
 	} {
 		if got := antigravityCtorOptions(tc.hints); got.ClientInfo != tc.want || got.BinaryPath != "" {
 			t.Errorf("antigravityCtorOptions(%+v) = %+v; want client %+v and the program found on PATH", tc.hints, got, tc.want)
+		}
+	}
+}
+
+// TestAgentRunRegistryNeverResolvesTheAntigravityProgramInTests pins the
+// isolation every registry built by this package's tests relies on: with a
+// file named like the program first on PATH (an inert script this test
+// writes, never run), the registry still finds no Antigravity runtime, so no
+// test can resolve or start a program installed on the machine.
+func TestAgentRunRegistryNeverResolvesTheAntigravityProgramInTests(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "agy"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil { //nolint:gosec // G306: an inert test script.
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	for name, reg := range map[string]interface {
+		Resolve(agent.ProviderName) (agent.Provider, error)
+	}{
+		"BuildAgentRunRegistry":    BuildAgentRunRegistry(quietLogger()),
+		"buildRegistryForAgentRun": buildRegistryForAgentRun(quietLogger(), agentRunCtorHints{}, "donmai"),
+	} {
+		if p, err := reg.Resolve(agent.ProviderAntigravity); err == nil {
+			t.Errorf("%s resolved the antigravity runtime %T from PATH; tests must never resolve the program", name, p)
 		}
 	}
 }

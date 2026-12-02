@@ -2907,10 +2907,10 @@
       ],
       "plans": [
         {
-          "slug": "free",
-          "displayName": "Free",
+          "slug": "ultra",
+          "displayName": "Ultra",
           "allowanceShape": "percent windows",
-          "lowCap": true,
+          "lowCap": false,
           "reachableModels": [
             {
               "modelProvider": "google",
@@ -2927,34 +2927,7 @@
             "allowApiBilledFallback": false,
             "allowCredits": false,
             "allowOverage": false,
-            "guardPercent": 50,
-            "warnAtPercent": [
-              80
-            ]
-          }
-        },
-        {
-          "slug": "plus",
-          "displayName": "Plus",
-          "allowanceShape": "percent windows",
-          "lowCap": true,
-          "reachableModels": [
-            {
-              "modelProvider": "google",
-              "modelId": "gemini-2.5-pro"
-            }
-          ],
-          "compatibleHarnesses": [
-            "antigravity"
-          ],
-          "billingModes": [
-            "allowance"
-          ],
-          "defaults": {
-            "allowApiBilledFallback": false,
-            "allowCredits": false,
-            "allowOverage": false,
-            "guardPercent": 50,
+            "guardPercent": 0,
             "warnAtPercent": [
               80
             ]
@@ -2988,8 +2961,89 @@
           }
         },
         {
-          "slug": "ultra",
-          "displayName": "Ultra",
+          "slug": "pro-trial",
+          "displayName": "Pro-trial",
+          "allowanceShape": "percent windows",
+          "lowCap": false,
+          "reachableModels": [
+            {
+              "modelProvider": "google",
+              "modelId": "gemini-2.5-pro"
+            }
+          ],
+          "compatibleHarnesses": [
+            "antigravity"
+          ],
+          "billingModes": [
+            "allowance"
+          ],
+          "defaults": {
+            "allowApiBilledFallback": false,
+            "allowCredits": false,
+            "allowOverage": false,
+            "guardPercent": 0,
+            "warnAtPercent": [
+              80
+            ]
+          }
+        },
+        {
+          "slug": "plus",
+          "displayName": "Plus",
+          "allowanceShape": "percent windows",
+          "lowCap": true,
+          "reachableModels": [
+            {
+              "modelProvider": "google",
+              "modelId": "gemini-2.5-pro"
+            }
+          ],
+          "compatibleHarnesses": [
+            "antigravity"
+          ],
+          "billingModes": [
+            "allowance"
+          ],
+          "defaults": {
+            "allowApiBilledFallback": false,
+            "allowCredits": false,
+            "allowOverage": false,
+            "guardPercent": 50,
+            "warnAtPercent": [
+              80
+            ]
+          }
+        },
+        {
+          "slug": "free",
+          "displayName": "Free",
+          "allowanceShape": "percent windows",
+          "lowCap": true,
+          "reachableModels": [
+            {
+              "modelProvider": "google",
+              "modelId": "gemini-2.5-pro"
+            }
+          ],
+          "compatibleHarnesses": [
+            "antigravity"
+          ],
+          "billingModes": [
+            "allowance"
+          ],
+          "defaults": {
+            "allowApiBilledFallback": false,
+            "allowCredits": false,
+            "allowOverage": false,
+            "guardPercent": 50,
+            "warnAtPercent": [
+              80
+            ]
+          }
+        },
+        {
+          "slug": "enterprise",
+          "displayName": "Enterprise",
           "allowanceShape": "percent windows",
           "lowCap": false,
           "reachableModels": [
