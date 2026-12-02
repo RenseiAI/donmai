@@ -129,8 +129,16 @@ func (a AgentCapabilities) CanAddDirectories() bool {
 	return present(a.SessionCapabilities.AdditionalDirectories)
 }
 
+// Auth method types.
+const (
+	AuthMethodTypeAgent    = "agent"
+	AuthMethodTypeTerminal = "terminal"
+)
+
 // AuthMethod is one entry of initialize's authMethods. Type is empty or
-// "agent" for methods the agent completes through authenticate.
+// "agent" for methods the agent completes through authenticate, and
+// "terminal" for methods the client completes by running the agent program
+// interactively; those are never passed to authenticate.
 type AuthMethod struct {
 	ID          string          `json:"id"`
 	Name        string          `json:"name"`

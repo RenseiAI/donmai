@@ -69,8 +69,11 @@ type Options struct {
 	OnUnknown func(UnknownMessage)
 
 	// OnProtocolError receives non-fatal protocol faults: *FrameError,
-	// *UnmatchedResponseError, and permission answers the client had to
-	// refuse. Optional; they are counted either way.
+	// *UpdateDecodeError (with the dropped update's raw JSON),
+	// *UnmatchedResponseError, *CallbackPanicError, and permission answers
+	// the client had to refuse. Optional; they are counted either way. The
+	// errors can carry agent text, which during sign-in may include a URL
+	// or a code: do not log them at default levels.
 	OnProtocolError func(error)
 
 	// MaxMessageBytes bounds one inbound message. Zero means
@@ -87,11 +90,13 @@ type Stats struct {
 	MalformedFrames      int64
 	UnmatchedResponses   int64
 	LateResponses        int64
+	// CallbackPanics counts panics recovered from caller callbacks.
+	CallbackPanics int64
 }
 
 type stats struct {
 	unknownUpdates, unknownNotifications, unknownRequests atomic.Int64
-	malformed, unmatched, late                            atomic.Int64
+	malformed, unmatched, late, panics                    atomic.Int64
 }
 
 // inflight is an agent request being served.
@@ -111,12 +116,14 @@ type Client struct {
 	r        io.ReadCloser
 	w        io.WriteCloser
 
-	wmu    sync.Mutex
-	nextID atomic.Int64
+	wmu         sync.Mutex
+	nextID      atomic.Int64
+	inputClosed atomic.Bool
 
 	mu            sync.Mutex
 	pending       map[int64]chan inbound
 	abandoned     map[int64]struct{}
+	abandonOrder  []int64
 	inflight      map[string]*inflight
 	cancelled     map[string]bool
 	activePrompts map[string]int
@@ -189,12 +196,15 @@ func (c *Client) Stats() Stats {
 		MalformedFrames:      c.stats.malformed.Load(),
 		UnmatchedResponses:   c.stats.unmatched.Load(),
 		LateResponses:        c.stats.late.Load(),
+		CallbackPanics:       c.stats.panics.Load(),
 	}
 }
 
 // Close ends the connection, fails calls in flight with ErrClosed, cancels
-// handlers serving agent requests and waits for every goroutine the client
-// started. It is safe to call more than once.
+// the contexts of handlers serving agent requests and waits for them to
+// return, and for every goroutine the client started. A handler that
+// ignores its context therefore delays Close. It is safe to call more than
+// once.
 func (c *Client) Close() error {
 	c.shutdown(ErrClientClosed)
 	_ = c.r.Close()
@@ -212,6 +222,9 @@ func (c *Client) shutdown(cause error) {
 		c.closeErr = fmt.Errorf("%w: %w", ErrClosed, cause)
 		close(c.done)
 		c.mu.Lock()
+		// Late answers can no longer arrive; forget the abandoned ids.
+		c.abandoned = map[int64]struct{}{}
+		c.abandonOrder = nil
 		open := make([]*inflight, 0, len(c.inflight))
 		for _, f := range c.inflight {
 			open = append(open, f)
@@ -225,10 +238,11 @@ func (c *Client) shutdown(cause error) {
 }
 
 // closeInput closes the agent's input so it can exit on its own, while
-// messages it still sends are read.
+// messages it still sends are read. It does not take the write lock: a
+// write blocked on an agent that stopped reading must not delay it, and
+// closing the pipe is what unblocks that write.
 func (c *Client) closeInput() {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
+	c.inputClosed.Store(true)
 	_ = c.w.Close()
 }
 
@@ -311,15 +325,20 @@ func (c *Client) Authenticate(ctx context.Context, methodID string) error {
 	if err != nil {
 		return err
 	}
-	found := false
-	for _, m := range a.AuthMethods {
-		if m.ID == methodID {
-			found = true
+	var method *AuthMethod
+	for i := range a.AuthMethods {
+		if a.AuthMethods[i].ID == methodID {
+			method = &a.AuthMethods[i]
 			break
 		}
 	}
-	if !found {
+	if method == nil {
 		return fmt.Errorf("%w: %q", ErrUnknownAuthMethod, methodID)
+	}
+	if method.Type == AuthMethodTypeTerminal {
+		// The schema: the client runs the agent program as a separate
+		// interactive process, "without passing this method to authenticate".
+		return fmt.Errorf("%w: %q", ErrTerminalAuthMethod, methodID)
 	}
 	return c.call(ctx, MethodAuthenticate, map[string]string{"methodId": methodID}, nil, nil)
 }
@@ -580,7 +599,12 @@ func (c *Client) Prompt(ctx context.Context, req PromptRequest) (PromptResponse,
 // "cancelled" without calling Options.RequestPermission.
 func (c *Client) Cancel(sessionID string) error {
 	c.mu.Lock()
-	c.cancelled[sessionID] = true
+	// Only a running turn is cancelled. A Cancel that arrives when no Prompt
+	// is in flight (a stop pressed just as a turn ended) must not answer the
+	// next turn's permission requests.
+	if c.activePrompts[sessionID] > 0 {
+		c.cancelled[sessionID] = true
+	}
 	var open []*inflight
 	for _, f := range c.inflight {
 		if f.method == MethodSessionRequestPermission && f.sessionID == sessionID {

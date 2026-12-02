@@ -51,5 +51,35 @@
 //
 // The client holds no credentials and no product identity of its own: the
 // caller passes [Options.ClientInfo], and any secret an agent needs reaches
-// it through the environment of the command the caller builds.
+// it through the environment of the command the caller builds. A nil
+// cmd.Env passes the caller's whole environment to the agent, so build it
+// explicitly. The agent's standard error is discarded unless the caller
+// sets cmd.Stderr (see [Start]).
+//
+// # Callbacks and concurrency
+//
+// [Options.OnUpdate], [Options.OnUnknown] and [Options.OnProtocolError] run
+// on the goroutine that reads the connection: they must not block, and
+// must not wait on a call to the same client. Request handlers
+// (permission, file, terminal) each run on their own goroutine. A panic in
+// any callback is recovered: a request gets a JSON-RPC internal error, and
+// the panic is reported as a *[CallbackPanicError]; the connection stays
+// open. [Client.Close] and [Process.Shutdown] cancel handler contexts and
+// wait for the handlers to return.
+//
+// # Stopping a turn
+//
+// For a clean stop call [Client.Cancel] and keep waiting on
+// [Client.Prompt]: the agent answers with stop reason "cancelled". If the
+// context passed to Prompt ends first, Prompt sends session/cancel and
+// returns at once; the agent's cancelled answer arrives later and is
+// counted in [Stats].LateResponses.
+//
+// # Faults and logging
+//
+// A session/update of a known kind with a body that does not match the
+// schema is not delivered; the client reports it to OnProtocolError as an
+// *[UpdateDecodeError] carrying the raw update. *[FrameError] and
+// *[RPCError] strings carry agent text, which during sign-in can include a
+// URL or a code: callers must not log them at default levels.
 package acp

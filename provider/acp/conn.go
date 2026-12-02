@@ -15,6 +15,14 @@ import (
 // Options.MaxMessageBytes is zero.
 const DefaultMaxMessageBytes = 16 << 20
 
+// MaxAbandonedRequests bounds how many abandoned request ids (calls whose
+// context ended before the answer) the client remembers so that a late
+// answer is counted as late rather than reported as unmatched. When more
+// are abandoned the oldest is forgotten first, and its answer, if it ever
+// comes, is reported as an *UnmatchedResponseError. The set is emptied when
+// the connection ends.
+const MaxAbandonedRequests = 1024
+
 const framePrefixBytes = 256
 
 // wireError is the JSON-RPC error object.
@@ -133,10 +141,30 @@ func (c *Client) reportMalformed(line []byte, err error) {
 	c.report(&FrameError{Prefix: append([]byte(nil), prefix...), Size: len(line), Err: err})
 }
 
+// report passes a non-fatal fault to OnProtocolError. A panic in the hook
+// is recovered and counted; there is nowhere left to report it.
 func (c *Client) report(err error) {
-	if c.opts.OnProtocolError != nil {
-		c.opts.OnProtocolError(err)
+	if c.opts.OnProtocolError == nil {
+		return
 	}
+	defer func() {
+		if recover() != nil {
+			c.stats.panics.Add(1)
+		}
+	}()
+	c.opts.OnProtocolError(err)
+}
+
+// guard runs a caller callback that returns nothing, recovering a panic and
+// reporting it as a *CallbackPanicError.
+func (c *Client) guard(name string, fn func()) {
+	defer func() {
+		if v := recover(); v != nil {
+			c.stats.panics.Add(1)
+			c.report(&CallbackPanicError{Callback: name, Value: v})
+		}
+	}()
+	fn()
 }
 
 func (c *Client) handleResponse(m inbound) {
@@ -193,8 +221,13 @@ func (c *Client) call(ctx context.Context, method string, params, out any, onAba
 		c.mu.Lock()
 		_, stillPending := c.pending[id]
 		delete(c.pending, id)
-		if stillPending {
+		if stillPending && c.Err() == nil {
 			c.abandoned[id] = struct{}{}
+			c.abandonOrder = append(c.abandonOrder, id)
+			for len(c.abandonOrder) > MaxAbandonedRequests {
+				delete(c.abandoned, c.abandonOrder[0])
+				c.abandonOrder = c.abandonOrder[1:]
+			}
 		}
 		c.mu.Unlock()
 		if !stillPending {
@@ -256,7 +289,11 @@ func (c *Client) respond(id json.RawMessage, result any, rerr error) error {
 // toWireError maps a handler error to a JSON-RPC error object.
 func toWireError(err error) *wireError {
 	var r *RPCError
+	var p *CallbackPanicError
 	switch {
+	case errors.As(err, &p):
+		// The panic value stays local; the agent learns only that it failed.
+		return &wireError{Code: CodeInternalError, Message: "client handler failed"}
 	case errors.As(err, &r):
 		return &wireError{Code: r.Code, Message: r.Message, Data: r.Data}
 	case errors.Is(err, context.Canceled):
@@ -281,9 +318,15 @@ func (c *Client) write(v any) error {
 	if err := c.Err(); err != nil {
 		return err
 	}
+	if c.inputClosed.Load() {
+		return fmt.Errorf("%w: %w", ErrClosed, ErrClientClosed)
+	}
 	if _, err := c.w.Write(b); err != nil {
 		if cerr := c.Err(); cerr != nil {
 			return cerr
+		}
+		if c.inputClosed.Load() {
+			return fmt.Errorf("%w: %w", ErrClosed, ErrClientClosed)
 		}
 		return fmt.Errorf("acp: write: %w", err)
 	}

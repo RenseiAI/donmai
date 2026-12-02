@@ -23,11 +23,23 @@ type Process struct {
 
 // Start launches cmd and connects a Client to it. The caller builds cmd:
 // program path, arguments, working directory, environment and standard
-// error (left nil, it is discarded). cmd.Stdin and cmd.Stdout must be nil;
-// Start owns them.
+// error. cmd.Stdin and cmd.Stdout must be nil; Start owns them.
 //
-// End the process with Shutdown. If the agent exits on its own, calls in
-// flight fail with ErrClosed and Exited is closed.
+// Environment: a nil cmd.Env passes this whole process's environment to
+// the agent. Build cmd.Env explicitly with only what the agent needs.
+//
+// Standard error: a nil cmd.Stderr is discarded. To keep a bounded tail,
+// set cmd.Stderr to a writer that retains only the last N bytes. A writer
+// that is not an *os.File makes cmd.Wait wait until every holder of the
+// pipe closes it; set cmd.WaitDelay to bound that.
+//
+// End the process with Shutdown. If the agent exits on its own, its output
+// reaches end of file, calls in flight fail with ErrClosed wrapping io.EOF,
+// and Exited is closed. A grandchild the agent started that keeps the
+// agent's output open delays that end of file: calls in flight then stay
+// blocked until their context ends or Shutdown or Close runs, while Exited
+// is already closed. This package does not put the agent in its own
+// process group; set cmd.SysProcAttr for that.
 func Start(cmd *exec.Cmd, opts Options) (*Process, error) {
 	if cmd.Stdin != nil || cmd.Stdout != nil {
 		return nil, errors.New("acp: Start owns cmd.Stdin and cmd.Stdout; leave them nil")
@@ -86,8 +98,11 @@ func (p *Process) Pid() int { return p.cmd.Process.Pid }
 
 // Shutdown ends the session with the agent: it closes the agent's input so
 // the agent can exit on its own, waits for it until ctx ends, then kills it,
-// and finally closes the Client. It returns the process's exit error and
-// is safe to call more than once.
+// and finally closes the Client, which waits for the caller's handlers
+// serving agent requests to return. Closing the input does not wait for a
+// write in progress, so an agent that stopped reading cannot hold Shutdown
+// past ctx; the blocked call fails with ErrClosed. It returns the
+// process's exit error and is safe to call more than once.
 func (p *Process) Shutdown(ctx context.Context) error {
 	p.stopOnce.Do(func() {
 		p.closeInput()

@@ -41,9 +41,17 @@ var (
 	// ErrUnknownAuthMethod is returned by Authenticate for a method id the
 	// agent did not list in initialize.
 	ErrUnknownAuthMethod = errors.New("acp: auth method not advertised by the agent")
+
+	// ErrTerminalAuthMethod is returned by Authenticate for a method the
+	// agent advertised with type "terminal", which the specification says
+	// is never passed to authenticate. Nothing is sent.
+	ErrTerminalAuthMethod = errors.New("acp: terminal auth methods are not passed to authenticate")
 )
 
-// RPCError is a JSON-RPC error answer from the agent.
+// RPCError is a JSON-RPC error: an answer from the agent, or one a handler
+// returns to choose the code of its answer. Message and Data are the
+// agent's own text, which during sign-in can include a URL or a code; do
+// not log them at default levels.
 type RPCError struct {
 	Method  string
 	Code    int
@@ -92,7 +100,8 @@ func (e *CapabilityError) Unwrap() error { return ErrCapabilityNotAdvertised }
 
 // FrameError reports an inbound line that is not a JSON-RPC message. The
 // line is skipped and the connection continues. Prefix holds at most the
-// first 256 bytes of the line.
+// first 256 bytes of the line; it is agent output, which during sign-in
+// can include a URL or a code, so do not log it at default levels.
 type FrameError struct {
 	Prefix []byte
 	Size   int
@@ -125,4 +134,34 @@ type UnmatchedResponseError struct {
 
 func (e *UnmatchedResponseError) Error() string {
 	return fmt.Sprintf("acp: response with id %s matches no request in flight", e.ID)
+}
+
+// UpdateDecodeError reports a session/update of a kind this package types
+// whose body does not match the schema (for example one field of the wrong
+// type). The update is not delivered to OnUpdate; Raw keeps the whole
+// update object so the caller can still inspect it. It is counted as a
+// malformed frame.
+type UpdateDecodeError struct {
+	SessionID string
+	Kind      string
+	Raw       json.RawMessage
+	Err       error
+}
+
+func (e *UpdateDecodeError) Error() string {
+	return fmt.Sprintf("acp: session/update of kind %q does not match the schema: %v", e.Kind, e.Err)
+}
+
+func (e *UpdateDecodeError) Unwrap() error { return e.Err }
+
+// CallbackPanicError reports a panic recovered from a caller callback. An
+// agent request whose handler panicked is answered with an internal error;
+// the connection stays open.
+type CallbackPanicError struct {
+	Callback string
+	Value    any
+}
+
+func (e *CallbackPanicError) Error() string {
+	return fmt.Sprintf("acp: %s panicked: %v", e.Callback, e.Value)
 }

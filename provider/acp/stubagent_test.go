@@ -6,6 +6,8 @@ package acp_test
 //
 // Flags (comma-separated in stubAgentEnv):
 //
+//	deaf=N      never read input; sleep N seconds (default 30)
+//	grandchild  start a deaf child holding this process's output, then exit
 //	version=N   answer initialize with protocol version N (default 1)
 //	auth        session/new fails with -32000 until authenticate("test-key")
 //	garbage     write a non-JSON line and a JSON non-message before answering initialize
@@ -29,6 +31,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,6 +75,29 @@ func runStubAgent(spec string, in io.Reader, out io.Writer) int {
 	for _, f := range strings.Split(spec, ",") {
 		k, v, _ := strings.Cut(f, "=")
 		a.flags[k] = v
+	}
+	switch {
+	case a.has("deaf"):
+		// Never read input, so the client's writes fill the pipe.
+		secs := 30
+		if v := a.flags["deaf"]; v != "" {
+			_, _ = fmt.Sscanf(v, "%d", &secs)
+		}
+		time.Sleep(time.Duration(secs) * time.Second)
+		return 0
+	case a.has("grandchild"):
+		// Start a deaf child that inherits this process's output, then exit.
+		exe, err := os.Executable()
+		if err != nil {
+			return 1
+		}
+		cmd := exec.Command(exe, "-test.run=^$") //nolint:gosec // re-executes this test binary
+		cmd.Env = append(os.Environ(), stubAgentEnv+"=deaf=3")
+		cmd.Stdout = out
+		if err := cmd.Start(); err != nil {
+			return 1
+		}
+		return 0
 	}
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)

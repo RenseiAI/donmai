@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -31,14 +32,20 @@ func (c *Client) handleNotification(m inbound) {
 		}
 		u, err := decodeSessionUpdate(p.Update)
 		if err != nil {
-			c.reportMalformed(p.Update, err)
+			var head struct {
+				Kind string `json:"sessionUpdate"`
+			}
+			_ = json.Unmarshal(p.Update, &head)
+			c.stats.malformed.Add(1)
+			c.report(&UpdateDecodeError{SessionID: p.SessionID, Kind: head.Kind, Raw: p.Update, Err: err})
 			return
 		}
 		if !u.Known() {
 			c.stats.unknownUpdates.Add(1)
 		}
 		if c.opts.OnUpdate != nil {
-			c.opts.OnUpdate(SessionNotification{SessionID: p.SessionID, Update: u})
+			n := SessionNotification{SessionID: p.SessionID, Update: u}
+			c.guard("OnUpdate", func() { c.opts.OnUpdate(n) })
 		}
 	case MethodCancelRequest:
 		var p struct {
@@ -57,7 +64,7 @@ func (c *Client) handleNotification(m inbound) {
 	default:
 		c.stats.unknownNotifications.Add(1)
 		if c.opts.OnUnknown != nil {
-			c.opts.OnUnknown(UnknownMessage{Method: m.Method, Params: m.Params})
+			c.guard("OnUnknown", func() { c.opts.OnUnknown(UnknownMessage{Method: m.Method, Params: m.Params}) })
 		}
 	}
 }
@@ -75,9 +82,9 @@ func (c *Client) handleRequest(m inbound) {
 	if run == nil {
 		c.stats.unknownRequests.Add(1)
 		if c.opts.OnUnknown != nil {
-			c.opts.OnUnknown(UnknownMessage{Method: m.Method, Params: m.Params, IsRequest: true})
+			c.guard("OnUnknown", func() { c.opts.OnUnknown(UnknownMessage{Method: m.Method, Params: m.Params, IsRequest: true}) })
 		}
-		_ = c.respond(m.ID, nil, &RPCError{Code: CodeMethodNotFound, Message: "method not found: " + m.Method})
+		_ = c.respond(m.ID, nil, &RPCError{Method: m.Method, Code: CodeMethodNotFound, Message: "method not found: " + m.Method})
 		return
 	}
 
@@ -113,14 +120,43 @@ func (c *Client) handleRequest(m inbound) {
 			}
 			c.mu.Unlock()
 		}()
-		res, err := run(ctx)
+		res, err := c.serve(ctx, f.method, run)
 		c.answer(f, res, err)
 	}()
 }
 
-// answer sends the one response an agent request gets.
+// serve runs a request handler, turning a panic in the caller's code into
+// a *CallbackPanicError so the request gets an internal error and the
+// connection stays open.
+func (c *Client) serve(ctx context.Context, method string, run serveFunc) (res any, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			c.stats.panics.Add(1)
+			perr := &CallbackPanicError{Callback: "handler for " + method, Value: v}
+			c.report(perr)
+			res, err = nil, perr
+		}
+	}()
+	return run(ctx)
+}
+
+// answer sends the one response an agent request gets. An *RPCError
+// without a method name gets the request's.
 func (c *Client) answer(f *inflight, result any, err error) {
+	err = withMethod(err, f.method)
 	f.once.Do(func() { _ = c.respond(f.id, result, err) })
+}
+
+// withMethod returns err with the method name filled in when err is an
+// *RPCError that has none, so its text names the request it answers.
+func withMethod(err error, method string) error {
+	var r *RPCError
+	if errors.As(err, &r) && r.Method == "" {
+		named := *r
+		named.Method = method
+		return &named
+	}
+	return err
 }
 
 func decodeParams(raw json.RawMessage, v any) error {
@@ -152,7 +188,7 @@ func (c *Client) route(m inbound) serveFunc {
 			}
 			if err := validOutcome(req, out); err != nil {
 				c.report(err)
-				return nil, &RPCError{Code: CodeInternalError, Message: err.Error()}
+				return nil, &RPCError{Method: MethodSessionRequestPermission, Code: CodeInternalError, Message: err.Error()}
 			}
 			return map[string]any{"outcome": out}, nil
 		}
