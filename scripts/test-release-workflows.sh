@@ -396,13 +396,26 @@ grep -Fq 'publish_homebrew_cask=' "${verify_script}" || fail 'common verifier do
 grep -Fq 'GORELEASER_MAKE_LATEST' "${root_dir}/.goreleaser.yaml" || fail 'GoReleaser latest policy is not wired to the verified release policy'
 grep -Fq 'GORELEASER_PUBLISH_HOMEBREW' "${root_dir}/.goreleaser.yaml" || fail 'GoReleaser Homebrew policy is not wired to the verified release policy'
 grep -Fq 'skip_upload:' "${root_dir}/.goreleaser.yaml" || fail 'GoReleaser Homebrew publisher cannot be skipped for safe retries'
+grep -Fq 'install_steps:' "${root_dir}/.goreleaser.yaml" || fail 'Homebrew cask does not use declarative install steps (postflight_steps)'
 grep -Fq 'com.apple.quarantine' "${root_dir}/.goreleaser.yaml" || fail 'Homebrew cask install hook does not clear the quarantine flag'
 ruby -ryaml - "${root_dir}/.goreleaser.yaml" <<'RUBY'
 config = YAML.safe_load(File.read(ARGV.fetch(0)), permitted_classes: [], permitted_symbols: [], aliases: false)
 cask = config.fetch('homebrew_casks').fetch(0)
-hook = cask.fetch('hooks').fetch('post').fetch('install')
-abort 'FAIL: cask post-install hook does not clear the quarantine flag' unless hook.include?('com.apple.quarantine')
-abort 'FAIL: cask post-install hook does not target the staged binary' unless hook.include?('staged_path')
+hooks = cask.fetch('hooks', {})
+post = hooks.fetch('post', {})
+pre = hooks.fetch('pre', {})
+# The deprecated `install`/`uninstall` hooks render as legacy `postflight`,
+# `preflight`, `uninstall_postflight` Ruby blocks, which Homebrew deprecates.
+# Only the `_steps` hooks render as the structured `*_steps` stanzas.
+abort 'FAIL: cask uses deprecated post-install hook (renders as postflight)' if post['install'].to_s.strip != ''
+abort 'FAIL: cask uses deprecated pre-install hook (renders as preflight)' if pre['install'].to_s.strip != ''
+abort 'FAIL: cask uses deprecated post-uninstall hook' if post['uninstall'].to_s.strip != ''
+abort 'FAIL: cask uses deprecated pre-uninstall hook' if pre['uninstall'].to_s.strip != ''
+steps = post.fetch('install_steps', '').to_s
+abort 'FAIL: cask post-install steps do not clear the quarantine flag' unless steps.include?('com.apple.quarantine')
+abort 'FAIL: cask post-install steps do not target the staged binary' unless steps.include?('StagedPath')
+abort 'FAIL: cask post-install steps must use the declarative run step' unless steps.include?('run ')
+abort 'FAIL: cask post-install steps must not use legacy system_command' if steps.include?('system_command')
 RUBY
 grep -Fq 'runner.temp }}/goreleaser.yaml' "${root_dir}/.github/workflows/release.yml" || fail 'manual retries can fall back to an older GoReleaser publication policy'
 grep -Fq 'binary_signs:' "${root_dir}/.goreleaser.yaml" || fail 'Apple signing is not in the pre-archive binary signing pipe'
@@ -411,7 +424,7 @@ grep -Fq 'donmai-darwin' "${root_dir}/.goreleaser.yaml" || fail 'Apple signing i
 certificate_count=$(grep -Fc 'certificate: "${artifact}.pem"' "${root_dir}/.goreleaser.yaml")
 [[ "${certificate_count}" == 2 ]] || fail 'archive and checksum certificates are not both registered with GoReleaser'
 grep -Fq 'install -m 0755 scripts/sign-and-notarize.sh' "${root_dir}/.github/workflows/release.yml" || fail 'manual retries can pair the current config with an older signing script'
-grep -Fq 'version: "v2.17.1"' "${root_dir}/.github/workflows/release.yml" || fail 'release GoReleaser version is not pinned to the verified pipeline implementation'
+grep -Fq 'version: "v2.20.3"' "${root_dir}/.github/workflows/release.yml" || fail 'release GoReleaser version is not pinned to the verified pipeline implementation'
 ruby -ryaml - "${root_dir}/.github/workflows/release.yml" "${root_dir}/.github/workflows/release-signing-integration.yml" <<'RUBY'
 release_file, integration_file = ARGV
 release = YAML.safe_load(File.read(release_file), permitted_classes: [], permitted_symbols: [], aliases: false)
@@ -600,7 +613,7 @@ abort 'FAIL: release job lost its compiler guard' unless guard_index
 abort 'FAIL: release compiler guard must run before the build' unless guard_index < goreleaser_index
 abort 'FAIL: release compiler guard must use the staged script (manual retries)' unless release_steps[guard_index]['run'].to_s.include?('RUNNER_TEMP')
 # The build must upload to a non-public draft only: inspection gates
-# publicity. Pinned v2.17.1 has no publish-only command (no `continue`, no
+# publicity. Pinned v2.20.3 has no publish-only command (no `continue`, no
 # build skip: its dist pipe fails on a non-empty dist without --clean, and
 # CleanPipe removes dist), so a second `release --clean` would rebuild and
 # discard the inspected bytes. The gated undraft below flips a flag on the

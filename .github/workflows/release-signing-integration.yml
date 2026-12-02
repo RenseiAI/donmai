@@ -50,12 +50,12 @@ jobs:
       # credentials or publication permissions are needed here.
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
-          version: "v2.17.1"
+          version: "v2.20.3"
           install-only: true
 
       - name: Verify GoReleaser version
         run: |
-          goreleaser --version | grep -Fq 'GitVersion:    2.17.1'
+          goreleaser --version | grep -Fq 'GitVersion:    2.20.3'
 
       - name: Hermetic signing pipeline
         env:
