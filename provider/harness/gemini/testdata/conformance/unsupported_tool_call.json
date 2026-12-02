@@ -1,0 +1,16 @@
+{
+  "candidates": [
+    {
+      "index": 0,
+      "content": {
+        "role": "model",
+        "parts": [
+          { "functionCall": { "id": "call-grep-1", "name": "Grep", "args": { "pattern": "x" } } }
+        ]
+      },
+      "finishReason": "STOP"
+    }
+  ],
+  "modelVersion": "gemini-3.5-flash",
+  "responseId": "fixture-unsupported-tool"
+}

@@ -38,7 +38,7 @@ func TestConcreteInBoxHarnessesDoNotUnionCapabilities(t *testing.T) {
 
 	if !reflect.DeepEqual(gemini.Drives, []agent.WireProtocol{agent.ProtoGeminiGenerate}) ||
 		!reflect.DeepEqual(gemini.DrivesHosts, []agent.ServingHost{agent.HostDirect, agent.HostVertex}) ||
-		gemini.Caps.StreamingTransport != "sse" || !gemini.Caps.AcceptsMcpServerSpec {
+		gemini.Caps.StreamingTransport != "none" || !gemini.Caps.AcceptsMcpServerSpec {
 		t.Fatalf("gemini-direct capability row is not concrete: %+v", gemini)
 	}
 	if !reflect.DeepEqual(ollama.Drives, []agent.WireProtocol{agent.ProtoOllama}) ||

@@ -80,14 +80,14 @@ func (e *toolExecutor) execute(ctx context.Context, call candidateFuncCall) exec
 		return e.execMCP(ctx, call)
 	}
 
-	switch strings.ToLower(name) {
-	case "bash", "shell":
+	switch nativeToolAliases[strings.ToLower(name)] {
+	case "bash":
 		return e.runBash(ctx, call.Args)
-	case "read", "view", "cat":
+	case "read":
 		return e.runRead(call.Args)
-	case "write", "create":
+	case "write":
 		return e.runWrite(call.Args)
-	case "edit", "str_replace", "strreplace":
+	case "edit":
 		return e.runEdit(call.Args)
 	default:
 		return e.errResult(fmt.Sprintf(
