@@ -43,7 +43,9 @@
 //     authenticate is called only for the documented key method on an
 //     own-key session, never for a personal sign-in.
 //  5. Honest identity. initialize sends the embedding binary's own name and
-//     version (Options.ClientInfo); another product's name is refused.
+//     version (Options.ClientInfo); another product's name is refused. A
+//     model is chosen only from the values the program offers this client
+//     (ChooseModel), so no model offered only to other clients is asked for.
 //  6. No environment tricks. The child environment is the session's
 //     environment as given. On host sign-in the adapter removes the
 //     variables in hostSignInStrippedEnv so an ambient key never replaces
@@ -56,7 +58,9 @@
 //     use real paths, so a link cannot hide either side, and a path that
 //     cannot be resolved is refused.
 //  7. Agent sessions only. There is no single-completion path: every use
-//     of the program is a session with its tools and prompt intact.
+//     of the program is a session with its tools and prompt intact. The
+//     program's own sub-agents are projected read-only: the adapter sends
+//     nothing for a child session and never starts one.
 //  8. One person per sign-in. The adapter has no notion of accounts,
 //     profiles or rotation, and a session cannot point the program at
 //     another sign-in through its environment (rule 6).
@@ -89,8 +93,48 @@
 // Permission requests are refused unless the session runs at the bypass
 // level.
 //
+// Model and effort: the program names effort inside the model name. A
+// session that asks for a model or an effort has it mapped by ChooseModel
+// to one of the values the program's model option offered at session/new,
+// set with session/set_config_option when it is not already current, and
+// recorded (SystemSubtypeModelSelection, then the applied effort). Effort
+// clamps to the nearest offered level and is never refused. A model that is
+// not offered by that option ends the session before its turn with
+// ConditionModelNotEntitled; no other model is tried and nothing is
+// retried. A program that offers no model selection through the session's
+// configuration options is not a refusal: the session runs on the
+// program's default and the record says ModelSelectionUnsupported, with
+// what was asked. A model with effort variants asked without an effort
+// keeps the current variant, else takes the one nearest to medium.
+// Single-completion use stays
+// refused (rule 7), so ChooseModel has no other caller yet.
+//
+// Sub-agents: the adapter advertises the protocol's subagents capability.
+// A tool call whose content references a child session the program
+// announced becomes a SubagentEvent, and the child's own tool calls carry
+// that call's id as their parent; see subagents. Only the root session's
+// own updates feed the turn's text, final message and cost. An
+// announcement counts only when made on the root or an announced
+// descendant and never names the root; updates from any other session are
+// dropped and counted, never mapped as the root's.
+//
+// Accounting: the protocol carries no usage counts, so they are never
+// reported. The cost is the root session's latest cumulative cost when the
+// program reports one in US dollars (ResultEvent.ObservedCostUsd); a child's
+// cost is never added, and nothing is converted or estimated. Each session
+// ends with an agent.SystemSubtypeUsageAccounting record saying which
+// figures were reported. This record is the adapter's evidence for the
+// cost-accuracy support axis.
+//
+// Known limitations: the protocol scopes a tool call's identifier to its
+// session, so a sub-agent's tool call can carry the same identifier as one
+// of its parent's. The event stream then holds two calls with one
+// identifier (told apart only by ParentToolUseID), and a consumer that
+// pairs calls by identifier alone can mispair them. Identifiers are passed
+// through as the program sent them until the event contract decides how
+// such calls are named.
+//
 // Not implemented yet, and declared absent in the manifest: interactive
 // sessions, message injection and steering, resume, MCP servers, tool
-// policy rendering, model and effort selection, sub-agent events, usage
-// reading and cost.
+// policy rendering and usage reading.
 package antigravity
