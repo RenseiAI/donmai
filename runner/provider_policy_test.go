@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -240,7 +241,7 @@ func TestHookContextGatesTheLaunchContextFile(t *testing.T) {
 }
 
 func fileExists(path string) bool {
-	_, err := os.Stat(path)
+	_, err := fs.Stat(os.DirFS(filepath.Dir(path)), filepath.Base(path))
 	return err == nil
 }
 
