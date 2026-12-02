@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -15,6 +16,9 @@ type sessionSkills struct {
 	delivery   *agent.SkillDelivery
 	residue    []prompt.SkillSpec
 	disallowed []string
+	// refusal is set when the provider policy's hook_context switch is off
+	// and the work item carried skills: none are delivered.
+	refusal *agent.PolicyRefusal
 }
 
 // planSessionSkills plans qw's skills for the exact harness selected for the
@@ -39,11 +43,17 @@ func planSessionSkills(qw QueuedWork, provider agent.Provider, mode agent.Prompt
 		manifest := harness.Manifest()
 		in.Harness, in.Profile = manifest.Name, manifest.Skills
 	}
+	var refusal *agent.PolicyRefusal
+	if len(in.Skills) > 0 || in.RepoSkills != nil {
+		if errors.As(qw.providerPolicy.Check(agent.SwitchHookContext), &refusal) {
+			in.Skills, in.RepoSkills = nil, nil
+		}
+	}
 	delivery, residue, err := agent.PlanSkillDelivery(in)
 	if err != nil {
 		return sessionSkills{}, fmt.Errorf("runner: plan skill delivery: %w", err)
 	}
-	return sessionSkills{delivery: delivery, residue: residue, disallowed: agent.SkillDisallowedTools(qw.Skills)}, nil
+	return sessionSkills{delivery: delivery, residue: residue, disallowed: agent.SkillDisallowedTools(qw.Skills), refusal: refusal}, nil
 }
 
 // skillDeliverySummary renders the plan as log attributes: counts per

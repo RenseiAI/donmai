@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -160,6 +161,10 @@ const (
 	// channel this build does not implement. Structural: retrying cannot help,
 	// so it is dead-lettered on the first attempt.
 	noticeDeadChannelNotDriven = "channel-not-driven"
+
+	// noticeDeadPolicyRefused: the provider policy does not allow waking the
+	// session (switch wake_inject). Permanent for this notice.
+	noticeDeadPolicyRefused = "provider-policy-refused"
 
 	// noticeDeadSurfaceNotNotifier — the harness declares pty-notice but the
 	// live PTY surface does not implement agent.InteractiveNotifier. Also
@@ -587,6 +592,15 @@ func (q *interactiveNoticeQueue) attempt(
 ) noticeOutcome {
 	if q.idle() {
 		return noticeDelivered
+	}
+
+	// Policy first: a notice reaches the agent either by the Stop-hook pull
+	// channel or by a PTY write, and both start a turn the person did not
+	// type, so wake_inject gates the whole queue. A refusal is permanent for
+	// the notice: it is dead-lettered back to its producer.
+	if !qw.allow(context.Background(), agent.SwitchWakeInject) {
+		return q.deadLetter(r, qw, res, noticeDeadPolicyRefused,
+			"provider policy does not allow wake_inject for this session")
 	}
 
 	// STRUCTURAL 1: the harness's declared channel is not one this build

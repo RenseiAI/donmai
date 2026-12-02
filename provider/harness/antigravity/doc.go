@@ -60,7 +60,10 @@
 //  7. Agent sessions only. There is no single-completion path: every use
 //     of the program is a session with its tools and prompt intact. The
 //     program's own sub-agents are projected read-only: the adapter sends
-//     nothing for a child session and never starts one.
+//     nothing for a child session and never starts one. The one use
+//     outside a session is the documented usage read,
+//     `agy -p "/usage" --output-format json`, a command that reports quota
+//     and runs no model turn.
 //  8. One person per sign-in. The adapter has no notion of accounts,
 //     profiles or rotation, and a session cannot point the program at
 //     another sign-in through its environment (rule 6).
@@ -79,8 +82,11 @@
 // consumer; once it has ended, each undelivered event waits at most
 // StopGrace for a reader and is then dropped.
 //
-// Quota and suspension end the session with a typed condition and are never
-// retried. They are read from structured signals first: the code and data
+// Quota, suspension, account verification and subscription refusals end
+// the session with a typed condition and are never retried, on this
+// sign-in or another (the refusal table is in refusals.go). A quota
+// condition carries its reset time when the program's report names one.
+// They are read from structured signals first: the code and data
 // of an error answer. Message text counts only when the turn's whole
 // content is one short message that is the notice itself, starting with the
 // provider's suspension sentence, or with the provider's code followed by
@@ -133,7 +139,16 @@
 // figures were reported. This record is the adapter's evidence for the
 // cost-accuracy support axis.
 //
+// Usage reading and the login check: Provider.ReadUsage runs the usage
+// read once, through the same program, environment and refusals as a
+// session launch, bounded by Options.UsageTimeout, and maps only the
+// report shapes listed at parseUsageReport to usage windows (weekly and
+// five-hour per model group); anything else is unrecognized, never zero
+// or unlimited. Provider.CheckLogin reports signed in, not signed in or
+// unknown from that same read, with only harness, verdict and time. Neither
+// retries or repeats; how often to call them is the caller's decision.
+//
 // Not implemented yet, and declared absent in the manifest: interactive
-// sessions, message injection and steering, resume, MCP servers, tool
-// policy rendering and usage reading.
+// sessions, message injection and steering, resume, MCP servers and tool
+// policy rendering.
 package antigravity

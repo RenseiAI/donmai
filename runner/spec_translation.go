@@ -158,6 +158,7 @@ func translateSpecWithToolPolicy(qw QueuedWork, caps agent.Capabilities, in Spec
 		Endpoint:           copyEndpointBinding(qw.ResolvedProfile.Endpoint),
 		AuthMode:           qw.ResolvedProfile.AuthMode,
 		StartInBypass:      resolveStartInBypass(qw, in),
+		ProviderPolicy:     qw.providerPolicy.Clone(),
 	}
 
 	// InitialContext is a legacy compatibility field. The typed PromptPlan

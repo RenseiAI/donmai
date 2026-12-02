@@ -657,6 +657,10 @@ type Spec struct {
 	// to capture PIDs for metrics. Not serialized.
 	OnProcessSpawned func(pid int) `json:"-"`
 
+	// ProviderPolicy is the optional parsed policy block for this session.
+	// Nil means no block was sent and every query allows (legacy behaviour).
+	ProviderPolicy *ProviderPolicy `json:"providerPolicy,omitempty"`
+
 	// PromptPlan keeps harness protocol, base-instruction authority, role
 	// intent, initial context, user task, and ordered harness amendments
 	// distinct until the exact harness/mode adapter compiles them. A nil plan

@@ -375,6 +375,12 @@ type SessionDetail struct {
 	// behaviour. Forwarded opaquely; the daemon does not interpret the keys.
 	Capabilities map[string]bool `json:"capabilities,omitempty"`
 
+	// ProviderPolicy is the optional provider policy block, forwarded
+	// verbatim. The runner parses it at launch; a malformed block fails the
+	// launch. On receipted work the block also rides inside OperationalPayload
+	// and the two must agree.
+	ProviderPolicy json.RawMessage `json:"providerPolicy,omitempty"`
+
 	// SeatBudget carries the per-seat resource budget the worker applies to
 	// this session: the resolved share plus the mode. Stamped by the daemon
 	// at dispatch from its live config (see PollItemToSessionDetail); the

@@ -68,6 +68,10 @@ type PollWorkItem struct {
 	// from raw poll JSON before typed mirrors can erase present-empty state.
 	OperationalPayload json.RawMessage `json:"operationalPayload,omitempty"`
 
+	// ProviderPolicy is the optional provider policy block, forwarded
+	// verbatim onto the session detail.
+	ProviderPolicy json.RawMessage `json:"providerPolicy,omitempty"`
+
 	ProjectID             string                            `json:"projectId,omitempty"`
 	RepositoryID          string                            `json:"repositoryId,omitempty"`
 	ProjectName           string                            `json:"projectName,omitempty"`
@@ -1849,6 +1853,7 @@ func PollItemToSessionDetail(item PollWorkItem, projects []ProjectConfig, platfo
 		EffectiveCell:           bytes.Clone(item.EffectiveCell),
 		ExecutionRuntimeBinding: bytes.Clone(item.ExecutionRuntimeBinding),
 		OperationalPayload:      bytes.Clone(item.OperationalPayload),
+		ProviderPolicy:          bytes.Clone(item.ProviderPolicy),
 		IssueID:                 item.IssueID,
 		IssueIdentifier:         item.IssueIdentifier,
 		LinearSessionID:         item.LinearSessionID,

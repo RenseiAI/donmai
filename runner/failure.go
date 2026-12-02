@@ -23,6 +23,11 @@ const (
 	// indicates a misconfigured ResolvedProfile.Provider.
 	FailureProviderResolve = "provider-resolve"
 
+	// FailureProviderPolicy indicates the provider policy block on the
+	// launch input was malformed. The launch fails closed before any side
+	// effect. Permanent until the sender corrects the block.
+	FailureProviderPolicy = "provider-policy-invalid"
+
 	// FailureSpawn indicates Provider.Spawn returned an error before
 	// the events channel opened (e.g. CLI binary missing, app-server
 	// unreachable). Wraps agent.ErrSpawnFailed.

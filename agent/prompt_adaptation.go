@@ -259,9 +259,15 @@ type PromptAdaptationError struct {
 	Code    PromptDenialCode
 	Channel PromptChannel
 	Detail  string
+	// Switch names the provider policy switch whose "off" value caused the
+	// denial. Empty when the denial has no policy cause.
+	Switch PolicySwitch
 }
 
 func (e *PromptAdaptationError) Error() string {
+	if e.Switch != "" {
+		return fmt.Sprintf("prompt adaptation denied (%s, channel=%s, policy switch=%s): %s", e.Code, e.Channel, e.Switch, e.Detail)
+	}
 	return fmt.Sprintf("prompt adaptation denied (%s, channel=%s): %s", e.Code, e.Channel, e.Detail)
 }
 
@@ -347,6 +353,68 @@ func emitPromptReceipt(spec Spec, receipt PromptDeliveryReceipt) error {
 // AdaptPrompt is the pure conformance compiler used by provider adapters and
 // exact-wire tests.
 func AdaptPrompt(spec Spec, profile PromptDeliveryProfile) (Spec, PromptDeliveryReceipt, error) {
+	if spec.ProviderPolicy == nil {
+		return adaptPrompt(spec, profile)
+	}
+	narrowed, appendOff, replaceOff := narrowPromptProfile(spec.ProviderPolicy, profile)
+	adapted, receipt, err := adaptPrompt(spec, narrowed)
+	var denial *PromptAdaptationError
+	if errors.As(err, &denial) && denial.Switch == "" {
+		switch {
+		case replaceOff && denial.Channel == PromptChannelBaseInstructions && EnsurePromptPlan(spec).BaseInstructions.Strategy == BaseInstructionsReplace:
+			denial.Switch = SwitchLeanProfile
+		case appendOff && denial.Code == PromptDenialDeliveryUnsupported && isSystemPromptChannel(denial.Channel):
+			denial.Switch = SwitchAppend
+		}
+	}
+	return adapted, receipt, err
+}
+
+// contextStaysOutOfSystem reports an initial-context delivery that never lands
+// in the system prompt: turn input and PTY seeds. Every other supported kind
+// is appended to the system parts by AdaptPrompt.
+func contextStaysOutOfSystem(kind PromptDeliveryKind) bool {
+	switch kind {
+	case PromptDeliveryUnsupported, PromptDeliveryCodexTurnInput, PromptDeliveryCodexPTYSeed,
+		PromptDeliveryPiPTYSeed, PromptDeliveryStubPTYSeed, PromptDeliveryMusePTYSeed:
+		return true
+	}
+	return false
+}
+
+func isSystemPromptChannel(channel PromptChannel) bool {
+	switch channel {
+	case PromptChannelHarnessProtocol, PromptChannelBaseInstructions, PromptChannelRoleIntent, PromptChannelInitialContext:
+		return true
+	}
+	return false
+}
+
+// narrowPromptProfile removes from profile every delivery that would put
+// content in the system prompt when the policy forbids it: with append off,
+// the system, base-append and (non-turn-input) context deliveries; with
+// lean_profile off, the replace option. It only ever narrows, so the existing
+// downgrade and denial rules decide what happens to the content.
+func narrowPromptProfile(policy *ProviderPolicy, profile PromptDeliveryProfile) (out PromptDeliveryProfile, appendOff, replaceOff bool) {
+	out = profile
+	if !policy.Allows(SwitchAppend) {
+		if out.SystemDelivery != PromptDeliveryUnsupported {
+			out.SystemDelivery, appendOff = PromptDeliveryUnsupported, true
+		}
+		if out.BaseAppendDelivery != PromptDeliveryUnsupported {
+			out.BaseAppendDelivery, appendOff = PromptDeliveryUnsupported, true
+		}
+		if !contextStaysOutOfSystem(out.ContextDelivery) {
+			out.ContextDelivery, appendOff = PromptDeliveryUnsupported, true
+		}
+	}
+	if !policy.Allows(SwitchLeanProfile) && out.BaseReplaceDelivery != PromptDeliveryUnsupported {
+		out.BaseReplaceDelivery, replaceOff = PromptDeliveryUnsupported, true
+	}
+	return out, appendOff, replaceOff
+}
+
+func adaptPrompt(spec Spec, profile PromptDeliveryProfile) (Spec, PromptDeliveryReceipt, error) {
 	plan := EnsurePromptPlan(spec)
 	receipt := PromptDeliveryReceipt{
 		ContractVersion: PromptContractVersion,

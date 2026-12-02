@@ -508,7 +508,7 @@ func (r *Runner) dispatchInteractive(
 	// compaction markers through its RPC stream instead of a file poll.
 	// The launch context file lands beside the sidecar first, so a later
 	// compaction can re-inject it — best-effort like the watcher itself.
-	writeLaunchContextFile(handle, qw.MemoryBlock, qw.InitialPrompt, r.logger)
+	writeLaunchContextFileFor(interactiveCtx, qw, handle, r.logger)
 	stopContextWatch := r.startContextUsageWatch(interactiveCtx, worktreePath, handle, sink)
 	defer stopContextWatch()
 	handleEvents := handle.Events()
@@ -880,6 +880,22 @@ func resolveContextUsageSource(handle agent.Handle) contextUsageSource {
 		}
 	}
 	return contextUsageSource{}
+}
+
+// writeLaunchContextFileFor is the one place the runner stages launch context
+// for the compact hook. The context is hook context, so hook_context gates
+// it; when it is off nothing is staged and a file left by an earlier launch of
+// the session is removed, which leaves the compact hook with nothing to read.
+func writeLaunchContextFileFor(ctx context.Context, qw QueuedWork, handle agent.Handle, logger *slog.Logger) {
+	if qw.allow(ctx, agent.SwitchHookContext) {
+		writeLaunchContextFile(handle, qw.MemoryBlock, qw.InitialPrompt, logger)
+		return
+	}
+	if sourcer, ok := handle.(agent.ContextUsageSourcer); ok && sourcer != nil {
+		if sidecar := strings.TrimSpace(sourcer.ContextUsageSidecarPath()); sidecar != "" {
+			_ = os.Remove(filepath.Join(filepath.Dir(sidecar), agent.ClaudeLaunchContextFileName))
+		}
+	}
 }
 
 // writeLaunchContextFile stages the runner's launch context beside the

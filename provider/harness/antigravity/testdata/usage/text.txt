@@ -1,0 +1,2 @@
+Your remaining quota for each model group:
+  Gemini    weekly 60%   five-hour 25%

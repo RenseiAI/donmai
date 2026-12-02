@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -338,7 +339,19 @@ func (r *Runner) runInterviewLoop(ctx context.Context, cfg interviewLoopConfig) 
 			// Non-fatal benign failures (ErrUnsupported / not-ready /
 			// in-flight) are swallowed by injectDirective; a hard failure
 			// stops the loop.
-			if err := r.injectDirective(ctx, cfg.handle, p.Text); err != nil {
+			// The kind is declared by the sender and trusted like the block
+			// itself. Only an explicit person-typed turn is exempt from wake_inject;
+			// memory blocks and any unknown kind are platform-originated.
+			origin := injectFromPlatform
+			if kind == interview.InjectKindUser {
+				origin = injectFromPerson
+			}
+			if err := r.injectDirective(ctx, cfg.qw, cfg.handle, p.Text, origin); err != nil {
+				if errors.Is(err, errPolicyRefused) {
+					// Refused by policy: the memory block is not delivered;
+					// keep parking for the next message.
+					continue
+				}
 				r.logger.Warn("[interview] inject delivery failed — exiting loop",
 					"sessionId", cfg.qw.SessionID,
 					"deliveryId", p.DeliveryID,
