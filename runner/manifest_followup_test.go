@@ -358,6 +358,8 @@ type scriptedSession struct {
 	// (qw.Delivery): the dispatch-declared rule for what counts as a
 	// delivered pull request.
 	delivery *prompt.DeliveryPolicy
+	// platformMCPBridge, when set, configures Runner.Options.PlatformMCPBridge.
+	platformMCPBridge PlatformMCPBridgeFactory
 	// continueNumber, when positive, makes the session a continue run on
 	// the pull request numbered here: its head branch is created on the
 	// fixture repository at main, the head commit is pinned on the
@@ -496,6 +498,9 @@ func runScriptedSession(t *testing.T, cfg scriptedSession) (*Result, *verdictScr
 	r.stepHeartbeatInterval = cfg.stepHeartbeatInterval
 	r.statusBeaconInterval = cfg.statusBeaconInterval
 	r.skipSteering = cfg.skipSteering
+	if cfg.platformMCPBridge != nil {
+		r.platformMCPBridge = cfg.platformMCPBridge
+	}
 	if cfg.now != nil {
 		r.now = cfg.now
 	}

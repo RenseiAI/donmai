@@ -230,7 +230,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 			res.Status, res.FailureMode, res.Error = "failed", FailureProviderResolve, err.Error()
 			return res, err
 		}
-		preparedSource, _, err = buildPreparedSourceSpec(qw, selection, r.additionalExtensionDecorator, r.preparedCapabilities)
+		preparedSource, _, err = buildPreparedSourceSpecWithBridge(qw, selection, r.additionalExtensionDecorator, r.platformMCPBridge, r.preparedCapabilities)
 		if err != nil {
 			res.Status, res.FailureMode, res.Error = "failed", FailureProviderResolve, err.Error()
 			return res, err
@@ -971,7 +971,13 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// WS5) are APPENDED after it, unfiltered: they are caller-requested, so an
 	// undeliverable one must deny loudly. Dedup is by server name with the
 	// default winning on collision.
-	mcpDefaults := defaultMCPServersForHarness(qw, wpath, provider, sessionPromptMode(qw, selection.effectiveCell), codeIntelDelivery.Route)
+	mcpDefaults, platformMCPBridged, err := defaultMCPServersForHarnessWithBridge(qw, wpath, provider, sessionPromptMode(qw, selection.effectiveCell), r.platformMCPBridge, codeIntelDelivery.Route)
+	if err != nil {
+		res.Status = "failed"
+		res.FailureMode = FailureSpawn
+		res.Error = err.Error()
+		return res, err
+	}
 	// Surface a degraded mint: a platform-connected session with no
 	// session-scoped bearer omits the gateway below, so name that omission
 	// here or it reads as an ordinary standalone session. Strictly a signal —
@@ -982,8 +988,10 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// Advisory only — see logMCPGatewayBearerExpiry. The bearer below is
 	// written into a config file nothing rewrites, so this line is the only
 	// warning an operator gets that the session's tools have a horizon.
+	// Skipped when v2 or a stdio MCP bridge is active because the bearer is
+	// read dynamically from MCP_GATEWAY_TOKEN_FILE rather than frozen in config.
 	v2Applies := r.protectedRuntimeMCPV2Applies(qw, selection)
-	if !v2Applies {
+	if !v2Applies && !platformMCPBridged {
 		logMCPGatewayBearerExpiry(r.logger, qw, mcpDefaults, time.Now())
 	}
 	mcpServers := mergeMCPServers(mcpDefaults, qw.McpServers)
@@ -4614,15 +4622,135 @@ func logMCPGatewayBearerExpiry(logger *slog.Logger, qw QueuedWork, servers []age
 // AFTER Provision so wpath exists. This function is the single place the runner
 // extends MCP defaults.
 func defaultMCPServersForHarness(qw QueuedWork, wpath string, provider agent.Provider, mode agent.PromptSessionMode, routes ...codeIntelDeliveryRoute) []agent.MCPServerConfig {
-	var servers []agent.MCPServerConfig
+	servers, _, _ := defaultMCPServersForHarnessWithBridge(qw, wpath, provider, mode, nil, routes...)
+	return servers
+}
 
-	// Platform per-session HTTP gate — omitted in standalone mode (no platform
+// ErrPlatformMCPBridgeUnsupportedHarness is returned when a platform MCP bridge
+// substitution is attempted on a harness whose MCP delivery supports the
+// default HTTP gateway (such as Codex or Claude) rather than ACP session/new
+// MCP delivery.
+var ErrPlatformMCPBridgeUnsupportedHarness = errors.New("runner: platform MCP bridge is unsupported for this harness")
+
+// PlatformMCPBridgeUnsupportedHarnessError names the harness and session mode
+// for which a stdio platform MCP bridge substitution was refused.
+type PlatformMCPBridgeUnsupportedHarnessError struct {
+	Harness string
+	Mode    agent.PromptSessionMode
+}
+
+func (e *PlatformMCPBridgeUnsupportedHarnessError) Error() string {
+	return fmt.Sprintf("%s (harness=%q, mode=%q)", ErrPlatformMCPBridgeUnsupportedHarness, e.Harness, e.Mode)
+}
+
+func (e *PlatformMCPBridgeUnsupportedHarnessError) Unwrap() error {
+	return ErrPlatformMCPBridgeUnsupportedHarness
+}
+
+// harnessSupportsPlatformMCPBridge reports whether provider/mode uses ACP
+// session/new MCP delivery (where an ACP program may not advertise HTTP MCP
+// support and therefore requires an embedder-owned stdio bridge). Harnesses
+// that accept the default HTTP gateway (Codex, Claude, OpenCode, Muse, Gemini)
+// must never invoke the bridge hook so their HTTP-gateway boundary and
+// isolated config/hooks invariants remain intact.
+func harnessSupportsPlatformMCPBridge(provider agent.Provider, mode agent.PromptSessionMode) bool {
+	if provider == nil {
+		return false
+	}
+	harness, ok := provider.(agent.HarnessProvider)
+	if !ok {
+		return false
+	}
+	profile, found := harness.Manifest().ToolLifecycleProfile(mode)
+	return found && profile.MCPDelivery == agent.ToolDeliveryACPSessionMCP
+}
+
+func validatePlatformMCPBridgeServer(provider agent.Provider, mode agent.PromptSessionMode, server agent.MCPServerConfig, sessionBearer, workerBearer string) (agent.MCPServerConfig, error) {
+	if !harnessSupportsPlatformMCPBridge(provider, mode) {
+		harnessName := ""
+		if provider != nil {
+			harnessName = string(provider.Name())
+			if hp, ok := provider.(agent.HarnessProvider); ok && hp.Manifest().Name != "" {
+				harnessName = string(hp.Manifest().Name)
+			}
+		}
+		return agent.MCPServerConfig{}, &PlatformMCPBridgeUnsupportedHarnessError{Harness: harnessName, Mode: mode}
+	}
+	transport := strings.TrimSpace(server.Type)
+	if transport == "" {
+		transport = "stdio"
+	}
+	if transport != "stdio" {
+		return agent.MCPServerConfig{}, fmt.Errorf("runner: platform MCP bridge must use stdio transport, got %q", transport)
+	}
+	name := strings.TrimSpace(server.Name)
+	if name == "" {
+		return agent.MCPServerConfig{}, errors.New("runner: platform MCP bridge must declare a non-empty server name")
+	}
+	command := strings.TrimSpace(server.Command)
+	if command == "" {
+		return agent.MCPServerConfig{}, errors.New("runner: platform MCP bridge must declare a non-empty command")
+	}
+	if strings.TrimSpace(server.URL) != "" {
+		return agent.MCPServerConfig{}, errors.New("runner: platform MCP bridge must not carry an HTTP URL")
+	}
+	if len(server.Headers) > 0 {
+		return agent.MCPServerConfig{}, errors.New("runner: platform MCP bridge must not carry HTTP headers")
+	}
+	if _, hasHelper := agent.ProtectedRuntimeMCPHeadersHelper(server); hasHelper {
+		return agent.MCPServerConfig{}, errors.New("runner: platform MCP bridge must not carry a protected runtime MCP headers helper")
+	}
+	for _, secret := range []struct {
+		label string
+		value string
+	}{
+		{label: "session secret", value: strings.TrimSpace(sessionBearer)},
+		{label: "worker secret", value: strings.TrimSpace(workerBearer)},
+	} {
+		if secret.value == "" {
+			continue
+		}
+		for _, arg := range server.Args {
+			if strings.Contains(arg, secret.value) {
+				return agent.MCPServerConfig{}, fmt.Errorf("runner: platform MCP bridge must not embed the %s in command arguments", secret.label)
+			}
+		}
+		for _, v := range server.Env {
+			if strings.Contains(v, secret.value) {
+				return agent.MCPServerConfig{}, fmt.Errorf("runner: platform MCP bridge must not embed the %s in static server environment", secret.label)
+			}
+		}
+	}
+	normalized := server
+	normalized.Name = name
+	normalized.Type = "stdio"
+	normalized.Command = command
+	return normalized, nil
+}
+
+func defaultMCPServersForHarnessWithBridge(qw QueuedWork, wpath string, provider agent.Provider, mode agent.PromptSessionMode, bridge PlatformMCPBridgeFactory, routes ...codeIntelDeliveryRoute) ([]agent.MCPServerConfig, bool, error) {
+	var servers []agent.MCPServerConfig
+	usedBridge := false
+
+	// Platform per-session gate — omitted in standalone mode (no platform
 	// creds). Always leads the list so it is never shadowed by a later entry.
 	if bearer := mcpGatewayBearer(qw); !isLocalRuntimeTransport(qw.runtimeTransport) && harnessDeliversMCP(provider, mode) && qw.PlatformURL != "" && bearer != "" && qw.SessionID != "" {
-		protected := QueuedWork{PlatformURL: qw.PlatformURL, McpAuthToken: bearer}
-		protected.SessionID = qw.SessionID
-		server, _ := protectedRuntimeMCPServer(protected, provider, mode)
-		servers = append(servers, server)
+		if bridge != nil && harnessSupportsPlatformMCPBridge(provider, mode) {
+			if bridged, ok := bridge(qw, provider, mode); ok {
+				validated, err := validatePlatformMCPBridgeServer(provider, mode, bridged, bearer, qw.AuthToken)
+				if err != nil {
+					return nil, false, err
+				}
+				servers = append(servers, validated)
+				usedBridge = true
+			}
+		}
+		if !usedBridge {
+			protected := QueuedWork{PlatformURL: qw.PlatformURL, McpAuthToken: bearer}
+			protected.SessionID = qw.SessionID
+			server, _ := protectedRuntimeMCPServer(protected, provider, mode)
+			servers = append(servers, server)
+		}
 	}
 
 	// In-box code-intelligence stdio plugin. Purely in-box — no platform
@@ -4637,7 +4765,7 @@ func defaultMCPServersForHarness(qw QueuedWork, wpath string, provider agent.Pro
 		servers = append(servers, codeIntelMCPEntry(wpath, qw.CodeIntel))
 	}
 
-	return servers
+	return servers, usedBridge, nil
 }
 
 // appendDegradedMintWarning records the degraded-mint condition on the Result

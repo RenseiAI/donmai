@@ -483,6 +483,15 @@ type Options struct {
 	// legacy single selectors.
 	ProtectedRuntimeMCPDualSelectionPolicy ProtectedRuntimeMCPDualSelectionPolicy
 
+	// PlatformMCPBridge optionally substitutes an embedder-owned stdio MCP
+	// bridge for the runner's default platform HTTP MCP gateway on harnesses
+	// whose protocol or transport capabilities require stdio delivery (for
+	// example, an ACP harness that does not advertise HTTP MCP servers).
+	// When set, the embedder must pass the same factory to daemon preflight
+	// ProviderViewOptions so compiled authority plans agree with spawn.
+	// Nil preserves the default HTTP MCP gateway unchanged.
+	PlatformMCPBridge PlatformMCPBridgeFactory
+
 	// TurnContinuationLimit bounds the runner-driven follow-up turns of work
 	// that owes a pull request (turn_continuation.go) by progress: how many
 	// CONSECUTIVE "continue the task" prompts may produce a turn that made
@@ -726,7 +735,25 @@ type Runner struct {
 	// the standalone outbox persist; non-nil persists every terminal
 	// status body before the first send.
 	shimSeat *ShimSeatConfig
+
+	// platformMCPBridge is Options.PlatformMCPBridge (see its doc comment).
+	platformMCPBridge PlatformMCPBridgeFactory
 }
+
+// PlatformMCPBridgeFactory optionally substitutes an embedder-owned stdio
+// MCP bridge for the runner's default platform HTTP MCP gateway when a
+// harness requires stdio MCP delivery.
+//
+// Invoked only when the session would otherwise receive the default platform
+// HTTP MCP server (non-local runtime transport, harness delivers MCP,
+// PlatformURL, session bearer, and SessionID all present). Returning
+// (cfg, true) replaces that leading HTTP entry with cfg. The returned server
+// MUST use stdio transport (Type == "" or "stdio"), declare a non-empty Name
+// and Command, carry no URL, HTTP Headers, or header helper, and never embed
+// the session bearer token in Args or Env. Invalid returns fail the spawn
+// closed instead of falling back to HTTP or dropping the platform gate.
+// Returning (_, false) keeps the default HTTP gateway unchanged.
+type PlatformMCPBridgeFactory func(qw QueuedWork, provider agent.Provider, mode agent.PromptSessionMode) (agent.MCPServerConfig, bool)
 
 // RuntimeCredentials are the bearer-token credentials needed for session
 // heartbeats and status posts.
@@ -811,6 +838,7 @@ func New(opts Options) (*Runner, error) {
 		quotaReporters:                    map[string]*QuotaReporter{},
 		interactiveUsage:                  map[string]*interactiveUsageTotals{},
 		shimSeat:                          opts.ShimSeat,
+		platformMCPBridge:                 opts.PlatformMCPBridge,
 	}
 	if r.envc == nil {
 		r.envc = env.NewComposer()
