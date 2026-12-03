@@ -176,6 +176,9 @@ func TestIdleWake_UndeliveredIsReportedToTheSender(t *testing.T) {
 		wantOutcome agent.MessageDeliveryOutcome
 		wantReason  string
 		wantResumes int
+		// wantDenial / wantChannel: a wake refused by a typed capability
+		// denial names it; every other failure carries neither.
+		wantDenial, wantChannel string
 	}{
 		{
 			name:        "the program advertises no resume method",
@@ -187,6 +190,32 @@ func TestIdleWake_UndeliveredIsReportedToTheSender(t *testing.T) {
 			name:        "resume fails",
 			handle:      newIdleHandle,
 			provider:    &wakeProvider{resumeErr: errors.New("fake: the program exited")},
+			wantOutcome: agent.MessageNotDelivered, wantReason: wakeResumeFailed, wantResumes: 1,
+		},
+		{
+			name:   "resume refused: the program lacks a prompt channel",
+			handle: newIdleHandle,
+			provider: &wakeProvider{resumeErr: fmt.Errorf("fake: %w", &agent.PromptAdaptationError{
+				Code: agent.PromptDenialDeliveryUnsupported, Channel: agent.PromptChannelUserPrompt,
+			})},
+			wantOutcome: agent.MessageNotDelivered, wantReason: wakeResumeFailed, wantResumes: 1,
+			wantDenial: "delivery_unsupported", wantChannel: "user_prompt",
+		},
+		{
+			name:   "resume refused: the program lacks a tool channel",
+			handle: newIdleHandle,
+			provider: &wakeProvider{resumeErr: fmt.Errorf("fake: %w", &agent.ToolAdaptationError{
+				Code: agent.ToolDenialDeliveryUnsupported, Channel: agent.ToolChannelMCPServer,
+			})},
+			wantOutcome: agent.MessageNotDelivered, wantReason: wakeResumeFailed, wantResumes: 1,
+			wantDenial: "delivery_unsupported", wantChannel: "mcp_server",
+		},
+		{
+			name:   "resume refused by a typed denial that is not a missing capability",
+			handle: newIdleHandle,
+			provider: &wakeProvider{resumeErr: fmt.Errorf("fake: %w", &agent.PromptAdaptationError{
+				Code: agent.PromptDenialDowngradeUnauthorized, Channel: agent.PromptChannelUserPrompt,
+			})},
 			wantOutcome: agent.MessageNotDelivered, wantReason: wakeResumeFailed, wantResumes: 1,
 		},
 		{
@@ -224,8 +253,10 @@ func TestIdleWake_UndeliveredIsReportedToTheSender(t *testing.T) {
 			if len(notices) != 1 {
 				t.Fatalf("delivery notices = %v; want exactly one", notices)
 			}
-			if n := notices[0]; n["outcome"] != string(tc.wantOutcome) || n["reason"] != tc.wantReason || n["deliveryId"] != "d0" {
-				t.Fatalf("notice = %v; want outcome %s, reason %s, delivery d0", n, tc.wantOutcome, tc.wantReason)
+			if n := notices[0]; n["outcome"] != string(tc.wantOutcome) || n["reason"] != tc.wantReason || n["deliveryId"] != "d0" ||
+				n["denial"] != tc.wantDenial || n["channel"] != tc.wantChannel {
+				t.Fatalf("notice = %v; want outcome %s, reason %s, delivery d0, denial %q, channel %q",
+					n, tc.wantOutcome, tc.wantReason, tc.wantDenial, tc.wantChannel)
 			}
 			if ids, _ := tc.provider.calls(); len(ids) != tc.wantResumes {
 				t.Fatalf("resume attempts = %d, want %d", len(ids), tc.wantResumes)

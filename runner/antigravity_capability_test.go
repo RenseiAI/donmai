@@ -222,6 +222,10 @@ func TestAntigravityIdleWakeCapabilityRefusal(t *testing.T) {
 	if notice == "" || !strings.Contains(notice, wakeResumeFailed) {
 		t.Fatalf("no %q notice with reason %s among %d activity posts", agent.MessageNotDeliveredPhrase, wakeResumeFailed, len(platform.activityPosts()))
 	}
+	// The sender learns which capability refused the wake, not only the log.
+	if !strings.Contains(notice, `"denial":"delivery_unsupported"`) || !strings.Contains(notice, `"channel":"harness_protocol"`) {
+		t.Fatalf("the notice does not name the typed denial and its channel: %s", notice)
+	}
 	// The session's own turn finished before the message arrived; the
 	// refused wake does not change its outcome.
 	if res.Status != "completed" {

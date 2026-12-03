@@ -1,6 +1,7 @@
 package agent_test
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -51,6 +52,59 @@ func TestMessageDeliveryNotice_PhrasesAreDistinct(t *testing.T) {
 			if (r < 'a' || r > 'z') && r != ' ' {
 				t.Fatalf("phrase %q is not plain lowercase ASCII", p)
 			}
+		}
+	}
+}
+
+// TestWireNoticeKeys_ClosedList pins the closed list of notice codes and
+// keys the activity wire may carry, and holds it equal to the keys a
+// message-delivery notice actually carries: a key added to the notice, or
+// to the list, without the other fails here.
+func TestWireNoticeKeys_ClosedList(t *testing.T) {
+	t.Parallel()
+	want := map[string][]string{
+		agent.MessageDeliveryNoticeCode: {"outcome", "reason", "deliveryId", "denial", "channel"},
+	}
+	got := agent.WireNoticeKeys()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("closed list = %v, want %v", got, want)
+	}
+	carried := map[string]bool{}
+	for _, n := range []agent.NoticeEvent{
+		agent.MessageDeliveryNotice(agent.MessageNotDelivered, "r", "d"),
+		agent.MessageDeliveryNotice(agent.MessageDeliveryUnknown, "r", "d"),
+		agent.MessageDeliveryDeniedNotice("r", "d", "delivery_unsupported", "user_prompt"),
+	} {
+		raw, _ := n.Raw.(map[string]string)
+		for k := range raw {
+			carried[k] = true
+		}
+	}
+	listed := map[string]bool{}
+	for _, k := range want[agent.MessageDeliveryNoticeCode] {
+		listed[k] = true
+	}
+	if !reflect.DeepEqual(carried, listed) {
+		t.Fatalf("message-delivery notice raw keys %v, closed list %v", carried, listed)
+	}
+}
+
+// TestWireNotice_OnlyListedCodesAndKeys: a notice whose code is not listed
+// yields neither code nor data, a raw key not listed for its code is
+// dropped (in process or decoded from JSON), and the text is never data.
+func TestWireNotice_OnlyListedCodesAndKeys(t *testing.T) {
+	t.Parallel()
+	if code, data := agent.WireNotice(agent.NoticeEvent{Text: "rerouted", Code: "model_reroute", Raw: map[string]string{"reason": "x"}}); code != "" || data != nil {
+		t.Fatalf("unlisted code = %q %v, want neither", code, data)
+	}
+	for _, raw := range []any{
+		map[string]string{"outcome": "not_delivered", "reason": "r", "deliveryId": "d", "providerDetail": "secret", "text": "the message"},
+		map[string]any{"outcome": "not_delivered", "reason": "r", "deliveryId": "d", "providerDetail": "secret", "text": "the message"},
+	} {
+		code, data := agent.WireNotice(agent.NoticeEvent{Text: "the message", Code: agent.MessageDeliveryNoticeCode, Raw: raw})
+		want := map[string]string{"outcome": "not_delivered", "reason": "r", "deliveryId": "d"}
+		if code != agent.MessageDeliveryNoticeCode || !reflect.DeepEqual(data, want) {
+			t.Fatalf("WireNotice(%T) = %q %v, want %q %v", raw, code, data, agent.MessageDeliveryNoticeCode, want)
 		}
 	}
 }

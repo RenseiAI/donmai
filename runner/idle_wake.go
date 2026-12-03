@@ -97,13 +97,18 @@ func (r *Runner) injectOrWake(ctx context.Context, qw QueuedWork, handle agent.H
 }
 
 // undeliveredNotice is the sender's notice for an injectOrWake error that
-// leaves a message undelivered or unconfirmed, or false for any other.
+// leaves a message undelivered or unconfirmed, or false for any other. A
+// wake refused by a typed capability denial (deliveryDenial) also names
+// the denial and its channel.
 func undeliveredNotice(err error, deliveryID string) (agent.NoticeEvent, bool) {
 	var nw *notWokenError
 	switch {
 	case errors.Is(err, agent.ErrDeliveryUnknown):
 		return agent.MessageDeliveryNotice(agent.MessageDeliveryUnknown, deliveryUnconfirmed, deliveryID), true
 	case errors.As(err, &nw):
+		if denial, channel, ok := deliveryDenial(nw.err); ok {
+			return agent.MessageDeliveryDeniedNotice(nw.reason, deliveryID, denial, channel), true
+		}
 		return agent.MessageDeliveryNotice(agent.MessageNotDelivered, nw.reason, deliveryID), true
 	default:
 		return agent.NoticeEvent{}, false
