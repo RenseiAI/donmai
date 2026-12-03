@@ -128,6 +128,18 @@
 // channel applied, approximated or unsupported; the workspace rule file,
 // skills and hooks are unsupported.
 //
+// A program that lacks a capability the session needs: what the program
+// supports is known only after initialize. Appended instructions without
+// sessionCapabilities.systemPrompt, an HTTP MCP server without
+// mcpCapabilities.http, an MCP server whose headers come from a helper
+// command, or a transport the adapter does not pass end Spawn and Resume
+// with the shared typed delivery refusal (code delivery_unsupported:
+// *agent.PromptAdaptationError on the instructions' prompt channel,
+// *agent.ToolAdaptationError on the MCP server channel) naming the
+// capability, wrapped with agent.ErrSpawnFailed. The program is stopped
+// and reaped first; no session is opened and nothing is dropped
+// (unsupported.go).
+//
 // Steering and waking: the manifest declares agent.NoticeDeliveryACP, carried
 // by Handle.Inject. A message injected while the turn runs is sent as a
 // second session/prompt, which the program documents as steering that turn
