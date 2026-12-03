@@ -91,6 +91,15 @@ func (p osShimLaunchProcess) Alive() (bool, error) {
 // reap is not optional politeness: without it the daemon's own child list keeps
 // a defunct entry for as long as this daemon lives.
 //
+// Each wait ends on the GROUP, not on the leader: success means the leader is
+// reaped AND no member of its group remains. A leader that obeys SIGTERM can be
+// reaped while a member that ignores it keeps running, and a member that obeyed
+// can still be exiting when the leader is reaped. Returning on the leader alone
+// would report the stop true while part of the group still runs, and would
+// never escalate that member to SIGKILL. Members other than the leader are not
+// this daemon's children, so their reap belongs to whatever adopts them; the
+// group probe only observes it.
+//
 // A REFUSED SIGNAL IS NOT AUTOMATICALLY A FAILURE. ESRCH is the obvious "nothing
 // there", but it is not the only one: a group whose last member died between the
 // probe above and the signal below is zombie-only, and BSD/macOS answers a
@@ -129,7 +138,7 @@ func (p osShimLaunchProcess) StopAndReap() error {
 		}
 		return fmt.Errorf("session shim: terminate abandoned launch %s: %w", p.identity, signalErr)
 	}
-	if p.awaitReap(shimAbandonedLaunchStopGrace) {
+	if p.awaitGroupGone(shimAbandonedLaunchStopGrace) {
 		return nil
 	}
 	if signalErr := p.signalGroup(syscall.SIGKILL); signalErr != nil {
@@ -138,11 +147,35 @@ func (p osShimLaunchProcess) StopAndReap() error {
 		}
 		return fmt.Errorf("session shim: kill abandoned launch %s: %w", p.identity, signalErr)
 	}
-	if p.awaitReap(shimAbandonedLaunchStopGrace) {
+	if p.awaitGroupGone(shimAbandonedLaunchStopGrace) {
 		return nil
 	}
-	return fmt.Errorf("session shim: abandoned launch %s did not exit within %s of SIGKILL",
+	if alive, err := p.Alive(); err != nil || alive {
+		return fmt.Errorf("session shim: abandoned launch %s did not exit within %s of SIGKILL",
+			p.identity, shimAbandonedLaunchStopGrace)
+	}
+	return fmt.Errorf("session shim: abandoned launch %s was reaped, but its process group still had members %s after SIGKILL",
 		p.identity, shimAbandonedLaunchStopGrace)
+}
+
+// awaitGroupGone polls until the launched worker is reaped and its process
+// group has no member left, or maxWait elapses. Only ESRCH counts as gone: a
+// group that still answers, or answers EPERM, still holds a process this stop
+// has not seen end.
+func (p osShimLaunchProcess) awaitGroupGone(maxWait time.Duration) bool {
+	deadline := time.Now().Add(maxWait)
+	for {
+		// The leader first: Alive refuses pid 0 and 1, so the group probe below
+		// only ever addresses the launched worker's own group.
+		if alive, err := p.Alive(); err == nil && !alive &&
+			errors.Is(syscall.Kill(-p.identity.PID, 0), syscall.ESRCH) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(shimAbandonedLaunchReapInterval)
+	}
 }
 
 // stopFailureMeansGone reports whether a refused group signal only means the

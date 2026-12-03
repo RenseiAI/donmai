@@ -8,7 +8,9 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
-No unreleased changes.
+### Fixes
+
+- Stopping a launched session worker that was never adopted now waits for its whole process group to end, not only for the worker itself. A group member that ignores the termination signal is killed after the grace period instead of being left running while the stop reports success.
 
 ## v0.73.24 — 2026-12-03
 

@@ -507,6 +507,26 @@ func TestConsumedRecoveryHeartbeatReleasesBlockedV3ProgressAfterCarrierActive(t 
 		defer cancel()
 		_ = shim.Terminate(ctx)
 	})
+	// The echo harness clears terminal echo itself, some time after Start
+	// returns. Input written before that is echoed by the terminal as an
+	// Output frame of its own, and the blocked marker below, which waits for
+	// the first frame after the Resize, would then land ahead of the `ack:`
+	// answer the post-active assertions look for. Wait for the harness to
+	// own the terminal before any input can be written.
+	echoDeadline := time.Now().Add(5 * time.Second)
+	for {
+		screen, _, snapshotErr := shim.Session().Snapshot()
+		if snapshotErr != nil {
+			t.Fatal(snapshotErr)
+		}
+		if screen.EchoMode == attachwire.EchoOff {
+			break
+		}
+		if !time.Now().Before(echoDeadline) {
+			t.Fatalf("echo harness did not clear terminal echo: echo mode %d", screen.EchoMode)
+		}
+		time.Sleep(time.Millisecond)
+	}
 	if err := shim.Session().EmitMarker("pre-stage-boundary"); err != nil {
 		t.Fatal(err)
 	}
