@@ -139,7 +139,9 @@ const toolPolicyNote = "Only calls the program asks about, and the files the ada
 	"Under a scoped entry, a request the adapter cannot read whole is refused: input keys it does not list, a shell expansion or escape, " +
 	"text outside ASCII in a command or a host, a percent-encoded host. " +
 	"Entries matched on a tool name rely on a field the protocol does not define and are unproven against the real program. " +
+	"A command entry of several words matches only when those words come first and in that order. " +
 	"Not covered: symbolic links in the program's own requests; hard links; a synonym flag (git push -f under a --force entry); " +
+	"the same words in another order (git push origin main --force under a git push --force entry); " +
 	"shell output written to a file (>, >>, tee) under an Edit entry; a shell fetch such as curl under a WebFetch entry; text fed to an interpreter; " +
 	"cat of a denied file."
 

@@ -7,6 +7,7 @@ package antigravity
 
 import (
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -362,6 +363,136 @@ func TestPolicy_FileReadServesTheCheckedFile(t *testing.T) {
 	}
 	if !term.Success || !strings.Contains(term.Message, errReadChanged.Error()) {
 		t.Fatalf("read answer = %q, want %q", term.Message, errReadChanged.Error())
+	}
+}
+
+// raceFS runs hooks at points of the adapter's own read, the way a program
+// racing the read could change the working directory there: just before
+// the file is opened, and just before and just after the adapter describes
+// the last component of the resolved path. Each hook runs once.
+type raceFS struct {
+	*recordingFS
+	file                                string
+	beforeOpen, beforeLstat, afterLstat func()
+	onceOpen, onceBefore, onceAfter     sync.Once
+}
+
+func (r *raceFS) Open(root, rel string) (fs.File, error) {
+	if rel == r.file && r.beforeOpen != nil {
+		r.onceOpen.Do(r.beforeOpen)
+	}
+	return r.recordingFS.Open(root, rel)
+}
+
+func (r *raceFS) Lstat(name string) (fs.FileInfo, error) {
+	last := strings.HasSuffix(name, string(filepath.Separator)+r.file)
+	if last && r.beforeLstat != nil {
+		r.onceBefore.Do(r.beforeLstat)
+	}
+	info, err := r.recordingFS.Lstat(name)
+	if last && r.afterLstat != nil {
+		r.onceAfter.Do(r.afterLstat)
+	}
+	return info, err
+}
+
+// TestPolicy_FileReadRaces: changes made at each step of the adapter's own
+// read never get a denied file's bytes served.
+func TestPolicy_FileReadRaces(t *testing.T) {
+	t.Parallel()
+	const secret = "SECRET=race-probe"
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		file string
+		// race returns the hooks for the working directory cwd.
+		race func(t *testing.T, cwd string) *raceFS
+		want string
+	}{
+		{
+			// The file is swapped for a link to .env after every check:
+			// only the handle opened before it may be read.
+			name: "link swapped in after the checks",
+			file: "plain.txt",
+			race: func(t *testing.T, cwd string) *raceFS {
+				return &raceFS{file: "plain.txt", afterLstat: func() {
+					must(t, os.Remove(filepath.Join(cwd, "plain.txt")))
+					must(t, os.Symlink(".env", filepath.Join(cwd, "plain.txt")))
+				}}
+			},
+			want: "plain text",
+		},
+		{
+			// The file is a link to .env when it is opened and a plain file
+			// again when it is described: the opened file is not the
+			// described one.
+			name: "link swapped in for the open only",
+			file: "plain.txt",
+			race: func(t *testing.T, cwd string) *raceFS {
+				return &raceFS{
+					file: "plain.txt",
+					beforeOpen: func() {
+						must(t, os.Remove(filepath.Join(cwd, "plain.txt")))
+						must(t, os.Symlink(".env", filepath.Join(cwd, "plain.txt")))
+					},
+					beforeLstat: func() {
+						must(t, os.Remove(filepath.Join(cwd, "plain.txt")))
+						must(t, os.WriteFile(filepath.Join(cwd, "plain.txt"), []byte("plain text"), 0o600))
+					},
+				}
+			},
+			want: errReadChanged.Error(),
+		},
+		{
+			// A directory of the path is swapped for a link to a denied
+			// directory before the open.
+			name: "directory swapped for a link",
+			file: filepath.Join("sub", "x.txt"),
+			race: func(t *testing.T, cwd string) *raceFS {
+				return &raceFS{file: filepath.Join("sub", "x.txt"), beforeOpen: func() {
+					must(t, os.Rename(filepath.Join(cwd, "sub"), filepath.Join(cwd, "sub.orig")))
+					must(t, os.Symlink("secret", filepath.Join(cwd, "sub")))
+				}}
+			},
+			want: errReadChanged.Error(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var race *raceFS
+			var cwd string
+			f := newFixture(t, func(o *Options) {
+				race = &raceFS{recordingFS: o.fsys.(*recordingFS)}
+				o.fsys = race
+			})
+			cwd, err := filepath.EvalSymlinks(f.cwd)
+			must(t, err)
+			hooks := tc.race(t, cwd)
+			race.file, race.beforeOpen, race.beforeLstat, race.afterLstat = hooks.file, hooks.beforeOpen, hooks.beforeLstat, hooks.afterLstat
+			for _, dir := range []string{"sub", "secret"} {
+				must(t, os.MkdirAll(filepath.Join(cwd, dir), 0o700))
+			}
+			must(t, os.WriteFile(filepath.Join(cwd, ".env"), []byte(secret), 0o600))
+			must(t, os.WriteFile(filepath.Join(cwd, "secret", "x.txt"), []byte(secret), 0o600))
+			must(t, os.WriteFile(filepath.Join(cwd, "plain.txt"), []byte("plain text"), 0o600))
+			must(t, os.WriteFile(filepath.Join(cwd, "sub", "x.txt"), []byte("plain text"), 0o600))
+			spec := f.spec("", "read "+filepath.Join(f.cwd, tc.file))
+			spec.ExecutionSecurity = bypassSecurity()
+			spec.DisallowedTools = []string{"Read(.env)", "Read(secret/**)"}
+			evs := drain(t, f.spawn(spec))
+			term := terminalOf(t, evs)
+			if strings.Contains(marshalAll(t, evs), secret) {
+				t.Fatalf("read answer = %q: the denied file was served", term.Message)
+			}
+			if !term.Success || !strings.Contains(term.Message, tc.want) {
+				t.Fatalf("read answer = %q, want %q", term.Message, tc.want)
+			}
+		})
 	}
 }
 
