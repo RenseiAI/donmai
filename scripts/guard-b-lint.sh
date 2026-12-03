@@ -3,9 +3,9 @@
 # VENDORED — do not hand-edit below this header.
 #
 # Source:         RenseiAI/donmai-architecture scripts/guard-b-lint.sh
-# Pinned commit:  0e601b3c6b5ff0dcecca6a7512786548726b6d6d (2026-08-08, "fix(guard-b):
-#                 close nine round-2 holes..." #58) — round 3, 59/59 on its own
-#                 selftest at that commit.
+# Pinned commit:  b4b9dc4d0f107b7ec2d69524c7d71b06b056f7e5 (2026-12-03, "Guard self-test:
+#                 match on a here-string, not through a pipe" #157) — 61/61 on
+#                 its own selftest at that commit.
 #
 # This is a byte-identical copy of the upstream engine, not a fork: the parsing,
 # the allowlist grammar and its refusal rules, the commit/stdin scan modes, and

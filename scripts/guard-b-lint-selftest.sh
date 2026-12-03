@@ -3,9 +3,9 @@
 # VENDORED — do not hand-edit below this header.
 #
 # Source:         RenseiAI/donmai-architecture scripts/guard-b-lint-selftest.sh
-# Pinned commit:  0e601b3c6b5ff0dcecca6a7512786548726b6d6d (2026-08-08, "fix(guard-b):
-#                 close nine round-2 holes..." #58) — round 3, 59/59 on its own
-#                 selftest at that commit.
+# Pinned commit:  b4b9dc4d0f107b7ec2d69524c7d71b06b056f7e5 (2026-12-03, "Guard self-test:
+#                 match on a here-string, not through a pipe" #157) — 61/61 on
+#                 its own selftest at that commit.
 #
 # This is a byte-identical copy of the upstream engine, not a fork: the parsing,
 # the allowlist grammar and its refusal rules, the commit/stdin scan modes, and
@@ -72,6 +72,23 @@ run_guard() {
   (cd "$REPO_ROOT" && "$GUARD" "$@" 2>&1)
 }
 
+# text_has <text> <grep-args>... — whether <text> matches.
+#
+# The text reaches grep on a here-string, never through a pipe. This file runs
+# under `set -o pipefail`, and `grep -q` exits at its first match. Piped from
+# `printf`, a match early in a multi-line output leaves the writer with lines
+# still to write: it dies of SIGPIPE (status 141), pipefail makes that the
+# pipeline's status, and the check reports a match as a miss ("flagged, but
+# not by <RULE>" printed right above output naming that rule). Whether the
+# writer loses that race depends on scheduling, so the failure shows up on a
+# loaded machine and nowhere else. check_match_survives_large_output and
+# check_no_match_through_a_pipe below keep the pipe form from coming back.
+text_has() {
+  local text="$1"
+  shift
+  grep -q "$@" <<<"$text"
+}
+
 # expect_flagged <RULE_ID> <sample-text>
 expect_flagged() {
   local want_rule="$1" sample="$2" f out
@@ -82,7 +99,7 @@ expect_flagged() {
     fail "not flagged at all [$want_rule]: $sample"
     return
   fi
-  if ! printf '%s\n' "$out" | grep -q "rule: $want_rule "; then
+  if ! text_has "$out" "rule: $want_rule "; then
     fail "flagged, but not by $want_rule: $sample"
     printf '%s\n' "$out" | sed 's/^/    /' >&2
     return
@@ -203,7 +220,7 @@ check_merge_commits() {
     fail "merge-commit message not scanned (--commits reported clean)"
     return
   }
-  if ! printf '%s\n' "$out" | grep -q 'rule: TRACKER_ID_SLUG '; then
+  if ! text_has "$out" 'rule: TRACKER_ID_SLUG '; then
     fail "merge-commit message scanned, but the slug rule did not name it"
     printf '%s\n' "$out" | sed 's/^/    /' >&2
     return
@@ -223,7 +240,7 @@ check_stdin_squash_message() {
     fail "squash-merge message not scanned (--stdin reported clean)"
     return
   fi
-  if ! printf '%s\n' "$out" | grep -q '^  pr-squash-message:1:.*rule: TRACKER_ID '; then
+  if ! text_has "$out" '^  pr-squash-message:1:.*rule: TRACKER_ID '; then
     fail "--stdin scanned, but did not report under its label"
     printf '%s\n' "$out" | sed 's/^/    /' >&2
     return
@@ -264,7 +281,7 @@ check_binary_not_skipped() {
     fail "NUL byte suppressed the whole file (guard reported clean)"
     return
   fi
-  if ! printf '%s\n' "$out" | grep -q 'NOTICE — 1 binary file'; then
+  if ! text_has "$out" 'NOTICE — 1 binary file'; then
     fail "binary file was scanned but not reported as such"
     printf '%s\n' "$out" | sed 's/^/    /' >&2
     return
@@ -288,7 +305,7 @@ check_allowlist_refusal() {
   rc=$?
   set -e
   if [[ "$want" == "refuse" ]]; then
-    if [[ $rc -ne 2 ]] || ! printf '%s\n' "$out" | grep -q 'REFUSED'; then
+    if [[ $rc -ne 2 ]] || ! text_has "$out" 'REFUSED'; then
       fail "blanket allowlist entry accepted (rc=$rc): $entry"
       printf '%s\n' "$out" | sed 's/^/    /' >&2
       return
@@ -333,12 +350,12 @@ check_allowlist_per_occurrence() {
   # Assert on the [match: …] annotation, not the whole output: the reported
   # line's CONTENT necessarily contains both identifiers, so grepping the
   # output for the exempted one always hits and proves nothing.
-  if printf '%s\n' "$out" | grep -q "\[match: .*${U}EN-9990"; then
+  if text_has "$out" "\[match: .*${U}EN-9990"; then
     fail "the exempted occurrence was still reported"
     printf '%s\n' "$out" | sed 's/^/    /' >&2
     return
   fi
-  if ! printf '%s\n' "$out" | grep -q "\[match: .*${U}EN-9991"; then
+  if ! text_has "$out" "\[match: .*${U}EN-9991"; then
     fail "the unlisted occurrence was not reported"
     printf '%s\n' "$out" | sed 's/^/    /' >&2
     return
@@ -371,7 +388,7 @@ check_allowlist_scope_not_prefix() {
     printf '%s\n' "$out" | sed 's/^/    /' >&2
     return
   fi
-  if ! printf '%s\n' "$out" | grep -q 'rule: TRACKER_ID_SLUG '; then
+  if ! text_has "$out" 'rule: TRACKER_ID_SLUG '; then
     fail "the slug violation was not reported under TRACKER_ID_SLUG"
     printf '%s\n' "$out" | sed 's/^/    /' >&2
     return
@@ -379,6 +396,39 @@ check_allowlist_scope_not_prefix() {
   PASS=$((PASS + 1))
 }
 check_allowlist_scope_not_prefix
+
+# ---- HARNESS: a match must not depend on how fast the writer is --------------
+# The first line matches and the rest is larger than any pipe buffer, so a
+# reader that stops at its first match always leaves the writer mid-write.
+# Piped into `grep -q` under pipefail this fails every time; text_has must not.
+check_match_survives_large_output() {
+  local big
+  N=$((N + 1))
+  big="$(printf 'needle-on-line-one\n'; head -c 1048576 /dev/zero | tr '\0' 'x')"
+  if ! text_has "$big" 'needle-on-line-one'; then
+    fail "a match on the first line of a large output was reported as a miss"
+    return
+  fi
+  PASS=$((PASS + 1))
+}
+check_match_survives_large_output
+
+# ---- HARNESS: no check in this file matches through a pipe -------------------
+# The case above proves text_has is safe; this proves every check uses it. The
+# pattern is written so that this function's own lines do not match it.
+check_no_match_through_a_pipe() {
+  local pat hits
+  N=$((N + 1))
+  pat='[|][[:space:]]*grep[[:space:]]+-[a-zA-Z]*q'
+  hits="$(grep -n -E "$pat" "${BASH_SOURCE[0]}" | grep -v -E '^[0-9]+:[[:space:]]*#' || true)"
+  if [[ -n "$hits" ]]; then
+    fail "a check pipes into an early-exit grep under pipefail; use text_has"
+    printf '%s\n' "$hits" | sed 's/^/    /' >&2
+    return
+  fi
+  PASS=$((PASS + 1))
+}
+check_no_match_through_a_pipe
 
 # ---- Report -----------------------------------------------------------------
 echo ""

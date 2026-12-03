@@ -38,6 +38,19 @@ fail() {
   FAIL=$((FAIL + 1))
 }
 
+# text_has <text> <grep-args>... — whether <text> matches. The text reaches
+# grep on a here-string, never through a pipe. Under `set -o pipefail`,
+# `printf "$out" | grep -q` reports a match as a miss when grep exits at its
+# first match while printf still has lines to write: the writer dies of
+# SIGPIPE (status 141) and the pipeline fails although grep succeeded. That
+# is a timing race, and a loaded machine loses it. Same helper and the same
+# two cases as scripts/guard-b-lint-selftest.sh.
+text_has() {
+  local text="$1"
+  shift
+  grep -q "$@" <<<"$text"
+}
+
 # A literal developer-absolute-path shape ("/Us[e]rs/<name>/") must not
 # appear in this file's own source, or guard-b would flag this selftest the
 # same way it flags the fixtures it builds below — see guard-b-lint.sh's own
@@ -84,7 +97,7 @@ check_red() {
     fail "adding a dev-abs-path file did not fail the gate (rc=$rc)"
     return
   fi
-  if ! printf '%s\n' "$out" | grep -q '\[rule: DEV_ABS_PATH '; then
+  if ! text_has "$out" '\[rule: DEV_ABS_PATH '; then
     fail "gate failed, but not on DEV_ABS_PATH"
     return
   fi
@@ -217,13 +230,11 @@ check_unresolvable_range_fails_closed() {
     fail "an unresolvable rev-range exited 1 — indistinguishable from a real rule violation"
     return
   fi
-  if ! printf '%s
-' "$out" | grep -q 'could not evaluate rev-range'; then
+  if ! text_has "$out" 'could not evaluate rev-range'; then
     fail "gate failed closed but did not explain why (no 'could not evaluate rev-range' message)"
     return
   fi
-  if ! printf '%s
-' "$out" | grep -qi 'bad revision\|unknown revision'; then
+  if ! text_has "$out" -i 'bad revision\|unknown revision'; then
     fail "git's own error was not visible in the gate's output"
     return
   fi
@@ -231,11 +242,42 @@ check_unresolvable_range_fails_closed() {
 }
 check_unresolvable_range_fails_closed
 
+# ---- A match must survive an output larger than a pipe buffer ----------------
+# The first line matches and the rest is larger than any pipe buffer, so a
+# reader that stops at its first match leaves the writer mid-write. Piped
+# into `grep -q` under pipefail this fails every time; text_has must not.
+check_match_survives_large_output() {
+  local big
+  big="$(printf 'needle-on-line-one\n'; head -c 1048576 /dev/zero | tr '\0' 'x')"
+  if ! text_has "$big" 'needle-on-line-one'; then
+    fail "a match on the first line of a large output was reported as a miss"
+    return
+  fi
+  PASS=$((PASS + 1))
+}
+check_match_survives_large_output
+
+# ---- No check in this file matches through a pipe ---------------------------
+# The case above proves text_has is safe; this proves every check uses it. The
+# pattern is written so that this function's own lines do not match it.
+check_no_match_through_a_pipe() {
+  local pat hits
+  pat='[|][[:space:]]*grep[[:space:]]+-[a-zA-Z]*q'
+  hits="$(grep -n -E "$pat" "${BASH_SOURCE[0]}" | grep -v -E '^[0-9]+:[[:space:]]*#' || true)"
+  if [[ -n "$hits" ]]; then
+    fail "a check pipes into an early-exit grep under pipefail; use text_has"
+    printf '%s\n' "$hits" | sed 's/^/    /' >&2
+    return
+  fi
+  PASS=$((PASS + 1))
+}
+check_no_match_through_a_pipe
+
 # ---- Report -----------------------------------------------------------------
 echo ""
 if [[ $FAIL -eq 0 ]]; then
-  echo "guard-b-diff-gate self-test: OK — $PASS/5 checks behaved as specified."
+  echo "guard-b-diff-gate self-test: OK — $PASS/7 checks behaved as specified."
   exit 0
 fi
-echo "guard-b-diff-gate self-test: FAILED — $FAIL failing, $PASS passing (of 5)." >&2
+echo "guard-b-diff-gate self-test: FAILED — $FAIL failing, $PASS passing (of 7)." >&2
 exit 1

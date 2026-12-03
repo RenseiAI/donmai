@@ -29,8 +29,8 @@ HEADER_MARKER='# ===============================================================
 # drift this script exists to catch, so it deliberately re-derives nothing
 # from the vendored file itself and instead re-fetches from the pin below.
 PINS=(
-  "scripts/guard-b-lint.sh|0e601b3c6b5ff0dcecca6a7512786548726b6d6d|scripts/guard-b-lint.sh"
-  "scripts/guard-b-lint-selftest.sh|0e601b3c6b5ff0dcecca6a7512786548726b6d6d|scripts/guard-b-lint-selftest.sh"
+  "scripts/guard-b-lint.sh|b4b9dc4d0f107b7ec2d69524c7d71b06b056f7e5|scripts/guard-b-lint.sh"
+  "scripts/guard-b-lint-selftest.sh|b4b9dc4d0f107b7ec2d69524c7d71b06b056f7e5|scripts/guard-b-lint-selftest.sh"
 )
 
 # strip_header <file> — everything from the first line AFTER the header's
