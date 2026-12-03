@@ -833,9 +833,10 @@ func TestAntigravitySlot_PeriodicReadWaitsOneInterval(t *testing.T) {
 	program, _ := fakeAntigravity(t, antigravitySignedIn, 0, false)
 	d := antigravityDaemon(program)
 	t.Cleanup(d.stopAntigravityReads)
-	d.config.Harness.Antigravity.UsageReadIntervalSeconds = 3
+	// Three seconds is below the floor the configuration enforces; the
+	// interval source is replaced so the test need not wait five minutes.
 	poller := newQuotaPoller(d.quota, d.quotaProbes())
-	poller.antigravityInterval = d.antigravityReadInterval()
+	poller.antigravityInterval = func() time.Duration { return 3 * time.Second }
 	poller.Start()
 	t.Cleanup(poller.Stop)
 	time.Sleep(1500 * time.Millisecond)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 
@@ -48,6 +49,10 @@ type observationPolicyItem struct {
 	AllowCredits           bool   `json:"allowCredits"`
 	AllowOverage           bool   `json:"allowOverage"`
 	AllowAPIBilledFallback bool   `json:"allowApiBilledFallback"`
+	// UsageReadIntervalSeconds is the periodic read interval the tenant
+	// asks for, kept only on the Antigravity login's item and only when
+	// valid; zero when absent. decodeObservationPolicy sets it.
+	UsageReadIntervalSeconds int64 `json:"-"`
 }
 
 // effectiveObservationPolicy is the pushed item after local narrowing.
@@ -65,10 +70,17 @@ type observationPolicies struct {
 }
 
 // decodeObservationPolicy validates a policy payload into its item map.
+// usageReadIntervalSeconds is kept only on the Antigravity login's item;
+// there a value outside the range is logged and treated as absent, and
+// never fails the push: a push replaces the registration's whole policy,
+// so refusing it would leave an older policy in force.
 func decodeObservationPolicy(raw json.RawMessage) (map[observationSlotKey]observationPolicyItem, error) {
 	var payload struct {
-		Version int                     `json:"version"`
-		Items   []observationPolicyItem `json:"items"`
+		Version int `json:"version"`
+		Items   []struct {
+			observationPolicyItem
+			UsageReadIntervalSeconds json.RawMessage `json:"usageReadIntervalSeconds"`
+		} `json:"items"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
@@ -77,8 +89,17 @@ func decodeObservationPolicy(raw json.RawMessage) (map[observationSlotKey]observ
 		return nil, fmt.Errorf("unsupported policy version %d", payload.Version)
 	}
 	out := make(map[observationSlotKey]observationPolicyItem, len(payload.Items))
-	for _, it := range payload.Items {
+	var refusedInterval json.RawMessage
+	for _, wire := range payload.Items {
+		it := wire.observationPolicyItem
 		key := observationSlotKey{it.Kind, it.Slot, it.Harness}
+		if key == antigravityItemKey {
+			if seconds, ok := decodePolicyReadInterval(wire.UsageReadIntervalSeconds); ok {
+				it.UsageReadIntervalSeconds = seconds
+			} else {
+				refusedInterval = wire.UsageReadIntervalSeconds
+			}
+		}
 		switch {
 		case it.Kind != observation.KindSubscriptionLogin:
 			return nil, fmt.Errorf("unknown kind %q", it.Kind)
@@ -93,6 +114,14 @@ func decodeObservationPolicy(raw json.RawMessage) (map[observationSlotKey]observ
 			return nil, fmt.Errorf("item %s/%s/%s is repeated", it.Kind, it.Slot, it.Harness)
 		}
 		out[key] = it
+	}
+	if refusedInterval != nil {
+		value := string(refusedInterval)
+		if len(value) > 32 {
+			value = value[:32] + "..."
+		}
+		slog.Warn("daemon: observations.policy usageReadIntervalSeconds is not 0 or a whole number of seconds from 300 to the maximum; treated as absent, the rest of the policy applies",
+			"value", value, "min", antigravityMinReadIntervalSeconds, "max", antigravityMaxReadIntervalSeconds)
 	}
 	return out, nil
 }

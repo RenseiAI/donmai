@@ -46,10 +46,11 @@ func (d *Daemon) quotaProbes() map[string]quotaProbeFunc {
 	if bin := d.opts.QuotaProbeBinaries[agent.UsageHarnessMuse]; bin != "" {
 		probes[agent.UsageHarnessMuse] = museQuotaProbe(bin)
 	}
-	// Antigravity has no periodic read unless the operator sets
-	// harness.antigravity.usageReadIntervalSeconds; scans and session
-	// starts read it regardless (antigravity_observation.go).
-	if d.antigravityProgram() != "" && d.antigravityReadInterval() > 0 {
+	// Antigravity's periodic read is never due while no interval is in
+	// force; the poller asks for the interval at every tick, so a push
+	// takes effect without a restart. Scans and session starts read it
+	// regardless (antigravity_observation.go).
+	if d.antigravityProgram() != "" {
 		probes[agent.UsageHarnessAntigravity] = d.antigravityQuotaProbe()
 	}
 	return probes
@@ -444,11 +445,16 @@ func museQuotaProbe(binary string) quotaProbeFunc {
 type quotaPoller struct {
 	quota  *quotaState
 	probes map[string]quotaProbeFunc
-	// antigravityInterval is the configured Antigravity read interval. The
-	// Antigravity probe is never due while it is zero; its first read is
-	// one interval after Start (antigravityFrom).
-	antigravityInterval time.Duration
-	antigravityFrom     time.Time
+	// antigravityInterval returns the Antigravity read interval in force;
+	// the loop asks for it at every tick. The Antigravity probe is never
+	// due while it is nil or returns zero; its first read is one interval
+	// after Start (antigravityFrom).
+	antigravityInterval func() time.Duration
+	// antigravityFrom is when the current wait began: Start, or the tick
+	// that saw the interval in force change. antigravityScheduled is the
+	// interval that wait runs on. Only Start and the loop touch them.
+	antigravityFrom      time.Time
+	antigravityScheduled time.Duration
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -471,6 +477,9 @@ func (p *quotaPoller) Start() {
 	if p == nil {
 		return
 	}
+	// Asked before taking p.mu: the interval reads the daemon's config and
+	// policies under their own locks.
+	scheduled := p.currentAntigravityInterval()
 	p.mu.Lock()
 	if p.running || p.quota == nil || len(p.probes) == 0 {
 		p.mu.Unlock()
@@ -480,6 +489,7 @@ func (p *quotaPoller) Start() {
 	p.cancel = cancel
 	p.running = true
 	p.antigravityFrom = time.Now()
+	p.antigravityScheduled = scheduled
 	p.mu.Unlock()
 
 	go p.loop(ctx)
@@ -528,12 +538,53 @@ func (p *quotaPoller) loop(ctx context.Context) {
 // untilNextDue sleeps until the earliest due probe. A due-now harness
 // yields a zero wait; an empty or all-far-future set waits one full
 // probe interval and rechecks.
+// With the Antigravity probe the wait is at most antigravityIntervalRecheck,
+// so a change of the interval in force is seen soon after it happens.
 func (p *quotaPoller) untilNextDue(now time.Time) time.Duration {
+	wait := p.untilNextProbeDue(now)
+	if _, ok := p.probes[agent.UsageHarnessAntigravity]; ok && wait > antigravityIntervalRecheck {
+		return antigravityIntervalRecheck
+	}
+	return wait
+}
+
+// antigravityIntervalRecheck is the longest the poller sleeps without
+// asking for the Antigravity interval in force again. Asking runs nothing.
+const antigravityIntervalRecheck = time.Minute
+
+// currentAntigravityInterval asks for the interval in force; zero without
+// a source.
+func (p *quotaPoller) currentAntigravityInterval() time.Duration {
+	if p.antigravityInterval == nil {
+		return 0
+	}
+	return p.antigravityInterval()
+}
+
+// antigravitySchedule returns the Antigravity interval in force at now.
+// When it differs from the interval the current wait runs on, the wait
+// restarts at now, so the next periodic read is one new interval away: a
+// new push or a changed interval never makes a read due by itself, and
+// since every interval is at least the read gap and the last program start
+// is never later than now, the wait never ends inside the gap that start
+// opened.
+func (p *quotaPoller) antigravitySchedule(now time.Time) time.Duration {
+	interval := p.currentAntigravityInterval()
+	if interval != p.antigravityScheduled {
+		p.antigravityScheduled = interval
+		p.antigravityFrom = now
+	}
+	return interval
+}
+
+// untilNextProbeDue is the wait until the earliest due probe.
+func (p *quotaPoller) untilNextProbeDue(now time.Time) time.Duration {
 	earliest := time.Time{}
 	for harness := range p.probes {
 		var due time.Time
 		if harness == agent.UsageHarnessAntigravity {
-			at, scheduled := p.quota.antigravityDueAt(now, p.antigravityFrom, p.antigravityInterval)
+			interval := p.antigravitySchedule(now)
+			at, scheduled := p.quota.antigravityDueAt(now, p.antigravityFrom, interval)
 			if !scheduled {
 				continue
 			}
@@ -576,7 +627,8 @@ func (p *quotaPoller) probeDue(ctx context.Context) {
 		case agent.UsageHarnessMuse:
 			due = p.quota.museProbeDue(now)
 		case agent.UsageHarnessAntigravity:
-			at, scheduled := p.quota.antigravityDueAt(now, p.antigravityFrom, p.antigravityInterval)
+			interval := p.antigravitySchedule(now)
+			at, scheduled := p.quota.antigravityDueAt(now, p.antigravityFrom, interval)
 			due = scheduled && at.IsZero()
 		default:
 			continue

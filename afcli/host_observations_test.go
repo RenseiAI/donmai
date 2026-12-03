@@ -179,3 +179,92 @@ func TestHostObservationsCmd_IPv6HostReachesAValidURL(t *testing.T) {
 		}
 	}
 }
+
+// TestHostObservationsCmd_ReadIntervalNotes: the Antigravity login's
+// periodic read interval in force is said in plain words for each source,
+// nothing is said when nobody asked for one or on any other item, and the
+// JSON output carries the two fields as the daemon sent them.
+func TestHostObservationsCmd_ReadIntervalNotes(t *testing.T) {
+	seconds := func(n int64) *int64 { return &n }
+	source := func(s string) *string { return &s }
+	tests := []struct {
+		name       string
+		seconds    *int64
+		source     *string
+		onCodex    bool
+		wantIn     string
+		wantJSON   []string
+		wantAbsent []string
+	}{
+		{
+			name: "policy", seconds: seconds(3600), source: source("policy"),
+			wantIn:   "antigravity: a periodic read runs every 3600 seconds, set by policy.",
+			wantJSON: []string{`"usageReadIntervalSeconds": 3600`, `"usageReadIntervalSource": "policy"`},
+		},
+		{
+			name: "host value", seconds: seconds(7200), source: source("host"),
+			wantIn:   "antigravity: a periodic read runs every 7200 seconds, set by this host's configuration.",
+			wantJSON: []string{`"usageReadIntervalSeconds": 7200`, `"usageReadIntervalSource": "host"`},
+		},
+		{
+			name: "host switched off", seconds: seconds(0), source: source("host"),
+			wantIn:     "antigravity: the periodic read is switched off on this host (harness.antigravity.usageReadIntervalSeconds is 0 in daemon.yaml).",
+			wantJSON:   []string{`"usageReadIntervalSeconds": 0`, `"usageReadIntervalSource": "host"`},
+			wantAbsent: []string{"runs every"},
+		},
+		{
+			// Also what the daemon sends where reads are disabled.
+			name: "nobody asked, or reads disabled", seconds: seconds(0), source: source(""),
+			wantJSON:   []string{`"usageReadIntervalSeconds": 0`, `"usageReadIntervalSource": ""`},
+			wantAbsent: []string{"periodic read"},
+		},
+		{name: "older daemon sends no fields", wantAbsent: []string{"periodic read", "usageReadInterval"}},
+		{
+			name: "fields on another item are not shown", seconds: seconds(3600), source: source("policy"), onCodex: true,
+			wantAbsent: []string{"periodic read"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeObservationsClient{obs: sampleHostObservations()}
+			target := "k3"
+			if tt.onCodex {
+				target = "k1"
+			}
+			for i := range fake.obs.Marks {
+				if fake.obs.Marks[i].ItemKey == target {
+					fake.obs.Marks[i].UsageReadIntervalSeconds, fake.obs.Marks[i].UsageReadIntervalSource = tt.seconds, tt.source
+				}
+			}
+			for _, asJSON := range []bool{false, true} {
+				cmd := newHostObservationsCmd(func(afclient.DaemonConfig) hostObservationsClient { return fake })
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				cmd.SetErr(&bytes.Buffer{})
+				if asJSON {
+					cmd.SetArgs([]string{"--json"})
+				}
+				if err := cmd.Execute(); err != nil {
+					t.Fatalf("execute: %v", err)
+				}
+				got := out.String()
+				if asJSON {
+					for _, want := range tt.wantJSON {
+						if !strings.Contains(got, want) {
+							t.Errorf("JSON lacks %q:\n%s", want, got)
+						}
+					}
+					continue
+				}
+				if tt.wantIn != "" && !strings.Contains(got, tt.wantIn) {
+					t.Errorf("output lacks %q:\n%s", tt.wantIn, got)
+				}
+				for _, absent := range tt.wantAbsent {
+					if strings.Contains(got, absent) {
+						t.Errorf("output carries %q:\n%s", absent, got)
+					}
+				}
+			}
+		})
+	}
+}

@@ -8,6 +8,14 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
+### Features
+
+- A control plane's `observations.policy` item for the Antigravity sign-in can carry `usageReadIntervalSeconds`, asking for a periodic sign-in and usage read. The longest value among the registrations that enable the item applies to the whole host; the host's `harness.antigravity.usageReadIntervalSeconds` can only slow it (the longer of the two) or switch it off (an explicit `0`). A value outside `0` or `300` to the maximum is treated as absent and logged, and the rest of the push applies. The value is persisted with the policy. A change never starts a read by itself: the next periodic read is one new interval after the daemon sees it, and the five-minute bound, the refusal record and a disabled item still hold. The local observation listing reports the interval in force and its source (`policy`, `host`, or empty) on the Antigravity item only, and `host observations` says it in plain words.
+
+### Changes
+
+- On a host where every registration has received an observations policy and none asks for an interval, `harness.antigravity.usageReadIntervalSeconds` alone no longer starts a periodic Antigravity read. A standalone host, or one with a registration that never received a policy, keeps the host value as before. `daemon.yaml` now keeps an explicit `usageReadIntervalSeconds: 0` when the daemon rewrites it: `AntigravityHarnessConfig.UsageReadIntervalSeconds` is now a pointer (`*int64`), a source-level change for programs that embed the daemon package.
+
 ### Fixes
 
 - Read-only research sessions on Codex can read again. Since v0.73.18 a session whose tool lists deny `Bash` but allow reading had its Codex shell turned off, and Codex reads files only through its shell, so it could read nothing. A session whose lists deny `Bash`, deny no form of `Read`, and allow bare `Read` (or have no allow list, or allow `*`) now keeps the shell in a read-only sandbox with no network, whatever sandbox level it asked for. It works from local files only, because its shell has no network (no `gh`, no fetch); it can read any file the host user can read; it cannot write. Codex's requests to run a command outside the sandbox or to apply a patch are declined. The `tool_permission_translation` event lists the `Bash` deny as approximated, and the effective settings show shell on, sandbox read-only, network off. A session that denies any form of `Read`, or allows only a path-scoped `Read(...)`, `Grep` or `Glob`, still gets no shell.

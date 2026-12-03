@@ -1091,6 +1091,10 @@ func (d *Daemon) Config() *Config {
 		}
 		c.LocalRuntime = &local
 	}
+	if s := c.Harness.Antigravity.UsageReadIntervalSeconds; s != nil {
+		seconds := *s
+		c.Harness.Antigravity.UsageReadIntervalSeconds = &seconds
+	}
 	return &c
 }
 
@@ -2308,7 +2312,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		// from live sessions fold in through the usage route while
 		// the probes are the authoritative refresh.
 		d.quotaPoller = newQuotaPoller(d.quota, d.quotaProbes())
-		d.quotaPoller.antigravityInterval = d.antigravityReadInterval()
+		d.quotaPoller.antigravityInterval = d.antigravityReadInterval
 		d.quotaPoller.Start()
 
 		// Hourly orphan-sweep loop — the startup pass in sweepCodexOrphans

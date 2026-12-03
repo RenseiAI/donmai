@@ -53,6 +53,12 @@ type ObservationMark struct {
 	// runs its program again only for a local rescan that asks to retry
 	// it (retryRefused).
 	Refused bool `json:"refused,omitempty"`
+	// UsageReadIntervalSeconds and UsageReadIntervalSource are set on the
+	// Antigravity login's mark only: the periodic read interval in force in
+	// seconds (0: no periodic read) and who decided it, "policy", "host",
+	// or "" when nobody asked for one. They never name a registration.
+	UsageReadIntervalSeconds *int64  `json:"usageReadIntervalSeconds,omitempty"`
+	UsageReadIntervalSource  *string `json:"usageReadIntervalSource,omitempty"`
 }
 
 // ObservationScanResult is the body of the observations read and scan
@@ -394,10 +400,15 @@ func (d *Daemon) markObservations(report *observation.Report) *ObservationScanRe
 	for _, it := range report.Items {
 		ref := it.Ref()
 		harness := observationHarness(it)
-		out.Marks = append(out.Marks, ObservationMark{
+		mark := ObservationMark{
 			Ref: ref, New: !d.observationScan.previous[ref], Enabled: d.observationEnabled(it),
 			Refused: harness == agent.UsageHarnessAntigravity && d.quota != nil && d.quota.antigravityRefused(),
-		})
+		}
+		if harness == agent.UsageHarnessAntigravity {
+			seconds, source := d.antigravityReadIntervalInForce()
+			mark.UsageReadIntervalSeconds, mark.UsageReadIntervalSource = &seconds, &source
+		}
+		out.Marks = append(out.Marks, mark)
 	}
 	return out
 }

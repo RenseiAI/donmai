@@ -28,8 +28,12 @@ import (
 // What may start a read:
 //   - an observations scan (the local rescan or a control plane's);
 //   - an Antigravity session starting;
-//   - the periodic read, only when harness.antigravity.usageReadIntervalSeconds
-//     is set, first one interval after the poller starts.
+//   - the periodic read, only while an interval is in force (a pushed
+//     policy's usageReadIntervalSeconds and the host's
+//     harness.antigravity.usageReadIntervalSeconds, combined in
+//     antigravity_read_interval.go), first one interval after the poller
+//     starts. A change of the interval in force never starts a read: the
+//     wait restarts from the moment the poller sees the change.
 //
 // Nothing reads at daemon start or on a heartbeat. Whatever the trigger:
 //   - one read runs at a time; a trigger that finds one running joins it;
@@ -322,16 +326,12 @@ func (d *Daemon) antigravityProgram() string {
 	return d.opts.QuotaProbeBinaries[agent.UsageHarnessAntigravity]
 }
 
-// antigravityReadInterval is the configured periodic read interval; zero
-// means no periodic read.
+// antigravityReadInterval is the periodic read interval in force, from the
+// applied policies and the host value (antigravity_read_interval.go); zero
+// means no periodic read. The poller asks for it at every tick.
 func (d *Daemon) antigravityReadInterval() time.Duration {
-	if d == nil {
-		return 0
-	}
-	if cfg := d.Config(); cfg != nil && cfg.Harness.Antigravity.UsageReadIntervalSeconds > 0 {
-		return time.Duration(cfg.Harness.Antigravity.UsageReadIntervalSeconds) * time.Second
-	}
-	return 0
+	seconds, _ := d.antigravityReadIntervalInForce()
+	return time.Duration(seconds) * time.Second
 }
 
 // antigravityClient is the embedding binary's own identity, which the
