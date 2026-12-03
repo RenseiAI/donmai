@@ -1777,3 +1777,259 @@ func TestHeartbeatManagedUpdateTrust_CallbackErrorPreservesDelivery(t *testing.T
 		t.Fatalf("appliedMutations = %s, want [\"m1\"]", got)
 	}
 }
+
+// Invalid-enabled enrollment is refused: enabled with a missing callback,
+// non-positive budget, or without an explicit deadline-bound client sends no
+// enrollment member and delivers zero observations.
+func TestHeartbeatManagedUpdateTrust_InvalidEnabledRefusesEnrollment(t *testing.T) {
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	t.Run("nil callback", func(t *testing.T) {
+		var raw atomic.Value
+		raw.Store([]byte(`{}`))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			buf, _ := io.ReadAll(r.Body)
+			raw.Store(buf)
+			_, _ = w.Write([]byte(`{"acknowledged":true}`))
+		}))
+		t.Cleanup(srv.Close)
+		opts := managedTrustTestOptions(srv.URL, &managedTrustCapture{})
+		opts.OnManagedUpdateTrustObservation = nil
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if err := NewHeartbeatService(opts).sendOneResult(ctx); err != nil {
+			t.Fatalf("invalid-enabled beat: %v", err)
+		}
+		var body map[string]json.RawMessage
+		if err := json.Unmarshal(raw.Load().([]byte), &body); err != nil {
+			t.Fatalf("request malformed: %v", err)
+		}
+		if _, enrolled := body["managedUpdateTrust"]; enrolled {
+			t.Fatalf("nil-callback beat enrolled: %s", raw.Load().([]byte))
+		}
+	})
+	for _, tt := range []struct {
+		name   string
+		mutate func(*HeartbeatOptions)
+	}{
+		{"zero budget", func(o *HeartbeatOptions) { o.ManagedUpdateTrustResponseBudgetBytes = 0 }},
+		{"negative budget", func(o *HeartbeatOptions) { o.ManagedUpdateTrustResponseBudgetBytes = -1 }},
+		{"nil client", func(o *HeartbeatOptions) { o.HTTPClient = nil }},
+		{"deadline-less client", func(o *HeartbeatOptions) { o.HTTPClient = &http.Client{} }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var raw atomic.Value
+			raw.Store([]byte(`{}`))
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				buf, _ := io.ReadAll(r.Body)
+				raw.Store(buf)
+				_, _ = w.Write([]byte(`{"acknowledged":true}`))
+			}))
+			t.Cleanup(srv.Close)
+			mc := &managedTrustCapture{}
+			opts := managedTrustTestOptions(srv.URL, mc)
+			tt.mutate(&opts)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := NewHeartbeatService(opts).sendOneResult(ctx); err != nil {
+				t.Fatalf("invalid-enabled beat: %v", err)
+			}
+			var body map[string]json.RawMessage
+			if err := json.Unmarshal(raw.Load().([]byte), &body); err != nil {
+				t.Fatalf("request malformed: %v", err)
+			}
+			if _, enrolled := body["managedUpdateTrust"]; enrolled {
+				t.Fatalf("%s beat enrolled: %s", tt.name, raw.Load().([]byte))
+			}
+			mc.mu.Lock()
+			defer mc.mu.Unlock()
+			if len(mc.observations) != 0 {
+				t.Fatalf("%s delivered %d observations, want 0", tt.name, len(mc.observations))
+			}
+		})
+	}
+}
+
+// Mixed-shape envelopes are refused: configured needs exactly
+// state/policyJson/digest, unconfigured and unavailable carry no extra
+// members. A producer-added field must never become configured or no-opinion.
+func TestHeartbeatManagedUpdateTrust_RefusesMixedShapes(t *testing.T) {
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	policy, digest := managedTrustTestPolicy()
+	policyQuoted, _ := json.Marshal(policy)
+	validDigest := `"` + digest + `"`
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"configured extra", `{"state":"configured","policyJson":` + string(policyQuoted) + `,"digest":` + validDigest + `,"extra":1}`},
+		{"configured missing digest", `{"state":"configured","policyJson":` + string(policyQuoted) + `}`},
+		{"configured missing policy", `{"state":"configured","digest":` + validDigest + `}`},
+		{"unconfigured extra", `{"state":"unconfigured","extra":1}`},
+		{"unavailable extra", `{"state":"unavailable","extra":1}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":` + tt.body + `}`))
+			}))
+			t.Cleanup(srv.Close)
+			mc := &managedTrustCapture{}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := NewHeartbeatService(managedTrustTestOptions(srv.URL, mc)).sendOneResult(ctx); err != nil {
+				t.Fatalf("beat failed on mixed shape: %v", err)
+			}
+			mc.mu.Lock()
+			defer mc.mu.Unlock()
+			if len(mc.observations) != 1 {
+				t.Fatalf("observations = %d, want 1", len(mc.observations))
+			}
+			obs := mc.observations[0]
+			if obs.Kind != ManagedUpdateTrustRefused || obs.Reason != "mixed-shape" {
+				t.Fatalf("observation = (%q, %q), want (refused, mixed-shape)", obs.Kind, obs.Reason)
+			}
+			if len(obs.PolicyJSON) != 0 || obs.Digest != "" {
+				t.Fatalf("refusal carries policy bytes/digest")
+			}
+		})
+	}
+}
+
+// The legacy typed consumer never sees the new state envelope: a
+// configured envelope reaches only the observation callback, while the old
+// shape reaches only the legacy callback.
+func TestHeartbeatManagedUpdateTrust_LegacyFenceKeepsNewEnvelope(t *testing.T) {
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	configured := managedTrustConfigured()
+	legacyShape := `{"digest":"abc","signers":[],"trustRoot":"eA=="}`
+	for _, tt := range []struct {
+		name       string
+		body       string
+		wantObs    ManagedUpdateTrustObservationKind
+		wantReason string
+		wantLegacy int
+	}{
+		{"new envelope", configured, ManagedUpdateTrustConfigured, "", 0},
+		{"old shape", legacyShape, ManagedUpdateTrustRefused, "missing-state", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":` + tt.body + `}`))
+			}))
+			t.Cleanup(srv.Close)
+			mc := &managedTrustCapture{}
+			var legacyCalls atomic.Int32
+			opts := managedTrustTestOptions(srv.URL, mc)
+			opts.OnManagedUpdateTrust = func(*ManagedUpdateTrustProjection) { legacyCalls.Add(1) }
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := NewHeartbeatService(opts).sendOneResult(ctx); err != nil {
+				t.Fatalf("beat: %v", err)
+			}
+			mc.mu.Lock()
+			defer mc.mu.Unlock()
+			if len(mc.observations) != 1 {
+				t.Fatalf("observations = %d, want 1", len(mc.observations))
+			}
+			obs := mc.observations[0]
+			if obs.Kind != tt.wantObs || obs.Reason != tt.wantReason {
+				t.Fatalf("observation = (%q, %q), want (%q, %q)", obs.Kind, obs.Reason, tt.wantObs, tt.wantReason)
+			}
+			if got := legacyCalls.Load(); got != int32(tt.wantLegacy) {
+				t.Fatalf("legacy calls = %d, want %d", got, tt.wantLegacy)
+			}
+		})
+	}
+}
+
+// Refusals on the 401-refresh retry refuse trust without failing the beat,
+// just like the normal path.
+func TestHeartbeatManagedUpdateTrust_RefreshRefusesUntrusted(t *testing.T) {
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	policy, _ := managedTrustTestPolicy()
+	policyQuoted, _ := json.Marshal(policy)
+	badDigest := `{"state":"configured","policyJson":` + string(policyQuoted) + `,"digest":"` + strings.Repeat("0", 64) + `"}`
+	valid := managedTrustConfigured()
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":` + valid + `}`))
+	}))
+	t.Cleanup(target.Close)
+	for _, tt := range []struct {
+		name       string
+		retryBody  string
+		redirect   bool
+		wantReason string
+	}{
+		{"retry digest mismatch", badDigest, false, "digest-mismatch"},
+		{"retry cross-origin", "", true, "wrong-origin"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(`{"error":"Runtime token expired"}`))
+					return
+				}
+				if tt.redirect {
+					http.Redirect(w, r, target.URL+"/api/workers/trust-worker/heartbeat", http.StatusTemporaryRedirect)
+					return
+				}
+				_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":` + tt.retryBody + `}`))
+			}))
+			t.Cleanup(srv.Close)
+			mc := &managedTrustCapture{}
+			opts := managedTrustTestOptions(srv.URL, mc)
+			opts.OnReregister = func(context.Context, string) (string, string, error) {
+				return "trust-worker", "fresh.jwt", nil
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := NewHeartbeatService(opts).sendOneResult(ctx); err != nil {
+				t.Fatalf("refresh beat failed: %v", err)
+			}
+			mc.mu.Lock()
+			defer mc.mu.Unlock()
+			if len(mc.observations) != 1 {
+				t.Fatalf("observations = %d, want 1", len(mc.observations))
+			}
+			obs := mc.observations[0]
+			if obs.Kind != ManagedUpdateTrustRefused || obs.Reason != tt.wantReason {
+				t.Fatalf("observation = (%q, %q), want (refused, %q)", obs.Kind, obs.Reason, tt.wantReason)
+			}
+			if len(obs.PolicyJSON) != 0 || obs.Digest != "" {
+				t.Fatalf("refusal carries policy bytes/digest")
+			}
+		})
+	}
+}
+
+// An enrolled stub beat can never deliver configured data: it refuses with
+// stub-credentials while staying live.
+func TestHeartbeatManagedUpdateTrust_StubRefusesWithoutConfigured(t *testing.T) {
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":` + managedTrustConfigured() + `}`))
+	}))
+	t.Cleanup(srv.Close)
+	mc := &managedTrustCapture{}
+	opts := managedTrustTestOptions(srv.URL, mc)
+	opts.RuntimeJWT = "stub.test-token"
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := NewHeartbeatService(opts).sendOneResult(ctx); err != nil {
+		t.Fatalf("stub beat: %v", err)
+	}
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if len(mc.observations) != 1 {
+		t.Fatalf("observations = %d, want 1", len(mc.observations))
+	}
+	obs := mc.observations[0]
+	if obs.Kind != ManagedUpdateTrustRefused || obs.Reason != "stub-credentials" {
+		t.Fatalf("observation = (%q, %q), want (refused, stub-credentials)", obs.Kind, obs.Reason)
+	}
+	if len(obs.PolicyJSON) != 0 || obs.Digest != "" {
+		t.Fatalf("stub refusal carries policy bytes/digest")
+	}
+}
