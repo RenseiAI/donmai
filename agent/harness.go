@@ -172,6 +172,21 @@ type HarnessManifest struct {
 	// another sign-in. False keeps the historical contract: Spec.Env carries
 	// the runner's whole composed environment.
 	InheritsProcessEnv bool `json:"inheritsProcessEnv,omitempty"`
+	// ExplicitSelectionOnly declares that the harness is never offered as a
+	// default routing candidate: a session reaches it only by naming it (an
+	// explicit harness, or a legacy provider or runner that names it). It
+	// exists for a harness whose behaviour against the real program has not
+	// been proven, so a host that merely has the program installed never
+	// sends it sessions nobody asked it to take. Removing the declaration is
+	// a deliberate, reviewed change, made once the evidence supports it.
+	ExplicitSelectionOnly bool `json:"explicitSelectionOnly,omitempty"`
+}
+
+// IsExplicitSelectionOnly reports whether provider declares, through its
+// harness manifest, that only a session naming it may select it.
+func IsExplicitSelectionOnly(provider Provider) bool {
+	harness, ok := provider.(HarnessProvider)
+	return ok && harness.Manifest().ExplicitSelectionOnly
 }
 
 // SpecAdmissionDenialCode classifies a typed denial of a requested Spec

@@ -500,6 +500,10 @@ func TestParity_AntigravityOnlyUnderItsContractName(t *testing.T) {
 		if got, want := h.Manifest().InheritsProcessEnv, h.Name == agent.HarnessAntigravity; got != want {
 			t.Errorf("%s InheritsProcessEnv = %v, want %v", h.Name, got, want)
 		}
+		// Reached only by name: never a default routing candidate.
+		if got, want := h.Manifest().ExplicitSelectionOnly, h.Name == agent.HarnessAntigravity; got != want {
+			t.Errorf("%s ExplicitSelectionOnly = %v, want %v", h.Name, got, want)
+		}
 	}
 }
 

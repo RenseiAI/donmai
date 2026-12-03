@@ -70,6 +70,9 @@ func (*Provider) Manifest() agent.HarnessManifest {
 		// The program finds its sign-in through the home and configuration
 		// locations of the process it inherits; the session never sets one.
 		InheritsProcessEnv: true,
+		// Reached only by name until the real program is proven: a host
+		// that has it installed is not offered it for default routing.
+		ExplicitSelectionOnly: true,
 		PromptDelivery: []agent.PromptDeliveryProfile{{
 			ID: "antigravity/acp/prompt-v1", Mode: agent.PromptModeAutonomous,
 			SystemDelivery: agent.PromptDeliveryACPSystemPromptAppend, BaseAppendDelivery: agent.PromptDeliveryACPSystemPromptAppend,

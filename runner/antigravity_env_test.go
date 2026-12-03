@@ -191,8 +191,10 @@ func sessionLocationKeys(specEnv map[string]string) []string {
 }
 
 // TestAntigravitySessionSpawnsThroughRunnerEnvironment drives a Headless
-// session through Run with the real Antigravity adapter and the stand-in
-// program: the runner's own environment composition must leave every home
+// session that names the harness explicitly through Run with the real
+// Antigravity adapter and the stand-in program; naming it is the only way
+// a session reaches this harness. The runner's own environment
+// composition must leave every home
 // and configuration location out of Spec.Env (the adapter refuses a session
 // that sets one), and the program must start with the home of the process it
 // inherits. The session carries the runner's default Headless tool denials
@@ -205,7 +207,7 @@ func TestAntigravitySessionSpawnsThroughRunnerEnvironment(t *testing.T) {
 	var provider *antigravityThroughRunner
 	var report string
 	res, _ := runScriptedSession(t, scriptedSession{
-		workType: "qa", skipSteering: true,
+		workType: "qa", skipSteering: true, harness: string(agent.HarnessAntigravity),
 		provider: func(base agent.HarnessProvider) agent.Provider {
 			provider, report = newAntigravityThroughRunner(t, base, nil)
 			return provider

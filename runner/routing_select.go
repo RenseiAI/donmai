@@ -102,11 +102,16 @@ func (r *Runner) selectProviderByPosterior(parentCtx context.Context, qw QueuedW
 	}
 
 	// Candidate set = host-registered providers, minus the deterministic
-	// test-only stub provider (never a real routing target).
+	// test-only stub provider (never a real routing target) and every
+	// provider whose harness declares ExplicitSelectionOnly: a session
+	// reaches those only by naming them.
 	candidates := make([]string, 0)
 	for _, n := range r.registry.Names() {
 		name := string(n)
 		if name == "" || name == string(agent.ProviderStub) {
+			continue
+		}
+		if provider, err := r.registry.Resolve(n); err != nil || agent.IsExplicitSelectionOnly(provider) {
 			continue
 		}
 		candidates = append(candidates, name)

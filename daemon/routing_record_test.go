@@ -285,3 +285,37 @@ var (
 	_ = afclient.RoutingDecision{}
 	_ = afclient.RoutingTraceStep{}
 )
+
+// explicitOnlyRegistry marks some names as reached only by naming them.
+type explicitOnlyRegistry struct {
+	fakeProviderRegistry
+	explicitOnly map[string]bool
+}
+
+func (f *explicitOnlyRegistry) ExplicitSelectionOnly(name string) bool { return f.explicitOnly[name] }
+
+// TestRecordOSSRoutingDecision_SkipsExplicitSelectionOnly: a provider a
+// session reaches only by naming it is never recorded as the default
+// choice, even when it sorts first; with nothing else registered the
+// record falls back to "stub".
+func TestRecordOSSRoutingDecision_SkipsExplicitSelectionOnly(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		names []string
+		want  string
+	}{
+		{[]string{"antigravity", "claude", "codex"}, "claude"},
+		{[]string{"antigravity"}, "stub"},
+	} {
+		reg := &explicitOnlyRegistry{fakeProviderRegistry: fakeProviderRegistry{names: tc.names}, explicitOnly: map[string]bool{"antigravity": true}}
+		d := New(Options{ConfigPath: "/dev/null", HTTPHost: "127.0.0.1", HTTPPort: 0, ProviderRegistry: reg})
+		d.recordOSSRoutingDecision("sess-explicit-1")
+		decision, _, ok := d.RoutingTraces().Explain("sess-explicit-1")
+		if !ok {
+			t.Fatal("Explain(sess-explicit-1) ok=false, want true")
+		}
+		if decision.ChosenLLM != tc.want {
+			t.Errorf("names %v: ChosenLLM = %q, want %q", tc.names, decision.ChosenLLM, tc.want)
+		}
+	}
+}

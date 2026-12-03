@@ -177,6 +177,14 @@
 // unknown from that same read, with only harness, verdict and time. Neither
 // retries or repeats; how often to call them is the caller's decision.
 //
+// Selection: the manifest declares ExplicitSelectionOnly, so the runner never
+// offers this harness as a default routing candidate. A session reaches it
+// only by naming it, as its harness or as its legacy provider. Nobody has
+// yet driven the real program through a runner, and a host may have the
+// program installed without having asked for it; until that is proven,
+// sessions nobody aimed at the program never land on it. Removing the
+// declaration is a deliberate, reviewed change.
+//
 // Not implemented yet, and declared absent in the manifest: interactive
 // sessions, message injection and steering, and resume.
 package antigravity
