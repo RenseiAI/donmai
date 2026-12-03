@@ -61,7 +61,15 @@ const (
 	ToolDeliveryMuseApprovalBridge ToolDeliveryKind = "muse_approval_bridge"
 	// ToolDeliveryMuseSessionMCP is the muse inline session MCP surface:
 	// config.mcpServers on session/start and session/resume.
-	ToolDeliveryMuseSessionMCP     ToolDeliveryKind = "muse_session_mcp"
+	ToolDeliveryMuseSessionMCP ToolDeliveryKind = "muse_session_mcp"
+	// ToolDeliveryACPPermissionAnswers answers the Agent Client Protocol's
+	// session/request_permission from the session's tool policy
+	// (AllowedTools, DisallowedTools, PermissionConfig). It covers only the
+	// calls the agent asks about.
+	ToolDeliveryACPPermissionAnswers ToolDeliveryKind = "acp_permission_answers"
+	// ToolDeliveryACPSessionMCP passes the session's MCP servers in the
+	// mcpServers field of the Agent Client Protocol's session/new.
+	ToolDeliveryACPSessionMCP      ToolDeliveryKind = "acp_session_new_mcp"
 	ToolDeliveryPiInjectedBoundary ToolDeliveryKind = "pi_handshake_policy_extension"
 	// ToolDeliveryPiAdditionalExtension is pi's tool_plugin channel: one or
 	// more Spec.AdditionalExtensions (ADR-2026-08-12 D1) materialized into
@@ -1159,7 +1167,8 @@ func isKnownToolDelivery(delivery ToolDeliveryKind) bool {
 		ToolDeliveryCodexCLIMCPConfig,
 		ToolDeliveryGeminiNativeBoundary, ToolDeliveryGeminiMCPBridge,
 		ToolDeliveryOpenCodePermissionMap, ToolDeliveryOpenCodeProjectMCP, ToolDeliveryMuseApprovalBridge,
-		ToolDeliveryMuseSessionMCP, ToolDeliveryPiInjectedBoundary,
+		ToolDeliveryMuseSessionMCP, ToolDeliveryACPPermissionAnswers, ToolDeliveryACPSessionMCP,
+		ToolDeliveryPiInjectedBoundary,
 		ToolDeliveryPiAdditionalExtension, ToolDeliveryPiInteractiveLocalToolPolicy,
 		ToolDeliveryNoToolSurface,
 		ToolDeliveryStructuredProviderEvents, ToolDeliveryCoarsePTYEvents, ToolDeliveryStructuredEventReplay,

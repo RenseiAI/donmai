@@ -68,8 +68,12 @@
 //     profiles or rotation, and a session cannot point the program at
 //     another sign-in through its environment (rule 6).
 //  9. The program's bypass flag is passed only when the session's
-//     effective tool approval level is bypass, and the launch record
-//     (SystemSubtypeLaunch) shows it.
+//     effective tool approval level is bypass and its tool policy carries
+//     no entry, and the launch record (SystemSubtypeLaunch) shows it. The
+//     deny entries are answered first on every permission request, a
+//     request the policy would ask a person about is refused, and no level
+//     above bypass is declared until a fixture of the exact program proves
+//     one.
 //
 // # What is implemented
 //
@@ -96,8 +100,33 @@
 // across two message ids, or a notice inside a longer reply; such a turn
 // ends as the program reports it.
 //
-// Permission requests are refused unless the session runs at the bypass
-// level.
+// Tool policy and context: permission requests, and the file reads the
+// adapter serves, are answered from the session's resolved tool policy, deny
+// entries first (permissions.go). Calls the program runs without asking are
+// not checked, so the tool policy is reported approximated unless the
+// session runs at bypass with nothing to enforce. Under a scoped entry, a
+// request the adapter cannot read whole is refused: input keys it does not
+// list, a shell expansion or escape, text outside ASCII in a command or a
+// host, a percent-encoded host. Entries matched on a tool name rely on a
+// field the protocol does not define, so they are unproven against the real
+// program. The adapter resolves symbolic links in the file reads it serves,
+// and serves the bytes of the file it checked. Accepted residual risks,
+// named in the launch record: symbolic links in the program's own requests;
+// hard links; a synonym flag (git push -f under a --force entry); the same
+// words in another order (git push origin main --force under a git push
+// --force entry), since a command entry of several words matches only when
+// those words come first and in that order; shell output written to a file
+// (>, >>, tee) under an Edit entry; a shell fetch such as curl under a
+// WebFetch entry; text fed to an interpreter; cat of a denied file. Every
+// permission request is answered from the tool policy, because the protocol
+// carries no marker for "the provider wants a person"; such a marker is a
+// condition of adding any provider-key cell. The program's --sandbox is
+// passed when the session asks for a sandbox and is reported approximated;
+// MCP servers (when hook_context allows) and appended instructions (when the
+// program advertises the protocol's system prompt append) go through
+// session/new (context.go). The launch record's Rendering reports each
+// channel applied, approximated or unsupported; the workspace rule file,
+// skills and hooks are unsupported.
 //
 // Model and effort: the program names effort inside the model name. A
 // session that asks for a model or an effort has it mapped by ChooseModel
@@ -149,6 +178,5 @@
 // retries or repeats; how often to call them is the caller's decision.
 //
 // Not implemented yet, and declared absent in the manifest: interactive
-// sessions, message injection and steering, resume, MCP servers and tool
-// policy rendering.
+// sessions, message injection and steering, and resume.
 package antigravity

@@ -19,6 +19,8 @@ package antigravity
 //	models-mismatch  with models: set_config_option answers with the old
 //	          current value
 //	models-seterror  with models: set_config_option fails
+//	append    initialize advertises sessionCapabilities.systemPrompt
+//	mcphttp   initialize advertises HTTP MCP servers
 //	modellist  session/new also lists models the older way (stubListValues,
 //	          current stubListCurrent); session/set_model sets one
 //	modellist-bad  session/new lists models the older way, unreadably
@@ -35,6 +37,9 @@ package antigravity
 //	hello        plan, thought, a message in two chunks, a tool call and its result
 //	echo <x>     answers x
 //	permission   a permission request; answers with the outcome
+//	ask <json>   a permission request with the given toolCall (and options,
+//	             else allow_once, allow_always, reject_once); answers with
+//	             the chosen option id or "cancelled"
 //	wait-cancel  answers "working", then waits for session/cancel
 //	quota        a quota notice as message text, then end_turn
 //	say <x>      answers x
@@ -118,6 +123,8 @@ type stubReport struct {
 	Subagents  bool     `json:"subagents"`
 	ConfigSets []string `json:"configSets"`
 	SessionIDs []string `json:"sessionIds"`
+	// NewSession is the last session/new params as sent.
+	NewSession json.RawMessage `json:"newSession"`
 	// ModelSets lists the modelId of every session/set_model.
 	ModelSets []string `json:"modelSets"`
 }
@@ -360,7 +367,7 @@ func (a *stubAgent) request(m stubMsg) {
 		}
 		a.result(m.ID, map[string]any{
 			"protocolVersion":   1,
-			"agentCapabilities": map[string]any{"loadSession": false, "promptCapabilities": map[string]any{}},
+			"agentCapabilities": a.agentCapabilities(),
 			"authMethods":       methods,
 			"agentInfo":         map[string]any{"name": "stub-agent", "version": "0.0.1"},
 		})
@@ -386,7 +393,7 @@ func (a *stubAgent) request(m stubMsg) {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		a.record(func(r *stubReport) { r.NewSessionKey = keys })
+		a.record(func(r *stubReport) { r.NewSessionKey, r.NewSession = keys, append(json.RawMessage{}, m.Params...) })
 		a.mu.Lock()
 		authed := a.authed
 		a.mu.Unlock()
@@ -468,6 +475,9 @@ func (a *stubAgent) prompt(m stubMsg) {
 		end("end_turn")
 	case strings.HasPrefix(text, "echo "):
 		a.chunk(sid, "m1", strings.TrimPrefix(text, "echo "))
+		end("end_turn")
+	case strings.HasPrefix(text, "ask "):
+		a.chunk(sid, "m1", "permission: "+a.askPermission(sid, strings.TrimPrefix(text, "ask ")))
 		end("end_turn")
 	case text == "permission":
 		body := a.ask("session/request_permission", map[string]any{
