@@ -70,54 +70,62 @@ func carriesText(c *agent.PromptContent) bool {
 	return c != nil && strings.TrimSpace(c.Text) != ""
 }
 
-// recordRefusal re-records the session's adaptation receipt for a refusal
-// err from newSessionRequest, so the receipt says no more than happened.
+// recordRefusal re-records the session's adaptation receipts for a
+// refusal err from newSessionRequest, so neither says more than happened.
 // Before the program started, prompt and tool adaptation recorded the
 // instructions as delivered through the system prompt append and the MCP
-// servers as admitted through session/new; neither happened. The refused
-// receipt is the one adaptation itself writes for an undeliverable
-// channel: decision "denied", and every entry on the refused delivery
-// denied with delivery_unsupported. It goes through the same callbacks
-// (Spec.OnPromptAdapted, Spec.OnToolLifecycleAdapted), which only the
-// session's own adaptation sets; a session without them records nothing.
-// err is returned unchanged, with a failure to record appended to it.
+// servers as admitted through session/new, both ready; the refusal means
+// no session started, so neither plan was carried out. Each receipt is
+// recorded again in the shape adaptation itself writes for a plan it did
+// not carry out: decision "denied", with the other entries as planned.
+// On the refused channel's receipt every entry on the refused delivery is
+// also denied with delivery_unsupported; the other receipt keeps its
+// entries, since nothing on it was refused. Both go through the same
+// callbacks (Spec.OnPromptAdapted, Spec.OnToolLifecycleAdapted), which
+// only the session's own adaptation sets; a session without them records
+// nothing. err is returned unchanged, with a failure to record appended.
 func recordRefusal(spec agent.Spec, err error) error {
 	var prompt *agent.PromptAdaptationError
-	if errors.As(err, &prompt) && spec.PromptReceipt != nil && spec.OnPromptAdapted != nil {
-		if recErr := spec.OnPromptAdapted(refusedPromptReceipt(*spec.PromptReceipt)); recErr != nil {
+	var tool *agent.ToolAdaptationError
+	promptRefused, toolRefused := errors.As(err, &prompt), errors.As(err, &tool)
+	if !promptRefused && !toolRefused {
+		return err
+	}
+	if spec.PromptReceipt != nil && spec.OnPromptAdapted != nil {
+		if recErr := spec.OnPromptAdapted(refusedPromptReceipt(*spec.PromptReceipt, promptRefused)); recErr != nil {
 			return fmt.Errorf("%w (recording the refusal in the prompt receipt failed: %v)", err, recErr)
 		}
 	}
-	var tool *agent.ToolAdaptationError
-	if errors.As(err, &tool) && spec.ToolLifecycleReceipt != nil && spec.OnToolLifecycleAdapted != nil {
-		if recErr := spec.OnToolLifecycleAdapted(refusedToolReceipt(*spec.ToolLifecycleReceipt)); recErr != nil {
+	if spec.ToolLifecycleReceipt != nil && spec.OnToolLifecycleAdapted != nil {
+		if recErr := spec.OnToolLifecycleAdapted(refusedToolReceipt(*spec.ToolLifecycleReceipt, toolRefused)); recErr != nil {
 			return fmt.Errorf("%w (recording the refusal in the tool receipt failed: %v)", err, recErr)
 		}
 	}
 	return err
 }
 
-// refusedPromptReceipt is ready with its system prompt append entries
-// denied.
-func refusedPromptReceipt(ready agent.PromptDeliveryReceipt) agent.PromptDeliveryReceipt {
+// refusedPromptReceipt is ready as denied; when the append was the
+// refused delivery, its entries are denied too.
+func refusedPromptReceipt(ready agent.PromptDeliveryReceipt, refused bool) agent.PromptDeliveryReceipt {
 	out := ready
 	out.Decision = "denied"
 	out.Entries = append([]agent.PromptDeliveryEntry(nil), ready.Entries...)
 	for i := range out.Entries {
-		if e := &out.Entries[i]; e.Delivery == agent.PromptDeliveryACPSystemPromptAppend {
+		if e := &out.Entries[i]; refused && e.Delivery == agent.PromptDeliveryACPSystemPromptAppend {
 			e.Outcome, e.Delivery, e.DenialCode = agent.PromptOutcomeDenied, "", agent.PromptDenialDeliveryUnsupported
 		}
 	}
 	return out
 }
 
-// refusedToolReceipt is ready with its MCP server entries denied.
-func refusedToolReceipt(ready agent.ToolLifecycleReceipt) agent.ToolLifecycleReceipt {
+// refusedToolReceipt is ready as denied; when an MCP server was refused,
+// the MCP server entries are denied too.
+func refusedToolReceipt(ready agent.ToolLifecycleReceipt, refused bool) agent.ToolLifecycleReceipt {
 	out := ready
 	out.Decision = "denied"
 	out.Entries = append([]agent.ToolLifecycleEntry(nil), ready.Entries...)
 	for i := range out.Entries {
-		if e := &out.Entries[i]; e.Channel == agent.ToolChannelMCPServer {
+		if e := &out.Entries[i]; refused && e.Channel == agent.ToolChannelMCPServer {
 			e.Outcome, e.Delivery, e.DenialCode = agent.ToolOutcomeDenied, "", agent.ToolDenialDeliveryUnsupported
 		}
 	}

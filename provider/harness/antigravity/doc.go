@@ -84,7 +84,9 @@
 // caller's deadline), and exactly one terminal event in every case. Each
 // turn runs under Options.TurnTimeout. The session never waits on its
 // consumer; once it has ended, each undelivered event waits at most
-// StopGrace for a reader and is then dropped.
+// StopGrace for a reader and is then dropped. Once the program has exited,
+// its standard error is read for at most 200 ms more, so a process it
+// started that keeps standard error open does not hold the stop.
 //
 // Quota, suspension, account verification and subscription refusals end
 // the session with a typed condition and are never retried, on this
@@ -137,9 +139,10 @@
 // *agent.PromptAdaptationError on the instructions' prompt channel,
 // *agent.ToolAdaptationError on the MCP server channel) naming the
 // capability, wrapped with agent.ErrSpawnFailed. The program is stopped
-// and reaped first; no session is opened and nothing is dropped. The prompt
-// or tool receipt the session's adaptation recorded is recorded again as
-// denied for the refused channel (unsupported.go).
+// and reaped first; no session is opened and nothing is dropped. Both
+// receipts the session's adaptation recorded are recorded again with
+// decision "denied", since no session started; on the refused channel's
+// receipt its entries are denied too (unsupported.go).
 //
 // Steering and waking: the manifest declares agent.NoticeDeliveryACP, carried
 // by Handle.Inject. A message injected while the turn runs is sent as a

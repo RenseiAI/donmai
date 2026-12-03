@@ -9,10 +9,13 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/provider/acp"
@@ -210,10 +213,11 @@ func TestUnsupported_SignInRefusalComesFirst(t *testing.T) {
 }
 
 // TestUnsupported_ReceiptSaysNoMoreThanHappened: adaptation records the
-// refused channel as delivered (instructions) or admitted (MCP servers)
-// before the program starts; after the refusal at initialize the last
-// receipt each callback saw is denied, with the refused channel's entries
-// denied as delivery_unsupported and the other entries as they were.
+// instructions as delivered and the MCP servers as admitted before the
+// program starts; after the refusal at initialize no session started, so
+// the last receipt each callback saw is denied. On the refused channel's
+// receipt its entries are denied as delivery_unsupported and the others
+// are as they were; the other channel's receipt keeps every entry.
 func TestUnsupported_ReceiptSaysNoMoreThanHappened(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -238,9 +242,12 @@ func TestUnsupported_ReceiptSaysNoMoreThanHappened(t *testing.T) {
 				_ = h.Stop(context.Background())
 				t.Fatal("spawned")
 			}
+			if len(prompts) != 2 || prompts[0].Decision != "ready" || len(tools) != 2 || tools[0].Decision != "ready" {
+				t.Fatalf("prompt receipts %+v, tool receipts %+v; want each ready then denied", prompts, tools)
+			}
 			if tc.prompt {
-				if len(prompts) != 2 || prompts[0].Decision != "ready" || len(tools) != 1 || tools[0].Decision != "ready" {
-					t.Fatalf("prompt receipts %+v, tool receipts %+v; want ready then denied, and one ready tool receipt", prompts, tools)
+				if other := tools[1]; other.Decision != "denied" || !reflect.DeepEqual(other.Entries, tools[0].Entries) {
+					t.Fatalf("tool receipt %+v after a prompt refusal; want decision denied with its entries as planned %+v", other, tools[0].Entries)
 				}
 				last := prompts[1]
 				var refused int
@@ -262,8 +269,8 @@ func TestUnsupported_ReceiptSaysNoMoreThanHappened(t *testing.T) {
 				}
 				return
 			}
-			if len(tools) != 2 || tools[0].Decision != "ready" || len(prompts) != 1 {
-				t.Fatalf("tool receipts %+v, prompt receipts %d; want ready then denied", tools, len(prompts))
+			if other := prompts[1]; other.Decision != "denied" || !reflect.DeepEqual(other.Entries, prompts[0].Entries) {
+				t.Fatalf("prompt receipt %+v after an MCP refusal; want decision denied with its entries as planned %+v", other, prompts[0].Entries)
 			}
 			last := tools[1]
 			var refused int
@@ -281,5 +288,53 @@ func TestUnsupported_ReceiptSaysNoMoreThanHappened(t *testing.T) {
 				t.Fatalf("receipt %+v, want decision denied with the MCP server entry denied", last)
 			}
 		})
+	}
+}
+
+// TestUnsupported_RefusalReturnsWhileAChildHoldsStandardError: the program
+// started a process that inherited its standard error and outlives it.
+// The typed refusal still returns within programOutputWait of the
+// program's exit, long before that process lets go of the pipe, with the
+// program reaped.
+func TestUnsupported_RefusalReturnsWhileAChildHoldsStandardError(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, nil)
+	holder := func() int {
+		b, err := os.ReadFile(stderrHolderPath(f.report))
+		if err != nil {
+			return 0
+		}
+		pid, _ := strconv.Atoi(string(b))
+		return pid
+	}
+	t.Cleanup(func() {
+		if pid := holder(); pid > 0 {
+			if p, err := os.FindProcess(pid); err == nil {
+				_ = p.Kill()
+			}
+		}
+	})
+	spec := f.spec("mcphttp,stderr-holder", "hello")
+	spec.SystemPromptAppend = "Follow the house rules."
+	var pid atomic.Int64
+	spec.OnProcessSpawned = func(p int) { pid.Store(int64(p)) }
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	started := time.Now()
+	h, err := f.provider.Spawn(ctx, spec)
+	elapsed := time.Since(started)
+	if err == nil {
+		_ = h.Stop(context.Background())
+		t.Fatal("the session started without a capability it needs")
+	}
+	wantAppendRefusal(t, err)
+	if bound := stderrHolderLife / 3; elapsed > bound {
+		t.Fatalf("the refusal took %v, want under %v: reaping the program waited on the process holding its standard error", elapsed, bound)
+	}
+	if pid.Load() == 0 || !processGone(int(pid.Load())) {
+		t.Fatalf("program pid %d still exists after the refusal", pid.Load())
+	}
+	if held := holder(); held == 0 || processGone(held) {
+		t.Fatalf("holder pid %d is not running: the test held nothing open", held)
 	}
 }

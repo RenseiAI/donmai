@@ -159,6 +159,11 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec, resumeFrom string
 	cmd.Dir = spec.Cwd
 	cmd.Env = env
 	cmd.Stderr = h.stderr
+	// A process the program started can inherit its standard error and
+	// outlive it. Once the program has exited, its standard error is read
+	// for at most programOutputWait more, so reaping the program never
+	// waits on such a process.
+	cmd.WaitDelay = programOutputWait
 
 	started := time.Now()
 	proc, err := acp.Start(cmd, acp.Options{
@@ -705,6 +710,10 @@ func (h *Handle) deliver(ev agent.Event) bool {
 		return false
 	}
 }
+
+// programOutputWait is how long the program's standard error is still read
+// after the program has exited (exec.Cmd.WaitDelay).
+const programOutputWait = 200 * time.Millisecond
 
 // stderrTail keeps a bounded tail of the program's standard error for
 // diagnostics, dropping every line that could carry a sign-in address. It

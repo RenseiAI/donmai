@@ -406,6 +406,9 @@ func TestStageRetryPolicyRetriesSpawn(t *testing.T) {
 		Code: agent.ToolDenialDeliveryUnsupported, Channel: agent.ToolChannelMCPServer, Detail: "not advertised",
 	})
 	otherTool := &agent.ToolAdaptationError{Code: agent.ToolDenialApplicationFailed, Channel: agent.ToolChannelMCPServer, Detail: "apply failed"}
+	otherPrompt := fmt.Errorf("%w: harness: %w", agent.ErrSpawnFailed, &agent.PromptAdaptationError{
+		Code: agent.PromptDenialApplicationFailed, Channel: agent.PromptChannelHarnessProtocol, Detail: "apply failed",
+	})
 	for _, tc := range []struct {
 		name       string
 		policy     *stagewire.Retry
@@ -422,6 +425,7 @@ func TestStageRetryPolicyRetriesSpawn(t *testing.T) {
 		{"prompt delivery refusal: one attempt", &stagewire.Retry{Retries: 2}, 3, promptRefusal, true, 1},
 		{"tool delivery refusal: one attempt", &stagewire.Retry{Retries: 2}, 3, toolRefusal, true, 1},
 		{"other tool denial: retried", &stagewire.Retry{Retries: 2}, 3, otherTool, true, 3},
+		{"other prompt denial: retried", &stagewire.Retry{Retries: 2}, 3, otherPrompt, true, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
