@@ -42,28 +42,13 @@ jobs:
           path: donmai
           ref: ${{ github.event.merge_group.head_sha }}
 
-      # The smoke test command must stay the release gate's command. This
-      # takes the one `go test` line from this file and requires the same
-      # line, ignoring indentation, in release.yml.
+      # The smoke test command must stay the release gate's command. The
+      # script takes the one `go test` line from this file and requires the
+      # same line, ignoring indentation, in release.yml. Its tests run in
+      # scripts/test-release-workflows.sh.
       - name: Guard — smoke test command matches the release gate
         working-directory: donmai
-        run: |
-          set -euo pipefail
-          self=.github/workflows/merge-queue-smokes.yml
-          release=.github/workflows/release.yml
-          test -f "$self" || { echo "::error::${self} not found; update this guard if the file was renamed."; exit 1; }
-          test -f "$release" || { echo "::error::${release} not found."; exit 1; }
-          count=$(grep -cE '^[[:space:]]+GOWORK=off go test ' "$self" || true)
-          if [ "$count" -ne 1 ]; then
-            echo "::error::expected exactly one smoke test command line in ${self}, found ${count}."
-            exit 1
-          fi
-          cmd=$(grep -E '^[[:space:]]+GOWORK=off go test ' "$self" | sed -E 's/^[[:space:]]+//')
-          if ! sed -E 's/^[[:space:]]+//' "$release" | grep -Fxq -- "$cmd"; then
-            echo "::error::the smoke test command in ${self} is not in ${release}; change both together. Command: ${cmd}"
-            exit 1
-          fi
-          echo "Smoke test command matches the release gate: ${cmd}"
+        run: bash scripts/check-smoke-command-drift.sh
 
       # donmai-smokes is the harness, pinned to main, checked out beside
       # donmai exactly as the release gate does.
@@ -128,9 +113,10 @@ jobs:
           set -o pipefail
           GOWORK=off go test -race -v ./... -timeout 20m 2>&1 | tee "${RUNNER_TEMP}/gotest.log"
 
+      # Reads only the log, so it needs no checkout: when an earlier step
+      # failed before the suite ran, it says so in one line and passes.
       - name: Test outcome tally (pass / fail / skip)
         if: always()
-        working-directory: donmai-smokes
         run: |
           set -uo pipefail
           LOG="${RUNNER_TEMP}/gotest.log"
