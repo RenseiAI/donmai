@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -229,8 +230,15 @@ func RunLandlockStageFromEnv() (handled bool, exitCode int) {
 	return true, 2
 }
 
-// landlockApply programs the stage policy onto this process and execs the
-// harness. It runs inside the mount tree, so every path it names is the
+// stageBeforeExec runs between the restriction and the exec when set. It is
+// nil in a production binary: only the package's tests assign it, to move
+// the stage's goroutine between threads on purpose, and
+// TestStageBeforeExec_OnlyTestsAssignIt fails if any other file does.
+var stageBeforeExec func()
+
+// landlockApply programs the stage policy onto the calling thread and execs
+// the harness from that same thread, so the harness image carries the
+// policy. It runs inside the mount tree, so every path it names is the
 // inside view. The policy arrives in landlockStageEnv as the describe()
 // text plus the allowed TCP ports; the harness argv follows the stage's
 // own "--" separator in os.Args.
@@ -242,6 +250,17 @@ func landlockApply() error {
 	if len(argv) == 0 {
 		return fmt.Errorf("confinement: landlock stage: no harness command")
 	}
+	// no_new_privs and the Landlock domain are attributes of the calling
+	// thread, not of the process, and execve keeps the attributes of the
+	// thread that calls it. A goroutine may resume on another thread after
+	// any system call, so without this lock the exec can run on a thread
+	// that never restricted itself, and the harness starts unconfined.
+	// Lock before the first side effect and never unlock: the thread must
+	// stay this goroutine's through the exec, and on a refusal past this
+	// point the caller exits the process. The rule is pinned by
+	// TestLandlockStage_LocksItsThreadThroughExec.
+	runtime.LockOSThread()
+	restricted := unix.Gettid()
 	if err := takeForeground(); err != nil {
 		return err
 	}
@@ -258,6 +277,15 @@ func landlockApply() error {
 			continue
 		}
 		env = append(env, kv)
+	}
+	if stageBeforeExec != nil {
+		stageBeforeExec()
+	}
+	// The lock makes this hold; the check makes a broken lock refuse
+	// instead of exec: the thread about to exec must be the thread that
+	// restricted itself, or the harness would start without the domain.
+	if current := unix.Gettid(); current != restricted {
+		return refuse(ReasonBackendAbsent, "the Landlock stage is about to exec on thread %d, not on thread %d that restricted itself", current, restricted)
 	}
 	return unix.Exec(argv[0], argv, env)
 }
@@ -552,13 +580,14 @@ type landlockPathRule struct {
 	_             int32
 }
 
-// restrictLandlockFull programs one ruleset onto this process: full
+// restrictLandlockFull programs one ruleset onto the calling thread: full
 // access on the writable roots, read access on the read roots and the bound
 // sockets, read and execute on the re-executed executables, device access
 // on the private /dev, no_new_privs, then restrict_self. The handled rights
 // come from landlockRuleset alone, which handles no network right: the
 // declared ports ride the policy text for the record only. Every error
-// refuses closed.
+// refuses closed. The caller must hold its thread locked through the exec
+// that follows (see landlockApply).
 func restrictLandlockFull(stage *landlockPolicy) error {
 	abi := landlockABI()
 	if abi < landlockMinABI {
@@ -650,8 +679,10 @@ func landlockAddPath(ruleset int, path string, access uint64) error {
 	return nil
 }
 
-// landlockNoNewPrivs sets no_new_privs on this process, which restricting
-// oneself requires.
+// landlockNoNewPrivs sets no_new_privs on the calling thread, which
+// restricting it requires. The flag is per thread: it carries into the
+// threads and children this thread creates and across its exec, never to
+// the process's other threads.
 func landlockNoNewPrivs() error {
 	_, _, errno := unix.Syscall(unix.SYS_PRCTL, uintptr(unix.PR_SET_NO_NEW_PRIVS), 1, 0)
 	if errno != 0 {
@@ -660,9 +691,10 @@ func landlockNoNewPrivs() error {
 	return nil
 }
 
-// landlockRestrictSelf restricts this process onto the ruleset. On success
-// the policy holds for this process and every descendant, including the
-// harness exec that follows.
+// landlockRestrictSelf restricts the calling thread onto the ruleset. On
+// success the policy holds for this thread, the threads and children it
+// creates after, and the image it execs; the process's other threads stay
+// unrestricted, so the exec must run on this thread.
 func landlockRestrictSelf(ruleset int) error {
 	_, _, errno := unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, uintptr(ruleset), 0, 0) //nolint:gosec // G115: ruleset is the kernel-issued descriptor landlockCreateRuleset returned.
 	if errno != 0 {
