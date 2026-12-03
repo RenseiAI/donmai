@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -217,6 +218,112 @@ func TestSetupResolverRefusesUnprovenClaudeModelBeforeLogin(t *testing.T) {
 	}
 	if len(profiles) != 1 || profiles[0].Model != "supported" || strings.Join(steps, ",") != "version:old-unsupported,version:supported,login" {
 		t.Fatalf("unsupported Claude model offered or ordering wrong: profiles=%+v steps=%v", profiles, steps)
+	}
+}
+
+// An unfinished check is "unknown", never "not installed or signed out". It
+// is asked once more; a verdict is never retried. Setup fails on it only
+// when no other profile passed.
+func TestSetupResolverProfilesRetriesUnfinishedCheckOnce(t *testing.T) {
+	unfinished := fmt.Errorf("%w: %w: synthetic check did not answer", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished)
+	refused := fmt.Errorf("%w: synthetic signed-out host", agent.ErrProviderUnavailable)
+	for _, tt := range []struct {
+		name string
+		// Results returned by successive calls; the last one repeats.
+		codexLogin, claudeVersion, claudeLogin []error
+		wantHarnesses                          string
+		wantUnfinished                         bool
+		wantClaudeVersionCalls, wantLoginCalls int
+	}{
+		{name: "none passed, version unfinished twice", claudeVersion: []error{unfinished}, wantUnfinished: true, wantClaudeVersionCalls: 2},
+		{name: "none passed, login unfinished twice", claudeLogin: []error{unfinished}, wantUnfinished: true, wantClaudeVersionCalls: 1, wantLoginCalls: 2},
+		{name: "unfinished once, then answered", claudeVersion: []error{unfinished, nil}, claudeLogin: []error{unfinished, nil}, wantHarnesses: "claude-code", wantClaudeVersionCalls: 2, wantLoginCalls: 2},
+		{name: "one passed, another unfinished", codexLogin: []error{nil}, claudeLogin: []error{unfinished}, wantHarnesses: "codex", wantClaudeVersionCalls: 1, wantLoginCalls: 3},
+		{name: "none passed, no unfinished", codexLogin: []error{refused}, claudeVersion: []error{refused}, wantClaudeVersionCalls: 1, wantLoginCalls: 1},
+		{name: "signed out is not retried", claudeLogin: []error{refused}, wantClaudeVersionCalls: 1, wantLoginCalls: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			next := func(results []error, call int) error {
+				if len(results) == 0 {
+					return nil
+				}
+				return results[min(call, len(results)-1)]
+			}
+			versionCalls, loginCalls, codexCalls, claudeLoginCalls := 0, 0, 0, 0
+			resolver := setupResolver{
+				lookPath: func(name string) (string, error) {
+					if name == "codex" && tt.codexLogin == nil {
+						return "", errors.New("codex absent")
+					}
+					return "/synthetic/" + name, nil
+				},
+				models: func(harness string) []agent.ModelDesc {
+					return []agent.ModelDesc{{ID: harness + "-model", HumanLabel: "Synthetic", Hosts: []agent.ServingHost{agent.HostOAuthCLI}}}
+				},
+				checkModelVersion: func(context.Context, string, string) error {
+					versionCalls++
+					return next(tt.claudeVersion, versionCalls-1)
+				},
+				checkLogin: func(_ context.Context, harness, _ string) error {
+					loginCalls++
+					if harness == "codex" {
+						codexCalls++
+						return next(tt.codexLogin, codexCalls-1)
+					}
+					claudeLoginCalls++
+					return next(tt.claudeLogin, claudeLoginCalls-1)
+				},
+			}
+			profiles, err := resolver.Profiles(context.Background())
+			harnesses := []string{}
+			for _, profile := range profiles {
+				harnesses = append(harnesses, profile.Harness)
+			}
+			if got := strings.Join(harnesses, ","); got != tt.wantHarnesses {
+				t.Fatalf("offered %q, want %q (err %v)", got, tt.wantHarnesses, err)
+			}
+			if got := errors.Is(err, agent.ErrProbeUnfinished); got != tt.wantUnfinished || (!tt.wantUnfinished && err != nil) {
+				t.Fatalf("Profiles error = %v, want unfinished=%v", err, tt.wantUnfinished)
+			}
+			if versionCalls != tt.wantClaudeVersionCalls || loginCalls != tt.wantLoginCalls {
+				t.Fatalf("checks run: version=%d login=%d, want %d and %d", versionCalls, loginCalls, tt.wantClaudeVersionCalls, tt.wantLoginCalls)
+			}
+		})
+	}
+}
+
+// A caller that cancelled is neither a busy machine nor a missing install:
+// one attempt, no retry, and the caller's own error comes back.
+func TestSetupResolverProfilesDoesNotRetryAfterCallerCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	versionCalls := 0
+	resolver := setupResolver{
+		lookPath: func(name string) (string, error) {
+			if name == "claude" {
+				return "/synthetic/claude", nil
+			}
+			return "", errors.New("codex absent")
+		},
+		models: func(string) []agent.ModelDesc {
+			return []agent.ModelDesc{{ID: "claude-sonnet-5", HumanLabel: "Synthetic", Hosts: []agent.ServingHost{agent.HostOAuthCLI}}}
+		},
+		checkModelVersion: func(context.Context, string, string) error {
+			versionCalls++
+			cancel()
+			return fmt.Errorf("%w: %w: synthetic check stopped: %w", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, context.Canceled)
+		},
+		checkLogin: func(context.Context, string, string) error {
+			t.Fatal("login checked after the caller cancelled")
+			return nil
+		},
+	}
+	profiles, err := resolver.Profiles(ctx)
+	if len(profiles) != 0 || versionCalls != 1 {
+		t.Fatalf("cancelled discovery: profiles=%+v version calls=%d, want none and 1", profiles, versionCalls)
+	}
+	if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "twice") || strings.Contains(err.Error(), "in time") {
+		t.Fatalf("cancelled discovery error = %v, want the caller's cancellation without a busy-machine claim", err)
 	}
 }
 

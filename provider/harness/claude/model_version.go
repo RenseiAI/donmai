@@ -88,11 +88,17 @@ func CheckModelBinaryVersion(ctx context.Context, binary, model string) error {
 	var runErr error
 	quiescent, runErr = runOwnedModelVersionProbe(probeCtx, cmd)
 	if !quiescent {
-		return fmt.Errorf("%w: Claude Code version probe could not prove child quiescence: %v", agent.ErrProviderUnavailable, runErr)
+		return fmt.Errorf("%w: %w: Claude Code version probe could not prove child quiescence: %v", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, runErr)
 	}
 	if runErr != nil {
 		if ctxErr := probeCtx.Err(); ctxErr != nil {
-			return fmt.Errorf("%w: Claude Code version probe: %w", agent.ErrProviderUnavailable, ctxErr)
+			if ctx.Err() == nil {
+				return fmt.Errorf("%w: %w: Claude Code version probe did not answer within %s: %w", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, modelVersionTimeout, ctxErr)
+			}
+			return fmt.Errorf("%w: %w: Claude Code version probe: %w", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, ctxErr)
+		}
+		if errors.Is(runErr, agent.ErrProbeUnfinished) {
+			return fmt.Errorf("%w: Claude Code version probe: %w", agent.ErrProviderUnavailable, runErr)
 		}
 		return fmt.Errorf("%w: Claude Code version probe failed: %v", agent.ErrProviderUnavailable, runErr)
 	}

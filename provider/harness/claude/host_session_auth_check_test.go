@@ -45,10 +45,15 @@ printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}\n'
 
 func TestCheckHostSessionLogin_RefusesUnverifiedStatus(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	for _, output := range []string{"{}", `{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty"}`, `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"thirdParty"}`, strings.Repeat("x", hostLoginOutputMax+1)} {
+	for _, output := range []string{"{}", `{"loggedIn":false}`, `{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty"}`, `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"thirdParty"}`, strings.Repeat("x", hostLoginOutputMax+1)} {
 		binary := writeFakeCLI(t, "synthetic-claude-login", "printf '%s\\n' '"+output+"'")
-		if err := CheckHostSessionLogin(t.Context(), binary); !errors.Is(err, agent.ErrProviderUnavailable) {
+		err := CheckHostSessionLogin(t.Context(), binary)
+		if !errors.Is(err, agent.ErrProviderUnavailable) {
 			t.Fatalf("unverified status accepted: %v", err)
+		}
+		// An answered status is a verdict, never an unfinished check.
+		if errors.Is(err, agent.ErrProbeUnfinished) {
+			t.Fatalf("login verdict marked unfinished: %v", err)
 		}
 	}
 }
@@ -73,11 +78,29 @@ printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}\n'
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	if err := CheckHostSessionLogin(ctx, busy); !errors.Is(err, agent.ErrProviderUnavailable) {
-		t.Fatalf("timed-out login status: %v", err)
+	if err := CheckHostSessionLogin(ctx, busy); !errors.Is(err, agent.ErrProviderUnavailable) || !errors.Is(err, agent.ErrProbeUnfinished) {
+		t.Fatalf("timed-out login status not marked unfinished: %v", err)
 	}
 	if elapsed := time.Since(started); elapsed > 2*time.Second {
 		t.Fatalf("login status held caller for %s", elapsed)
+	}
+}
+
+// The check's own limit, not the caller's context, ends a CLI that never
+// answers; that outcome is unfinished, not a signed-out verdict.
+func TestCheckHostSessionLogin_OwnLimitIsUnfinished(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("owned process group requires unix")
+	}
+	t.Setenv("HOME", t.TempDir())
+	hung := writeFakeCLI(t, "synthetic-claude-hung", "exec sleep 60")
+	start := time.Now()
+	err := CheckHostSessionLogin(context.Background(), hung)
+	if !errors.Is(err, agent.ErrProbeUnfinished) || !errors.Is(err, agent.ErrProviderUnavailable) {
+		t.Fatalf("own-limit login error = %v, want unfinished and provider-unavailable", err)
+	}
+	if elapsed := time.Since(start); unfinishedByOwnLimit(t, err, hostLoginTimeout) && elapsed < hostLoginTimeout {
+		t.Fatalf("own-limit login check returned after %s, before its %s limit", elapsed, hostLoginTimeout)
 	}
 }
 

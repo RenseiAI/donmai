@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/RenseiAI/donmai/agent"
 )
 
 const (
@@ -106,6 +108,9 @@ func modelVersionPSTable() (string, error) {
 	var out boundedModelVersionPSOutput
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("%w: owned process listing did not finish within %s", agent.ErrProbeUnfinished, modelVersionPSTimeout)
+		}
 		return "", fmt.Errorf("inspect owned version processes: %w", err)
 	}
 	return out.String(), nil

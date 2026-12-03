@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"slices"
@@ -69,25 +70,57 @@ func (s setupResolver) Profiles(ctx context.Context) ([]daemon.LocalRuntimeSetup
 		return nil, errors.New("native setup resolver is incomplete")
 	}
 	var profiles []daemon.LocalRuntimeSetupProfile
+	// A check that reached no verdict is not evidence that a profile is
+	// missing or signed out. It is asked once more; a verdict (wrong
+	// version, signed out) is never retried.
+	var unfinished []error
 	for _, choice := range []struct{ harness, binary, label string }{{"codex", "codex", "Codex"}, {"claude-code", "claude", "Claude Code"}} {
 		binary, err := s.lookPath(choice.binary)
 		if err != nil || binary == "" {
 			continue
+		}
+		// A caller that stopped waiting is not a busy machine: no retry,
+		// and its check never counts as unfinished.
+		check := func(name string, run func() error) error {
+			err := run()
+			if !errors.Is(err, agent.ErrProbeUnfinished) || ctx.Err() != nil {
+				return err
+			}
+			slog.Warn("native setup check did not finish; retrying once", "harness", choice.harness, "check", name, "error", err)
+			if err = run(); errors.Is(err, agent.ErrProbeUnfinished) && ctx.Err() == nil {
+				unfinished = append(unfinished, fmt.Errorf("%s %s check: %w", choice.label, name, err))
+			}
+			return err
 		}
 		for _, model := range s.models(choice.harness) {
 			if !slices.Contains(model.Hosts, agent.HostOAuthCLI) || model.ID == "" {
 				continue
 			}
 			if choice.harness == "claude-code" {
-				if s.checkModelVersion == nil || s.checkModelVersion(ctx, binary, model.ID) != nil {
+				if s.checkModelVersion == nil {
+					continue
+				}
+				if err := check("version", func() error { return s.checkModelVersion(ctx, binary, model.ID) }); err != nil {
 					continue
 				}
 			}
-			if err := s.checkLogin(ctx, choice.harness, binary); err != nil {
+			if err := check("login", func() error { return s.checkLogin(ctx, choice.harness, binary) }); err != nil {
 				continue
 			}
 			profiles = append(profiles, daemon.LocalRuntimeSetupProfile{Label: fmt.Sprintf("%s / %s", choice.label, model.HumanLabel), Harness: choice.harness, Model: model.ID, ModelAuthor: map[string]string{"codex": "openai", "claude-code": "anthropic"}[choice.harness]})
 		}
+	}
+	if len(profiles) == 0 && ctx.Err() != nil {
+		return nil, fmt.Errorf("native profile discovery was stopped before its checks finished: %w", ctx.Err())
+	}
+	if len(unfinished) == 0 {
+		return profiles, nil
+	}
+	if len(profiles) == 0 {
+		return nil, fmt.Errorf("an installed native CLI did not answer its version or login check in time, twice, so setup cannot tell whether it is installed and signed in; retry when the machine is less busy: %w", errors.Join(unfinished...))
+	}
+	for _, err := range unfinished {
+		slog.Warn("native profile not offered: its setup check did not finish", "error", err)
 	}
 	return profiles, nil
 }
