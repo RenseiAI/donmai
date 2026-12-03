@@ -27,8 +27,10 @@ type shimLaunchProcess interface {
 	// it has been reaped, so "not alive" always implies "no defunct entry".
 	Alive() (bool, error)
 	// StopAndReap terminates the launched process group and reaps the direct
-	// child. It is idempotent: a process that already exited is not an error,
-	// because every abandon path may reach it after the process died on its own.
+	// child. A stop that signals the group waits for the whole group to end,
+	// not only the direct child. It is idempotent: a process that already
+	// exited is not an error, because every abandon path may reach it after
+	// the process died on its own.
 	StopAndReap() error
 }
 

@@ -10,7 +10,9 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ### Fixes
 
+- Stopping a launched session worker that was never adopted now waits for its whole process group to end, not only for the worker itself. A group member that ignores the termination signal is killed after the grace period instead of being left running while the stop reports success.
 - On Linux, the confinement stage now holds one thread from its restriction through the exec of the harness. The restriction applies to the thread that makes it, and the exec could run on another thread, so a harness could occasionally start without its file rules or its signal and abstract-socket scopes.
+- Setup no longer waits forever on `git remote get-url origin`, the command it uses to suggest a repository. The command now has a 10-second limit, runs with input closed and terminal prompts turned off, and is stopped together with any process it started when the limit passes. Setup then prints one line that says whether the command did not finish in time, git is not available, or there is no `origin` remote, suggests no repository, and goes on to the next question. A suggestion that is found is shown as before.
 - On Linux, the confinement stage now checks, on the thread about to exec the harness, that its restriction is in force, instead of trusting the return value of the restriction call. It reads no_new_privs back and requires it set; on kernels with Landlock ABI 6 or later it also connects to an abstract unix socket it created before restricting itself and requires the kernel to refuse with EPERM. Any other result refuses the seat (`backend_absent`, exit code 2) and the harness does not start. The socket is close-on-exec and is closed before the exec, so the harness does not inherit it.
 
 ## v0.73.25 — 2026-12-03

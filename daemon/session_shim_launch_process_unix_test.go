@@ -6,7 +6,9 @@ package daemon
 
 import (
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -215,46 +217,83 @@ func TestShimLaunchProcessStopAndReapRefusesAnUnpinnedUnprobeableLaunch(t *testi
 
 // TestShimLaunchProcessStopAndReapEndsTheGroup pins the stop half against a real
 // process group: a launched worker with a child of its own is terminated and
-// reaped, and a second stop of an already-gone process is not an error.
+// reaped, the stop returns only once the whole group is gone, and a second stop
+// of an already-gone process is not an error.
 func TestShimLaunchProcessStopAndReapEndsTheGroup(t *testing.T) {
-	// The outer shell starts a child that ignores nothing and outlives its
-	// parent unless the whole GROUP is signalled — which is why the stop
-	// addresses -pid rather than pid.
-	cmd := exec.Command("/bin/sh", "-c", "sleep 60 & sleep 60") //nolint:gosec // G204: literal test command
-	configureShimProcess(cmd)
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
+	tests := []struct {
+		name string
+		// script runs as /bin/sh -c script sh <ready>; it creates <ready> once
+		// the member's signal disposition is in place.
+		script string
+	}{
+		{
+			// The background member ignores nothing and outlives its parent
+			// unless the whole GROUP is signalled — which is why the stop
+			// addresses -pid rather than pid. It dies on SIGTERM together with the
+			// leader, so the stop must still wait out its exit.
+			name:   "a member that obeys SIGTERM",
+			script: `sleep 60 & : > "$1"; sleep 60`,
+		},
+		{
+			// The leader obeys SIGTERM and is reaped at once; the member ignores it.
+			// Only a SIGKILL decided by the group, not by the leader, ends it.
+			name:   "a member that ignores SIGTERM",
+			script: `(trap "" TERM; : > "$1"; exec sleep 60) & exec sleep 60`,
+		},
 	}
-	pid := cmd.Process.Pid
-	started, err := sessionshim.ProcessIdentityFor(pid)
-	if err != nil {
-		t.Fatalf("ProcessIdentityFor: %v", err)
-	}
-	if err := cmd.Process.Release(); err != nil {
-		t.Fatalf("Release: %v", err)
-	}
-	process := newShimLaunchProcess(started)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ready := filepath.Join(t.TempDir(), "ready")
+			cmd := exec.Command("/bin/sh", "-c", tc.script, "sh", ready) //nolint:gosec // G204: literal test command
+			configureShimProcess(cmd)
+			if err := cmd.Start(); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			pid := cmd.Process.Pid
+			started, err := sessionshim.ProcessIdentityFor(pid)
+			if err != nil {
+				t.Fatalf("ProcessIdentityFor: %v", err)
+			}
+			if err := cmd.Process.Release(); err != nil {
+				t.Fatalf("Release: %v", err)
+			}
+			process := newShimLaunchProcess(started)
+			t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
+			// The member's disposition must be in place before the stop, or the
+			// SIGTERM can arrive first and the case proves nothing.
+			readyDeadline := time.Now().Add(5 * time.Second)
+			for {
+				if _, statErr := os.Stat(ready); statErr == nil {
+					break
+				}
+				if !time.Now().Before(readyDeadline) {
+					t.Fatal("the group's member never reported ready")
+				}
+				time.Sleep(time.Millisecond)
+			}
 
-	if err := process.StopAndReap(); err != nil {
-		t.Fatalf("StopAndReap: %v", err)
-	}
-	// The IDENTITY probe, deliberately, not process.Alive(): the identity probe
-	// does not reap, and a defunct child still reads as alive through it (the
-	// process table entry survives until someone waits). It is therefore the only
-	// assertion here that can tell "stopped and reaped" from "stopped and left
-	// defunct" — process.Alive() would reap the zombie itself and report the
-	// answer this test is trying to earn.
-	if alive, aliveErr := started.Alive(); alive || aliveErr != nil {
-		t.Fatalf("the stopped process is still alive or defunct (err: %v)", aliveErr)
-	}
-	assertShimChildReaped(t, pid)
-	if groupErr := syscall.Kill(-pid, 0); !errors.Is(groupErr, syscall.ESRCH) {
-		t.Fatalf("the process group survived the stop: kill(-%d, 0) = %v", pid, groupErr)
-	}
-	// Idempotent: a second stop of an already-reaped process is a no-op, not an
-	// error, because every abandon path may run it after the process died on its
-	// own.
-	if err := process.StopAndReap(); err != nil {
-		t.Fatalf("a second StopAndReap reported an error: %v", err)
+			if err := process.StopAndReap(); err != nil {
+				t.Fatalf("StopAndReap: %v", err)
+			}
+			// The IDENTITY probe, deliberately, not process.Alive(): the identity
+			// probe does not reap, and a defunct child still reads as alive through
+			// it (the process table entry survives until someone waits). It is
+			// therefore the only assertion here that can tell "stopped and reaped"
+			// from "stopped and left defunct" — process.Alive() would reap the
+			// zombie itself and report the answer this test is trying to earn.
+			if alive, aliveErr := started.Alive(); alive || aliveErr != nil {
+				t.Fatalf("the stopped process is still alive or defunct (err: %v)", aliveErr)
+			}
+			assertShimChildReaped(t, pid)
+			if groupErr := syscall.Kill(-pid, 0); !errors.Is(groupErr, syscall.ESRCH) {
+				t.Fatalf("the process group survived the stop: kill(-%d, 0) = %v", pid, groupErr)
+			}
+			// Idempotent: a second stop of an already-reaped process is a no-op,
+			// not an error, because every abandon path may run it after the process
+			// died on its own.
+			if err := process.StopAndReap(); err != nil {
+				t.Fatalf("a second StopAndReap reported an error: %v", err)
+			}
+		})
 	}
 }

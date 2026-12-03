@@ -850,10 +850,24 @@ func TestSeatbelt_ComposerReadDenyHoldsInsideTheWorkareaAllowlist(t *testing.T) 
 }
 
 // TestSeatbelt_ReadScopeFindIsFastAndBlind is the whole-disk search under
-// the workarea read scope: find over the root to depth six finishes in
-// under five seconds and never reports a sentinel in the operator's home,
-// and find over the home is refused at the top instead of walking it. The
-// same search with the blanket read deny stripped finds the sentinel.
+// the workarea read scope: find over the root to depth six never reports a
+// sentinel in the operator's home, and find over the home is refused at the
+// top instead of walking it. The same search with the blanket read deny
+// stripped finds the sentinel.
+//
+// Fast means the search is refused at the tops of the trees outside the
+// allowlist instead of walking them. A fixed wall-clock bound cannot say
+// that on shared hardware: the confined search alone takes from under two
+// to over five seconds across hosted runs, because most of its time is the
+// allowlisted runtime and toolchain trees, which it must still walk. The
+// bound is therefore the regression itself, measured in the same test: the
+// same search under the same profile with the blanket read deny stripped,
+// which is the profile before the read scope. The confined search runs
+// twice and the faster of the two must beat that baseline. The first run is
+// cold: it pays for the file system caches the second confined run and the
+// baseline then share, and a cold run timed against a warm baseline would
+// fail on cache state rather than on the walk. Taking the faster run compares
+// warm against warm. The blind assertions read the first run's output.
 func TestSeatbelt_ReadScopeFindIsFastAndBlind(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -874,16 +888,26 @@ func TestSeatbelt_ReadScopeFindIsFastAndBlind(t *testing.T) {
 	}
 
 	w, plan := readScopedWorld(t)
+	rootFind := []string{"/usr/bin/find", "/", "-maxdepth", "6", "-name", name}
 	start := time.Now()
-	_, out2 := runConfined(t, plan, w.mut, nil, "/usr/bin/find", "/", "-maxdepth", "6", "-name", name)
-	elapsed := time.Since(start)
+	_, out2 := runConfined(t, plan, w.mut, nil, rootFind...)
+	first := time.Since(start)
 	if strings.Contains(out2, sentinel) {
 		t.Errorf("confined find over the root reported the sentinel in the home")
 	}
-	if elapsed >= 5*time.Second {
-		t.Errorf("confined find over the root to depth 6 took %s, want under 5s", elapsed)
+	start = time.Now()
+	_, _ = runConfined(t, plan, w.mut, nil, rootFind...)
+	second := time.Since(start)
+	start = time.Now()
+	_, _ = runStripped(t, plan, w.mut, "(deny file-read-data file-read-xattr)\n", rootFind...)
+	baseline := time.Since(start)
+	fastest := min(first, second)
+	if fastest >= baseline {
+		t.Errorf("confined find over the root to depth 6 took %s at best, the same find with the read deny stripped %s; "+
+			"want the confined one faster: it must be refused at the top of the trees outside the allowlist, not walk them", fastest, baseline)
 	}
-	t.Logf("confined find / -maxdepth 6: %s", elapsed.Round(time.Millisecond))
+	t.Logf("confined find / -maxdepth 6: %s cold, %s warm; with the read deny stripped: %s",
+		first.Round(time.Millisecond), second.Round(time.Millisecond), baseline.Round(time.Millisecond))
 
 	start = time.Now()
 	_, out2 = runConfined(t, plan, w.mut, nil, "/usr/bin/find", home, "-maxdepth", "4", "-name", name)
