@@ -13,6 +13,17 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 - On Linux, the confinement stage now holds one thread from its restriction through the exec of the harness. The restriction applies to the thread that makes it, and the exec could run on another thread, so a harness could occasionally start without its file rules or its signal and abstract-socket scopes.
 - On Linux, the confinement stage now checks, on the thread about to exec the harness, that its restriction is in force, instead of trusting the return value of the restriction call. It reads no_new_privs back and requires it set; on kernels with Landlock ABI 6 or later it also connects to an abstract unix socket it created before restricting itself and requires the kernel to refuse with EPERM. Any other result refuses the seat (`backend_absent`, exit code 2) and the harness does not start. The socket is close-on-exec and is closed before the exec, so the harness does not inherit it.
 
+## v0.73.25 — 2026-12-03
+
+### Chores
+
+- Run the smoke suite in the merge queue against the queued commit
+- Antigravity harness: refuse a resume the program ruled out without starting it again
+- Activity rows carry a message-delivery notice's code and data
+- Test RunUpdate installation through the real verifier with isolated trust
+- Setup tells a native check that did not finish apart from a missing install, and retries it once
+- Merge-queue smokes: the drift guard no longer reports a match as a miss
+
 ## v0.73.24 — 2026-12-03
 
 ### Features
