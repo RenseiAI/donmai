@@ -333,6 +333,21 @@ var validCells = []HarnessEndpointCell{
 		StructuredVia: "spawn-collect", LegacyProviderID: nil,
 	},
 
+	// antigravity × Google on the host sign-in -------------------------------
+	// The user's own installed agy program, signed in by the user, driven
+	// over the Agent Client Protocol (one `agy acp` child per session). It
+	// is never a single-completion backend (OneShot false), and the program
+	// has no structured-output channel the adapter uses. No own-key cell:
+	// the direct host speaks gemini-generate, which this adapter never
+	// drives. Anchors ProviderName "antigravity".
+	{
+		Harness: agent.HarnessAntigravity, Endpoint: agent.CompanyGoogle, Host: agent.HostOAuthCLI,
+		Protocol: agent.ProtoACP, Transport: agent.TransportSubprocessRPC,
+		AuthModes: []agent.AuthMode{agent.AuthHostSession}, BringsOwnAuth: true, NeedsAPIKey: false,
+		CostModel: agent.CostHostSubscription, OneShot: false, NativeJSONMode: false,
+		StructuredVia: "none", LegacyProviderID: pn(agent.ProviderAntigravity),
+	},
+
 	// stub × stub -----------------------------------------------------------
 	{
 		Harness: agent.HarnessStub, Endpoint: agent.CompanyStub, Host: agent.HostLocal,

@@ -10,6 +10,7 @@ a code change without regeneration fails it too.
 
 | harness | mode | launch lanes | model delivery | effort | tool delivery | mcp delivery | extension delivery | exec tool deny | exec network deny | resume | events | attach | evidence tier | prod eligible | binary pin | stability | smoked |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| antigravity | autonomous | headless | acp_session_prompt | yes | acp_permission_answers | acp_session_new_mcp | unsupported | best_effort | unavailable | yes | structured_provider_events(structured,9) | no | unit_verified | no | - | experimental | no |
 | claude-code | autonomous | headless | claude_cli_stdin | yes | claude_cli_allow_deny / unsupported | claude_cli_mcp_config | unsupported | best_effort | unavailable | yes | structured_provider_events(structured,9) | yes | unit_verified | no | - | experimental | no |
 | claude-code | human_controlled | interactive | claude_cli_pty_seed | yes | claude_cli_allow_deny / unsupported | claude_cli_mcp_config | unsupported | best_effort | unavailable | yes | coarse_pty_events(coarse,2) | yes | unit_verified | no | - | experimental | no |
 | codex | autonomous | headless | codex_app_server_turn_input | yes | codex_approval_bridge / unsupported | codex_app_server_mcp | unsupported | best_effort | unavailable | yes | structured_provider_events(structured,8) | yes | unit_verified | no | - | experimental | no |
@@ -33,6 +34,16 @@ harness-native controls are separate facts.
 
 | harness | axis | level | evidence |
 | --- | --- | --- | --- |
+| antigravity | a2a | unverified |  |
+| antigravity | architecture_intelligence | unverified |  |
+| antigravity | code_intelligence | unverified |  |
+| antigravity | credential_delivery | unverified |  |
+| antigravity | headless_dispatch | unverified |  |
+| antigravity | interactive_use | unverified |  |
+| antigravity | local_auth | unverified |  |
+| antigravity | subagent_control.dispatchSpawnedWorkspaces | unverified |  |
+| antigravity | subagent_control.harnessNativeControls | unverified |  |
+| antigravity | token_cost_accuracy | unverified |  |
 | claude-code | a2a | unverified |  |
 | claude-code | architecture_intelligence | unverified |  |
 | claude-code | code_intelligence | unverified |  |
@@ -134,6 +145,12 @@ Defaults that never grant; harnesses are a ceiling; unlisted plans are uncatalog
 | anthropic-claude | direct | max | percent windows | no | 0% | claude-code | anthropic/claude-sonnet-5 | allowance > overage > api-metered |
 | anthropic-claude | direct | team | percent windows | no | 0% | claude-code | anthropic/claude-sonnet-5 | allowance > overage > api-metered |
 | anthropic-claude | direct | enterprise | percent windows | no | 0% | claude-code | anthropic/claude-sonnet-5 | allowance > overage > api-metered |
+| google-antigravity | direct | ultra | percent windows | no | 0% | antigravity | google/gemini-2.5-pro | allowance |
+| google-antigravity | direct | pro | percent windows | no | 0% | antigravity | google/gemini-2.5-pro | allowance |
+| google-antigravity | direct | pro-trial | percent windows | no | 0% | antigravity | google/gemini-2.5-pro | allowance |
+| google-antigravity | direct | plus | percent windows | yes | 50% | antigravity | google/gemini-2.5-pro | allowance |
+| google-antigravity | direct | free | percent windows | yes | 50% | antigravity | google/gemini-2.5-pro | allowance |
+| google-antigravity | direct | enterprise | percent windows | no | 0% | antigravity | google/gemini-2.5-pro | allowance |
 | openai-chatgpt | direct | free | monthly percent | yes | 50% | codex | openai/gpt-6-sol | allowance > credits |
 | openai-chatgpt | direct | go | monthly percent | yes | 50% | codex | openai/gpt-6-sol | allowance > credits |
 | openai-chatgpt | direct | plus | percent windows | yes | 50% | codex | openai/gpt-6-sol | allowance > credits |

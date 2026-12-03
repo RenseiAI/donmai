@@ -29,6 +29,8 @@ func TestMain(m *testing.M) {
 		rawKeysChild()
 	case "sibling-clone":
 		siblingCloneChild()
+	case "acp-agent":
+		acpAgentChild()
 	case "":
 		os.Exit(m.Run())
 	default:

@@ -107,25 +107,38 @@ func TestManifest_Hosts(t *testing.T) {
 	for _, host := range New().Manifest().Hosts {
 		got = append(got, host.Host)
 	}
-	want := []agent.ServingHost{agent.HostDirect, agent.HostVertex, agent.HostLocal}
+	want := []agent.ServingHost{agent.HostDirect, agent.HostVertex, agent.HostOAuthCLI, agent.HostLocal}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("declared hosts = %v, want %v", got, want)
 	}
 }
 
-func TestResolve_SubscriptionHostRejected(t *testing.T) {
-	for _, auth := range []agent.AuthMode{agent.AuthHostSession, agent.AuthLocal} {
-		t.Run(string(auth), func(t *testing.T) {
-			got, err := New().Resolve(context.Background(), agent.EndpointRequest{
-				Model: "gemini-2.5-pro", Host: agent.HostOAuthCLI, Auth: auth,
-			})
-			if err == nil || !strings.Contains(err.Error(), `unknown serving host "oauth-cli"`) {
-				t.Fatalf("Resolve(subscription host) error = %v, want unknown serving host", err)
-			}
-			if !got.IsZero() {
-				t.Fatalf("Resolve(subscription host) returned binding = %+v, want zero", got)
-			}
-		})
+// TestResolve_HostSignIn pins the host sign-in cell: the user's own program
+// over the Agent Client Protocol, host-session only, with no base URL and no
+// environment copied, so a Google key offered with the request never rides
+// a binding that runs on the user's own sign-in.
+func TestResolve_HostSignIn(t *testing.T) {
+	m := New().Manifest()
+	for _, host := range m.Hosts {
+		if host.Host != agent.HostOAuthCLI {
+			continue
+		}
+		if !reflect.DeepEqual(host.AuthModes, []agent.AuthMode{agent.AuthHostSession}) || !host.BringsOwnAuth || host.NeedsAPIKey || len(host.EnvKeys) != 0 {
+			t.Fatalf("host sign-in = %+v, want host-session only, bringing its own sign-in, needing and naming no key", host)
+		}
+	}
+	got, err := New().Resolve(context.Background(), agent.EndpointRequest{
+		Model: "gemini-2.5-pro", Host: agent.HostOAuthCLI, Auth: agent.AuthHostSession,
+		EnvProvided: map[string]string{"GEMINI_API_KEY": "must-not-copy", "GOOGLE_API_KEY": "must-not-copy"},
+	})
+	if err != nil {
+		t.Fatalf("Resolve(host sign-in): %v", err)
+	}
+	if got.Protocol != agent.ProtoACP || got.BaseURL != "" || got.CostModel != agent.CostHostSubscription || !got.BringsOwnAuth {
+		t.Fatalf("Resolve(host sign-in) = %+v, want acp, no base URL, host subscription, own sign-in", got)
+	}
+	if len(got.Env) != 0 {
+		t.Fatalf("Resolve(host sign-in) copied %v, want no environment", got.Env)
 	}
 }
 

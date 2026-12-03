@@ -2,6 +2,7 @@ package afcli
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"runtime"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
 	"github.com/RenseiAI/donmai/internal/testisolation"
+	providerantigravity "github.com/RenseiAI/donmai/provider/harness/antigravity"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/provider/harness/stub/stubagent"
 )
@@ -31,6 +33,11 @@ func TestMain(m *testing.M) {
 		os.Exit(runStubAgentChild())
 	}
 	cleanup := testisolation.Isolate()
+	// No test may resolve the Antigravity program installed on this
+	// machine: every registry the tests build finds it absent.
+	newAntigravityProvider = func(providerantigravity.Options) (*providerantigravity.Provider, error) {
+		return nil, fmt.Errorf("%w: the Antigravity program is never resolved in tests", agent.ErrProviderUnavailable)
+	}
 	code := m.Run()
 	cleanup()
 	os.Exit(code)

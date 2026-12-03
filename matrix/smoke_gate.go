@@ -24,12 +24,19 @@ type SmokeGateOutcomes map[SmokeLaneName]bool
 // lastSmokeGateOutcomes is the observed outcome of the latest release gate
 // covering the registered lanes. Sourced from the harness-smoke job's
 // per-test tally in the release workflow (same discipline as the pi-lane
-// and daemon-lifecycle canary guards there): every registered lane reported
-// PASS with no SKIP, so every entry is true. Any future gate where a
+// and daemon-lifecycle canary guards there): every lane that ran reported
+// PASS with no SKIP, so its entry is true. Any future gate where a
 // registered lane skips or fails flips its entry to false (or removes the
 // cell's proof), un-smoking that cell until the gate is green again.
+//
+// The Antigravity stand-in lanes have not run in a release gate yet (the
+// smoke suite does not carry them on its main branch), so each is recorded
+// as not passed.
 var lastSmokeGateOutcomes = SmokeGateOutcomes{
 	"TestSiblingContextReposSmoke":                                 true,
 	"TestOpenCodeHarnessSmoke_RealBinary_SpawnEventStreamTerminal": true,
 	"TestOpenCodeHarnessSmoke_RealBinary_Teardown":                 true,
+	"TestAntigravityHarnessSmoke_StubAgent_CompletedTurn":          false,
+	"TestAntigravityHarnessSmoke_StubAgent_Teardown":               false,
+	"TestAntigravityHarnessSmoke_StubAgent_Refusals":               false,
 }

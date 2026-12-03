@@ -11,6 +11,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/matrix"
 	"github.com/RenseiAI/donmai/prompt"
+	antigravityprovider "github.com/RenseiAI/donmai/provider/harness/antigravity"
 	claudeprovider "github.com/RenseiAI/donmai/provider/harness/claude"
 	codexprovider "github.com/RenseiAI/donmai/provider/harness/codex"
 	geminiprovider "github.com/RenseiAI/donmai/provider/harness/gemini"
@@ -302,6 +303,7 @@ func harnessMCPCases(t *testing.T) []harnessMCPCase {
 		{"pi", &piprovider.Provider{}, agent.PromptModeAutonomous, false},
 		{"ollama", &ollamaprovider.Provider{}, agent.PromptModeAutonomous, false},
 		{"shell", &shellprovider.Provider{}, agent.PromptModeHumanControlled, false},
+		{"antigravity", &antigravityprovider.Provider{}, agent.PromptModeAutonomous, true},
 	}
 }
 
