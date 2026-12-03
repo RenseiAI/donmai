@@ -179,8 +179,10 @@ const (
 //     name (for example "claude").
 //   - provider: the model company. The bound endpoint's company when the
 //     launch carries one; otherwise the harness's own company (claude is
-//     anthropic, codex is openai, gemini is google). Any other harness with
-//     no endpoint binding cannot establish a company, so a block is refused.
+//     anthropic, codex is openai, gemini and antigravity are google: the
+//     Antigravity program signs in with a Google account and runs only
+//     Google's models). Any other harness with no endpoint binding cannot
+//     establish a company, so a block is refused.
 //   - loginType: derived from the resolved auth mode: host-session is
 //     subscription, byok is own_key, metered is metered. Any other or empty
 //     auth mode cannot be mapped, so a block is refused.
@@ -206,7 +208,7 @@ func providerCellMismatch(qw QueuedWork, harness agent.ProviderName) error {
 			company = string(agent.CompanyAnthropic)
 		case agent.ProviderCodex:
 			company = string(agent.CompanyOpenAI)
-		case agent.ProviderGemini:
+		case agent.ProviderGemini, agent.ProviderAntigravity:
 			company = string(agent.CompanyGoogle)
 		}
 	}
