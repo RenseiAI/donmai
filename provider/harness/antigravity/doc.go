@@ -123,7 +123,12 @@
 //     never sent again automatically.
 //
 // A program that refuses the steering prompt with an error is reported with
-// that error. When a steering prompt is left unanswered by the end of its
+// that error. The runner reports a message that was not delivered, or whose
+// delivery is unknown, to its sender as a notice whose text begins with
+// agent.MessageNotDeliveredPhrase ("message not delivered") or
+// agent.MessageDeliveryUnknownPhrase ("message delivery unknown"); a client
+// matches on that prefix, since the notice's code and delivery id are not
+// carried over the activity wire today. When a steering prompt is left unanswered by the end of its
 // turn, the session sends session/cancel before it shuts the program down;
 // that is best effort, and stops a turn the program started for the
 // message only if the program reads the cancel in time. The program's
