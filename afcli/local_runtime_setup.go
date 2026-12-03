@@ -79,13 +79,15 @@ func (s setupResolver) Profiles(ctx context.Context) ([]daemon.LocalRuntimeSetup
 		if err != nil || binary == "" {
 			continue
 		}
+		// A caller that stopped waiting is not a busy machine: no retry,
+		// and its check never counts as unfinished.
 		check := func(name string, run func() error) error {
 			err := run()
-			if !errors.Is(err, agent.ErrProbeUnfinished) {
+			if !errors.Is(err, agent.ErrProbeUnfinished) || ctx.Err() != nil {
 				return err
 			}
 			slog.Warn("native setup check did not finish; retrying once", "harness", choice.harness, "check", name, "error", err)
-			if err = run(); errors.Is(err, agent.ErrProbeUnfinished) {
+			if err = run(); errors.Is(err, agent.ErrProbeUnfinished) && ctx.Err() == nil {
 				unfinished = append(unfinished, fmt.Errorf("%s %s check: %w", choice.label, name, err))
 			}
 			return err
@@ -107,6 +109,9 @@ func (s setupResolver) Profiles(ctx context.Context) ([]daemon.LocalRuntimeSetup
 			}
 			profiles = append(profiles, daemon.LocalRuntimeSetupProfile{Label: fmt.Sprintf("%s / %s", choice.label, model.HumanLabel), Harness: choice.harness, Model: model.ID, ModelAuthor: map[string]string{"codex": "openai", "claude-code": "anthropic"}[choice.harness]})
 		}
+	}
+	if len(profiles) == 0 && ctx.Err() != nil {
+		return nil, fmt.Errorf("native profile discovery was stopped before its checks finished: %w", ctx.Err())
 	}
 	if len(unfinished) == 0 {
 		return profiles, nil

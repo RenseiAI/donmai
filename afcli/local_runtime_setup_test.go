@@ -292,6 +292,41 @@ func TestSetupResolverProfilesRetriesUnfinishedCheckOnce(t *testing.T) {
 	}
 }
 
+// A caller that cancelled is neither a busy machine nor a missing install:
+// one attempt, no retry, and the caller's own error comes back.
+func TestSetupResolverProfilesDoesNotRetryAfterCallerCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	versionCalls := 0
+	resolver := setupResolver{
+		lookPath: func(name string) (string, error) {
+			if name == "claude" {
+				return "/synthetic/claude", nil
+			}
+			return "", errors.New("codex absent")
+		},
+		models: func(string) []agent.ModelDesc {
+			return []agent.ModelDesc{{ID: "claude-sonnet-5", HumanLabel: "Synthetic", Hosts: []agent.ServingHost{agent.HostOAuthCLI}}}
+		},
+		checkModelVersion: func(context.Context, string, string) error {
+			versionCalls++
+			cancel()
+			return fmt.Errorf("%w: %w: synthetic check stopped: %w", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, context.Canceled)
+		},
+		checkLogin: func(context.Context, string, string) error {
+			t.Fatal("login checked after the caller cancelled")
+			return nil
+		},
+	}
+	profiles, err := resolver.Profiles(ctx)
+	if len(profiles) != 0 || versionCalls != 1 {
+		t.Fatalf("cancelled discovery: profiles=%+v version calls=%d, want none and 1", profiles, versionCalls)
+	}
+	if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "twice") || strings.Contains(err.Error(), "in time") {
+		t.Fatalf("cancelled discovery error = %v, want the caller's cancellation without a busy-machine claim", err)
+	}
+}
+
 func TestSetupResolverRepositoryRequiresStandaloneToken(t *testing.T) {
 	called := false
 	resolver := setupResolver{repository: func(_ context.Context, name string) (daemon.LocalGitHubRepository, error) {
