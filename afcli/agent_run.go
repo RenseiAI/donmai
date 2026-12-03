@@ -525,6 +525,7 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 	}
 	hints.PiTrustedExtensions = append([]providerpi.TrustedExtensionIdentity(nil), opts.piTrustedExtensions...)
 	hints.ClientName, hints.ClientVersion = agentBin, opts.hostVersion
+	hints.AntigravityBinaryPath = strings.TrimSpace(os.Getenv(runtimeenv.AntigravityProgramEnv))
 	var reg *runner.Registry
 	if opts.localRuntime {
 		reg, err = localAgentRegistry(logger, hints, agentBin, localWorkerTransport(opts.localRuntimeContract), selectedLocalHarness)
@@ -1268,6 +1269,11 @@ type agentRunCtorHints struct {
 	// default name and the daemon package version.
 	ClientName    string
 	ClientVersion string
+
+	// AntigravityBinaryPath is the host's configured Antigravity program
+	// (DONMAI_ANTIGRAVITY_PROGRAM, stated by the spawning daemon from
+	// harness.antigravity.binaryPath). Empty means `agy` on PATH.
+	AntigravityBinaryPath string
 }
 
 // agentRunHints collects every per-session constructor signal in one pass.
@@ -1546,7 +1552,7 @@ func piHandshakeMaxAttemptsHint(d *daemon.SessionDetail) int {
 
 // antigravityCtorOptions builds the Antigravity provider's Options: the
 // embedding binary's own client identity (never another product's), and the
-// program found as `agy` on PATH. Construction resolves the program and never
+// host's configured program, else the one found as `agy` on PATH. Construction resolves the program and never
 // runs it; a host without it warns and skips like every other harness.
 // newAntigravityProvider constructs the Antigravity provider. The package's
 // tests replace it, so no test can resolve a program installed on the
@@ -1561,7 +1567,7 @@ func antigravityCtorOptions(h agentRunCtorHints) providerantigravity.Options {
 	if version == "" {
 		version = daemon.Version
 	}
-	return providerantigravity.Options{ClientInfo: acp.Implementation{Name: name, Version: version}}
+	return providerantigravity.Options{ClientInfo: acp.Implementation{Name: name, Version: version}, BinaryPath: h.AntigravityBinaryPath}
 }
 
 func piCtorOptions(h agentRunCtorHints) providerpi.Options {

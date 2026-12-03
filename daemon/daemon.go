@@ -1878,6 +1878,14 @@ func (d *Daemon) Start(ctx context.Context) error {
 			spawnerOpts.BaseEnv[runtimeenv.MaxToolOutputBytesEnv] = strconv.Itoa(cfg.MaxToolOutputBytes)
 		}
 	}
+	// Carry the configured Antigravity program the same way, so a
+	// session's provider runs the program the daemon's usage read runs.
+	// Unset, the provider finds the program on PATH.
+	if program := cfg.Harness.Antigravity.BinaryPath; program != "" {
+		if _, ok := spawnerOpts.BaseEnv[runtimeenv.AntigravityProgramEnv]; !ok {
+			spawnerOpts.BaseEnv[runtimeenv.AntigravityProgramEnv] = program
+		}
+	}
 	// Tell every worker this daemon spawns where this daemon actually lives.
 	// Resolved per spawn rather than snapshotted here: the control listener may
 	// still be binding an ephemeral port at this point, and ControlURL is the
@@ -2069,6 +2077,8 @@ func (d *Daemon) Start(ctx context.Context) error {
 	// degenerate by construction; the recording exists primarily so
 	// the operator surface is honest end-to-end. (Wave 11 / S6a;
 	// ADR-2026-05-07-daemon-http-control-api.md §D4.)
+	// Read the Antigravity login when an Antigravity session starts.
+	d.spawner.On(d.readAntigravityAtSessionStart)
 	d.spawner.On(func(ev SessionEvent) {
 		if ev.Kind != SessionEventStarted || d.routingTraces == nil {
 			return
@@ -2284,6 +2294,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		// from live sessions fold in through the usage route while
 		// the probes are the authoritative refresh.
 		d.quotaPoller = newQuotaPoller(d.quota, d.quotaProbes())
+		d.quotaPoller.antigravityInterval = d.antigravityReadInterval()
 		d.quotaPoller.Start()
 
 		// Hourly orphan-sweep loop — the startup pass in sweepCodexOrphans

@@ -77,6 +77,7 @@ const (
 	PrefixPiCatalogProbe    = "donmai-pi-catalog-probe-"
 	PrefixOpenCodeConfig    = "donmai-opencode-config-"
 	PrefixCodeSurvival      = "code-survival-"
+	PrefixAntigravityUsage  = "donmai-antigravity-usage-"
 )
 
 // Producer describes one family of daemon-owned temp artefacts.
@@ -112,6 +113,7 @@ var producers = []Producer{
 	{Prefix: PrefixPiCatalogProbe, Kind: KindDir, Area: "pi", Label: "pi catalog probe"},
 	{Prefix: PrefixOpenCodeConfig, Kind: KindDir, Area: "opencode", Label: "opencode config home"},
 	{Prefix: PrefixCodeSurvival, Kind: KindDir, Area: "worker", Label: "code-survival scan workarea"},
+	{Prefix: PrefixAntigravityUsage, Kind: KindDir, Area: "antigravity", Label: "Antigravity usage read"},
 }
 
 // byLongestPrefix lists producers longest prefix first, so a name is always

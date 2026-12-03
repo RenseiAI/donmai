@@ -287,6 +287,55 @@ maxToolOutputBytes: 524288   # absent: 262144 (256 KiB)
 `DONMAI_MAX_TOOL_OUTPUT_BYTES` is host-owned: a work item's environment
 cannot set it, so a session cannot lift the bound for itself.
 
+### Antigravity login observation (`harness.antigravity`)
+
+The daemon reports the host's Antigravity sign-in as a `subscription-login`
+observation (harness `antigravity`, provider `google-antigravity`). It learns
+it only from the adapter's documented usage read, `agy -p "/usage"
+--output-format json`, run in a daemon-owned temporary directory: the daemon
+opens none of the program's files, makes no network call of its own and
+never runs the program any other way.
+
+A read runs:
+
+- in every observations scan (`POST /api/daemon/observations/scan`, the
+  `observations.scan` host mutation), under the scan's per-kind time limit,
+  on its own slot, so a program that does not answer reports `unknown` with
+  `scan_timeout` and never delays or downgrades another harness's item;
+- when an Antigravity session starts (in the background; a read already
+  running answers it);
+- every `usageReadIntervalSeconds`, only when that setting is positive. The
+  other harnesses' logins are probed on the fixed quota cadence by default;
+  Antigravity has **no periodic read** unless the operator sets one, and no
+  default interval exists.
+
+Outside a scan, a read is bounded by the adapter's own usage time limit
+(`antigravity.DefaultUsageTimeout`, 60 s).
+
+| Setting | Default | Notes |
+|---|---|---|
+| `harness.antigravity.binaryPath` in `daemon.yaml` | absent: the program found as `agy` on `PATH` when the daemon started | Must be absolute. The daemon's usage read runs it, and the daemon states it as `DONMAI_ANTIGRAVITY_PROGRAM` in every spawned worker's environment, so a session's provider runs the same program; an embedder-composed `SpawnerOptions.BaseEnv` value keeps priority, and a work item cannot set it (host-owned). The adapter still refuses a program not named `agy` or `antigravity`. Read at daemon start. |
+| `harness.antigravity.usageReadIntervalSeconds` in `daemon.yaml` | absent: no periodic read | Zero or absent means reads happen only on demand and at session start. A positive value reads every that many seconds, counted from the latest read of any trigger. Negative is refused. Read at daemon start. |
+
+```yaml
+harness:
+  antigravity:
+    binaryPath: /usr/local/bin/agy   # absent: agy on PATH
+    usageReadIntervalSeconds: 3600   # absent: no periodic read
+```
+
+What the item reports:
+
+| The program | Item |
+|---|---|
+| answered with a usage report the adapter recognizes | readiness `ready`, the usage windows, billing `allowance` |
+| answered with its sign-in-required error | readiness `unavailable`, reason `login_refused`, no windows |
+| did not finish, crashed, or answered with anything else | the earlier verdict stays; with none, readiness `unknown` (a scan that timed out adds `scan_timeout`) |
+| is not found | no item, as for any harness that is not installed; a full scan marks an earlier item gone |
+
+The item is host-scoped (the program reports no stable account identity)
+and carries no plan, path, address or credential.
+
 ## HTTP control API
 
 Localhost-only (binds 127.0.0.1). Endpoints:

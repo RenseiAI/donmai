@@ -169,7 +169,8 @@ func (s *observationScanner) interval() time.Duration {
 
 // ScanObservations runs a full scan of kinds (all kinds when empty) now:
 // it probes the declared Codex homes plus the default home of every other
-// quota harness, then reports what the probes found. Claude stays
+// quota harness, reads the Antigravity login when its program is known,
+// then reports what the probes found. Claude stays
 // default-only; its extras are never published. Each Codex slot is tracked
 // separately, so a blocked extra marks only itself timed out and never
 // downgrades an already-verified default.
@@ -250,6 +251,9 @@ func (d *Daemon) observationReport(now time.Time, timedOut bool) (*observation.R
 // scanCodexSlotKey identifies one Codex slot's scan probe.
 func scanCodexSlotKey(homeKey string) string { return "codex-slot\x00" + homeKey }
 
+// scanAntigravityKey identifies the Antigravity read of a scan.
+const scanAntigravityKey = "antigravity-slot"
+
 // scanObservationsProduction probes the declared Codex homes per slot plus
 // the default home of every other harness, under the scan deadline. Each
 // slot uses the existing scan plan and probe with its own attempt ceiling,
@@ -302,6 +306,18 @@ func (d *Daemon) scanObservationsProduction(ctx context.Context, timeout time.Du
 			}
 		}(slot)
 	}
+	// The Antigravity login is read in every scan, under the same deadline,
+	// and timed out on its own slot.
+	if d.antigravityProgram() != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.readAntigravity(scanCtx, false)
+			if scanCtx.Err() == nil {
+				mark(scanAntigravityKey)
+			}
+		}()
+	}
 	for harness, probe := range generic {
 		wg.Add(1)
 		go func(h string, p quotaProbeFunc) {
@@ -335,6 +351,10 @@ func (d *Daemon) scanObservationsProduction(ctx context.Context, timeout time.Du
 		slots[0].timedOut = defTimedOut
 	}
 	for i := 1; i < len(slots); i++ {
+		if slots[i].antigravity {
+			slots[i].timedOut = !completed[scanAntigravityKey]
+			continue
+		}
 		if !completed[scanCodexSlotKey(slots[i].configHome)] {
 			slots[i].timedOut = true
 		}

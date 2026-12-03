@@ -100,6 +100,13 @@ const KeepFailedWorktreeEnv = "DONMAI_KEEP_FAILED_WORKTREE"
 // otherwise lift it for itself.
 const MaxToolOutputBytesEnv = "DONMAI_MAX_TOOL_OUTPUT_BYTES"
 
+// AntigravityProgramEnv states the absolute path of the host's Antigravity
+// program to a worker's provider. The daemon states it from its
+// harness.antigravity.binaryPath setting; unset, the provider finds the
+// program on PATH. A work item must not be able to set it: it chooses
+// which program on the host the session runs.
+const AntigravityProgramEnv = "DONMAI_ANTIGRAVITY_PROGRAM"
+
 // DefaultDaemonControlPort is the daemon control API's well-known loopback
 // port (daemon.DefaultHTTPPort is this constant).
 const DefaultDaemonControlPort = 7734
@@ -110,7 +117,7 @@ func IsHostOwned(key string) bool {
 	switch key {
 	case PiConfinementEnv, PiConfinementReadEnv, PiConfinementReadPathsEnv,
 		MuseConfinementEnv, MuseConfinementReadEnv, MuseConfinementReadPathsEnv,
-		KeepFailedWorktreeEnv, MaxToolOutputBytesEnv:
+		KeepFailedWorktreeEnv, MaxToolOutputBytesEnv, AntigravityProgramEnv:
 		return true
 	default:
 		return false

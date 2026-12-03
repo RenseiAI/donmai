@@ -21,6 +21,7 @@ import (
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/daemon"
 	"github.com/RenseiAI/donmai/internal/statepath"
+	providerantigravity "github.com/RenseiAI/donmai/provider/harness/antigravity"
 	providerclaude "github.com/RenseiAI/donmai/provider/harness/claude"
 	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 	providermuse "github.com/RenseiAI/donmai/provider/harness/muse"
@@ -209,6 +210,12 @@ func ResolveQuotaProbeBinaries() map[string]string {
 	}
 	if path, err := providermuse.ResolveMuseBinary(""); err == nil && path != "" {
 		out["muse"] = path
+	}
+	// The daemon's Antigravity slot reads this program only on demand and
+	// at session start unless the operator sets a periodic interval; a
+	// configured harness.antigravity.binaryPath takes precedence over it.
+	if path, err := exec.LookPath(providerantigravity.DefaultProgram); err == nil && path != "" {
+		out["antigravity"] = path
 	}
 	return out
 }

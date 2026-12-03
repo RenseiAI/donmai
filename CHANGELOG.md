@@ -12,6 +12,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 - On Linux, the confinement stage now holds one thread from its restriction through the exec of the harness. The restriction applies to the thread that makes it, and the exec could run on another thread, so a harness could occasionally start without its file rules or its signal and abstract-socket scopes.
 
+### Features
+
+- The daemon observes the host's Antigravity sign-in like the other harness logins: a `subscription-login` item (harness `antigravity`, provider `google-antigravity`) read through the adapter's documented usage command in every observations scan and when an Antigravity session starts, and periodically only when `harness.antigravity.usageReadIntervalSeconds` is set (no default interval). `harness.antigravity.binaryPath` names the program for the daemon's read and, through `DONMAI_ANTIGRAVITY_PROGRAM`, for every session's provider.
+
 ## v0.73.25 — 2026-12-03
 
 ### Chores
