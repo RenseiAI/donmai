@@ -255,8 +255,7 @@ func (q *quotaState) antigravityDueAt(now, from time.Time, interval time.Duratio
 // every read runs under.
 type antigravityRunner struct {
 	mu      sync.Mutex
-	life    context.Context
-	end     context.CancelFunc
+	stop    chan struct{} // closed when the daemon stops
 	running chan struct{} // closed when the read in flight ends
 	wg      sync.WaitGroup
 }
@@ -344,18 +343,25 @@ func (d *Daemon) requestAntigravityRead(ctx context.Context, trigger antigravity
 	if !d.quota.claimAntigravityStart(now, trigger == antigravityLocalRescanTrigger) {
 		return nil
 	}
-	if r.life == nil {
-		r.life, r.end = context.WithCancel(context.Background())
+	if r.stop == nil {
+		r.stop = make(chan struct{})
 	}
+	stop := r.stop
 	runCtx, cancel := context.WithCancel(ctx)
-	unlink := context.AfterFunc(r.life, cancel)
 	done := make(chan struct{})
 	r.running = done
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
+		// The read ends with the daemon.
+		go func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-done:
+			}
+		}()
 		defer func() {
-			unlink()
 			cancel()
 			r.mu.Lock()
 			r.running = nil
@@ -486,10 +492,10 @@ func (d *Daemon) loadAntigravityRefusal() {
 func (d *Daemon) stopAntigravityReads() {
 	r := &d.antigravityRuns
 	r.mu.Lock()
-	if r.end != nil {
-		r.end()
+	if r.stop != nil {
+		close(r.stop)
 	}
-	r.life, r.end = nil, nil
+	r.stop = nil
 	r.mu.Unlock()
 	done := make(chan struct{})
 	go func() { r.wg.Wait(); close(done) }()
