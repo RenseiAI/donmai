@@ -802,9 +802,11 @@ var stageEnvReads = []string{"os.Getenv", "os.LookupEnv", "os.Environ", "os.Expa
 // so no variable can steer the restriction or its observation: the functions
 // landlockApply calls, and everything they call in the package (the witness
 // methods included), read no environment at all, and landlockApply reads it
-// in exactly two places, both before the restriction: the stage policy
-// (`parseLandlockStage(os.Getenv(landlockStageEnv), ...)`) and the harness
-// environment built with os.Environ() from the stage's own.
+// in exactly two places: the stage policy, in its first statement, before
+// the restriction (`parseLandlockStage(os.Getenv(landlockStageEnv), ...)`),
+// and the harness environment, built with os.Environ() from the stage's own
+// after the restriction and before the test seam. That second read only
+// builds the environment handed to the harness.
 func TestLandlockStage_ObservationReadsNoEnvironment(t *testing.T) {
 	fset, sources := packageSources(t)
 	funcs := map[string]*ast.FuncDecl{}
@@ -876,6 +878,79 @@ func TestLandlockStage_ObservationReadsNoEnvironment(t *testing.T) {
 	}
 	if getenv != 1 || environ != 2 {
 		t.Errorf("landlockApply reads the policy %d times and the environment %d times; want the policy once in its first statement and the environment twice where the harness environment is built", getenv, environ)
+	}
+}
+
+// TestLandlockStage_NoPackageLevelEnvironmentReads pins that no
+// package-level state can carry the environment into the stage: no
+// package-level variable is initialised from it and no init function reads
+// it, whether directly, through a function value such as
+// `var getenv = os.Getenv`, or through a package function the initialiser
+// refers to. Such state is settled before the stage runs, so it would bypass
+// the single policy read TestLandlockStage_ObservationReadsNoEnvironment
+// pins. Functions are followed by name, methods included, which can only
+// over-report.
+func TestLandlockStage_NoPackageLevelEnvironmentReads(t *testing.T) {
+	fset, sources := packageSources(t)
+	type root struct {
+		what string
+		node ast.Node
+	}
+	funcs := map[string][]*ast.FuncDecl{}
+	var roots []root
+	for _, src := range sources {
+		for _, decl := range src.file.Decls {
+			switch decl := decl.(type) {
+			case *ast.FuncDecl:
+				switch {
+				case decl.Body == nil:
+				case decl.Recv == nil && decl.Name.Name == "init":
+					roots = append(roots, root{"an init function", decl.Body})
+				default:
+					funcs[decl.Name.Name] = append(funcs[decl.Name.Name], decl)
+				}
+			case *ast.GenDecl:
+				if decl.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range decl.Specs {
+					value := spec.(*ast.ValueSpec)
+					names := make([]string, 0, len(value.Names))
+					for _, name := range value.Names {
+						names = append(names, name.Name)
+					}
+					for _, v := range value.Values {
+						roots = append(roots, root{"the initialiser of package-level variable " + strings.Join(names, ", "), v})
+					}
+				}
+			}
+		}
+	}
+	if len(roots) == 0 {
+		t.Fatal("no package-level variable initialisers in the package; the parse is wrong")
+	}
+	for _, r := range roots {
+		seen := map[string]bool{}
+		var check func(node ast.Node, via string)
+		check = func(node ast.Node, via string) {
+			ast.Inspect(node, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.SelectorExpr:
+					if read := identName(n.X) + "." + n.Sel.Name; slices.Contains(stageEnvReads, read) {
+						t.Errorf("%s: %s reads the environment (%s%s)", fset.Position(n.Pos()), r.what, read, via)
+					}
+				case *ast.Ident:
+					if decls := funcs[n.Name]; len(decls) > 0 && !seen[n.Name] {
+						seen[n.Name] = true
+						for _, fn := range decls {
+							check(fn.Body, " in "+n.Name)
+						}
+					}
+				}
+				return true
+			})
+		}
+		check(r.node, "")
 	}
 }
 
