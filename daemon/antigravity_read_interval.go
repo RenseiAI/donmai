@@ -98,9 +98,16 @@ func computeAntigravityReadInterval(governed []antigravityGovernedPolicy, neverG
 
 // antigravityReadIntervalInForce gathers the applied policies of every
 // registration the daemon holds and the host value, and computes the
-// interval in force.
+// interval in force. Where reads are disabled (daemon.yaml disables the
+// item, or every registration is governed and none enables it) there is no
+// periodic read whatever the interval, so none is in force.
 func (d *Daemon) antigravityReadIntervalInForce() (seconds int64, source string) {
 	if d == nil {
+		return 0, ""
+	}
+	// antigravityReadsDisabled takes the policies lock itself: it runs
+	// before the read lock below, never inside it.
+	if d.antigravityReadsDisabled() {
 		return 0, ""
 	}
 	var host *int64

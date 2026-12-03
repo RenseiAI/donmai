@@ -213,7 +213,8 @@ func TestHostObservationsCmd_ReadIntervalNotes(t *testing.T) {
 			wantAbsent: []string{"runs every"},
 		},
 		{
-			name: "nobody asked", seconds: seconds(0), source: source(""),
+			// Also what the daemon sends where reads are disabled.
+			name: "nobody asked, or reads disabled", seconds: seconds(0), source: source(""),
 			wantJSON:   []string{`"usageReadIntervalSeconds": 0`, `"usageReadIntervalSource": ""`},
 			wantAbsent: []string{"periodic read"},
 		},

@@ -396,3 +396,62 @@ func TestObservationMarks_AntigravityReadInterval(t *testing.T) {
 		}
 	}
 }
+
+// TestAntigravityReadInterval_NoneInForceWhereReadsDisabled: where reads
+// are disabled there is no periodic read whatever the interval, so the
+// poller has none due and the listing reports none: interval 0 and an
+// empty source.
+func TestAntigravityReadInterval_NoneInForceWhereReadsDisabled(t *testing.T) {
+	t.Parallel()
+	host := func(s int64) *int64 { return &s }
+	for _, tc := range []struct {
+		name          string
+		push          string
+		host          *int64
+		localDisabled bool
+		want          int64
+		wantSource    string
+	}{
+		{name: "daemon.yaml disables the item, a tenant enables it with 600", push: agyItem(true, "600"), localDisabled: true},
+		{name: "daemon.yaml disables the item on a standalone host with a host value", host: host(7200), localDisabled: true},
+		{name: "every registration governed, none enables it, host value set", push: agyItem(false, "600"), host: host(7200)},
+		{name: "every registration governed, the item omitted, host value set", push: codexOn, host: host(7200)},
+		// The control: the same push with reads allowed is in force.
+		{name: "a tenant enables it with 600, reads allowed", push: agyItem(true, "600"), want: 600, wantSource: "policy"},
+	} {
+		d := antigravityDaemon("/nonexistent/agy")
+		d.config.Harness.Antigravity.UsageReadIntervalSeconds = tc.host
+		if tc.localDisabled {
+			d.config.Observations = &ObservationsConfig{Items: []LocalObservationItem{{
+				Kind: antigravityItemKey.kind, Slot: antigravityItemKey.slot, Harness: antigravityItemKey.harness, Disabled: true,
+			}}}
+		}
+		d.quota.noteAntigravityFound(time.Now(), true)
+		if tc.push != "" {
+			pushPolicy(t, d, "tenant-a", tc.push)
+		}
+		if got, source := d.antigravityReadIntervalInForce(); got != tc.want || source != tc.wantSource {
+			t.Errorf("%s: interval in force = %d %q, want %d %q", tc.name, got, source, tc.want, tc.wantSource)
+		}
+		if got := d.antigravityReadInterval(); got != time.Duration(tc.want)*time.Second {
+			t.Errorf("%s: the poller's interval = %v, want %ds", tc.name, got, tc.want)
+		}
+		result, err := d.ObservationsNow()
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, m := range result.Marks {
+			if m.UsageReadIntervalSeconds == nil {
+				continue
+			}
+			found = true
+			if *m.UsageReadIntervalSeconds != tc.want || m.UsageReadIntervalSource == nil || *m.UsageReadIntervalSource != tc.wantSource {
+				t.Errorf("%s: antigravity mark = %d %v, want %d %q", tc.name, *m.UsageReadIntervalSeconds, m.UsageReadIntervalSource, tc.want, tc.wantSource)
+			}
+		}
+		if !found {
+			t.Errorf("%s: no antigravity mark carries the interval", tc.name)
+		}
+	}
+}

@@ -417,11 +417,12 @@ the host, so there is one interval for the host, never one per tenant:
 
 The floor stays 300 seconds whatever is sent, at most one program start per
 five minutes across all triggers, a refused account stays unread, and a
-disabled item is never read, whatever the interval. A change of the
-interval in force never starts a read by itself: the poller asks for the
-interval at least once a minute, and when it has changed, the next periodic
-read is one new interval after the poller saw the change. Reads on demand
-and at session start are unchanged.
+disabled item is never read, whatever the interval. A disabled item (in
+`daemon.yaml`, or by every registration's policy) has no periodic read, and
+the listing shows none. A change of the interval never starts a read by
+itself: it restarts the wait, so the next periodic read is one full new
+interval after the daemon sees the change (the daemon looks at least once a
+minute). Reads on demand and at session start are unchanged.
 
 The local listing (`GET /api/daemon/observations`, the scan response, and
 `donmai host observations`) reports the interval in force on the Antigravity
