@@ -310,6 +310,8 @@ func TestProviderCellMismatch(t *testing.T) {
 		{"antigravity, another login type", policyForCell(t, "google", "antigravity", "own_key", map[string]string{}), qw(agent.AuthHostSession, ""), agent.ProviderAntigravity, true},
 		{"antigravity, endpoint company wins", policyForCell(t, "google", "antigravity", "subscription", map[string]string{}), qw(agent.AuthHostSession, agent.CompanyAnthropic), agent.ProviderAntigravity, true},
 		{"muse has no company of its own", policyForCell(t, "meta", "muse", "subscription", map[string]string{}), qw(agent.AuthHostSession, ""), agent.ProviderMuse, true},
+		{"muse is not google either", policyForCell(t, "google", "muse", "subscription", map[string]string{}), qw(agent.AuthHostSession, ""), agent.ProviderMuse, true},
+		{"harness name in another case", policyForCell(t, "google", "Antigravity", "subscription", map[string]string{}), qw(agent.AuthHostSession, ""), agent.ProviderAntigravity, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
