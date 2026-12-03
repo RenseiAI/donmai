@@ -136,6 +136,14 @@ type Config struct {
 	// selections from retained admitted operational payload bytes.
 	ProtectedRuntimeMCPDualSelectionPolicy runner.ProtectedRuntimeMCPDualSelectionPolicy
 
+	// PlatformMCPBridge optionally substitutes an embedder-owned stdio MCP
+	// bridge for the runner's default platform HTTP MCP gateway on harnesses
+	// whose protocol or transport capabilities require stdio delivery. Threaded
+	// into both daemon preflight (ProviderView) and spawned child runners
+	// (`agent run`) so compiled authority plans agree with spawn. Optional; nil
+	// preserves the default HTTP MCP gateway unchanged.
+	PlatformMCPBridge runner.PlatformMCPBridgeFactory
+
 	// EnableA2AClient registers the formal A2A v1 client command group. It is
 	// opt-in for embedders so a downstream CLI can retire or re-home any legacy
 	// command using the same noun before enabling the public surface.

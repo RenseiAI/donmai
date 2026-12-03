@@ -94,6 +94,7 @@ type agentRunOpts struct {
 	protectedRuntimeMCPSelector            runner.ProtectedRuntimeMCPSelector
 	protectedRuntimeMCPV2Selector          runner.ProtectedRuntimeMCPV2Selector
 	protectedRuntimeMCPDualSelectionPolicy runner.ProtectedRuntimeMCPDualSelectionPolicy
+	platformMCPBridge                      runner.PlatformMCPBridgeFactory
 	piTrustedExtensions                    []providerpi.TrustedExtensionIdentity
 	// hostVersion is cfg.HostBinaryVersion: the embedding binary's version,
 	// sent with bin as the client identity of harnesses that announce one.
@@ -231,6 +232,7 @@ func agentRunOptions(cfg Config, bin string) *agentRunOpts {
 		protectedRuntimeMCPSelector:            cfg.ProtectedRuntimeMCPSelector,
 		protectedRuntimeMCPV2Selector:          cfg.ProtectedRuntimeMCPV2Selector,
 		protectedRuntimeMCPDualSelectionPolicy: cfg.ProtectedRuntimeMCPDualSelectionPolicy,
+		platformMCPBridge:                      cfg.PlatformMCPBridge,
 		piTrustedExtensions:                    append([]providerpi.TrustedExtensionIdentity(nil), cfg.PiTrustedExtensions...),
 		hostVersion:                            cfg.HostBinaryVersion,
 	}
@@ -241,6 +243,7 @@ func applyAgentRunCapabilityOptions(dst *runner.Options, src *agentRunOpts) {
 	dst.ProtectedRuntimeMCPSelector = src.protectedRuntimeMCPSelector
 	dst.ProtectedRuntimeMCPV2Selector = src.protectedRuntimeMCPV2Selector
 	dst.ProtectedRuntimeMCPDualSelectionPolicy = src.protectedRuntimeMCPDualSelectionPolicy
+	dst.PlatformMCPBridge = src.platformMCPBridge
 }
 
 // agentRunMaxSessionDuration returns the runner timeout override for a
