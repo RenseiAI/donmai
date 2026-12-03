@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"reflect"
@@ -374,35 +375,53 @@ func TestStageRetryPolicyBackoff(t *testing.T) {
 	}
 }
 
-// flakySpawnProvider fails its first `failures` spawns, then delegates.
+// flakySpawnProvider fails its first `failures` spawns with err (a plain
+// spawn failure when nil), then delegates.
 type flakySpawnProvider struct {
 	agent.Provider
 	failures int
+	err      error
 	spawns   atomic.Int64
 }
 
 func (p *flakySpawnProvider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, error) {
 	if int(p.spawns.Add(1)) <= p.failures {
+		if p.err != nil {
+			return nil, p.err
+		}
 		return nil, errors.New("spawn failed")
 	}
 	return p.Provider.Spawn(ctx, spec)
 }
 
 // TestStageRetryPolicyRetriesSpawn pins spawn retries: none without a
-// policy, up to the policy's retries with one.
+// policy, up to the policy's retries with one, and none for a typed
+// delivery refusal, which would refuse the same way every time.
 func TestStageRetryPolicyRetriesSpawn(t *testing.T) {
 	t.Parallel()
+	promptRefusal := fmt.Errorf("%w: harness: %w", agent.ErrSpawnFailed, &agent.PromptAdaptationError{
+		Code: agent.PromptDenialDeliveryUnsupported, Channel: agent.PromptChannelHarnessProtocol, Detail: "not advertised",
+	})
+	toolRefusal := fmt.Errorf("%w: harness: %w", agent.ErrSpawnFailed, &agent.ToolAdaptationError{
+		Code: agent.ToolDenialDeliveryUnsupported, Channel: agent.ToolChannelMCPServer, Detail: "not advertised",
+	})
+	otherTool := &agent.ToolAdaptationError{Code: agent.ToolDenialApplicationFailed, Channel: agent.ToolChannelMCPServer, Detail: "apply failed"}
 	for _, tc := range []struct {
 		name       string
 		policy     *stagewire.Retry
 		failures   int
+		err        error
 		wantErr    bool
 		wantSpawns int64
 	}{
-		{"no policy: one attempt", nil, 1, true, 1},
-		{"recovers within the retries", &stagewire.Retry{Retries: 2}, 2, false, 3},
-		{"exhausts the retries", &stagewire.Retry{Retries: 1}, 3, true, 2},
-		{"zero retries: one attempt", &stagewire.Retry{}, 1, true, 1},
+		{"no policy: one attempt", nil, 1, nil, true, 1},
+		{"recovers within the retries", &stagewire.Retry{Retries: 2}, 2, nil, false, 3},
+		{"exhausts the retries", &stagewire.Retry{Retries: 1}, 3, nil, true, 2},
+		{"zero retries: one attempt", &stagewire.Retry{}, 1, nil, true, 1},
+		{"plain spawn failure: N+1 attempts", &stagewire.Retry{Retries: 2}, 3, nil, true, 3},
+		{"prompt delivery refusal: one attempt", &stagewire.Retry{Retries: 2}, 3, promptRefusal, true, 1},
+		{"tool delivery refusal: one attempt", &stagewire.Retry{Retries: 2}, 3, toolRefusal, true, 1},
+		{"other tool denial: retried", &stagewire.Retry{Retries: 2}, 3, otherTool, true, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -410,12 +429,15 @@ func TestStageRetryPolicyRetriesSpawn(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			provider := &flakySpawnProvider{Provider: inner, failures: tc.failures}
+			provider := &flakySpawnProvider{Provider: inner, failures: tc.failures, err: tc.err}
 			r := &Runner{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 			qw := QueuedWork{QueuedWork: prompt.QueuedWork{Fields: stagewire.Fields{Retry: tc.policy}}}
 			handle, err := r.spawnWithRetry(context.Background(), provider, agent.Spec{}, qw)
 			if (err != nil) != tc.wantErr || provider.spawns.Load() != tc.wantSpawns {
 				t.Fatalf("err %v after %d spawns; want error %v after %d", err, provider.spawns.Load(), tc.wantErr, tc.wantSpawns)
+			}
+			if tc.err != nil && !errors.Is(err, tc.err) && err.Error() != tc.err.Error() {
+				t.Fatalf("err %v; want the provider's own error %v", err, tc.err)
 			}
 			if handle != nil {
 				_ = handle.Stop(context.Background())

@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 
 	"github.com/RenseiAI/donmai/agent"
 )
@@ -22,10 +23,12 @@ import (
 // spawnWithRetry spawns the provider, retrying a failed spawn up to the
 // stage retry policy's retries with its backoff between attempts. With no
 // policy it is exactly one Spawn call. A cancelled context ends the retries
-// with the last spawn error.
+// with the last spawn error, and a typed delivery refusal
+// (deliveryUnsupported) ends them at once: the harness cannot deliver what
+// the session needs, so another attempt would refuse the same way.
 func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, spec agent.Spec, qw QueuedWork) (agent.Handle, error) {
 	handle, err := provider.Spawn(ctx, spec)
-	if err == nil || qw.Retry == nil {
+	if err == nil || qw.Retry == nil || deliveryUnsupported(err) {
 		return handle, err
 	}
 	for attempt := 1; attempt <= qw.Retry.Retries; attempt++ {
@@ -42,6 +45,19 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 		if handle, err = provider.Spawn(ctx, spec); err == nil {
 			return handle, nil
 		}
+		if deliveryUnsupported(err) {
+			return nil, err
+		}
 	}
 	return nil, err
+}
+
+// deliveryUnsupported reports whether err carries a typed delivery refusal
+// with code delivery_unsupported, from prompt or tool/lifecycle adaptation.
+func deliveryUnsupported(err error) bool {
+	if agent.IsPromptAdaptationError(err, agent.PromptDenialDeliveryUnsupported) {
+		return true
+	}
+	var tool *agent.ToolAdaptationError
+	return errors.As(err, &tool) && tool.Code == agent.ToolDenialDeliveryUnsupported
 }
