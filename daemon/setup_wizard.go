@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/term"
 
@@ -20,6 +21,21 @@ import (
 	"github.com/RenseiAI/donmai/internal/usageping"
 	"github.com/RenseiAI/donmai/runtime/worktree"
 )
+
+const (
+	// gitRemoteSuggestionTimeout bounds the "git remote get-url origin" call
+	// that suggests a repository. The command only reads local git config,
+	// so it normally answers in milliseconds; a git that hangs (a stale
+	// network mount, a broken install) must not hold setup. When the limit
+	// passes, setup stops git and its process group, says so in one line,
+	// and goes on with no suggestion.
+	gitRemoteSuggestionTimeout = 3 * time.Second
+	// gitRemoteSuggestionWaitDelay is how long setup waits for git's output
+	// pipes to close after stopping it, before it moves on regardless.
+	gitRemoteSuggestionWaitDelay = 200 * time.Millisecond
+)
+
+var errGitRemoteUnfinished = errors.New("did not finish")
 
 // LocalRuntimeSetupProfile is a native host-login route discovered by the
 // embedding CLI. Its catalog revision is empty for a built-in model pairing.
@@ -77,8 +93,11 @@ type WizardOptions struct {
 	// "use a sensible default".
 	MemoryMB int
 	// DetectGitRemote returns the cwd's git remote URL or "" if none. Tests
-	// inject a stub.
+	// inject a stub. Nil runs "git remote get-url origin" in the working
+	// directory, bounded by gitRemoteSuggestionTimeout.
 	DetectGitRemote func() string
+	// gitRemoteTimeout overrides gitRemoteSuggestionTimeout (test injection).
+	gitRemoteTimeout time.Duration
 }
 
 // ServiceModeStdin reports whether the process runs under a service manager
@@ -290,11 +309,13 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 	if opts.Existing != nil {
 		projects = append(projects, opts.Existing.EffectiveProjectConfigs()...)
 	}
-	detect := opts.DetectGitRemote
-	if detect == nil {
-		detect = detectGitRemote
+	// The local queue suggests its repository in its own step above, so git
+	// runs here only for a remote orchestrator.
+	remote := ""
+	if choice != 2 {
+		remote = suggestedGitRemote(out, opts)
 	}
-	if remote := detect(); remote != "" && choice != 2 {
+	if remote != "" {
 		repo := remoteToRepository(remote)
 		alreadyAdded := false
 		for _, p := range projects {
@@ -578,14 +599,8 @@ func configureLocalRuntime(ctx context.Context, r *bufio.Reader, out io.Writer, 
 	defaultRepo := ""
 	if previous != nil {
 		defaultRepo = previous.Repositories[0].OwnerRepo
-	} else {
-		detect := opts.DetectGitRemote
-		if detect == nil {
-			detect = detectGitRemote
-		}
-		if remote := remoteToRepository(detect()); strings.HasPrefix(remote, "github.com/") {
-			defaultRepo = strings.TrimPrefix(remote, "github.com/")
-		}
+	} else if remote := remoteToRepository(suggestedGitRemote(out, opts)); strings.HasPrefix(remote, "github.com/") {
+		defaultRepo = strings.TrimPrefix(remote, "github.com/")
 	}
 	ownerRepo, err := promptDefault(r, out, "GitHub owner/repository", defaultRepo)
 	if err != nil {
@@ -814,12 +829,57 @@ func readLine(r *bufio.Reader) (string, error) {
 	return strings.TrimSpace(line), nil
 }
 
-func detectGitRemote() string {
-	out, err := exec.Command("git", "remote", "get-url", "origin").Output() //nolint:gosec
-	if err != nil {
+// suggestedGitRemote returns the remote URL setup may suggest. When there is
+// none it prints one line that says why, and setup goes on without one.
+func suggestedGitRemote(out io.Writer, opts WizardOptions) string {
+	if opts.DetectGitRemote != nil {
+		if remote := opts.DetectGitRemote(); remote != "" {
+			return remote
+		}
+		_, _ = fmt.Fprintln(out, "  No repository suggested: no git remote named origin was found here.")
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	limit := opts.gitRemoteTimeout
+	if limit <= 0 {
+		limit = gitRemoteSuggestionTimeout
+	}
+	remote, err := detectGitRemote(limit)
+	switch {
+	case errors.Is(err, errGitRemoteUnfinished):
+		_, _ = fmt.Fprintf(out, "  No repository suggested: %q did not finish within %s.\n", "git remote get-url origin", limit)
+	case err != nil || remote == "":
+		_, _ = fmt.Fprintln(out, "  No repository suggested: no git remote named origin was found here.")
+	}
+	return remote
+}
+
+// detectGitRemote runs "git remote get-url origin" in the working directory
+// under limit. On the limit it stops git's whole process group and returns
+// errGitRemoteUnfinished.
+func detectGitRemote(limit time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "remote", "get-url", "origin")
+	// Stdin stays nil, which os/exec connects to the null device: git reads
+	// end of input and never waits on the user. Git asks for credentials on
+	// the terminal itself, not on stdin, so GIT_TERMINAL_PROMPT=0 is what
+	// stops that prompt. get-url only reads config: it contacts no remote
+	// (no askpass or credential helper runs) and opens no editor, and git
+	// starts no pager because stdout is a pipe, so nothing else is set. The
+	// rest of the environment is kept so url.<base>.insteadOf in the user's
+	// config still rewrites the URL as before.
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	configureSessionProcessGroup(cmd)
+	cmd.Cancel = func() error { return killSessionProcessGroup(cmd) }
+	cmd.WaitDelay = gitRemoteSuggestionWaitDelay
+	raw, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("git remote get-url origin %w within %s", errGitRemoteUnfinished, limit)
+		}
+		return "", fmt.Errorf("git remote get-url origin: %w", err)
+	}
+	return strings.TrimSpace(string(raw)), nil
 }
 
 // remoteToRepository normalises a git remote URL to "host/org/repo" form.
