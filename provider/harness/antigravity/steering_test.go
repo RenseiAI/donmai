@@ -264,11 +264,19 @@ func TestResume_ReopensTheStoredSession(t *testing.T) {
 }
 
 // TestResume_NeitherAdvertisedIsUnsupported: a program that advertises
-// neither method gets no new session in place of the old one.
+// neither method gets no new session in place of the old one. The resume
+// runs on a provider that did not open the session, so the program is
+// started and asked (TestResume_RefusalRememberedForTheSession covers the
+// provider that did).
 func TestResume_NeitherAdvertisedIsUnsupported(t *testing.T) {
 	t.Parallel()
 	f, sid := resumeFixture(t, "", "say x")
-	_, err := resume(t, f, sid, f.spec("", "recall"))
+	fresh, err := New(Options{ClientInfo: testClient, BinaryPath: f.program, StopGrace: f.provider.stopGrace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.provider = fresh
+	_, err = resume(t, f, sid, f.spec("", "recall"))
 	if !errors.Is(err, agent.ErrUnsupported) {
 		t.Fatalf("Resume = %v, want ErrUnsupported", err)
 	}
