@@ -41,6 +41,7 @@ type ProviderView struct {
 	protectedRuntimeMCPSelector   ProtectedRuntimeMCPSelector
 	protectedRuntimeMCPV2Selector ProtectedRuntimeMCPV2Selector
 	selectionPolicy               protectedRuntimeMCPSelectionPolicy
+	platformMCPBridge             PlatformMCPBridgeFactory
 }
 
 // ExecutionPreflightConfigRequirementContext is the secret-free, fully
@@ -419,7 +420,7 @@ func (v *ProviderView) PreflightExecution(detailJSON json.RawMessage) (json.RawM
 	if err != nil {
 		return encode(err)
 	}
-	plan, _, err := compilePreparedHarness(qw, admission.selection, repositoryDeclaration, v.decorate, v.preparedCapabilities)
+	plan, _, err := compilePreparedHarnessWithBridge(qw, admission.selection, repositoryDeclaration, v.decorate, v.platformMCPBridge, v.preparedCapabilities)
 	if plan != nil {
 		receipt.Plan = plan
 		receipt.PlanDigest = agent.DigestPreparedHarness(plan)
@@ -603,7 +604,7 @@ func (v *ProviderView) ValidateRetainedExecution(detailJSON json.RawMessage, rec
 	if err != nil {
 		return err
 	}
-	source, _, err := buildPreparedSourceSpec(qw, admission.selection, v.decorate, v.preparedCapabilities)
+	source, _, err := buildPreparedSourceSpecWithBridge(qw, admission.selection, v.decorate, v.platformMCPBridge, v.preparedCapabilities)
 	if err != nil {
 		return err
 	}
@@ -630,6 +631,7 @@ type ProviderViewOptions struct {
 	ProtectedRuntimeMCPSelector            ProtectedRuntimeMCPSelector
 	ProtectedRuntimeMCPV2Selector          ProtectedRuntimeMCPV2Selector
 	ProtectedRuntimeMCPDualSelectionPolicy ProtectedRuntimeMCPDualSelectionPolicy
+	PlatformMCPBridge                      PlatformMCPBridgeFactory
 }
 
 // NewProviderViewWithOptions constructs a complete read-only provider view.
@@ -648,6 +650,7 @@ func NewProviderViewWithOptions(reg *Registry, opts ProviderViewOptions) (*Provi
 		protectedRuntimeMCPSelector:   selectionPolicy.v1,
 		protectedRuntimeMCPV2Selector: selectionPolicy.v2,
 		selectionPolicy:               selectionPolicy,
+		platformMCPBridge:             opts.PlatformMCPBridge,
 	}, nil
 }
 
