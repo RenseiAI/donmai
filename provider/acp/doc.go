@@ -82,6 +82,21 @@
 // returns at once; the agent's cancelled answer arrives later and is
 // counted in [Stats].LateResponses.
 //
+// # Steering a turn
+//
+// The specification defines nothing for a session/prompt sent during a
+// turn. For an agent that documents such a prompt as steering the running
+// turn, [Client.Steer] sends one and reports one of three outcomes by wire
+// order: answered before the turn (delivered), never written
+// ([ErrNotSent]), or written and not answered before the turn's own answer
+// ([ErrUnanswered]). A prompt that was written may reach an agent whose turn
+// has just ended, which may then run it as a turn of its own, so an
+// unanswered steering prompt must not be sent again automatically. Once the
+// turn's answer has been read no steering prompt is written for it. A
+// session/cancel sent afterwards ([Client.TakeUnansweredSteers]) is best
+// effort: the agent may already have run the prompt, or may not read the
+// cancel.
+//
 // # Faults and logging
 //
 // A session/update of a known kind with a body that does not match the

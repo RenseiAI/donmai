@@ -41,6 +41,10 @@ type inbound struct {
 	Params  json.RawMessage `json:"params,omitempty"`
 	Result  json.RawMessage `json:"result,omitempty"`
 	Error   *wireError      `json:"error,omitempty"`
+
+	// turnEnded marks a steering request settled because its turn's own
+	// answer came first; it is never read off the wire.
+	turnEnded bool
 }
 
 type outRequest struct {
@@ -177,6 +181,9 @@ func (c *Client) handleResponse(m inbound) {
 		}
 		_, late := c.abandoned[id]
 		delete(c.abandoned, id)
+		// A turn's own answer settles the steering requests still open on
+		// it, in wire order, before anything read after it.
+		c.settleTurnAnswerLocked(id)
 		// An abandoned prompt's answer ends that turn even if its id was
 		// already evicted from the late set.
 		if sid, ok := c.abandonedByID[id]; ok {
@@ -201,10 +208,12 @@ func (c *Client) handleResponse(m inbound) {
 // answer. locked runs inside the same critical section that removes the
 // request from the pending set, so an answer can never arrive between "no
 // longer pending" and whatever locked records. after runs once the lock is
-// released; when hooks are nil, call sends $/cancel_request instead.
+// released; when hooks are nil, call sends $/cancel_request instead. sent,
+// when set, runs once the request has been written.
 type abandonHooks struct {
 	locked func(id int64)
 	after  func(id int64)
+	sent   func(id int64)
 }
 
 // call sends a request and waits for its answer, the context, or the end
@@ -227,6 +236,9 @@ func (c *Client) call(ctx context.Context, method string, params, out any, hooks
 	if err := c.write(outRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params}); err != nil {
 		unregister()
 		return err
+	}
+	if hooks != nil && hooks.sent != nil {
+		hooks.sent(id)
 	}
 
 	select {

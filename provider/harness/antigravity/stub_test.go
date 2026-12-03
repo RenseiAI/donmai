@@ -19,6 +19,21 @@ package antigravity
 //	models-mismatch  with models: set_config_option answers with the old
 //	          current value
 //	models-seterror  with models: set_config_option fails
+//	resume    advertise session/resume; session ids are unique per process
+//	          and each prompt is kept in a history file beside the report,
+//	          which session/resume and session/load read back
+//	load      advertise session/load, which replays the history as
+//	          updates before it answers
+//	          (with auth, session/resume and session/load fail with -32000
+//	          until authenticated, as session/new does)
+//	steer-refuse  a steering prompt is answered with an error
+//	steer-late    the turn is answered before its steering prompt
+//	steer-hang    a steering prompt is never answered; the turn waits for
+//	          session/cancel
+//	steer-fold-late  the steering prompt is run inside the turn, but the
+//	          turn is answered before it
+//	steer-queue   the turn is answered, then the steering prompt is run as
+//	          the next turn
 //	append    initialize advertises sessionCapabilities.systemPrompt
 //	mcphttp   initialize advertises HTTP MCP servers
 //	modellist  session/new also lists models the older way (stubListValues,
@@ -74,6 +89,12 @@ package antigravity
 //	error-json <object> an error answer that is <object> as given
 //	refusal-stop        answers, then ends the turn with stop reason "refusal"
 //	abnormal-error      an error answer with no recognized code
+//	hold <x>     answers x (after "resumed after: <prior prompts>; "
+//	             in a resumed session), then holds the turn open for
+//	             stubHold or until a second session/prompt arrives, which
+//	             steers it: the turn answers "steered: <text>", the steering
+//	             prompt is answered, then the turn
+//	recall       answers the session's prior prompts
 //
 // Started as `-p ...` instead of `acp`, the stub is the headless program
 // (see runStubHeadless in usage_test.go). When stubRunsEnv names a file,
@@ -85,6 +106,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -123,10 +145,26 @@ type stubReport struct {
 	Subagents  bool     `json:"subagents"`
 	ConfigSets []string `json:"configSets"`
 	SessionIDs []string `json:"sessionIds"`
+	// Steers counts steering prompts taken into a held turn.
+	Steers int `json:"steers"`
+	// Ran lists every prompt text the stub ran, as a turn or folded into
+	// one.
+	Ran []string `json:"ran"`
 	// NewSession is the last session/new params as sent.
 	NewSession json.RawMessage `json:"newSession"`
+	// Reopen is the last session/resume or session/load params as sent.
+	Reopen json.RawMessage `json:"reopen,omitempty"`
 	// ModelSets lists the modelId of every session/set_model.
 	ModelSets []string `json:"modelSets"`
+}
+
+// stubHold is how long a "hold" turn waits for a steering prompt.
+const stubHold = 3 * time.Second
+
+// stubSteer is a steering prompt handed to a held turn.
+type stubSteer struct {
+	id   json.RawMessage
+	text string
 }
 
 // The stub's offered model values under the models flag: four effort
@@ -178,6 +216,12 @@ type stubAgent struct {
 	authed    bool
 	subagents bool
 	report    stubReport
+	// holding takes a steering prompt while a "hold" turn runs; history is
+	// the reopened session's prior prompts.
+	holding chan stubSteer
+	holdID  string
+	history []string
+	resumed bool
 }
 
 type stubMsg struct {
@@ -260,21 +304,32 @@ func runStubAgent(script string) int {
 				a.save()
 			}
 		default:
+			a.arm(m)
 			go a.request(m)
 		}
 	}
 	return 0
 }
 
+// stubSaveMu serializes a stub process's report writes: the snapshot is
+// taken and renamed into place under it, so concurrent request goroutines
+// never share the temporary file and the last rename carries the newest
+// snapshot. The temporary name carries the process id, so two stub
+// processes of one test (a resumed session beside the old one) never share
+// it either; each rename replaces the report whole.
+var stubSaveMu sync.Mutex
+
 func (a *stubAgent) save() {
 	path := os.Getenv(stubReportEnv)
 	if path == "" {
 		return
 	}
+	stubSaveMu.Lock()
+	defer stubSaveMu.Unlock()
 	a.mu.Lock()
 	b, _ := json.Marshal(a.report)
 	a.mu.Unlock()
-	tmp := path + ".tmp"
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
 	if os.WriteFile(tmp, b, 0o600) == nil { //nolint:gosec // G703: the test names the report path.
 		_ = os.Rename(tmp, path) //nolint:gosec // G703: as above.
 	}
@@ -365,9 +420,21 @@ func (a *stubAgent) request(m stubMsg) {
 			a.raw(stubSignInText)
 			_, _ = fmt.Fprintln(os.Stderr, stubSignInText)
 		}
+		caps := a.agentCapabilities()
+		if a.flags["load"] {
+			caps["loadSession"] = true
+		}
+		if a.flags["resume"] {
+			sc, _ := caps["sessionCapabilities"].(map[string]any)
+			if sc == nil {
+				sc = map[string]any{}
+			}
+			sc["resume"] = map[string]any{}
+			caps["sessionCapabilities"] = sc
+		}
 		a.result(m.ID, map[string]any{
 			"protocolVersion":   1,
-			"agentCapabilities": a.agentCapabilities(),
+			"agentCapabilities": caps,
 			"authMethods":       methods,
 			"agentInfo":         map[string]any{"name": "stub-agent", "version": "0.0.1"},
 		})
@@ -406,7 +473,14 @@ func (a *stubAgent) request(m stubMsg) {
 			return
 		}
 		if res, ok := stubModelSurfaces(a.flags); ok {
+			if a.flags["resume"] || a.flags["load"] {
+				res["sessionId"] = fmt.Sprintf("stub-session-%d", os.Getpid())
+			}
 			a.result(m.ID, res)
+			return
+		}
+		if a.flags["resume"] || a.flags["load"] {
+			a.result(m.ID, map[string]any{"sessionId": fmt.Sprintf("stub-session-%d", os.Getpid())})
 			return
 		}
 		if a.flags["models"] {
@@ -439,7 +513,12 @@ func (a *stubAgent) request(m stubMsg) {
 	case "session/set_model":
 		a.setModel(m)
 	case "session/prompt":
+		if a.steer(m) {
+			return
+		}
 		a.prompt(m)
+	case "session/resume", "session/load":
+		a.reopen(m)
 	default:
 		a.fail(m.ID, -32601, "method not found")
 	}
@@ -459,8 +538,18 @@ func (a *stubAgent) prompt(m stubMsg) {
 		text = p.Prompt[0].Text
 	}
 	sid := p.SessionID
+	a.remember(sid, text)
+	a.record(func(r *stubReport) { r.Ran = append(r.Ran, text) })
 	end := func(reason string) { a.result(m.ID, map[string]any{"stopReason": reason}) }
 	switch {
+	case strings.HasPrefix(text, "hold "):
+		a.hold(m, sid, strings.TrimPrefix(text, "hold "))
+	case text == "recall":
+		a.mu.Lock()
+		history := strings.Join(a.history, " | ")
+		a.mu.Unlock()
+		a.chunk(sid, "m1", "history: "+history)
+		end("end_turn")
 	case text == "hello":
 		a.update(sid, map[string]any{"sessionUpdate": "plan", "entries": []any{map[string]any{"content": "say hello", "priority": "high", "status": "in_progress"}}})
 		a.update(sid, map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "think"}})
@@ -637,5 +726,161 @@ func (a *stubAgent) prompt(m stubMsg) {
 	default:
 		a.chunk(sid, "m1", text)
 		end("end_turn")
+	}
+}
+
+// historyFile is where a session's prompts are kept under the resume and
+// load flags, standing in for the program's own session store.
+func historyFile(sid string) string {
+	return os.Getenv(stubReportEnv) + "." + filepath.Base(sid) + ".history"
+}
+
+// remember keeps a prompt in the session's history file.
+func (a *stubAgent) remember(sid, text string) {
+	if !a.flags["resume"] && !a.flags["load"] {
+		return
+	}
+	f, err := os.OpenFile(historyFile(sid), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // G304: a test temp path.
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	_, _ = fmt.Fprintln(f, strings.ReplaceAll(text, "\n", " "))
+}
+
+// reopen answers session/resume and session/load from the history file.
+func (a *stubAgent) reopen(m stubMsg) {
+	if (m.Method == "session/resume" && !a.flags["resume"]) || (m.Method == "session/load" && !a.flags["load"]) {
+		a.fail(m.ID, -32601, "method not found")
+		return
+	}
+	a.record(func(r *stubReport) { r.Reopen = append(json.RawMessage(nil), m.Params...) })
+	a.mu.Lock()
+	authed := a.authed
+	a.mu.Unlock()
+	if a.flags["auth"] && !authed {
+		a.fail(m.ID, -32000, "Authentication required")
+		return
+	}
+	var p struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(m.Params, &p)
+	b, err := os.ReadFile(historyFile(p.SessionID))
+	if err != nil {
+		a.fail(m.ID, -32002, "session not found")
+		return
+	}
+	history := strings.Split(strings.TrimSpace(string(b)), "\n")
+	a.mu.Lock()
+	a.history, a.resumed = history, true
+	a.mu.Unlock()
+	if m.Method == "session/load" {
+		for i, line := range history {
+			a.update(p.SessionID, map[string]any{"sessionUpdate": "user_message_chunk", "content": map[string]any{"type": "text", "text": line}})
+			a.chunk(p.SessionID, fmt.Sprintf("r%d", i), "replayed: "+line)
+		}
+	}
+	a.result(m.ID, map[string]any{})
+}
+
+// promptText is the first text block of a session/prompt.
+func promptText(m stubMsg) string {
+	var p struct {
+		Prompt []struct {
+			Text string `json:"text"`
+		} `json:"prompt"`
+	}
+	_ = json.Unmarshal(m.Params, &p)
+	if len(p.Prompt) == 0 {
+		return ""
+	}
+	return p.Prompt[0].Text
+}
+
+// arm opens the held turn for a "hold" prompt in the read loop, before any
+// later message is read, so a steering prompt never races the turn it
+// steers.
+func (a *stubAgent) arm(m stubMsg) {
+	if m.Method != "session/prompt" || !strings.HasPrefix(promptText(m), "hold ") {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.holding == nil {
+		a.holding, a.holdID = make(chan stubSteer, 1), string(m.ID)
+	}
+}
+
+// steer hands a session/prompt to a held turn; it reports false when no
+// turn is held, and the prompt then runs as a turn of its own.
+func (a *stubAgent) steer(m stubMsg) bool {
+	a.mu.Lock()
+	ch, own := a.holding, a.holdID == string(m.ID)
+	a.mu.Unlock()
+	if ch == nil || own {
+		return false
+	}
+	text := promptText(m)
+	select {
+	case ch <- stubSteer{id: m.ID, text: text}:
+		a.record(func(r *stubReport) { r.Steers++ })
+		return true
+	default:
+		return false
+	}
+}
+
+// hold runs a "hold" turn: see the file comment.
+func (a *stubAgent) hold(m stubMsg, sid, x string) {
+	a.mu.Lock()
+	prefix := ""
+	if a.resumed && len(a.history) > 0 {
+		prefix = "resumed after: " + strings.Join(a.history, " | ") + "; "
+	}
+	ch := a.holding
+	a.mu.Unlock()
+	release := func() {
+		a.mu.Lock()
+		a.holding = nil
+		a.mu.Unlock()
+	}
+	end := func(reason string) { a.result(m.ID, map[string]any{"stopReason": reason}) }
+	a.chunk(sid, "m1", prefix+x)
+	select {
+	case st := <-ch:
+		release()
+		switch {
+		case a.flags["steer-refuse"]:
+			a.fail(st.id, -32603, "cannot steer this turn")
+			end("end_turn")
+		case a.flags["steer-late"]:
+			end("end_turn")
+			a.result(st.id, map[string]any{"stopReason": "end_turn"})
+		case a.flags["steer-hang"]:
+			<-a.cancelled
+			end("cancelled")
+		case a.flags["steer-fold-late"]:
+			a.record(func(r *stubReport) { r.Ran = append(r.Ran, st.text) })
+			a.chunk(sid, "m2", "steered: "+st.text)
+			end("end_turn")
+			a.result(st.id, map[string]any{"stopReason": "end_turn"})
+		case a.flags["steer-queue"]:
+			end("end_turn")
+			a.record(func(r *stubReport) { r.Ran = append(r.Ran, st.text) })
+			a.chunk(sid, "m3", "queued: "+st.text)
+			a.result(st.id, map[string]any{"stopReason": "end_turn"})
+		default:
+			a.record(func(r *stubReport) { r.Ran = append(r.Ran, st.text) })
+			a.chunk(sid, "m2", "steered: "+st.text)
+			a.result(st.id, map[string]any{"stopReason": "end_turn"})
+			end("end_turn")
+		}
+	case <-time.After(stubHold):
+		release()
+		end("end_turn")
+	case <-a.cancelled:
+		release()
+		end("cancelled")
 	}
 }

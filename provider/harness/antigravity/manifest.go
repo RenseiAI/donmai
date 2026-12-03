@@ -23,10 +23,14 @@ var antigravityExecutionSecurity = agent.ExecutionSecurityRendering{}
 // against a stub agent: a Headless session of one turn over the Agent
 // Client Protocol, with model and effort selection, the program's own
 // sub-agents projected as events, the tool policy answered on permission
-// requests, MCP servers and appended instructions through session/new.
-// Message injection, resume and the interactive mode are declared absent.
-// The usage read and login check (usage.go) are methods of the Provider,
-// not manifest capabilities.
+// requests, MCP servers and appended instructions through session/new (and
+// again through session/resume or session/load), steering of the running
+// turn by a second session/prompt, and resume by session/resume or
+// session/load. The interactive mode is declared absent. The usage read and
+// login check (usage.go) are methods of the Provider, not manifest
+// capabilities. The program's answer order for a steering prompt is unproven
+// against the real program and the first live session will capture it, so
+// the harness is marked unstable and its notice channel approximated.
 func (*Provider) Manifest() agent.HarnessManifest {
 	events := []agent.EventKind{
 		agent.EventInit, agent.EventSystem, agent.EventAssistantText, agent.EventReasoning,
@@ -39,8 +43,8 @@ func (*Provider) Manifest() agent.HarnessManifest {
 		ContractABI:       "harness/v2",
 		ExecutionSecurity: antigravityExecutionSecurity,
 		Caps: agent.HarnessCaps{
-			SupportsMessageInjection: false,
-			SupportsSessionResume:    false,
+			SupportsMessageInjection: true,
+			SupportsSessionResume:    true,
 			SupportsToolPlugins:      false,
 			AcceptsMcpServerSpec:     true,
 			AcceptsAllowedToolsList:  true,
@@ -58,14 +62,18 @@ func (*Provider) Manifest() agent.HarnessManifest {
 			// Running the program's own full-screen interface under a
 			// terminal is not one of its permitted interfaces.
 			SupportsInteractivePTY: false,
-			NoticeDelivery:         agent.NoticeDeliveryNone,
+			NoticeDelivery:         agent.NoticeDeliveryACP,
+			// Proven only against the stub agent: the program's answer
+			// order for a steering prompt is unproven (see doc.go).
+			NoticeDeliveryEvidence: agent.NoticeDeliveryApproximated,
 			// The adapter speaks only ACP to the program, on the user's own
 			// sign-in; which model protocol the program uses is its own.
 			Drives:      []agent.WireProtocol{agent.ProtoACP},
 			DrivesHosts: []agent.ServingHost{agent.HostOAuthCLI},
 			Transport:   agent.TransportSubprocessRPC,
 		},
-		// No smoke lane has driven a completed turn on a host sign-in.
+		// No smoke lane has driven a completed turn on a host sign-in, and
+		// the program's answer order for a steering prompt is unproven.
 		Stability: agent.StabilityUnstable,
 		// The program finds its sign-in through the home and configuration
 		// locations of the process it inherits; the session never sets one.

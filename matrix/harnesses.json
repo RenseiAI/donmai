@@ -9,8 +9,8 @@
       "family": "agent-runtime",
       "contractAbi": "harness/v2",
       "capabilities": {
-        "inject": false,
-        "resume": false,
+        "inject": true,
+        "resume": true,
         "tools": false,
         "mcp": true,
         "allowedToolsList": true,
@@ -22,7 +22,8 @@
         "toolPermissionFormat": "claude",
         "streamingTransport": "ndjson",
         "interactivePty": false,
-        "noticeDelivery": "none",
+        "noticeDelivery": "acp",
+        "noticeDeliveryEvidence": "approximated",
         "drives": [
           "acp"
         ],

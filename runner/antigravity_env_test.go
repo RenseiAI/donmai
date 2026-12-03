@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,11 @@ import (
 // and makes no network call. acpAgentReportEnv names the file it records
 // what it saw in.
 const acpAgentReportEnv = "DONMAI_RUNNER_TEST_ACP_REPORT"
+
+// acpAgentResumeEnv, when set, makes the stand-in advertise session/resume,
+// answer it, and write its report to the report path plus its process id,
+// so a woken session's program keeps a report of its own.
+const acpAgentResumeEnv = "DONMAI_RUNNER_TEST_ACP_RESUME"
 
 // acpAgentReport is what the stand-in program saw.
 type acpAgentReport struct {
@@ -44,8 +50,12 @@ func acpAgentChild() {
 		key, _, _ := strings.Cut(entry, "=")
 		report.EnvKeys = append(report.EnvKeys, key)
 	}
+	resumable := os.Getenv(acpAgentResumeEnv) != ""
 	save := func() {
 		if path := os.Getenv(acpAgentReportEnv); path != "" {
+			if resumable {
+				path += "." + strconv.Itoa(os.Getpid())
+			}
 			b, _ := json.Marshal(report)
 			_ = os.WriteFile(path, b, 0o600) //nolint:gosec // G703: the test names the report path.
 		}
@@ -72,19 +82,29 @@ func acpAgentChild() {
 		}
 		switch msg.Method {
 		case "initialize":
+			sessionCaps := map[string]any{"systemPrompt": map[string]any{}}
+			if resumable {
+				sessionCaps["resume"] = map[string]any{}
+			}
 			reply(map[string]any{
 				"protocolVersion": acp.ProtocolVersion,
 				// Every session the runner composes appends instructions, which
 				// reach the program only when it advertises system prompt append.
 				"agentCapabilities": map[string]any{
 					"loadSession": false, "promptCapabilities": map[string]any{},
-					"sessionCapabilities": map[string]any{"systemPrompt": map[string]any{}},
+					"sessionCapabilities": sessionCaps,
 				},
 				"authMethods": []any{},
 				"agentInfo":   map[string]any{"name": "runner-test-agent", "version": "0.0.1"},
 			})
 		case "session/new":
 			reply(map[string]any{"sessionId": "runner-test-session"})
+		case "session/resume":
+			if !resumable {
+				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32601, "message": "method not found"}})
+				continue
+			}
+			reply(map[string]any{})
 		case "session/prompt":
 			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
 				"sessionId": msg.Params.SessionID,
@@ -116,6 +136,11 @@ type antigravityThroughRunner struct {
 	spec     agent.Spec
 	spawnErr error
 	spawned  bool
+	// resumeSpec and resumeErr are the Spec a wake handed Resume and the
+	// adapter's answer; resumed reports that Resume was called.
+	resumeSpec agent.Spec
+	resumeErr  error
+	resumed    bool
 }
 
 func (p *antigravityThroughRunner) Manifest() agent.HarnessManifest  { return p.adapter.Manifest() }
@@ -133,7 +158,14 @@ func (p *antigravityThroughRunner) Spawn(ctx context.Context, spec agent.Spec) (
 }
 
 func (p *antigravityThroughRunner) Resume(ctx context.Context, id string, spec agent.Spec) (agent.Handle, error) {
-	return p.adapter.Resume(ctx, id, spec)
+	if p.adjust != nil {
+		p.adjust(&spec)
+	}
+	h, err := p.adapter.Resume(ctx, id, spec)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.resumeSpec, p.resumeErr, p.resumed = spec, err, true
+	return h, err
 }
 
 // newAntigravityThroughRunner installs the stand-in program as agy outside

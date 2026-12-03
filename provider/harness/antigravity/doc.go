@@ -128,6 +128,57 @@
 // channel applied, approximated or unsupported; the workspace rule file,
 // skills and hooks are unsupported.
 //
+// Steering and waking: the manifest declares agent.NoticeDeliveryACP, carried
+// by Handle.Inject. A message injected while the turn runs is sent as a
+// second session/prompt, which the program documents as steering that turn
+// rather than starting a new one; a message injected before the turn starts
+// waits for it. It is not queued for a later turn and the turn is not
+// cancelled for it. Inject has three outcomes, judged by the order in which
+// the answers are read off the wire:
+//
+//   - delivered (nil): the program answered the steering prompt without an
+//     error before it answered the turn;
+//   - not delivered (agent.ErrNoTurnRunning, with agent.ErrUnsupported): the
+//     message was never written, because no turn could take it (the session
+//     is idle, stopping or ended, or the turn's own answer had already been
+//     read) or the write failed. A handle runs one turn, so waking an idle
+//     session is Resume, which the runner does only where the session's
+//     policy allows a wake (wake_inject). This is the only outcome after
+//     which the message may be sent again;
+//   - delivery unknown (agent.ErrDeliveryUnknown): the message was written
+//     and the program did not answer it before the turn's answer, or the
+//     caller stopped waiting. The program may have folded it into the turn
+//     or run it as a turn of its own. The outcome is final: the message is
+//     never sent again automatically.
+//
+// A program that refuses the steering prompt with an error is reported with
+// that error. The runner reports a message that was not delivered, or whose
+// delivery is unknown, to its sender as a notice whose text begins with
+// agent.MessageNotDeliveredPhrase ("message not delivered") or
+// agent.MessageDeliveryUnknownPhrase ("message delivery unknown"); a client
+// matches on that prefix, since the notice's code and delivery id are not
+// carried over the activity wire today. When a steering prompt is left unanswered by the end of its
+// turn, the session sends session/cancel before it shuts the program down;
+// that is best effort, and stops a turn the program started for the
+// message only if the program reads the cancel in time. The program's
+// answer order for a steering prompt is unproven against the real program
+// and the first live session will capture it: the manifest therefore marks
+// the harness unstable and its notice channel approximated, and the tests
+// that rely on the stub's order are named TestSteeringStubOrder_.
+//
+// Resume: Resume reopens the program session the InitEvent named in a new
+// program process, launched exactly as Spawn launches one (the same program,
+// environment rules and login type; nothing chooses or changes a sign-in),
+// with session/resume when initialize advertises it, else session/load, and
+// runs the spec's prompt as its turn. A resumed session is treated as a new
+// one: the same checks refuse it before the program starts, its permission
+// requests are answered from the same tool policy, and session/resume or
+// session/load carries the MCP servers and appended instructions session/new
+// would, since the new process has none of the old one's MCP connections.
+// History session/load replays is not projected as events. A program that advertises neither fails Resume with
+// agent.ErrUnsupported and no new session is started in its place; an
+// unknown id fails with agent.ErrSessionNotFound.
+//
 // Model and effort: the program names effort inside the model name. A
 // session that asks for a model or an effort has it mapped by ChooseModel
 // to one of the values the program offered at session/new, set when it is
@@ -186,5 +237,5 @@
 // declaration is a deliberate, reviewed change.
 //
 // Not implemented yet, and declared absent in the manifest: interactive
-// sessions, message injection and steering, and resume.
+// sessions.
 package antigravity

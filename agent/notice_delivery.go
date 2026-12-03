@@ -76,12 +76,16 @@ const (
 	// (`opencode serve` + POST /api/session/:id/prompt).
 	NoticeDeliveryHTTPSession NoticeDelivery = "http-session"
 
-	// NoticeDeliveryACP declares the Agent Client Protocol over stdio
-	// (`gemini --acp`, formerly `--experimental-acp`): the client drives
-	// session/prompt against a running agent. Reserved and unused today — the
-	// Gemini harness in this repo is the in-box generateContent loop, not the
-	// `gemini` CLI, so nothing here may declare ACP until a CLI-wrapping
-	// harness exists to expose it.
+	// NoticeDeliveryACP declares the Agent Client Protocol over stdio: the
+	// client drives session/prompt against a running agent, and a second
+	// session/prompt during a turn steers that turn where the agent
+	// documents it. It is carried by Handle.Inject, which has three
+	// outcomes: nil when the agent confirmed the message inside the turn;
+	// ErrNoTurnRunning when no turn could take it and it was never sent
+	// (only then may an idle session be woken with it by Provider.Resume);
+	// ErrDeliveryUnknown when it was sent but not confirmed inside the turn
+	// (final: never delivered again automatically). The antigravity harness
+	// declares it.
 	NoticeDeliveryACP NoticeDelivery = "acp"
 
 	// NoticeDeliveryRPCSteer declares a line-delimited RPC channel with an
@@ -109,6 +113,21 @@ const (
 	// that UI is currently drawing, so it is not a delivery mechanism and must
 	// not be declared here.
 	NoticeDeliveryPTYNotice NoticeDelivery = "pty-notice"
+)
+
+// NoticeDeliveryEvidence records how far a declared notice-delivery channel
+// is proven.
+type NoticeDeliveryEvidence string
+
+const (
+	// NoticeDeliveryApproximated means the channel's semantics hold against a
+	// stand-in for the harness's program (a stub agent), and the real
+	// program's behaviour on that channel is unproven.
+	NoticeDeliveryApproximated NoticeDeliveryEvidence = "approximated"
+
+	// NoticeDeliveryAdaptationVerified means the channel's semantics hold
+	// against a recorded fixture of the real program.
+	NoticeDeliveryAdaptationVerified NoticeDeliveryEvidence = "adaptation-verified"
 )
 
 // noticeDeliveryValues is the closed set of declarable mechanisms.
