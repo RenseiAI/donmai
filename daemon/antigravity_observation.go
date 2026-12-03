@@ -243,6 +243,8 @@ func (q *quotaState) claimAntigravityStart(now time.Time, trigger antigravityTri
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	l := &q.antigravity
+	// A start later than now (the clock stepped back) counts as now.
+	l.startedAt = minTime(l.startedAt, now)
 	recent := !l.startedAt.IsZero() && now.Sub(l.startedAt) < antigravityReadGap
 	local := trigger == antigravityLocalRescanTrigger || trigger == antigravityRetryRefusedTrigger
 	switch {
@@ -253,6 +255,14 @@ func (q *quotaState) claimAntigravityStart(now time.Time, trigger antigravityTri
 	}
 	l.startedAt = now
 	return true
+}
+
+// minTime is the earlier of a and b.
+func minTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // setAntigravityStarted restores a persisted last start.
@@ -563,7 +573,8 @@ func (d *Daemon) loadAntigravityStart(dir string) {
 		slog.Warn("daemon: persisted antigravity start unreadable; counting a start now", "err", err)
 		at = time.Now()
 	}
-	d.quota.setAntigravityStarted(at)
+	// A start recorded later than now (the clock was ahead) counts as now.
+	d.quota.setAntigravityStarted(minTime(at, time.Now()))
 }
 
 func (d *Daemon) loadAntigravityRefusal(dir string) {

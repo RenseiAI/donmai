@@ -1029,3 +1029,84 @@ func TestSubscriptionLoginReport_AntigravityWindowFallback(t *testing.T) {
 		})
 	}
 }
+
+// TestAntigravitySlot_FutureStartCountsAsNow: a recorded start later than
+// the load time (the clock was ahead) counts as a start at load time, and a
+// start later than a claim (the clock stepped back) counts as one then, so
+// a retry is possible one gap later, not a day later.
+func TestAntigravitySlot_FutureStartCountsAsNow(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", t.TempDir())
+	program, _ := fakeAntigravity(t, antigravitySignedIn, 0, false)
+	opts := Options{
+		QuotaProbeBinaries:  map[string]string{agent.UsageHarnessAntigravity: program},
+		AntigravityStateDir: t.TempDir(),
+	}
+	ahead := time.Now().Add(24 * time.Hour)
+	if err := writeAntigravityState(opts.AntigravityStateDir, antigravityStartFile, antigravityStart{Version: 1, StartedAt: ahead.UTC().Format(time.RFC3339Nano)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAntigravityState(opts.AntigravityStateDir, antigravityRefusalFile, antigravityRefusal{Version: 1, Condition: "suspended", RefusedAt: time.Now().UTC().Format(time.RFC3339)}); err != nil {
+		t.Fatal(err)
+	}
+	loadedAt := time.Now()
+	d := New(opts)
+	t.Cleanup(d.stopAntigravityReads)
+	d.quota.mu.Lock()
+	restored := d.quota.antigravity.startedAt
+	d.quota.mu.Unlock()
+	if restored.Before(loadedAt) || restored.After(time.Now()) {
+		t.Errorf("restored start = %s, want the load time", restored)
+	}
+	if !d.quota.claimAntigravityStart(loadedAt.Add(antigravityReadGap+time.Second), antigravityRetryRefusedTrigger) {
+		t.Error("a retry one gap after load did not start: the day-ahead start was not counted as the load time")
+	}
+
+	// The clock steps back while the daemon runs.
+	q := &quotaState{}
+	now := time.Now()
+	q.setAntigravityStarted(now.Add(24 * time.Hour))
+	if q.claimAntigravityStart(now, antigravityScanTrigger) {
+		t.Error("a scan started inside the gap of a start counted as now")
+	}
+	if !q.claimAntigravityStart(now.Add(antigravityReadGap+time.Second), antigravityScanTrigger) {
+		t.Error("a scan one gap after the clock stepped back did not start")
+	}
+}
+
+// TestAntigravitySlot_RefusedMarksOnlyTheAntigravityLogin: while the
+// Antigravity account is refused, the Codex, Claude and Muse marks are not.
+func TestAntigravitySlot_RefusedMarksOnlyTheAntigravityLogin(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", t.TempDir())
+	program, _ := fakeAntigravity(t, readAdapterFixture(t, "suspended-error.json"), 1, false)
+	d := antigravityDaemon(program)
+	t.Cleanup(d.stopAntigravityReads)
+	checked := time.Now().UTC().Format(time.RFC3339)
+	window := []agent.UsageWindow{{ID: "primary", Kind: agent.UsageWindowSession, UsedPercent: 5}}
+	d.quota.noteCodexProbe("acct-codex", "pro", agent.MakeUsageLimits(checked, window), time.Now())
+	d.quota.noteClaudeProbe("acct-claude", agent.MakeUsageLimits(checked, window), time.Now())
+	d.quota.noteMuseProbe("muse", agent.MakeUsageLimits(checked, window), time.Now())
+	fireAntigravity(t, d, program, antigravityServerScan)
+	result, err := d.ObservationsNow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	harnessOf := map[observation.Ref]string{}
+	for _, it := range result.Report.Items {
+		harnessOf[it.Ref()] = observationHarness(it)
+	}
+	got := map[string]bool{}
+	for _, m := range result.Marks {
+		got[harnessOf[m.Ref]] = m.Refused
+	}
+	want := map[string]bool{
+		agent.UsageHarnessCodex: false, agent.UsageHarnessClaude: false, agent.UsageHarnessMuse: false,
+		agent.UsageHarnessAntigravity: true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("refused marks by harness = %v, want %v", got, want)
+	}
+}

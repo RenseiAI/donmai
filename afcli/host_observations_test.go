@@ -48,13 +48,15 @@ func sampleHostObservations() afclient.HostObservations {
 
 func TestHostObservationsCmd(t *testing.T) {
 	tests := []struct {
-		name       string
-		args       []string
-		wantScan   bool
-		wantRetry  bool
-		wantErr    string
-		wantIn     []string
-		wantAbsent []string
+		name      string
+		args      []string
+		wantScan  bool
+		wantRetry bool
+		wantErr   string
+		// disableRefused marks the refused login disabled in daemon.yaml.
+		disableRefused bool
+		wantIn         []string
+		wantAbsent     []string
 	}{
 		{
 			name: "checklist", args: nil,
@@ -72,12 +74,22 @@ func TestHostObservationsCmd(t *testing.T) {
 			"antigravity: the account is still refused",
 		}, wantAbsent: []string{"was not run again"}},
 		{name: "retry without rescan", args: []string{"--retry-refused"}, wantErr: "--retry-refused needs --rescan"},
+		{name: "retry of a disabled item", args: []string{"--rescan", "--retry-refused", "--kind", "subscription-login"}, disableRefused: true, wantScan: true, wantRetry: true, wantIn: []string{
+			"antigravity: the account was refused, and the item is disabled on this host (observations.items in daemon.yaml), so no scan runs its program.",
+		}, wantAbsent: []string{"five minutes", "was not run again"}},
 		{name: "json", args: []string{"--json"}, wantIn: []string{`"marks": [`, `"new": true`, `"itemKey": "k1"`}},
 		{name: "kind filter", args: []string{"--kind", "git-identity"}, wantIn: []string{"no observed items"}, wantAbsent: []string{"codex"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := &fakeObservationsClient{obs: sampleHostObservations()}
+			if tt.disableRefused {
+				for i := range fake.obs.Marks {
+					if fake.obs.Marks[i].Refused {
+						fake.obs.Marks[i].Enabled = false
+					}
+				}
+			}
 			cmd := newHostObservationsCmd(func(afclient.DaemonConfig) hostObservationsClient { return fake })
 			var out bytes.Buffer
 			cmd.SetOut(&out)

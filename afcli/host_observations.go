@@ -165,6 +165,10 @@ func writeRefusalNotes(w io.Writer, obs *afclient.HostObservations, command stri
 			continue
 		}
 		harness := harnesses[m.ItemKey+"/"+m.Slot]
+		if !m.Enabled {
+			_, _ = fmt.Fprintf(w, "%s: the account was refused, and the item is disabled on this host (observations.items in daemon.yaml), so no scan runs its program.\n", harness)
+			continue
+		}
 		if retried {
 			_, _ = fmt.Fprintf(w, "%s: the account is still refused; a retry runs the program at most once per five minutes.\n", harness)
 			continue
