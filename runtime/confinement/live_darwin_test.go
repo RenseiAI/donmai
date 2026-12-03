@@ -862,10 +862,12 @@ func TestSeatbelt_ComposerReadDenyHoldsInsideTheWorkareaAllowlist(t *testing.T) 
 // allowlisted runtime and toolchain trees, which it must still walk. The
 // bound is therefore the regression itself, measured in the same test: the
 // same search under the same profile with the blanket read deny stripped,
-// which is the profile before the read scope. The confined search must be
-// faster than that baseline. The baseline runs second, so whatever the first
-// search left in the file system caches favours the baseline, not the
-// assertion.
+// which is the profile before the read scope. The confined search runs
+// twice and the faster of the two must beat that baseline. The first run is
+// cold: it pays for the file system caches the second confined run and the
+// baseline then share, and a cold run timed against a warm baseline would
+// fail on cache state rather than on the walk. Taking the faster run compares
+// warm against warm. The blind assertions read the first run's output.
 func TestSeatbelt_ReadScopeFindIsFastAndBlind(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -889,19 +891,23 @@ func TestSeatbelt_ReadScopeFindIsFastAndBlind(t *testing.T) {
 	rootFind := []string{"/usr/bin/find", "/", "-maxdepth", "6", "-name", name}
 	start := time.Now()
 	_, out2 := runConfined(t, plan, w.mut, nil, rootFind...)
-	elapsed := time.Since(start)
+	first := time.Since(start)
 	if strings.Contains(out2, sentinel) {
 		t.Errorf("confined find over the root reported the sentinel in the home")
 	}
 	start = time.Now()
+	_, _ = runConfined(t, plan, w.mut, nil, rootFind...)
+	second := time.Since(start)
+	start = time.Now()
 	_, _ = runStripped(t, plan, w.mut, "(deny file-read-data file-read-xattr)\n", rootFind...)
 	baseline := time.Since(start)
-	if elapsed >= baseline {
-		t.Errorf("confined find over the root to depth 6 took %s, the same find with the read deny stripped %s; "+
-			"want the confined one faster: it must be refused at the top of the trees outside the allowlist, not walk them", elapsed, baseline)
+	fastest := min(first, second)
+	if fastest >= baseline {
+		t.Errorf("confined find over the root to depth 6 took %s at best, the same find with the read deny stripped %s; "+
+			"want the confined one faster: it must be refused at the top of the trees outside the allowlist, not walk them", fastest, baseline)
 	}
-	t.Logf("confined find / -maxdepth 6: %s; with the read deny stripped: %s",
-		elapsed.Round(time.Millisecond), baseline.Round(time.Millisecond))
+	t.Logf("confined find / -maxdepth 6: %s cold, %s warm; with the read deny stripped: %s",
+		first.Round(time.Millisecond), second.Round(time.Millisecond), baseline.Round(time.Millisecond))
 
 	start = time.Now()
 	_, out2 = runConfined(t, plan, w.mut, nil, "/usr/bin/find", home, "-maxdepth", "4", "-name", name)
