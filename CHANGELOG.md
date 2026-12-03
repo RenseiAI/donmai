@@ -8,7 +8,9 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
-No unreleased changes.
+### Fixes
+
+- On Linux, the confinement stage now holds one thread from its restriction through the exec of the harness. The restriction applies to the thread that makes it, and the exec could run on another thread, so a harness could occasionally start without its file rules or its signal and abstract-socket scopes.
 
 ## v0.73.24 — 2026-12-03
 
