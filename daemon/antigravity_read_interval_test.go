@@ -455,3 +455,41 @@ func TestAntigravityReadInterval_NoneInForceWhereReadsDisabled(t *testing.T) {
 		}
 	}
 }
+
+// TestQuotaPoller_AntigravityProbeRechecksIntervalEveryMinute: with the
+// Antigravity probe registered the poller never sleeps longer than
+// antigravityIntervalRecheck, so a change of the interval in force is seen
+// within a minute even when nothing is due for hours; without that probe
+// the wait is the plain wait to the next due probe.
+func TestQuotaPoller_AntigravityProbeRechecksIntervalEveryMinute(t *testing.T) {
+	t.Parallel()
+	noop := func(context.Context, *quotaState) {}
+	for _, tc := range []struct {
+		name        string
+		antigravity bool
+		interval    time.Duration
+		wantAtMost  time.Duration
+		wantAbove   time.Duration
+	}{
+		{name: "antigravity probe, a day-long interval", antigravity: true, interval: 24 * time.Hour, wantAtMost: antigravityIntervalRecheck},
+		{name: "antigravity probe, no interval in force", antigravity: true, wantAtMost: antigravityIntervalRecheck},
+		{name: "no antigravity probe", wantAtMost: 5 * time.Minute, wantAbove: antigravityIntervalRecheck},
+	} {
+		now := time.Now()
+		q := &quotaState{}
+		// A fresh codex attempt: codex is next due one probe interval out.
+		q.noteCodexProbe("fixture-codex-account", "plus", agent.MakeUsageLimits(agent.ISOTime(now), nil), now)
+		probes := map[string]quotaProbeFunc{agent.UsageHarnessCodex: noop}
+		if tc.antigravity {
+			probes[agent.UsageHarnessAntigravity] = noop
+		}
+		p := newQuotaPoller(q, probes)
+		interval := tc.interval
+		p.antigravityInterval = func() time.Duration { return interval }
+		p.antigravityFrom, p.antigravityScheduled = now, interval
+		wait := p.untilNextDue(now)
+		if wait <= 0 || wait > tc.wantAtMost || wait <= tc.wantAbove {
+			t.Errorf("%s: wait = %v, want above %v and at most %v", tc.name, wait, tc.wantAbove, tc.wantAtMost)
+		}
+	}
+}

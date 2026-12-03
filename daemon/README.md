@@ -397,19 +397,25 @@ the host, so there is one interval for the host, never one per tenant:
 
 - the **pushed interval** is the longest value among the registrations whose
   policy enables the item. A value on a disabled item, or on any other item,
-  counts for nothing. Valid values are `0` (no interval asked) or `300` up to
-  `9223372036`; any other value (below 300, negative, above the maximum, not
-  a whole number) is never rounded: the daemon treats it as absent for that
-  item, logs it once for that push, and applies the rest of the push. The
-  value is part of the persisted policy, so after a restart the daemon
-  computes the interval from it without waiting for a new push. A policy
-  file written before the field existed loads as before.
+  counts for nothing. The value must be written as a plain integer of
+  seconds: `0` (no interval asked) or `300` up to `9223372036`. Anything
+  else (below 300, negative, above the maximum, or not a plain integer, such
+  as `300.0`, `3e2` or `"300"`) is never rounded: the daemon treats it as
+  absent for that item, logs a warning, and applies the rest of the push.
+  The value is part of the persisted policy, so after a restart the daemon
+  computes the interval from it without waiting for a new push; the
+  persisted policy is decoded again at every daemon start, so the warning
+  for a refused value repeats at each start until a new push replaces it. A
+  policy file written before the field existed loads as before.
 - with a pushed interval, the host can slow the read or switch it off, never
   speed it up: host key absent, the pushed interval; host `0`, no periodic
   read; host `300` or more, the longer of the two.
 - with no pushed interval and **every registration governed** (each one has
   a pushed or persisted policy), there is no periodic read. **A host value
-  alone does not start one on such a host.** It did before this rule.
+  alone does not start one on such a host.** It did before this rule. For
+  the operator: on a host where every registration is governed and none
+  pushes an interval, `harness.antigravity.usageReadIntervalSeconds` does
+  not start a periodic read, and the listing shows none.
 - with no pushed interval and no registration at all, or at least one
   registration that has never received a policy, the host value alone
   decides, as on a standalone daemon: absent or `0`, no periodic read; `300`
@@ -440,7 +446,7 @@ sends them.
 | Setting | Default | Notes |
 |---|---|---|
 | `harness.antigravity.binaryPath` in `daemon.yaml` | absent: the program found as `agy` on `PATH` when the daemon started | Must be absolute. The daemon's usage read runs it, and the daemon states it as `DONMAI_ANTIGRAVITY_PROGRAM` in every spawned worker's environment, so a session's provider runs the same program; an embedder-composed `SpawnerOptions.BaseEnv` value keeps priority, and a work item cannot set it (host-owned). The adapter still refuses a program not named `agy` or `antigravity`. Read at daemon start. |
-| `harness.antigravity.usageReadIntervalSeconds` in `daemon.yaml` | absent: no local opinion | The host's say in the periodic read interval (see "Periodic read interval" above). Absent: a pushed interval applies; on a standalone or never-governed host, no periodic read. `0`: no periodic read, whatever is pushed. `300` or more: slows a pushed interval to this one, and alone sets the interval on a standalone host or one with a registration that never received a policy; on a host where every registration is governed and none asks for an interval, it does not start a periodic read. At most `9223372036` (the longest duration the daemon holds); anything else is refused. A rewrite of `daemon.yaml` keeps an explicit `0`. The periodic read asks one interval after the latest of: the daemon's start, the moment the poller saw the interval in force change, its own last ask, and the last program start by any trigger. An ask counts even when it ran nothing (inside the five-minute window, under a refusal, with the item disabled, or joining a read already running). Read at daemon start. |
+| `harness.antigravity.usageReadIntervalSeconds` in `daemon.yaml` | absent: no local opinion | The host's say in the periodic read interval (see "Periodic read interval" above). Absent: a pushed interval applies; on a standalone or never-governed host, no periodic read. `0`: no periodic read, whatever is pushed. `300` or more: slows a pushed interval to this one, and alone sets the interval on a standalone host or one with a registration that never received a policy; on a host where every registration is governed and none asks for an interval, it does not start a periodic read. At most `9223372036` (the longest duration the daemon holds); anything else is refused. A rewrite of `daemon.yaml` keeps an explicit `0`. The periodic read asks one interval after the latest of: the daemon's start, the moment the poller saw the interval in force change, its own last ask, and the last program start by any trigger. An ask counts even when it ran nothing (inside the five-minute window, under a refusal, or joining a read already running). With the item disabled no interval is in force, so the poller does not ask at all. Read at daemon start. |
 | `Options.AntigravityStateDir` (embedders) | empty: the refusal and the last program start are kept in memory only | `donmai daemon run` sets `<state home>/antigravity`. |
 
 ```yaml

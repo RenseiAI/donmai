@@ -14,7 +14,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ### Changes
 
-- On a host where every registration has received an observations policy and none asks for an interval, `harness.antigravity.usageReadIntervalSeconds` alone no longer starts a periodic Antigravity read. A standalone host, or one with a registration that never received a policy, keeps the host value as before. `daemon.yaml` now keeps an explicit `usageReadIntervalSeconds: 0` when the daemon rewrites it.
+- On a host where every registration has received an observations policy and none asks for an interval, `harness.antigravity.usageReadIntervalSeconds` alone no longer starts a periodic Antigravity read. A standalone host, or one with a registration that never received a policy, keeps the host value as before. `daemon.yaml` now keeps an explicit `usageReadIntervalSeconds: 0` when the daemon rewrites it: `AntigravityHarnessConfig.UsageReadIntervalSeconds` is now a pointer (`*int64`), a source-level change for programs that embed the daemon package.
 
 ## v0.73.26 — 2026-12-03
 
