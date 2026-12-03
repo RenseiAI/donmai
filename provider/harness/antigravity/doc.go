@@ -68,8 +68,12 @@
 //     profiles or rotation, and a session cannot point the program at
 //     another sign-in through its environment (rule 6).
 //  9. The program's bypass flag is passed only when the session's
-//     effective tool approval level is bypass, and the launch record
-//     (SystemSubtypeLaunch) shows it.
+//     effective tool approval level is bypass and its tool policy carries
+//     no entry, and the launch record (SystemSubtypeLaunch) shows it. The
+//     deny entries are answered first on every permission request, a
+//     request the policy would ask a person about is refused, and no level
+//     above bypass is declared until a fixture of the exact program proves
+//     one.
 //
 // # What is implemented
 //
@@ -96,21 +100,48 @@
 // across two message ids, or a notice inside a longer reply; such a turn
 // ends as the program reports it.
 //
-// Permission requests are refused unless the session runs at the bypass
-// level.
+// Tool policy and context: permission requests, and the file reads the
+// adapter serves, are answered from the session's resolved tool policy, deny
+// entries first (permissions.go). Calls the program runs without asking are
+// not checked, so the tool policy is reported approximated unless the
+// session runs at bypass with nothing to enforce. Under a scoped entry, a
+// request the adapter cannot read whole is refused: input keys it does not
+// list, a shell expansion or escape, text outside ASCII in a command or a
+// host, a percent-encoded host. Entries matched on a tool name rely on a
+// field the protocol does not define, so they are unproven against the real
+// program. The adapter resolves symbolic links in the file reads it serves,
+// and serves the bytes of the file it checked. Accepted residual risks,
+// named in the launch record: symbolic links in the program's own requests;
+// hard links; a synonym flag (git push -f under a --force entry); the same
+// words in another order (git push origin main --force under a git push
+// --force entry), since a command entry of several words matches only when
+// those words come first and in that order; shell output written to a file
+// (>, >>, tee) under an Edit entry; a shell fetch such as curl under a
+// WebFetch entry; text fed to an interpreter; cat of a denied file. Every
+// permission request is answered from the tool policy, because the protocol
+// carries no marker for "the provider wants a person"; such a marker is a
+// condition of adding any provider-key cell. The program's --sandbox is
+// passed when the session asks for a sandbox and is reported approximated;
+// MCP servers (when hook_context allows) and appended instructions (when the
+// program advertises the protocol's system prompt append) go through
+// session/new (context.go). The launch record's Rendering reports each
+// channel applied, approximated or unsupported; the workspace rule file,
+// skills and hooks are unsupported.
 //
 // Model and effort: the program names effort inside the model name. A
 // session that asks for a model or an effort has it mapped by ChooseModel
-// to one of the values the program's model option offered at session/new,
-// set with session/set_config_option when it is not already current, and
-// recorded (SystemSubtypeModelSelection, then the applied effort). Effort
-// clamps to the nearest offered level and is never refused. A model that is
-// not offered by that option ends the session before its turn with
-// ConditionModelNotEntitled; no other model is tried and nothing is
-// retried. A program that offers no model selection through the session's
-// configuration options is not a refusal: the session runs on the
-// program's default and the record says ModelSelectionUnsupported, with
-// what was asked. A model with effort variants asked without an effort
+// to one of the values the program offered at session/new, set when it is
+// not already current, and recorded (SystemSubtypeModelSelection, then the
+// applied effort). The program may offer its models through a model
+// configuration option (session/set_config_option) or the protocol's older
+// model list (session/set_model); a readable configuration option wins
+// when both are offered. Effort clamps to the nearest offered level and is
+// never refused. A model the chosen surface does not offer ends the
+// session before its turn with ConditionModelNotEntitled; no other model is
+// tried and nothing is retried. A program that offers no model selection,
+// or only one that cannot be read, is not a refusal: the session runs on
+// the program's default and the record says ModelSelectionUnsupported,
+// with what was asked and any read failure. A model with effort variants asked without an effort
 // keeps the current variant, else takes the one nearest to medium.
 // Single-completion use stays
 // refused (rule 7), so ChooseModel has no other caller yet.
@@ -118,7 +149,12 @@
 // Sub-agents: the adapter advertises the protocol's subagents capability.
 // A tool call whose content references a child session the program
 // announced becomes a SubagentEvent, and the child's own tool calls carry
-// that call's id as their parent; see subagents. Only the root session's
+// that call's id as their parent. A child's tool-call ids are emitted
+// prefixed with the child's session id ("%" and "/" percent-escaped) and
+// "/", so a child that repeats its parent's or another child's ids cannot
+// collide with them; see subagents. The root session's ids are passed
+// through unchanged, so one root id that itself reads <child>/<id> could
+// still equal a child's; this is accepted. Only the root session's
 // own updates feed the turn's text, final message and cost. An
 // announcement counts only when made on the root or an announced
 // descendant and never names the root; updates from any other session are
@@ -132,14 +168,6 @@
 // figures were reported. This record is the adapter's evidence for the
 // cost-accuracy support axis.
 //
-// Known limitations: the protocol scopes a tool call's identifier to its
-// session, so a sub-agent's tool call can carry the same identifier as one
-// of its parent's. The event stream then holds two calls with one
-// identifier (told apart only by ParentToolUseID), and a consumer that
-// pairs calls by identifier alone can mispair them. Identifiers are passed
-// through as the program sent them until the event contract decides how
-// such calls are named.
-//
 // Usage reading and the login check: Provider.ReadUsage runs the usage
 // read once, through the same program, environment and refusals as a
 // session launch, bounded by Options.UsageTimeout, and maps only the
@@ -150,6 +178,5 @@
 // retries or repeats; how often to call them is the caller's decision.
 //
 // Not implemented yet, and declared absent in the manifest: interactive
-// sessions, message injection and steering, resume, MCP servers and tool
-// policy rendering.
+// sessions, message injection and steering, and resume.
 package antigravity

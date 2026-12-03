@@ -59,9 +59,14 @@ func (r *recordingFS) MkdirAll(path string, perm fs.FileMode) error {
 	return r.osFileSystem.MkdirAll(path, perm)
 }
 
-func (r *recordingFS) ReadFile(root, rel string) ([]byte, error) {
+func (r *recordingFS) Lstat(name string) (fs.FileInfo, error) {
+	r.note(name)
+	return r.osFileSystem.Lstat(name)
+}
+
+func (r *recordingFS) Open(root, rel string) (fs.File, error) {
 	r.note(filepath.Join(root, rel))
-	return r.osFileSystem.ReadFile(root, rel)
+	return r.osFileSystem.Open(root, rel)
 }
 
 func (r *recordingFS) touched() []string {

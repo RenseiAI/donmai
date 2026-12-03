@@ -3,6 +3,7 @@ package surface
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -109,34 +110,56 @@ func TestServeHTTP_DispatchHTTPError(t *testing.T) {
 	}
 }
 
+// TestServeHTTP_NonStreamingMeters pins that a billed turn is metered once
+// whatever the client is served: a clean finish as the reply, an abnormal
+// one as a 502 error that never reads as a finished reply.
 func TestServeHTTP_NonStreamingMeters(t *testing.T) {
-	var metered bool
-	fd := &fakeDispatcher{outcome: Outcome{
-		Response: &ir.Response{Model: "m", Content: []ir.Part{{Kind: ir.PartText, Text: "hi"}}, FinishReason: ir.FinishStop, Usage: ir.Usage{TokensIn: 2, TokensOut: 1}},
-		Model:    "m",
-		Meter:    func(_ ir.Usage, _ ir.FinishReason) { metered = true },
-	}}
-	h := NewOpenAIChat(fd)
-	rec := post(t, h, "Bearer tok", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
-	}
-	if fd.gotTok != "tok" {
-		t.Errorf("dispatch token = %q, want tok", fd.gotTok)
-	}
-	if !metered {
-		t.Error("non-streaming response should meter")
-	}
-	var resp struct {
-		Choices []struct {
-			Message struct{ Content string } `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if resp.Choices[0].Message.Content != "hi" {
-		t.Errorf("content = %q, want hi", resp.Choices[0].Message.Content)
+	for _, tc := range []struct {
+		finish ir.FinishReason
+		status int
+	}{
+		{ir.FinishStop, http.StatusOK},
+		{ir.FinishUnknown, http.StatusBadGateway},
+		{ir.FinishError, http.StatusBadGateway},
+	} {
+		t.Run(string(tc.finish), func(t *testing.T) {
+			var metered int
+			var meteredFinish ir.FinishReason
+			fd := &fakeDispatcher{outcome: Outcome{
+				Response: &ir.Response{Model: "m", Content: []ir.Part{{Kind: ir.PartText, Text: "hi"}}, FinishReason: tc.finish, Usage: ir.Usage{TokensIn: 2, TokensOut: 1}},
+				Model:    "m",
+				Meter:    func(_ ir.Usage, f ir.FinishReason) { metered++; meteredFinish = f },
+			}}
+			h := NewOpenAIChat(fd)
+			rec := post(t, h, "Bearer tok", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
+			}
+			if fd.gotTok != "tok" {
+				t.Errorf("dispatch token = %q, want tok", fd.gotTok)
+			}
+			if metered != 1 || meteredFinish != tc.finish {
+				t.Errorf("metered %d times with finish %q, want once with %q", metered, meteredFinish, tc.finish)
+			}
+			if tc.status != http.StatusOK {
+				var env errorEnvelope
+				if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.Error.Code != "abnormal_finish" || strings.Contains(rec.Body.String(), "hi") {
+					t.Errorf("abnormal finish body = %s, want an abnormal_finish error without the partial output", rec.Body.String())
+				}
+				return
+			}
+			var resp struct {
+				Choices []struct {
+					Message struct{ Content string } `json:"message"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if resp.Choices[0].Message.Content != "hi" {
+				t.Errorf("content = %q, want hi", resp.Choices[0].Message.Content)
+			}
+		})
 	}
 }
 
@@ -169,5 +192,93 @@ func TestServeHTTP_StreamingMetersOnce(t *testing.T) {
 	}
 	if meteredUsage.TokensIn != 4 || meteredUsage.TokensOut != 2 {
 		t.Errorf("metered usage = %+v, want 4/2 from terminal delta", meteredUsage)
+	}
+}
+
+// TestServeHTTP_StreamTerminals pins the terminal a streamed exchange ends
+// with: none added after a finish the upstream sent, exactly one cut-off
+// terminal for a stream that ended without one (cleanly or on a transport
+// error), and an abnormal finish on its own chunk after the content it came
+// with, so no client drops that content.
+func TestServeHTTP_StreamTerminals(t *testing.T) {
+	failed := errors.New("connection reset")
+	for _, tc := range []struct {
+		name      string
+		deltas    []ir.StreamDelta
+		err       error
+		errors    int    // chunks carrying an error object
+		errorCode string // code on the last chunk's error object
+	}{
+		{"normal_finish", []ir.StreamDelta{{TextDelta: "a"}, {Finish: ir.FinishStop}}, nil, 0, ""},
+		{"ended_without_finish", []ir.StreamDelta{{TextDelta: "a"}, {TextDelta: "b"}}, nil, 1, "stream_cut_off"},
+		{"transport_error", []ir.StreamDelta{{TextDelta: "a"}}, failed, 1, "stream_cut_off"},
+		{"empty_stream", nil, nil, 1, "stream_cut_off"},
+		{"unknown_finish_on_content", []ir.StreamDelta{{TextDelta: "a"}, {TextDelta: "tail", Finish: ir.FinishUnknown, Usage: &ir.Usage{TokensIn: 1, TokensOut: 1}}}, nil, 1, "abnormal_finish"},
+		{"error_finish", []ir.StreamDelta{{TextDelta: "a"}, {Finish: ir.FinishError}}, nil, 1, "abnormal_finish"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deltas := make(chan ir.StreamDelta, len(tc.deltas))
+			for _, d := range tc.deltas {
+				deltas <- d
+			}
+			close(deltas)
+			streamErr := tc.err
+			fd := &fakeDispatcher{outcome: Outcome{Stream: &ir.Stream{Deltas: deltas, Err: func() error { return streamErr }}, Model: "m"}}
+			rec := post(t, NewOpenAIChat(fd), "Bearer tok", `{"model":"m","messages":[],"stream":true}`)
+			var payloads []string
+			for _, line := range strings.Split(rec.Body.String(), "\n") {
+				if p, ok := strings.CutPrefix(line, "data: "); ok {
+					payloads = append(payloads, p)
+				}
+			}
+			if len(payloads) == 0 || payloads[len(payloads)-1] != "[DONE]" || strings.Count(rec.Body.String(), "[DONE]") != 1 {
+				t.Fatalf("stream must end with one [DONE]: %s", rec.Body.String())
+			}
+			var text strings.Builder
+			errorChunks := 0
+			var last struct {
+				Error *struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			for i, p := range payloads[:len(payloads)-1] {
+				var chunk struct {
+					Error   json.RawMessage `json:"error"`
+					Choices []struct {
+						Delta struct {
+							Content string `json:"content"`
+						} `json:"delta"`
+					} `json:"choices"`
+				}
+				if err := json.Unmarshal([]byte(p), &chunk); err != nil {
+					t.Fatalf("chunk %s: %v", p, err)
+				}
+				content := chunk.Choices[0].Delta.Content
+				text.WriteString(content)
+				if len(chunk.Error) > 0 {
+					errorChunks++
+					if content != "" {
+						t.Errorf("error chunk carries content %q: %s", content, p)
+					}
+					if i != len(payloads)-2 {
+						t.Errorf("error chunk %d is not the last before [DONE]", i)
+					}
+					_ = json.Unmarshal([]byte(p), &last)
+				}
+			}
+			if errorChunks != tc.errors {
+				t.Errorf("%d error chunks, want %d: %s", errorChunks, tc.errors, rec.Body.String())
+			}
+			if tc.errorCode != "" && (last.Error == nil || last.Error.Code != tc.errorCode) {
+				t.Errorf("terminal error = %+v, want code %q", last.Error, tc.errorCode)
+			}
+			var want strings.Builder
+			for _, d := range tc.deltas {
+				want.WriteString(d.TextDelta)
+			}
+			if text.String() != want.String() {
+				t.Errorf("client text = %q, want %q", text.String(), want.String())
+			}
+		})
 	}
 }

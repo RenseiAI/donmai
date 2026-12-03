@@ -335,6 +335,9 @@ func (o SessionConfigOption) Values() ([]SessionConfigSelectOption, error) {
 type SessionState struct {
 	Modes         *SessionModeState     `json:"modes,omitempty"`
 	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
+	// ModelsRaw is the older model listing, kept undecoded so that a
+	// malformed listing does not fail the session; see [SessionState.Models].
+	ModelsRaw json.RawMessage `json:"models,omitempty"`
 }
 
 // NewSessionResponse is the session/new result.
