@@ -46,6 +46,9 @@ package antigravity
 //	          current -low) or other (offers gemini-4-flash); see stubGrid
 //	models-longid  a model option with a 5000-character id and unreadable values
 //	modellist-huge  a model list whose models are a 100 KB string
+//	stderr-holder  before reading, start a process that inherits standard
+//	          error and outlives the stub by stderrHolderLife; its pid is
+//	          written beside the report (stderrHolderPath)
 //
 // Prompts are scripted by their text:
 //
@@ -106,8 +109,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -268,6 +273,9 @@ func runStubAgent(script string) int {
 		}
 	}
 	a.save()
+	if a.flags["stderr-holder"] {
+		startStderrHolder()
+	}
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	for sc.Scan() {
@@ -309,6 +317,26 @@ func runStubAgent(script string) int {
 		}
 	}
 	return 0
+}
+
+// stderrHolderLife is how long the stderr-holder process keeps the stub's
+// standard error open.
+const stderrHolderLife = 30 * time.Second
+
+// stderrHolderPath is where the stderr-holder flag writes the holding
+// process's pid.
+func stderrHolderPath(report string) string { return report + ".holder" }
+
+// startStderrHolder starts a process that inherits the stub's standard
+// error and is never waited for, so it holds that pipe open after the stub
+// exits.
+func startStderrHolder() {
+	cmd := exec.Command("/bin/sleep", strconv.Itoa(int(stderrHolderLife/time.Second))) //nolint:gosec // G204: a fixed system command; the argument is a constant.
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return
+	}
+	_ = os.WriteFile(stderrHolderPath(os.Getenv(stubReportEnv)), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600) //nolint:gosec // G703: the test names the report path.
 }
 
 // stubSaveMu serializes a stub process's report writes: the snapshot is

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -401,6 +402,70 @@ func TestTerminalEvidence_SpawnFailureHasNullExitCodeWithPhase(t *testing.T) {
 	assertBoundedRedacted(t, res.OutputTail, "hidden-spawn-token")
 	if res.Upstream != nil {
 		t.Fatalf("Upstream=%+v; want nil", res.Upstream)
+	}
+}
+
+// TestTerminalEvidence_SpawnDeliveryRefusalKeepsCodeAndChannel: a harness
+// that refuses at spawn because the program lacks a capability the session
+// needs (a typed delivery refusal wrapped with ErrSpawnFailed, as the
+// Antigravity adapter returns it after initialize) is reported as
+// spawn-failed, and the failure text that reaches the terminal status
+// keeps the family's fixed form, "(delivery_unsupported, channel=<c>)",
+// while errors.As still finds the typed refusal on the returned error.
+func TestTerminalEvidence_SpawnDeliveryRefusalKeepsCodeAndChannel(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		refusal error
+		channel string
+	}{
+		{"system prompt append", &agent.PromptAdaptationError{
+			Code: agent.PromptDenialDeliveryUnsupported, Channel: agent.PromptChannelHarnessProtocol,
+			Detail: "the program did not advertise sessionCapabilities.systemPrompt at initialize",
+		}, "harness_protocol"},
+		{"HTTP MCP server", &agent.ToolAdaptationError{
+			Code: agent.ToolDenialDeliveryUnsupported, Channel: agent.ToolChannelMCPServer,
+			Detail: `MCP server "remote" is HTTP and the program did not advertise mcpCapabilities.http at initialize`,
+		}, "mcp_server"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := stubBaseForEvidence(t, nil)
+			provider := &spawnFailEvidenceProvider{HarnessProvider: base, spawnErr: fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, tc.refusal)}
+			h := newRunnerHarness(t)
+			reg := NewRegistry()
+			if err := reg.Register(provider); err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+			h.runner.registry = reg
+			qw := h.queuedWork("EVIDENCE-REFUSAL")
+			qw.WorkType = "research"
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			res, err := h.runner.Run(ctx, qw)
+			if err == nil || res == nil {
+				t.Fatalf("err=%v res=%+v; want spawn failure", err, res)
+			}
+			if res.Status != "failed" || res.FailureMode != FailureSpawn || res.FailurePhase != "spawn" {
+				t.Fatalf("Status=%q Mode=%q Phase=%q; want failed/spawn-failed/spawn", res.Status, res.FailureMode, res.FailurePhase)
+			}
+			var prompt *agent.PromptAdaptationError
+			var tool *agent.ToolAdaptationError
+			if !errors.As(err, &prompt) && !errors.As(err, &tool) {
+				t.Fatalf("err = %v; want the typed refusal in the chain", err)
+			}
+			want := "(delivery_unsupported, channel=" + tc.channel + ")"
+			if !strings.Contains(res.Error, want) || !strings.Contains(res.OutputTail, want) {
+				t.Fatalf("Error=%q OutputTail=%q; want both to contain %q", res.Error, res.OutputTail, want)
+			}
+			body, err := h.runner.poster.PrepareTerminalStatusBody(context.Background(), "evidence-refusal", res.Result, nil)
+			if err != nil {
+				t.Fatalf("PrepareTerminalStatusBody: %v", err)
+			}
+			if raw := string(body); !strings.Contains(raw, `"failureMode":"spawn-failed"`) || !strings.Contains(raw, want) {
+				t.Fatalf("terminal body lacks spawn-failed or %q: %s", want, raw)
+			}
+		})
 	}
 }
 

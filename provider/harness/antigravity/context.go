@@ -16,12 +16,14 @@ import (
 //   - MCP servers through the mcpServers field of session/new, when the
 //     provider policy allows hook_context. A session that asks for MCP
 //     servers the policy does not allow is refused before the program
-//     starts. An HTTP server needs the program's http MCP capability.
+//     starts. An HTTP server needs the program's http MCP capability;
+//     without it the session is refused (unsupported.go).
 //   - Appended instructions through the protocol's systemPrompt field of
 //     session/new in append mode, only when the program advertised
 //     sessionCapabilities.systemPrompt at initialize; otherwise the session
-//     is refused, never started without them. The append switch of the
-//     provider policy is applied before that, by prompt adaptation.
+//     is refused (unsupported.go), never started without them. The append
+//     switch of the provider policy is applied before that, by prompt
+//     adaptation.
 //   - The workspace rule file is not written: its path is not confirmed
 //     from the program's documentation and nothing marks a worktree the
 //     runner created, so it is reported unsupported. Skills and hooks have
@@ -69,9 +71,10 @@ func checkContextPolicy(spec agent.Spec) error {
 }
 
 // sessionMCPServers converts the session's MCP servers for session/new. A
-// server the program cannot take as given is an error: an HTTP server
-// without the program's http capability, or one whose headers come from a
-// helper command the protocol has no field for.
+// server the program cannot take as given is a typed delivery refusal on
+// the MCP server channel: an HTTP server without the program's http
+// capability, one whose headers come from a helper command the protocol
+// has no field for, or a transport this adapter does not pass.
 func sessionMCPServers(servers []agent.MCPServerConfig, caps acp.MCPCapabilities) ([]acp.MCPServer, error) {
 	out := make([]acp.MCPServer, 0, len(servers))
 	for _, s := range servers {
@@ -80,14 +83,14 @@ func sessionMCPServers(servers []agent.MCPServerConfig, caps acp.MCPCapabilities
 			out = append(out, acp.MCPServer{Name: s.Name, Command: s.Command, Args: append([]string{}, s.Args...), Env: envVariables(s.Env)})
 		case acp.MCPTransportHTTP:
 			if !caps.HTTP {
-				return nil, fmt.Errorf("MCP server %q is HTTP and the program does not advertise HTTP MCP servers", s.Name)
+				return nil, mcpServerUnsupported(s.Name, "is HTTP and the program did not advertise "+capabilityHTTPMCP+" at initialize")
 			}
 			if _, helper := agent.ProtectedRuntimeMCPHeadersHelper(s); helper {
-				return nil, fmt.Errorf("MCP server %q takes its headers from a helper command, which session/new cannot carry", s.Name)
+				return nil, mcpServerUnsupported(s.Name, "takes its headers from a helper command, which session/new cannot carry")
 			}
 			out = append(out, acp.MCPServer{Type: acp.MCPTransportHTTP, Name: s.Name, URL: s.URL, Headers: httpHeaders(s.Headers)})
 		default:
-			return nil, fmt.Errorf("MCP server %q has transport %q, which this adapter does not pass", s.Name, s.Type)
+			return nil, mcpServerUnsupported(s.Name, fmt.Sprintf("has transport %q, which this adapter does not pass", s.Type))
 		}
 	}
 	return out, nil
@@ -121,15 +124,16 @@ func httpHeaders(headers map[string]string) []acp.HTTPHeader {
 
 // appendedInstructions returns the systemPrompt of session/new for the
 // session's appended instructions, or nil when there are none. Without the
-// program's advertisement it is an error: the prompt receipt already
-// recorded the instructions as delivered, so the session must not start
-// without them.
-func appendedInstructions(text string, caps acp.SessionCapabilities) (*acp.SystemPrompt, error) {
+// program's advertisement it is a typed delivery refusal: the prompt
+// receipt already recorded the instructions as delivered, so the session
+// must not start without them.
+func appendedInstructions(spec agent.Spec, caps acp.SessionCapabilities) (*acp.SystemPrompt, error) {
+	text := spec.SystemPromptAppend
 	if strings.TrimSpace(text) == "" {
 		return nil, nil
 	}
 	if caps.SystemPrompt == nil {
-		return nil, fmt.Errorf("the session has appended instructions and the program does not advertise the protocol's system prompt append")
+		return nil, appendUnsupported(spec)
 	}
 	return &acp.SystemPrompt{Mode: acp.SystemPromptAppend, Content: []acp.ContentBlock{acp.TextBlock(text)}}, nil
 }
@@ -186,7 +190,7 @@ func newSessionRequest(cwd string, spec agent.Spec, caps acp.AgentCapabilities) 
 	if err != nil {
 		return acp.NewSessionRequest{}, err
 	}
-	prompt, err := appendedInstructions(spec.SystemPromptAppend, caps.SessionCapabilities)
+	prompt, err := appendedInstructions(spec, caps.SessionCapabilities)
 	if err != nil {
 		return acp.NewSessionRequest{}, err
 	}

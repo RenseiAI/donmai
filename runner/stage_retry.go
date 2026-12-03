@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 
 	"github.com/RenseiAI/donmai/agent"
 )
@@ -22,13 +23,14 @@ import (
 // spawnWithRetry spawns the provider, retrying a failed spawn up to the
 // stage retry policy's retries with its backoff between attempts. With no
 // policy it is exactly one Spawn call. A cancelled context ends the retries
-// with the last spawn error.
+// with the last spawn error, and a typed delivery refusal
+// (deliveryUnsupported) is never retried: the harness cannot deliver what
+// the session needs, so another attempt would refuse the same way. A
+// failed Spawn returns no handle, so the last attempt's answer is returned
+// as it came.
 func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, spec agent.Spec, qw QueuedWork) (agent.Handle, error) {
 	handle, err := provider.Spawn(ctx, spec)
-	if err == nil || qw.Retry == nil {
-		return handle, err
-	}
-	for attempt := 1; attempt <= qw.Retry.Retries; attempt++ {
+	for attempt := 1; spawnRetryAllowed(qw, attempt, err); attempt++ {
 		r.logger.Warn("provider spawn failed; retrying under the stage retry policy",
 			"sessionId", qw.SessionID,
 			"attempt", attempt,
@@ -36,12 +38,27 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 			"backoffSeconds", qw.Retry.BackoffSeconds,
 			"err", err,
 		)
-		if waitErr := r.waitRetryBackoffFor(ctx, qw.Retry, attempt); waitErr != nil {
-			return nil, err
+		if r.waitRetryBackoffFor(ctx, qw.Retry, attempt) != nil {
+			break
 		}
-		if handle, err = provider.Spawn(ctx, spec); err == nil {
-			return handle, nil
-		}
+		handle, err = provider.Spawn(ctx, spec)
 	}
-	return nil, err
+	return handle, err
+}
+
+// spawnRetryAllowed reports whether a spawn that answered err may be tried
+// again as retry number attempt: it failed, the stage retry policy has
+// retries left, and the failure is not a typed delivery refusal.
+func spawnRetryAllowed(qw QueuedWork, attempt int, err error) bool {
+	return err != nil && qw.Retry != nil && attempt <= qw.Retry.Retries && !deliveryUnsupported(err)
+}
+
+// deliveryUnsupported reports whether err carries a typed delivery refusal
+// with code delivery_unsupported, from prompt or tool/lifecycle adaptation.
+func deliveryUnsupported(err error) bool {
+	if agent.IsPromptAdaptationError(err, agent.PromptDenialDeliveryUnsupported) {
+		return true
+	}
+	var tool *agent.ToolAdaptationError
+	return errors.As(err, &tool) && tool.Code == agent.ToolDenialDeliveryUnsupported
 }

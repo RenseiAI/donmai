@@ -13,6 +13,10 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/agent"
+	antigravityprovider "github.com/RenseiAI/donmai/provider/harness/antigravity"
+	codexprovider "github.com/RenseiAI/donmai/provider/harness/codex"
+	"github.com/RenseiAI/donmai/runner"
 )
 
 // TestRecordOSSRoutingDecision_NilStoreSafe pins the contract that the
@@ -317,5 +321,37 @@ func TestRecordOSSRoutingDecision_SkipsExplicitSelectionOnly(t *testing.T) {
 		if decision.ChosenLLM != tc.want {
 			t.Errorf("names %v: ChosenLLM = %q, want %q", tc.names, decision.ChosenLLM, tc.want)
 		}
+	}
+}
+
+// The registry the daemon is given in production (afcli's daemon run wires
+// a *runner.ProviderView) must implement the optional explicit-selection
+// surface, or the filter above silently stops applying.
+var _ explicitSelectionOnlyRegistry = (*runner.ProviderView)(nil)
+
+// TestRecordOSSRoutingDecision_ProviderViewSkipsExplicitSelectionOnly: the
+// same filter through the production registry type and the daemon's own
+// constructor: the Antigravity provider, which sorts first and is reached
+// only by naming it, is never recorded as the default choice.
+func TestRecordOSSRoutingDecision_ProviderViewSkipsExplicitSelectionOnly(t *testing.T) {
+	t.Parallel()
+	reg := runner.NewRegistry()
+	for _, p := range []agent.Provider{&antigravityprovider.Provider{}, &codexprovider.Provider{}} {
+		if err := reg.Register(p); err != nil {
+			t.Fatalf("Register(%q): %v", p.Name(), err)
+		}
+	}
+	view := runner.NewProviderView(reg)
+	if names := view.Names(); len(names) != 2 || names[0] != string(agent.HarnessAntigravity) {
+		t.Fatalf("Names() = %v; want antigravity sorted first", names)
+	}
+	d := New(Options{ConfigPath: "/dev/null", HTTPHost: "127.0.0.1", HTTPPort: 0, ProviderRegistry: view})
+	d.recordOSSRoutingDecision("sess-explicit-view")
+	decision, _, ok := d.RoutingTraces().Explain("sess-explicit-view")
+	if !ok {
+		t.Fatal("Explain(sess-explicit-view) ok=false, want true")
+	}
+	if decision.ChosenLLM != string(agent.ProviderCodex) {
+		t.Errorf("ChosenLLM = %q, want %q: a provider reached only by name is never the default", decision.ChosenLLM, agent.ProviderCodex)
 	}
 }

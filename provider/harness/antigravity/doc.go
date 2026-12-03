@@ -84,7 +84,9 @@
 // caller's deadline), and exactly one terminal event in every case. Each
 // turn runs under Options.TurnTimeout. The session never waits on its
 // consumer; once it has ended, each undelivered event waits at most
-// StopGrace for a reader and is then dropped.
+// StopGrace for a reader and is then dropped. Once the program has exited,
+// its standard error is read for at most 200 ms more, so a process it
+// started that keeps standard error open does not hold the stop.
 //
 // Quota, suspension, account verification and subscription refusals end
 // the session with a typed condition and are never retried, on this
@@ -127,6 +129,20 @@
 // session/new (context.go). The launch record's Rendering reports each
 // channel applied, approximated or unsupported; the workspace rule file,
 // skills and hooks are unsupported.
+//
+// A program that lacks a capability the session needs: what the program
+// supports is known only after initialize. Appended instructions without
+// sessionCapabilities.systemPrompt, an HTTP MCP server without
+// mcpCapabilities.http, an MCP server whose headers come from a helper
+// command, or a transport the adapter does not pass end Spawn and Resume
+// with the shared typed delivery refusal (code delivery_unsupported:
+// *agent.PromptAdaptationError on the instructions' prompt channel,
+// *agent.ToolAdaptationError on the MCP server channel) naming the
+// capability, wrapped with agent.ErrSpawnFailed. The program is stopped
+// and reaped first; no session is opened and nothing is dropped. Both
+// receipts the session's adaptation recorded are recorded again with
+// decision "denied", since no session started; on the refused channel's
+// receipt its entries are denied too (unsupported.go).
 //
 // Steering and waking: the manifest declares agent.NoticeDeliveryACP, carried
 // by Handle.Inject. A message injected while the turn runs is sent as a
