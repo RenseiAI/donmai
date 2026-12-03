@@ -8,7 +8,9 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
-No unreleased changes.
+### Fixes
+
+- A session on the Antigravity host sign-in that carries a provider policy block now passes the block's cell check when the block is for provider `google` and harness `antigravity`: the runner counts Google as the Antigravity harness's own company, as it already does for Gemini. Before, a launch with no endpoint binding could not establish its model company, so the runner refused every such launch as `provider-policy-invalid`. A block for another provider, another harness or another login type is still refused, and a bound endpoint's company still wins over the harness's own.
 
 ## v0.73.27 — 2026-12-03
 
