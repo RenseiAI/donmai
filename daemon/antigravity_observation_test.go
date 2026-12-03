@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -105,7 +106,7 @@ func fakeAntigravity(t *testing.T, answer string, code int, hang bool) (program,
 	if hang {
 		script += "exec /bin/sleep 600\n"
 	}
-	script += "cat '" + answerFile + "'\nexit " + string(rune('0'+code)) + "\n"
+	script += "cat '" + answerFile + "'\nexit " + strconv.Itoa(code) + "\n"
 	if err := os.WriteFile(program, []byte(script), 0o700); err != nil { //nolint:gosec // G306: an executable fixture in t.TempDir().
 		t.Fatal(err)
 	}
@@ -169,6 +170,10 @@ func TestAntigravitySlot_ScanWithFakeProgram(t *testing.T) {
 			if tc.absent {
 				program = filepath.Join(filepath.Dir(program), "missing", "agy")
 			}
+			// The daemon's usage directory is created under the test's own
+			// temp directory, so the test can check it is gone afterwards.
+			usageRoot := t.TempDir()
+			t.Setenv("TMPDIR", usageRoot)
 			d := antigravityDaemon(program)
 			d.observationScan.timeout = 2 * time.Second
 			start := time.Now()
@@ -231,8 +236,9 @@ func TestAntigravitySlot_ScanWithFakeProgram(t *testing.T) {
 				t.Errorf("program ran in %q, want a daemon-owned usage directory outside the home", cwd)
 			}
 			if !tc.hang {
-				if _, err := os.Stat(cwd); err == nil {
-					t.Errorf("usage directory %q outlived the read", cwd)
+				left, err := filepath.Glob(filepath.Join(usageRoot, tempown.PrefixAntigravityUsage+"*"))
+				if err != nil || len(left) != 0 {
+					t.Errorf("usage directories %v outlived the read (%v)", left, err)
 				}
 			}
 
