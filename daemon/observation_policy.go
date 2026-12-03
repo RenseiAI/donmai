@@ -59,6 +59,9 @@ type effectiveObservationPolicy = observationPolicyItem
 type observationPolicies struct {
 	mu             sync.RWMutex
 	byRegistration map[string]map[observationSlotKey]observationPolicyItem
+	// wired holds every registration an embedder wired through
+	// ApplyObservationMutations.
+	wired map[string]bool
 }
 
 // decodeObservationPolicy validates a policy payload into its item map.
@@ -143,6 +146,34 @@ func (d *Daemon) effectiveObservationPolicy(registration string, key observation
 	return eff, true
 }
 
+// observationRegistrations lists the registrations the daemon holds: its
+// own heartbeat lane once it has a worker id, every registration an
+// embedder wired through ApplyObservationMutations, and every registration
+// with a policy pushed or restored from disk (an unreadable file restores
+// as governed with nothing enabled).
+func (d *Daemon) observationRegistrations() []string {
+	primary := d.WorkerID() != ""
+	p := &d.observationPolicies
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	seen := map[string]bool{}
+	if primary {
+		seen[primaryObservationRegistration] = true
+	}
+	for registration := range p.wired {
+		seen[registration] = true
+	}
+	for registration := range p.byRegistration {
+		seen[registration] = true
+	}
+	out := make([]string, 0, len(seen))
+	for registration := range seen {
+		out = append(out, registration)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // localObservationItem finds the daemon.yaml narrowing entry for key.
 func (d *Daemon) localObservationItem(key observationSlotKey) (LocalObservationItem, bool) {
 	cfg := d.Config()
@@ -165,6 +196,12 @@ func (d *Daemon) localObservationItem(key observationSlotKey) (LocalObservationI
 // so each registration's scan completes only on its own beat with its own
 // report.
 func (d *Daemon) ApplyObservationMutations(registration string) func(context.Context, []PendingMutation) ([]string, []HeartbeatMutationFailure) {
+	d.observationPolicies.mu.Lock()
+	if d.observationPolicies.wired == nil {
+		d.observationPolicies.wired = map[string]bool{}
+	}
+	d.observationPolicies.wired[registration] = true
+	d.observationPolicies.mu.Unlock()
 	return func(_ context.Context, mutations []PendingMutation) (applied []string, failures []HeartbeatMutationFailure) {
 		for _, m := range mutations {
 			var err error

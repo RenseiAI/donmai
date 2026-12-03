@@ -35,14 +35,20 @@ import (
 //   - one read runs at a time; a trigger that finds one running joins it;
 //   - at most one read starts per antigravityReadGap; a trigger inside the
 //     gap reports the last reading;
-//   - no read runs while the item is disabled (antigravityReadsDisabled);
+//   - no read runs while daemon.yaml (observations.items) disables the item,
+//     nor while the daemon holds at least one registration, every one of
+//     them has a pushed policy, and none of those policies enables the item
+//     (antigravityReadsDisabled). A registration never governed does not
+//     stop reads, nor does another tenant's policy alone;
 //   - after the program refuses the account (suspended, verification
 //     required, subscription required) no read runs until a local rescan,
-//     even across a restart.
+//     even across a restart;
+//   - no read starts after the daemon's stop.
 //
 // The local rescan (POST /api/daemon/observations/scan) is the only
 // trigger that may run inside the gap or past a refusal, and the only one
-// that clears a refusal. Every read runs under the daemon's lifetime: the
+// that clears a refusal: it clears it only when its read returns a verdict
+// (signed in, or sign-in required); with none the refusal stays. Every read runs under the daemon's lifetime: the
 // daemon's stop kills the program's process group and removes its usage
 // directory.
 //
@@ -256,6 +262,7 @@ func (q *quotaState) antigravityDueAt(now, from time.Time, interval time.Duratio
 type antigravityRunner struct {
 	mu      sync.Mutex
 	stop    chan struct{} // closed when the daemon stops
+	stopped bool          // set by the daemon's stop; no read starts after it
 	running chan struct{} // closed when the read in flight ends
 	wg      sync.WaitGroup
 }
@@ -297,22 +304,31 @@ func (d *Daemon) antigravityClient() acp.Implementation {
 	return acp.Implementation{Name: name, Version: version}
 }
 
-// antigravityReadsDisabled reports whether the Antigravity login item is
-// disabled: by daemon.yaml (observations.items), or by any registration's
-// pushed policy, which disables every item it does not enable.
+// antigravityReadsDisabled reports whether no read of the Antigravity login
+// may run. daemon.yaml (observations.items) disabling the item stops every
+// read. Otherwise policy is per tenant (contract G7): reads stop only when
+// the daemon holds at least one registration, every one of them has a
+// pushed policy, and none of those policies enables the item. A
+// registration never governed passes through (G6), and a standalone daemon
+// with no registration reads.
 func (d *Daemon) antigravityReadsDisabled() bool {
 	key := observationSlotKey{observation.KindSubscriptionLogin, observation.DefaultSlot, agent.UsageHarnessAntigravity}
 	if local, ok := d.localObservationItem(key); ok && local.Disabled {
 		return true
 	}
+	registrations := d.observationRegistrations()
+	if len(registrations) == 0 {
+		return false
+	}
 	d.observationPolicies.mu.RLock()
 	defer d.observationPolicies.mu.RUnlock()
-	for _, items := range d.observationPolicies.byRegistration {
-		if !items[key].Enabled {
-			return true
+	for _, registration := range registrations {
+		items, governed := d.observationPolicies.byRegistration[registration]
+		if !governed || items[key].Enabled {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // requestAntigravityRead asks for a read and returns a channel closed when
@@ -337,6 +353,9 @@ func (d *Daemon) requestAntigravityRead(ctx context.Context, trigger antigravity
 	r := &d.antigravityRuns
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.stopped {
+		return nil
+	}
 	if r.running != nil {
 		return r.running
 	}
@@ -389,7 +408,10 @@ func (d *Daemon) runAntigravityRead(ctx context.Context, p *providerantigravity.
 		d.refuseAntigravity(&antigravityRefusal{
 			Version: 1, Condition: string(reading.Condition.Kind), RefusedAt: at.UTC().Format(time.RFC3339),
 		})
-	case trigger == antigravityLocalRescanTrigger:
+	case trigger == antigravityLocalRescanTrigger && reading.Check.AuthCheck() != nil:
+		// Only a verdict (signed in, or sign-in required) clears a
+		// refusal; a read that hung, crashed or answered nothing
+		// readable leaves it in force.
 		d.clearAntigravityRefusal()
 	}
 }
@@ -488,10 +510,12 @@ func (d *Daemon) loadAntigravityRefusal() {
 
 // stopAntigravityReads ends the daemon lifetime of every read: the read in
 // flight is cancelled, which kills the program's process group, and the
-// wait lets it remove its usage directory.
+// wait lets it remove its usage directory. No read starts afterwards; a
+// stopped daemon is never started again (Start refuses once a stop began).
 func (d *Daemon) stopAntigravityReads() {
 	r := &d.antigravityRuns
 	r.mu.Lock()
+	r.stopped = true
 	if r.stop != nil {
 		close(r.stop)
 	}

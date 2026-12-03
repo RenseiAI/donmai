@@ -323,12 +323,16 @@ session starts. Whatever the trigger:
   (`<state home>/antigravity/login-refused.json`, for example
   `{"version":1,"condition":"suspended","refusedAt":"2026-12-03T10:00:00Z"}`)
   and runs no read from any trigger, across restarts too, until a person
-  runs the local rescan. That rescan runs the program once; it clears the
-  refusal unless the program repeats it. A control plane's scan never clears
-  it. A file the daemon cannot read holds a refusal of unknown condition.
+  runs the local rescan. That rescan runs the program once and clears the
+  refusal only when its read returns a verdict (signed in, or sign-in
+  required); a read that hangs, crashes or answers nothing readable leaves
+  the refusal in force and recorded, and the person may rescan again. A
+  control plane's scan never clears it. A file the daemon cannot read holds
+  a refusal of unknown condition.
 - **a disabled item is never read.** See below.
 - every read ends with the daemon: stopping the daemon kills the program's
-  process group and removes its usage directory. Outside a scan a read is
+  process group and removes its usage directory, and no read starts after
+  the stop. Outside a scan a read is
   bounded by the adapter's own usage time limit
   (`antigravity.DefaultUsageTimeout`, 60 s).
 
@@ -344,10 +348,19 @@ observations:
       disabled: true
 ```
 
-or through a control plane's pushed policy (any registration's pushed
-policy that does not enable the item disables it). While the item is
-disabled no trigger runs the program, the local rescan included; the item
-is still reported from what is already known, with no new read.
+While `daemon.yaml` disables the item no trigger runs the program, the
+local rescan included; the item is still reported from what is already
+known, with no new read.
+
+Pushed policy is per tenant: one tenant's policy never stops another
+tenant's read. Pushed policy stops reads only when the daemon holds at least
+one registration (its own once registered, each one an embedder wires
+through `ApplyObservationMutations`, and each one with a pushed or
+persisted policy), every one of them has a pushed policy, and none of those
+policies enables the item. A registration that has never received a policy
+does not stop reads, a persisted policy the daemon cannot read counts as
+governed with nothing enabled, and a standalone daemon with no registration
+reads.
 
 | Setting | Default | Notes |
 |---|---|---|

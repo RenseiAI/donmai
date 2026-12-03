@@ -484,6 +484,25 @@ func TestAntigravitySlot_RefusalHoldsUntilLocalRescan(t *testing.T) {
 				}
 			}
 			wantRefused(t, restarted)
+			// A local rescan whose read has no verdict leaves it in force.
+			for _, answer := range []struct {
+				name string
+				hang bool
+			}{{name: "garbage"}, {name: "hang", hang: true}} {
+				setAntigravityAnswer(t, program, "not a report", 0, answer.hang)
+				restarted.observationScan.timeout = 500 * time.Millisecond
+				if n := fireAntigravity(t, restarted, program, antigravityLocalScan); n != 1 {
+					t.Fatalf("local rescan (%s) ran the program %d times, want 1", answer.name, n)
+				}
+				if _, err := os.Stat(filepath.Join(opts.AntigravityStateDir, antigravityRefusalFile)); err != nil {
+					t.Errorf("after a local rescan with no verdict (%s) the refusal file is gone: %v", answer.name, err)
+				}
+				wantRefused(t, restarted)
+				ageAntigravityReads(restarted)
+				if n := fireAntigravity(t, restarted, program, antigravityServerScan); n != 0 {
+					t.Errorf("after a local rescan with no verdict (%s), server scan ran the program %d times, want 0", answer.name, n)
+				}
+			}
 			// The local rescan runs it once; a signed-in answer clears it.
 			setAntigravityAnswer(t, program, antigravitySignedIn, 0, false)
 			if n := fireAntigravity(t, restarted, program, antigravityLocalScan); n != 1 {
@@ -566,32 +585,68 @@ func TestAntigravitySlot_ReadGapAndTriggers(t *testing.T) {
 	}
 }
 
-// TestAntigravitySlot_DisabledItemNeverRuns: while the item is disabled by
-// daemon.yaml or by pushed policy, no trigger runs the program, the local
-// rescan included, and the item is still reported.
+// TestAntigravitySlot_DisabledItemNeverRuns: daemon.yaml disabling the item
+// stops every read, the local rescan included; pushed policy stops reads
+// only when every registration the daemon holds is governed and none
+// enables the item. One tenant's policy never stops another tenant's read,
+// and a registration never governed passes through.
 func TestAntigravitySlot_DisabledItemNeverRuns(t *testing.T) {
 	home, _ := antigravityHome(t)
 	t.Setenv("HOME", home)
 	t.Setenv("TMPDIR", t.TempDir())
 	key := observationSlotKey{observation.KindSubscriptionLogin, observation.DefaultSlot, agent.UsageHarnessAntigravity}
+	enables := map[observationSlotKey]observationPolicyItem{key: {Kind: key.kind, Slot: key.slot, Harness: key.harness, Enabled: true}}
+	disables := map[observationSlotKey]observationPolicyItem{key: {Kind: key.kind, Slot: key.slot, Harness: key.harness}}
+	omits := map[observationSlotKey]observationPolicyItem{}
+	registered := func(d *Daemon) { d.workerID = "worker-a" }
+	tenantB := func(d *Daemon, policy map[observationSlotKey]observationPolicyItem) {
+		d.ApplyObservationMutations("tenant-b")
+		if policy != nil {
+			d.setObservationPolicy("tenant-b", policy)
+		}
+	}
+	yamlDisables := func(d *Daemon) {
+		d.config.Observations = &ObservationsConfig{Items: []LocalObservationItem{{Kind: key.kind, Slot: key.slot, Harness: key.harness, Disabled: true}}}
+	}
+	// A readable item runs twice: the server scan once, session start and
+	// poll fall inside the read gap, and the local rescan reads again.
 	for _, tc := range []struct {
 		name  string
 		setup func(d *Daemon)
 		runs  int
 	}{
-		{name: "daemon.yaml disables it", setup: func(d *Daemon) {
-			d.config.Observations = &ObservationsConfig{Items: []LocalObservationItem{{Kind: key.kind, Slot: key.slot, Harness: key.harness, Disabled: true}}}
+		{name: "no registration", runs: 2, setup: func(*Daemon) {}},
+		{name: "daemon.yaml disables it", setup: yamlDisables},
+		{name: "A enables, daemon.yaml disables it", setup: func(d *Daemon) {
+			registered(d)
+			d.setObservationPolicy(primaryObservationRegistration, enables)
+			yamlDisables(d)
 		}},
-		{name: "pushed policy omits it", setup: func(d *Daemon) {
-			d.setObservationPolicy(primaryObservationRegistration, map[observationSlotKey]observationPolicyItem{})
+		{name: "A omits it", setup: func(d *Daemon) {
+			registered(d)
+			d.setObservationPolicy(primaryObservationRegistration, omits)
 		}},
-		{name: "pushed policy disables it", setup: func(d *Daemon) {
-			d.setObservationPolicy(primaryObservationRegistration, map[observationSlotKey]observationPolicyItem{key: {Kind: key.kind, Slot: key.slot, Harness: key.harness}})
+		{name: "A disables it", setup: func(d *Daemon) {
+			registered(d)
+			d.setObservationPolicy(primaryObservationRegistration, disables)
 		}},
-		// Enabled, the server scan reads once, session start and poll fall
-		// inside the read gap, and the local rescan reads again.
-		{name: "pushed policy enables it", runs: 2, setup: func(d *Daemon) {
-			d.setObservationPolicy(primaryObservationRegistration, map[observationSlotKey]observationPolicyItem{key: {Kind: key.kind, Slot: key.slot, Harness: key.harness, Enabled: true}})
+		{name: "A enables it", runs: 2, setup: func(d *Daemon) {
+			registered(d)
+			d.setObservationPolicy(primaryObservationRegistration, enables)
+		}},
+		{name: "A enables, B omits", runs: 2, setup: func(d *Daemon) {
+			registered(d)
+			d.setObservationPolicy(primaryObservationRegistration, enables)
+			tenantB(d, omits)
+		}},
+		{name: "A omits, B omits", setup: func(d *Daemon) {
+			registered(d)
+			d.setObservationPolicy(primaryObservationRegistration, omits)
+			tenantB(d, omits)
+		}},
+		{name: "A never governed, B omits", runs: 2, setup: func(d *Daemon) {
+			registered(d)
+			tenantB(d, omits)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -612,6 +667,24 @@ func TestAntigravitySlot_DisabledItemNeverRuns(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestAntigravitySlot_NoReadAfterStop: once the daemon stopped, no trigger
+// starts a read.
+func TestAntigravitySlot_NoReadAfterStop(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", t.TempDir())
+	program, _ := fakeAntigravity(t, antigravitySignedIn, 0, false)
+	d := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessAntigravity: program}})
+	stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_ = d.Stop(stopCtx)
+	for _, trigger := range []antigravityTriggerCase{antigravitySessionStart, antigravityServerScan, antigravityLocalScan, antigravityPoll} {
+		if n := fireAntigravity(t, d, program, trigger); n != 0 {
+			t.Errorf("after the daemon's stop, %s ran the program %d times, want 0", trigger.name, n)
+		}
 	}
 }
 
