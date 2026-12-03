@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -161,4 +162,64 @@ func TestSteer_RecheckedWhenTheTurnIsAnsweredWhileAdmitting(t *testing.T) {
 		t.Fatalf("Steer answered during admission = %v, want ErrTurnAnswered before sending", err)
 	}
 	pa.expectSilence(100 * time.Millisecond)
+}
+
+// TestSteer_WhileAPermissionRequestIsPending: a permission request the
+// handler has not answered yet blocks neither the steering prompt nor its
+// outcome, which is still decided by wire order; the permission request is
+// answered afterwards. Handlers run off the read loop, so the steering
+// prompt's answer is read while the handler waits.
+func TestSteer_WhileAPermissionRequestIsPending(t *testing.T) {
+	t.Parallel()
+	for _, steerFirst := range []bool{true, false} {
+		t.Run(map[bool]string{true: "steer answered first", false: "turn answered first"}[steerFirst], func(t *testing.T) {
+			t.Parallel()
+			asked := make(chan struct{})
+			release := make(chan struct{})
+			pa := newPipeAgent(t, func(o *acp.Options) {
+				o.RequestPermission = func(_ context.Context, req acp.RequestPermissionRequest) (acp.PermissionOutcome, error) {
+					close(asked)
+					<-release
+					return acp.Selected(req.Options[0].OptionID), nil
+				}
+			})
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			}()
+			pa.initialize(`{}`)
+			ctx := context.Background()
+			turn := promptAsync(ctx, pa.client, "s1", "turn")
+			tm := pa.recv()
+			pa.send(`{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t"},"options":[{"optionId":"ok","name":"OK","kind":"allow_once"}]}}`)
+			<-asked
+			steered := steerAsync(ctx, pa.client, "s1", "steer")
+			sm := pa.recvWhere(isPrompt)
+			first, second := sm, tm
+			if !steerFirst {
+				first, second = tm, sm
+			}
+			// The answers are written from another goroutine: were the read
+			// loop held by the handler, the writes would block and the test
+			// would hang instead of failing on waitErr's deadline.
+			go func() { answerTurn(pa, first); answerTurn(pa, second) }()
+			err := waitErr(t, steered)
+			if steerFirst && err != nil {
+				t.Fatalf("Steer = %v with a permission request pending, want delivered", err)
+			}
+			if !steerFirst && !errors.Is(err, acp.ErrTurnEnded) {
+				t.Fatalf("Steer = %v with a permission request pending, want ErrTurnEnded", err)
+			}
+			close(release)
+			if ans := pa.recvWhere(hasID(`"p1"`)); !strings.Contains(string(ans["result"]), `"ok"`) {
+				t.Fatalf("permission answer = %s", ans["result"])
+			}
+			if err := waitErr(t, turn); err != nil {
+				t.Fatalf("Prompt: %v", err)
+			}
+		})
+	}
 }
