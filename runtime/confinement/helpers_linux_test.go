@@ -10,11 +10,66 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+// stageThreadEnv makes the stage in the test binary try to change threads
+// between the restriction and the exec: set to a file path, it sets the
+// stage's stageBeforeExec seam to hopThread, which records in that file
+// whether the stage's goroutine moved. The file must sit in a writable root
+// of the stage's policy.
+const stageThreadEnv = "DONMAI_CONFINEMENT_TEST_STAGE_THREAD"
+
+// stageThreadRecord is the record's file name in the seat's work directory.
+const stageThreadRecord = "stage-thread"
+
+// stageThreadBound is how long hopThread tries to move before it gives up.
+const stageThreadBound = 2 * time.Second
+
+func init() {
+	if record := os.Getenv(stageThreadEnv); record != "" {
+		stageBeforeExec = func() { hopThread(record, stageThreadBound) }
+	}
+}
+
+// hopThread pushes the calling goroutine toward another thread: spare
+// goroutines keep every processor busy while it blocks in system calls and
+// sleeps, so the scheduler hands its processor to another thread and the
+// goroutine resumes wherever one is free. It stops when the thread id
+// changes or after bound, and writes "moved from=<tid> to=<tid>" or
+// "stayed tid=<tid>" to record. A goroutine locked to its thread always
+// stays.
+func hopThread(record string, bound time.Duration) {
+	start := unix.Gettid()
+	var stop atomic.Bool
+	for range runtime.GOMAXPROCS(0) {
+		go func() {
+			for !stop.Load() {
+				runtime.Gosched()
+			}
+		}()
+	}
+	pause := unix.NsecToTimespec(int64(5 * time.Millisecond))
+	now := start
+	for deadline := time.Now().Add(bound); now == start && time.Now().Before(deadline); {
+		_ = unix.Nanosleep(&pause, nil)
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
+		now = unix.Gettid()
+	}
+	stop.Store(true)
+	verdict := fmt.Sprintf("stayed tid=%d\n", start)
+	if now != start {
+		verdict = fmt.Sprintf("moved from=%d to=%d\n", start, now)
+	}
+	_ = os.WriteFile(record, []byte(verdict), 0o600) //nolint:gosec // G703: the path the test set in stageThreadEnv, in its own work directory.
+}
 
 // shortTempDir returns a short temporary directory: the self-test binds a
 // socket in its session tmp, and socket paths are limited to about a hundred

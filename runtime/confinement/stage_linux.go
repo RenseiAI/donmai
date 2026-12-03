@@ -229,6 +229,12 @@ func RunLandlockStageFromEnv() (handled bool, exitCode int) {
 	return true, 2
 }
 
+// stageBeforeExec runs between the restriction and the exec when set. It is
+// nil in a production binary: only the package's tests assign it, to move
+// the stage's goroutine between threads on purpose, and
+// TestStageBeforeExec_OnlyTestsAssignIt fails if any other file does.
+var stageBeforeExec func()
+
 // landlockApply programs the stage policy onto this process and execs the
 // harness. It runs inside the mount tree, so every path it names is the
 // inside view. The policy arrives in landlockStageEnv as the describe()
@@ -247,6 +253,9 @@ func landlockApply() error {
 	}
 	if err := restrictLandlockFull(stage); err != nil {
 		return err
+	}
+	if stageBeforeExec != nil {
+		stageBeforeExec()
 	}
 	// The harness inherits the stage's environment minus the stage marker:
 	// the marker names this invocation only, and a harness that is the
