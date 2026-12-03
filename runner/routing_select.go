@@ -7,7 +7,7 @@ package runner
 // session. Instead, on the session-start critical path, it POSTs the work type
 // + its host-registered candidate providers to the platform, which owns the
 // Redis read via `@donmai/core`'s Thompson sampler over RedisPosteriorStore
-// (see platform/src/app/api/sessions/[id]/routing-select/route.ts).
+// (the session's routing-select endpoint).
 //
 // Posture (mirrors A2 / recordRoutingFeedback):
 //   - ON by default. Gated by ROUTING_SELECTOR_ENABLED (default ON): an
@@ -57,8 +57,8 @@ func routingSelectorEnabled() bool {
 // back to the statically-resolved provider rather than stall the spawn.
 const routingSelectTimeout = 3 * time.Second
 
-// routingSelectRequest mirrors the platform handler's RoutingSelectRequest at
-// platform/src/app/api/sessions/[id]/routing-select/route.ts.
+// routingSelectRequest mirrors the request body of the session's
+// routing-select endpoint.
 type routingSelectRequest struct {
 	WorkType   string   `json:"workType"`
 	Candidates []string `json:"candidates"`
