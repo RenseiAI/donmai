@@ -216,6 +216,206 @@ func TestLandlockStage_LocksItsThreadThroughExec(t *testing.T) {
 	}
 }
 
+// funcDecl returns the function declared in file under name, or nil.
+func funcDecl(file *ast.File, name string) *ast.FuncDecl {
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil && fn.Recv == nil && fn.Name.Name == name {
+			return fn
+		}
+	}
+	return nil
+}
+
+// identName returns the name of expr when it is a plain identifier.
+func identName(expr ast.Expr) string {
+	if ident, ok := expr.(*ast.Ident); ok {
+		return ident.Name
+	}
+	return ""
+}
+
+// assignedCall reports, for `name := f(args...)` or `name, err := f(...)`,
+// the first assigned name and the call; ok is false for any other statement.
+func assignedCall(stmt ast.Stmt) (name string, call *ast.CallExpr, ok bool) {
+	assign, isAssign := stmt.(*ast.AssignStmt)
+	if !isAssign || len(assign.Rhs) != 1 || len(assign.Lhs) == 0 {
+		return "", nil, false
+	}
+	call, isCall := assign.Rhs[0].(*ast.CallExpr)
+	if !isCall {
+		return "", nil, false
+	}
+	return identName(assign.Lhs[0]), call, true
+}
+
+// mentionsSelector reports whether node names pkg.sel anywhere.
+func mentionsSelector(node ast.Node, pkg, sel string) bool {
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		if s, ok := n.(*ast.SelectorExpr); ok && s.Sel.Name == sel && identName(s.X) == pkg {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// isObservation reports whether stmt is exactly
+// `if err := observeRestriction(witness); err != nil { return err }`.
+func isObservation(stmt ast.Stmt, witness string) bool {
+	ifStmt, ok := stmt.(*ast.IfStmt)
+	if !ok || ifStmt.Init == nil || ifStmt.Else != nil {
+		return false
+	}
+	errName, call, ok := assignedCall(ifStmt.Init)
+	if !ok || errName == "" || calleeName(call) != "observeRestriction" || len(call.Args) != 1 || identName(call.Args[0]) != witness {
+		return false
+	}
+	cond, ok := ifStmt.Cond.(*ast.BinaryExpr)
+	if !ok || cond.Op != token.NEQ || identName(cond.X) != errName || identName(cond.Y) != "nil" {
+		return false
+	}
+	if len(ifStmt.Body.List) != 1 {
+		return false
+	}
+	ret, ok := ifStmt.Body.List[0].(*ast.ReturnStmt)
+	return ok && len(ret.Results) == 1 && identName(ret.Results[0]) == errName
+}
+
+// TestLandlockStage_ObservesItsRestrictionBeforeExec pins, in the source,
+// that the stage observes its own restriction on the thread about to exec
+// instead of trusting the restriction call's return value:
+//
+//   - restrictLandlockFull opens the restriction witness from the very
+//     ruleset attributes it creates the ruleset from (so the abstract-socket
+//     probe exists exactly where the ruleset scopes abstract sockets), before
+//     it sets no_new_privs and restricts itself, and returns it;
+//   - landlockApply passes that witness to observeRestriction in the
+//     statement right after the thread comparison and right before the exec,
+//     and returns its refusal;
+//   - observeRestriction reads no_new_privs back with PR_GET_NO_NEW_PRIVS,
+//     requires EPERM from the probe connect, and closes the witness;
+//   - every socket the stage creates is close-on-exec.
+//
+// The live proofs are TestLandlockStage_RefusesExecWhenRestrictionDidNotTake
+// and TestLandlockStage_RefusesExecWithoutNoNewPrivs.
+func TestLandlockStage_ObservesItsRestrictionBeforeExec(t *testing.T) {
+	file := parseStageSource(t, stageSourceFile)
+	restrict := funcDecl(file, "restrictLandlockFull")
+	apply := funcDecl(file, "landlockApply")
+	observe := funcDecl(file, "observeRestriction")
+	open := funcDecl(file, "openRestrictionWitness")
+	if restrict == nil || apply == nil || observe == nil || open == nil {
+		t.Fatalf("%s lacks one of restrictLandlockFull, landlockApply, observeRestriction, openRestrictionWitness: the stage does not observe its restriction before the exec", stageSourceFile)
+	}
+
+	// restrictLandlockFull: create the ruleset from attr, open the witness
+	// from the same attr, then no_new_privs, then restrict_self, then
+	// return the witness.
+	attrName, witnessName := "", ""
+	create, opened, nnp, self := -1, -1, -1, -1
+	for i, stmt := range restrict.Body.List {
+		calls := callsIn(stmt, true)
+		if _, call, ok := assignedCall(stmt); ok && calleeName(call) == "landlockCreateRuleset" && len(call.Args) == 1 && create < 0 {
+			create, attrName = i, identName(call.Args[0])
+		}
+		if name, call, ok := assignedCall(stmt); ok && calleeName(call) == "openRestrictionWitness" {
+			if opened >= 0 {
+				t.Fatalf("restrictLandlockFull opens the restriction witness twice (statements %d and %d)", opened+1, i+1)
+			}
+			if len(call.Args) != 1 || identName(call.Args[0]) == "" || identName(call.Args[0]) != attrName {
+				t.Fatalf("restrictLandlockFull opens the witness from something other than the ruleset attributes %q it creates the ruleset from: the probe must exist exactly where the ruleset scopes abstract sockets", attrName)
+			}
+			opened, witnessName = i, name
+		}
+		if calls["landlockNoNewPrivs"] && nnp < 0 {
+			nnp = i
+		}
+		if calls["landlockRestrictSelf"] && self < 0 {
+			self = i
+		}
+	}
+	if create < 0 || opened < 0 || witnessName == "" {
+		t.Fatalf("restrictLandlockFull does not open the restriction witness from its ruleset attributes (create at %d, witness at %d)", create+1, opened+1)
+	}
+	if nnp < 0 || self < 0 || opened > nnp || opened > self {
+		t.Fatalf("restrictLandlockFull opens the witness at statement %d, after no_new_privs (%d) or restrict_self (%d): it must exist before the domain does, outside it", opened+1, nnp+1, self+1)
+	}
+	last, ok := restrict.Body.List[len(restrict.Body.List)-1].(*ast.ReturnStmt)
+	if !ok || len(last.Results) != 2 || identName(last.Results[0]) != witnessName || identName(last.Results[1]) != "nil" {
+		t.Fatalf("restrictLandlockFull does not end by returning the witness %q with a nil error", witnessName)
+	}
+
+	// landlockApply: the witness restrictLandlockFull returned is observed in
+	// the statement between the thread comparison and the exec.
+	applied, observed, exec := "", -1, -1
+	for i, stmt := range apply.Body.List {
+		if name, call, ok := assignedCall(stmt); ok && calleeName(call) == "restrictLandlockFull" {
+			applied = name
+		}
+		if applied != "" && isObservation(stmt, applied) {
+			observed = i
+		}
+		if callsIn(stmt, true)["unix.Exec"] {
+			exec = i
+		}
+	}
+	if applied == "" || observed < 0 {
+		t.Fatalf("landlockApply does not pass the witness restrictLandlockFull returns to observeRestriction and return its refusal")
+	}
+	if exec < 0 || observed != exec-1 {
+		t.Fatalf("landlockApply observes its restriction at statement %d; want the statement right before the exec (statement %d)", observed+1, exec+1)
+	}
+	if ifStmt, ok := apply.Body.List[observed-1].(*ast.IfStmt); !ok || !callsIn(ifStmt.Cond, false)["unix.Gettid"] && (ifStmt.Init == nil || !callsIn(ifStmt.Init, false)["unix.Gettid"]) {
+		t.Fatalf("landlockApply does not compare its thread id in the statement right before the observation (statement %d)", observed)
+	}
+
+	// observeRestriction: no_new_privs read back, EPERM required, the
+	// witness closed.
+	readsNNP := false
+	ast.Inspect(observe.Body, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && calleeName(call) == "unix.PrctlRetInt" && len(call.Args) > 0 && mentionsSelector(call.Args[0], "unix", "PR_GET_NO_NEW_PRIVS") {
+			readsNNP = true
+		}
+		return true
+	})
+	if !readsNNP {
+		t.Error("observeRestriction does not read no_new_privs back with prctl(PR_GET_NO_NEW_PRIVS)")
+	}
+	if !mentionsSelector(observe.Body, "unix", "EPERM") {
+		t.Error("observeRestriction does not require EPERM from the abstract-socket probe")
+	}
+	closes := false
+	for name := range callsIn(observe.Body, false) {
+		if strings.HasSuffix(name, ".close") {
+			closes = true
+		}
+	}
+	if !closes {
+		t.Error("observeRestriction does not close the witness: the harness would inherit its descriptors")
+	}
+
+	// openRestrictionWitness keys the probe on the ruleset's abstract scope.
+	if !mentionsSelector(open.Body, "unix", "LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET") {
+		t.Error("openRestrictionWitness does not key the probe on the ruleset's abstract-socket scope")
+	}
+
+	// Every socket the stage creates is close-on-exec.
+	sockets := 0
+	ast.Inspect(file, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && calleeName(call) == "unix.Socket" {
+			sockets++
+			if len(call.Args) != 3 || !mentionsSelector(call.Args[1], "unix", "SOCK_CLOEXEC") {
+				t.Errorf("%s creates a socket without SOCK_CLOEXEC: the harness could inherit it", stageSourceFile)
+			}
+		}
+		return true
+	})
+	if sockets == 0 {
+		t.Errorf("%s creates no socket: the abstract-socket probe is missing", stageSourceFile)
+	}
+}
+
 // TestStageBeforeExec_OnlyTestsAssignIt keeps the stage's test seam out of
 // production: stageBeforeExec is declared without a value, and no file of
 // the package other than a _test.go file assigns it or takes its address.

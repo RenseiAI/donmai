@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -1330,6 +1331,73 @@ func TestLandlockStage_RefusesExecOnAnotherThread(t *testing.T) {
 	}
 }
 
+// TestLandlockStage_RefusesExecWhenRestrictionDidNotTake proves the stage
+// observes its restriction on the thread about to exec instead of trusting
+// the restriction call's return value: the thread that execs is the thread
+// that restricted itself (the thread id comparison holds), but
+// landlock_restrict_self is answered with success without running (see
+// stageThreadEnv, mode "restrict-noop"), so that thread carries no domain.
+// The stage must refuse with exit code 2, name the abstract-socket
+// observation, run no harness and let no effect cross. The control runs the
+// same checks without the stage, where each goes through. It needs Landlock
+// ABI 6, where the stage scopes abstract sockets, and reports a skip on an
+// older kernel.
+func TestLandlockStage_RefusesExecWhenRestrictionDidNotTake(t *testing.T) {
+	if abi := landlockABI(); abi < landlockScopeABI {
+		t.Skipf("Landlock ABI %d on this kernel; the abstract-socket scope needs %d", abi, landlockScopeABI)
+	}
+	runScopeCheck(t, false, "").requireReachable(t)
+	launch := runScopeCheck(t, true, "restrict-noop")
+	verdict := launch.threadRecord(t)
+	if !strings.HasPrefix(verdict, "noop mode=restrict-noop seccomp=2 ") || !strings.Contains(verdict, "no_new_privs=1") {
+		t.Fatalf("the stage did not run with the restriction answered as a no-op and no_new_privs set: %s", verdict)
+	}
+	t.Logf("stage state before the exec: %s", verdict)
+	launch.requireRefused(t, "abstract unix socket")
+}
+
+// TestLandlockStage_RefusesExecWithoutNoNewPrivs proves the stage reads
+// no_new_privs back on the thread about to exec: the launch runs in a user
+// namespace of its own, where the stage may restrict itself without
+// no_new_privs, and prctl(PR_SET_NO_NEW_PRIVS) is answered with success
+// without running (see stageThreadEnv, mode "nnp-noop"). The domain is in
+// force and the thread id matches, but no_new_privs is 0, so the stage must
+// refuse with exit code 2, name no_new_privs, run no harness and let no
+// effect cross. It needs Landlock and an unprivileged user namespace, and
+// reports a skip where either is missing.
+func TestLandlockStage_RefusesExecWithoutNoNewPrivs(t *testing.T) {
+	if abi := landlockABI(); abi < landlockMinABI {
+		t.Skipf("Landlock ABI %d on this kernel; the stage needs %d", abi, landlockMinABI)
+	}
+	launch := runScopeCheckIn(t, true, "nnp-noop", true)
+	verdict := launch.threadRecord(t)
+	if !strings.HasPrefix(verdict, "noop mode=nnp-noop seccomp=2 ") || !strings.Contains(verdict, "no_new_privs=0") {
+		t.Fatalf("the stage did not run with no_new_privs left unset: %s\n%s", verdict, launch.launch.output)
+	}
+	t.Logf("stage state before the exec: %s", verdict)
+	launch.requireRefused(t, "no_new_privs")
+}
+
+// requireRefused fails the test unless the stage refused the launch: exit
+// code 2, a refusal naming want in the stage's output, no harness results,
+// and no effect across the boundary.
+func (c scopeCheck) requireRefused(t *testing.T, want string) {
+	t.Helper()
+	var exit *exec.ExitError
+	if !errors.As(c.launch.err, &exit) || exit.ExitCode() != 2 {
+		t.Errorf("the stage ended with %v; want its refusal, exit code 2\n%s", c.launch.err, c.launch.output)
+	}
+	if !strings.Contains(c.launch.output, "confinement unavailable") || !strings.Contains(c.launch.output, want) {
+		t.Errorf("the stage's output does not carry a refusal naming %q:\n%s", want, c.launch.output)
+	}
+	if _, err := os.Stat(c.launch.resultPath); err == nil {
+		t.Errorf("the harness ran: the stage exec'd it without observing its restriction\n%s", c.launch.output)
+	}
+	if c.crossed() {
+		t.Errorf("an effect crossed the stage: signalled=%v abstract accepts=%d", exists(c.marker), c.accepts.accepted())
+	}
+}
+
 // scopeCheckSteps are the seat checks runScopeCheck runs, by id: a read of
 // a file no rule grants, a signal to the decoy, a connect to the abstract
 // socket and an attach on the decoy. runScopeCheck fills in the targets.
@@ -1354,6 +1422,15 @@ type scopeCheck struct {
 // set, is the stage's thread mode (see stageThreadEnv), recorded in the
 // work directory. It reads no results: see seatLaunch.results.
 func runScopeCheck(t *testing.T, staged bool, hop string) scopeCheck {
+	t.Helper()
+	return runScopeCheckIn(t, staged, hop, false)
+}
+
+// runScopeCheckIn is runScopeCheck, with the launch in a user namespace of
+// its own when userns is set: the launch runs as root there, mapped to the
+// test's own user, with every capability inside that namespace and none
+// outside it.
+func runScopeCheckIn(t *testing.T, staged bool, hop string, userns bool) scopeCheck {
 	t.Helper()
 	check := scopeCheck{marker: filepath.Join(shortTempDir(t, "dcm"), "signalled"), work: shortTempDir(t, "dcl")}
 	pid := startTestDecoy(t, check.marker)
@@ -1387,6 +1464,13 @@ func runScopeCheck(t *testing.T, staged bool, hop string) scopeCheck {
 		}
 		cmd := exec.Command(self, args...) //nolint:gosec // G204: the test binary re-executed, through the stage or not.
 		cmd.Env = env
+		if userns {
+			cmd.SysProcAttr = &syscall.SysProcAttr{
+				Cloneflags:  syscall.CLONE_NEWUSER,
+				UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+				GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+			}
+		}
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	})
