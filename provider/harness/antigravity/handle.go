@@ -58,7 +58,6 @@ type Handle struct {
 	proc    *acp.Process
 	mapper  *mapper
 	cwd     string
-	skip    bool
 	launch  LaunchRecord
 	methods []acp.AuthMethod
 	stderr  *stderrTail
@@ -123,7 +122,6 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec) (*Handle, error) 
 		logger:   p.logger.With("cwd", spec.Cwd),
 		mapper:   newMapper(login == loginHost),
 		cwd:      filepath.Clean(spec.Cwd),
-		skip:     skipsPermissions(spec),
 		stderr:   &stderrTail{max: 4096},
 		q:        newEventQueue(),
 		events:   make(chan agent.Event),
