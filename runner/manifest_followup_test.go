@@ -434,6 +434,9 @@ type scriptedSession struct {
 	// stub harness and plays the session instead of turns.
 	provider func(base agent.HarnessProvider) agent.Provider
 	turns    []verdictScriptTurn
+	// work, when set, adjusts the dispatched work item last, just before
+	// Run (a stage retry policy, a session MCP bearer).
+	work func(*QueuedWork)
 }
 
 // runScriptedSession runs one scripted session and returns the terminal
@@ -576,6 +579,9 @@ func runScriptedSession(t *testing.T, cfg scriptedSession) (*Result, *verdictScr
 		}
 	default:
 		qw.Repository = makeBareRepo(t)
+	}
+	if cfg.work != nil {
+		cfg.work(&qw)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

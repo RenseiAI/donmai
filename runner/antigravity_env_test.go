@@ -32,6 +32,20 @@ const acpAgentReportEnv = "DONMAI_RUNNER_TEST_ACP_REPORT"
 // so a woken session's program keeps a report of its own.
 const acpAgentResumeEnv = "DONMAI_RUNNER_TEST_ACP_RESUME"
 
+// acpAgentNoAppendAfterEnv, when set, names a marker file: a start that
+// finds it does not advertise system prompt append, and every start
+// creates it. A test that creates it first gets a program that never
+// advertises it; otherwise the first program does and later ones do not.
+const acpAgentNoAppendAfterEnv = "DONMAI_RUNNER_TEST_ACP_NO_APPEND_AFTER"
+
+// acpAgentHTTPMCPEnv, when set, makes the stand-in advertise HTTP MCP
+// servers.
+const acpAgentHTTPMCPEnv = "DONMAI_RUNNER_TEST_ACP_HTTP_MCP"
+
+// acpAgentStartsEnv, when set, names a file the stand-in appends its
+// process id to at every start.
+const acpAgentStartsEnv = "DONMAI_RUNNER_TEST_ACP_STARTS"
+
 // acpAgentReport is what the stand-in program saw.
 type acpAgentReport struct {
 	Methods []string `json:"methods"`
@@ -39,6 +53,8 @@ type acpAgentReport struct {
 	HasHome bool     `json:"hasHome"`
 	// EnvKeys are the names (never the values) in the program's environment.
 	EnvKeys []string `json:"envKeys"`
+	// NewSession is the last session/new params as received.
+	NewSession json.RawMessage `json:"newSession,omitempty"`
 }
 
 // acpAgentChild answers initialize, session/new and session/prompt; the
@@ -51,6 +67,19 @@ func acpAgentChild() {
 		report.EnvKeys = append(report.EnvKeys, key)
 	}
 	resumable := os.Getenv(acpAgentResumeEnv) != ""
+	advertiseAppend := true
+	if marker := os.Getenv(acpAgentNoAppendAfterEnv); marker != "" {
+		if _, err := os.Stat(marker); err == nil { //nolint:gosec // G703: the test names the marker path.
+			advertiseAppend = false
+		}
+		_ = os.WriteFile(marker, nil, 0o600) //nolint:gosec // G703: the test names the marker path.
+	}
+	if starts := os.Getenv(acpAgentStartsEnv); starts != "" {
+		if f, err := os.OpenFile(starts, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil { //nolint:gosec // G304: the test names the file.
+			_, _ = f.WriteString(strconv.Itoa(os.Getpid()) + "\n")
+			_ = f.Close()
+		}
+	}
 	save := func() {
 		if path := os.Getenv(acpAgentReportEnv); path != "" {
 			if resumable {
@@ -76,26 +105,40 @@ func acpAgentChild() {
 			continue
 		}
 		report.Methods = append(report.Methods, msg.Method)
+		if msg.Method == "session/new" {
+			var raw struct {
+				Params json.RawMessage `json:"params"`
+			}
+			_ = json.Unmarshal(in.Bytes(), &raw)
+			report.NewSession = raw.Params
+		}
 		save()
 		reply := func(result any) {
 			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": result})
 		}
 		switch msg.Method {
 		case "initialize":
-			sessionCaps := map[string]any{"systemPrompt": map[string]any{}}
+			sessionCaps := map[string]any{}
+			if advertiseAppend {
+				sessionCaps["systemPrompt"] = map[string]any{}
+			}
 			if resumable {
 				sessionCaps["resume"] = map[string]any{}
+			}
+			agentCaps := map[string]any{
+				"loadSession": false, "promptCapabilities": map[string]any{},
+				"sessionCapabilities": sessionCaps,
+			}
+			if os.Getenv(acpAgentHTTPMCPEnv) != "" {
+				agentCaps["mcpCapabilities"] = map[string]any{"http": true}
 			}
 			reply(map[string]any{
 				"protocolVersion": acp.ProtocolVersion,
 				// Every session the runner composes appends instructions, which
 				// reach the program only when it advertises system prompt append.
-				"agentCapabilities": map[string]any{
-					"loadSession": false, "promptCapabilities": map[string]any{},
-					"sessionCapabilities": sessionCaps,
-				},
-				"authMethods": []any{},
-				"agentInfo":   map[string]any{"name": "runner-test-agent", "version": "0.0.1"},
+				"agentCapabilities": agentCaps,
+				"authMethods":       []any{},
+				"agentInfo":         map[string]any{"name": "runner-test-agent", "version": "0.0.1"},
 			})
 		case "session/new":
 			reply(map[string]any{"sessionId": "runner-test-session"})
