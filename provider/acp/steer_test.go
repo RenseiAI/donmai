@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -221,5 +222,106 @@ func TestSteer_WhileAPermissionRequestIsPending(t *testing.T) {
 				t.Fatalf("Prompt: %v", err)
 			}
 		})
+	}
+}
+
+// promptText is the first text block of a session/prompt frame.
+func promptText(t *testing.T, m map[string]json.RawMessage) string {
+	t.Helper()
+	var p struct {
+		Prompt []struct {
+			Text string `json:"text"`
+		} `json:"prompt"`
+	}
+	if err := json.Unmarshal(m["params"], &p); err != nil || len(p.Prompt) == 0 {
+		t.Fatalf("prompt frame params = %s (%v)", m["params"], err)
+	}
+	return p.Prompt[0].Text
+}
+
+// TestSteer_WaitsForTheTurnsOwnWrite: while the turn is registered but its
+// own session/prompt is not written yet, a steering prompt is not admitted,
+// so it can never reach the agent before the turn it steers (an idle agent
+// would run it as a turn of its own). Once the turn's prompt is written,
+// the steering prompt follows it.
+func TestSteer_WaitsForTheTurnsOwnWrite(t *testing.T) {
+	t.Parallel()
+	held := make(chan struct{})
+	release := make(chan struct{})
+	admitted := make(chan struct{}, 1)
+	pa := newPipeAgent(t, nil)
+	var once sync.Once
+	acp.SetBeforeTurnWriteHook(pa.client, func() {
+		once.Do(func() {
+			close(held)
+			<-release
+		})
+	})
+	acp.SetAfterSteerAdmittedHook(pa.client, func() { admitted <- struct{}{} })
+	pa.initialize(`{}`)
+	ctx := context.Background()
+	turn := promptAsync(ctx, pa.client, "s1", "turn")
+	<-held
+	steered := steerAsync(ctx, pa.client, "s1", "steer")
+	select {
+	case <-admitted:
+		close(release)
+		t.Fatal("the steering prompt was admitted before the turn's own prompt was written")
+	case err := <-steered:
+		close(release)
+		t.Fatalf("Steer = %v before the turn's prompt was written", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	tm := pa.recvWhere(isPrompt)
+	sm := pa.recvWhere(isPrompt)
+	if got := promptText(t, tm) + "," + promptText(t, sm); got != "turn,steer" {
+		t.Fatalf("prompt order on the wire = %s, want turn,steer", got)
+	}
+	answerTurn(pa, sm)
+	if err := waitErr(t, steered); err != nil {
+		t.Fatalf("Steer: %v", err)
+	}
+	answerTurn(pa, tm)
+	if err := waitErr(t, turn); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+}
+
+// TestSteer_PermissionRequestWhileTheSteerIsUnanswered: a permission request
+// the agent sends while a steering prompt is written and unanswered is
+// answered by the handler at once, not refused and not held behind the
+// steering prompt, which is then still delivered.
+func TestSteer_PermissionRequestWhileTheSteerIsUnanswered(t *testing.T) {
+	t.Parallel()
+	var calls atomicCounter
+	pa := newPipeAgent(t, func(o *acp.Options) {
+		o.RequestPermission = func(_ context.Context, req acp.RequestPermissionRequest) (acp.PermissionOutcome, error) {
+			calls.add()
+			return acp.Selected(req.Options[0].OptionID), nil
+		}
+	})
+	pa.initialize(`{}`)
+	ctx := context.Background()
+	turn := promptAsync(ctx, pa.client, "s1", "turn")
+	tm := pa.recvWhere(isPrompt)
+	steered := steerAsync(ctx, pa.client, "s1", "steer")
+	sm := pa.recvWhere(isPrompt)
+	pa.send(`{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t"},"options":[{"optionId":"ok","name":"OK","kind":"allow_once"}]}}`)
+	if ans := pa.recvWhere(hasID(`"p1"`)); !strings.Contains(string(ans["result"]), `"ok"`) || calls.get() != 1 {
+		t.Fatalf("permission answer = %s, handler calls %d; want the handler's choice", ans["result"], calls.get())
+	}
+	select {
+	case err := <-steered:
+		t.Fatalf("Steer = %v before its answer", err)
+	default:
+	}
+	answerTurn(pa, sm)
+	if err := waitErr(t, steered); err != nil {
+		t.Fatalf("Steer: %v", err)
+	}
+	answerTurn(pa, tm)
+	if err := waitErr(t, turn); err != nil {
+		t.Fatalf("Prompt: %v", err)
 	}
 }

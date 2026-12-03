@@ -14,3 +14,9 @@ func SetAfterTurnAnswerHook(c *Client, f func()) { c.testAfterTurnAnswer = f }
 // first admission check and before it rechecks under the lock, so tests can
 // answer the turn in that window. Set it before the client is used.
 func SetAfterSteerAdmittedHook(c *Client, f func()) { c.testAfterSteerAdmitted = f }
+
+// SetBeforeTurnWriteHook installs a function that Prompt runs after the turn
+// is registered and before its session/prompt is written, so tests can
+// steer while the turn's own request is not on the wire yet. Set it before
+// the client is used.
+func SetBeforeTurnWriteHook(c *Client, f func()) { c.testBeforeTurnWrite = f }
