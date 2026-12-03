@@ -10,7 +10,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ### Fixes
 
-- Setup no longer waits forever on `git remote get-url origin`, the command it uses to suggest a repository. The command now has a 3-second limit, runs with input closed and terminal prompts turned off, and is stopped together with any process it started when the limit passes. Setup then prints one line that says whether the command did not finish in time or found no `origin` remote, suggests no repository, and goes on to the next question. A suggestion that is found is shown as before.
+- Setup no longer waits forever on `git remote get-url origin`, the command it uses to suggest a repository. The command now has a 10-second limit, runs with input closed and terminal prompts turned off, and is stopped together with any process it started when the limit passes. Setup then prints one line that says whether the command did not finish in time, git is not available, or there is no `origin` remote, suggests no repository, and goes on to the next question. A suggestion that is found is shown as before.
 
 ## v0.73.24 — 2026-12-03
 

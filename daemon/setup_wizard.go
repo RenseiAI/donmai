@@ -25,11 +25,15 @@ import (
 const (
 	// gitRemoteSuggestionTimeout bounds the "git remote get-url origin" call
 	// that suggests a repository. The command only reads local git config,
-	// so it normally answers in milliseconds; a git that hangs (a stale
-	// network mount, a broken install) must not hold setup. When the limit
-	// passes, setup stops git and its process group, says so in one line,
-	// and goes on with no suggestion.
-	gitRemoteSuggestionTimeout = 3 * time.Second
+	// so it normally answers in milliseconds, but a cold first start of the
+	// system git on macOS has been seen to take more than 5 seconds, and a
+	// healthy machine must keep its suggestion. A real hang (a stale network
+	// mount, a broken install) is cut at 10 seconds: setup stops git and its
+	// process group, says so in one line, and goes on with no suggestion.
+	// A git stuck in an uninterruptible system call (a hung network mount)
+	// cannot be ended by any signal, so waiting for it can still block
+	// there; the limit covers every hang a signal can end.
+	gitRemoteSuggestionTimeout = 10 * time.Second
 	// gitRemoteSuggestionWaitDelay is how long setup waits for git's output
 	// pipes to close after stopping it, before it moves on regardless.
 	gitRemoteSuggestionWaitDelay = 200 * time.Millisecond
@@ -845,6 +849,8 @@ func suggestedGitRemote(out io.Writer, opts WizardOptions) string {
 	}
 	remote, err := detectGitRemote(limit)
 	switch {
+	case errors.Is(err, exec.ErrNotFound):
+		_, _ = fmt.Fprintln(out, "  No repository suggested: git is not available.")
 	case errors.Is(err, errGitRemoteUnfinished):
 		_, _ = fmt.Fprintf(out, "  No repository suggested: %q did not finish within %s.\n", "git remote get-url origin", limit)
 	case err != nil || remote == "":

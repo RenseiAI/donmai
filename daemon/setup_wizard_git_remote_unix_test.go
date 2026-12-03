@@ -20,13 +20,15 @@ import (
 // repository suggestion against a stub git on a test PATH. A git that never
 // answers must not hold setup: the wizard reaches its next prompt, says the
 // suggestion did not finish, and leaves no git process behind. A git that
-// answers keeps the suggestion as before; a git with no remote says so.
+// answers keeps the suggestion as before; a git with no remote, or no git
+// at all, says so.
 func TestRunSetupWizard_GitRemoteSuggestionIsBounded(t *testing.T) {
 	const nextPrompt = "Add another project?"
 	cases := []struct {
 		name string
 		// body is the stub git script after its first line, which records
 		// the prompt setting git was given. STUB is replaced with its dir.
+		// Empty means no git at all: PATH holds only the empty stub dir.
 		body string
 		// limit is generous for a stub that answers at once, so only the
 		// hanging stub depends on the limit being reached.
@@ -55,6 +57,13 @@ func TestRunSetupWizard_GitRemoteSuggestionIsBounded(t *testing.T) {
 			notWant:  []string{"Detected: github.com", "did not finish"},
 		},
 		{
+			name:     "git not installed says so",
+			limit:    time.Minute,
+			answers:  []string{"n"},
+			wantLine: "  No repository suggested: git is not available.\n",
+			notWant:  []string{"Detected: github.com", "did not finish", "no git remote named origin"},
+		},
+		{
 			name: "git that never answers is stopped at the limit",
 			// The background child holds git's output pipe open, so only
 			// stopping the whole process group lets setup go on cleanly.
@@ -69,12 +78,16 @@ func TestRunSetupWizard_GitRemoteSuggestionIsBounded(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stubDir := t.TempDir()
-			script := "#!/bin/sh\nprintf '%s\\n' \"${GIT_TERMINAL_PROMPT-unset}\" > STUB/prompt\n" + tc.body
-			script = strings.ReplaceAll(script, "STUB", stubDir)
-			if err := testexec.WriteFile(filepath.Join(stubDir, "git"), []byte(script), 0o700); err != nil {
-				t.Fatal(err)
+			if tc.body == "" {
+				t.Setenv("PATH", stubDir)
+			} else {
+				script := "#!/bin/sh\nprintf '%s\\n' \"${GIT_TERMINAL_PROMPT-unset}\" > STUB/prompt\n" + tc.body
+				script = strings.ReplaceAll(script, "STUB", stubDir)
+				if err := testexec.WriteFile(filepath.Join(stubDir, "git"), []byte(script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", stubDir+":/usr/bin:/bin")
 			}
-			t.Setenv("PATH", stubDir+":/usr/bin:/bin")
 			t.Cleanup(func() { killRecordedStubProcesses(stubDir) })
 
 			answers := append([]string{
@@ -133,6 +146,9 @@ func TestRunSetupWizard_GitRemoteSuggestionIsBounded(t *testing.T) {
 			}
 			if tc.wantProject == "" && len(repos) != 0 {
 				t.Fatalf("projects = %v, want none", repos)
+			}
+			if tc.body == "" {
+				return
 			}
 			prompt, err := os.ReadFile(filepath.Join(stubDir, "prompt"))
 			if err != nil {

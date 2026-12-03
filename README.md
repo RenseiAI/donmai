@@ -132,9 +132,9 @@ From a clone of the GitHub repository, choose **2. Local file queue** in the
 wizard. Select the native profile, enter `OWNER/REPO`, choose an issue label
 (for example, `donmai`), and confirm the base branch for new pull requests.
 Setup suggests `OWNER/REPO` from `git remote get-url origin`, with a time
-limit of 3 seconds. If that command does not finish in time, or the directory
-has no `origin` remote, setup prints one line that says so, suggests no
-repository, and goes on to the next question.
+limit of 10 seconds. If that command does not finish in time, git is not
+installed, or the directory has no `origin` remote, setup prints one line that
+says so, suggests no repository, and goes on to the next question.
 The wizard verifies the repository and branch and displays the local execution
 security policy before saving it.
 
