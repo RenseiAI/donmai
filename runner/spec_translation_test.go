@@ -833,7 +833,8 @@ func TestApplyPreparedSourceAuthorityCopiesStartInBypass(t *testing.T) {
 // TestCodexReadOnlyResearchSession_RunnerListsKeepAReadOnlyShell builds the
 // lists a read-only research session (and an interview session) reaches the
 // runner with, through the runner's own translation on both code-intelligence
-// routes, into the Codex spawn plan: the shell tool stays on, so cat, rg,
+// routes and both translation paths (an interview is also translated
+// human-controlled), into the Codex spawn plan: the shell tool stays on, so cat, rg,
 // git log and git diff are possible; the sandbox is read-only without
 // network on thread/start, thread/resume and every turn/start, whatever
 // sandbox level the work asked for; and the approval bridge declines any
@@ -846,15 +847,20 @@ func TestCodexReadOnlyResearchSession_RunnerListsKeepAReadOnlyShell(t *testing.T
 	native := codeIntelDeliverySelection{Route: codeIntelDeliveryNative, Tools: []string{codeintelcontract.ToolGetRepoMap, codeintelcontract.ToolSearchSymbols}}
 	legacy := codeIntelDeliverySelection{Route: codeIntelDeliveryLegacy}
 	readOnlyNoNetwork := map[string]any{"type": "readOnly", "networkAccess": false}
+	interviewDeny := append(defaultDisallowedTools(), "AskUserQuestion", "Write", "Edit", "Task", "Bash")
 	for _, tc := range []struct {
-		name      string
-		qw        prompt.QueuedWork
-		selection codeIntelDeliverySelection
-		wantDeny  []string
+		name       string
+		qw         prompt.QueuedWork
+		selection  codeIntelDeliverySelection
+		autonomous bool
+		wantDeny   []string
 	}{
-		{"research, legacy route", prompt.QueuedWork{WorkType: "research", AllowedTools: allow, DisallowedTools: researchDeny}, legacy, append(defaultDisallowedTools(), researchDeny...)},
-		{"research, native route", prompt.QueuedWork{WorkType: "research", AllowedTools: allow, DisallowedTools: researchDeny}, native, append(defaultDisallowedTools(), researchDeny...)},
-		{"interview, native route", prompt.QueuedWork{Mode: interview.InterviewRunMode}, native, append(defaultDisallowedTools(), "AskUserQuestion", "Write", "Edit", "Task", "Bash")},
+		{"research, legacy route", prompt.QueuedWork{WorkType: "research", AllowedTools: allow, DisallowedTools: researchDeny}, legacy, true, append(defaultDisallowedTools(), researchDeny...)},
+		{"research, native route", prompt.QueuedWork{WorkType: "research", AllowedTools: allow, DisallowedTools: researchDeny}, native, true, append(defaultDisallowedTools(), researchDeny...)},
+		{"interview, native route", prompt.QueuedWork{Mode: interview.InterviewRunMode}, native, true, interviewDeny},
+		{"interview, native route, human-controlled", prompt.QueuedWork{Mode: interview.InterviewRunMode}, native, false, interviewDeny},
+		{"interview, legacy route", prompt.QueuedWork{Mode: interview.InterviewRunMode}, legacy, true, interviewDeny},
+		{"interview, legacy route, human-controlled", prompt.QueuedWork{Mode: interview.InterviewRunMode}, legacy, false, interviewDeny},
 	} {
 		for _, profile := range []struct {
 			profile PermissionProfile
@@ -863,7 +869,7 @@ func TestCodexReadOnlyResearchSession_RunnerListsKeepAReadOnlyShell(t *testing.T
 			t.Run(tc.name+", "+string(profile.level), func(t *testing.T) {
 				t.Parallel()
 				qw := QueuedWork{QueuedWork: tc.qw, PermissionProfile: profile.profile}
-				spec, err := translateSpecForCodeIntelDelivery(qw, caps, SpecInputs{Cwd: "/tmp/wt", Prompt: "do", Autonomous: true}, tc.selection, nil)
+				spec, err := translateSpecForCodeIntelDelivery(qw, caps, SpecInputs{Cwd: "/tmp/wt", Prompt: "do", Autonomous: tc.autonomous}, tc.selection, nil)
 				if err != nil {
 					t.Fatal(err)
 				}

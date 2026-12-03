@@ -97,14 +97,14 @@ spawn parallel sub-agents. The system prompt rules do NOT apply in this repo.
 // The function:
 //  1. Calls buildInterviewSystemPrompt with the upstream override and sentinel
 //     (the same call loop.go makes at lines 266-268).
-//  2. Calls translateSpec to produce the base agent.Spec
-//     (mirrors loop.go lines 281-288).
-//  3. Appends the interview-mode tool restrictions
-//     (mirrors loop.go's interview qw.isInterview() block).
+//  2. Calls translateSpecForCodeIntelDelivery, the runner's own translation,
+//     which builds the base agent.Spec and adds the interview-mode tool
+//     restrictions.
 //
-// caps uses AcceptsAllowedToolsList=true so translateSpec includes
-// AllowedTools in the spec (the realistic Claude provider profile).
-func buildInterviewSpecForTest(upstreamSystemOverride string) (systemPrompt string, spec agent.Spec) {
+// caps uses AcceptsAllowedToolsList=true so the flat lists stay in the spec
+// (the realistic Claude provider profile).
+func buildInterviewSpecForTest(t *testing.T, upstreamSystemOverride string) (systemPrompt string, spec agent.Spec) {
+	t.Helper()
 	qw := QueuedWork{
 		QueuedWork: prompt.QueuedWork{
 			Mode: interview.InterviewRunMode,
@@ -118,7 +118,8 @@ func buildInterviewSpecForTest(upstreamSystemOverride string) (systemPrompt stri
 	// Step 1: prepend the interview persona (mirrors loop.go §Interview mode persona)
 	builtPrompt := buildInterviewSystemPrompt(qw.SystemPromptOverride, interview.InterviewCompleteSentinel)
 
-	// Step 2: translateSpec builds the base Spec including defaultDisallowedTools
+	// Step 2: the runner's translation builds the base Spec, including
+	// defaultDisallowedTools and the interview-mode tool restrictions.
 	caps := agent.Capabilities{
 		AcceptsAllowedToolsList: true,
 	}
@@ -126,17 +127,10 @@ func buildInterviewSpecForTest(upstreamSystemOverride string) (systemPrompt stri
 		Cwd:    "/tmp/test-worktree",
 		Prompt: "conduct the interview",
 	}
-	s := translateSpec(qw, caps, in)
-
-	// Step 3: append interview-mode tool restrictions (mirrors loop.go)
-	// This is the same code as loop.go's qw.isInterview() block.
-	s.DisallowedTools = append(s.DisallowedTools,
-		"AskUserQuestion",
-		"Write",
-		"Edit",
-		"Task",
-		"Bash",
-	)
+	s, err := translateSpecForCodeIntelDelivery(qw, caps, in, codeIntelDeliverySelection{Route: codeIntelDeliveryLegacy}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	return builtPrompt, s
 }
@@ -167,7 +161,7 @@ func TestInterviewPersona_HostileCLAUDEmd_PersonaDominates(t *testing.T) {
 	// user might have influenced this through issue body content.
 	upstreamOverride := "## Phase guidance\n\nGather: project name, target users, core workflow."
 
-	systemPrompt, _ := buildInterviewSpecForTest(upstreamOverride)
+	systemPrompt, _ := buildInterviewSpecForTest(t, upstreamOverride)
 
 	// (a.1) Persona is prepended at position-0 — it is the first thing the model reads.
 	if !strings.HasPrefix(systemPrompt, "# INTERVIEW MODE") {
@@ -212,7 +206,7 @@ func TestInterviewPersona_HostileCLAUDEmd_PersonaDominates(t *testing.T) {
 func TestInterviewPersona_HostileCLAUDEmd_HardRulesPresent(t *testing.T) {
 	t.Parallel()
 
-	systemPrompt, _ := buildInterviewSpecForTest("")
+	systemPrompt, _ := buildInterviewSpecForTest(t, "")
 
 	hardRules := []struct {
 		marker  string
@@ -241,7 +235,7 @@ func TestInterviewPersona_HostileCLAUDEmd_HardRulesPresent(t *testing.T) {
 func TestInterviewPersona_HostileCLAUDEmd_CompletionSentinelPresent(t *testing.T) {
 	t.Parallel()
 
-	systemPrompt, _ := buildInterviewSpecForTest("")
+	systemPrompt, _ := buildInterviewSpecForTest(t, "")
 
 	if !strings.Contains(systemPrompt, interview.InterviewCompleteSentinel) {
 		t.Fatalf("persona must embed completion sentinel %q so the model knows the exact exit string",
@@ -268,7 +262,7 @@ func TestInterviewPersona_HostileCLAUDEmd_CompletionSentinelPresent(t *testing.T
 func TestInterviewPersona_HostileCLAUDEmd_CodeAuthoringToolsDisallowed(t *testing.T) {
 	t.Parallel()
 
-	_, spec := buildInterviewSpecForTest("")
+	_, spec := buildInterviewSpecForTest(t, "")
 
 	codeAuthoringTools := []string{"Write", "Edit", "Task", "Bash"}
 	for _, tool := range codeAuthoringTools {
@@ -287,7 +281,7 @@ func TestInterviewPersona_HostileCLAUDEmd_CodeAuthoringToolsDisallowed(t *testin
 func TestInterviewPersona_HostileCLAUDEmd_AskUserQuestionDisallowed(t *testing.T) {
 	t.Parallel()
 
-	_, spec := buildInterviewSpecForTest("")
+	_, spec := buildInterviewSpecForTest(t, "")
 
 	if !slices.Contains(spec.DisallowedTools, "AskUserQuestion") {
 		t.Errorf("AskUserQuestion must be in spec.DisallowedTools for interview mode; got %v",

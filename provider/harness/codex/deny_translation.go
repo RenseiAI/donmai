@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/RenseiAI/donmai/agent"
 )
@@ -209,12 +211,20 @@ func isBareBashDeny(pattern string) bool {
 
 // readingAdmitted reports whether the lists, read in the Claude grammar,
 // clearly allow unrestricted reading, the only reading a Codex shell can
-// offer: the deny list holds no Read entry of any form (bare or scoped), and
-// the allow list is empty (no allow gate), names bare Read, or is "*". An
-// allow list naming only a path-scoped Read(...), Grep or Glob does not.
+// offer: the deny list holds no Read entry of any form, and the allow list is
+// empty (no allow gate), names bare Read, or is "*". An allow list naming only
+// a path-scoped Read(...), Grep or Glob does not.
+//
+// The two sides are read differently on purpose, so that a misspelling keeps
+// the shell off. A deny counts as a Read entry when, trimmed, it starts with
+// "read" in any letter case followed by the end or by a character that is not
+// a letter or digit: bare, scoped and malformed spellings ("Read(x", "Read*",
+// "Read (x)", "read") all count, while another tool whose name merely starts
+// with those letters ("ReadMcpResource") does not. An allow entry opens the
+// shell only when it is exactly "Read" or "*" after trimming.
 func readingAdmitted(cfg *agent.PermissionConfig) bool {
 	for _, deny := range cfg.DisallowPatterns {
-		if name, _, _ := splitToolPattern(strings.TrimSpace(deny)); name == "Read" {
+		if isReadDeny(deny) {
 			return false
 		}
 	}
@@ -227,6 +237,20 @@ func readingAdmitted(cfg *agent.PermissionConfig) bool {
 		}
 	}
 	return false
+}
+
+// isReadDeny reports a deny entry readingAdmitted counts as a Read deny.
+func isReadDeny(deny string) bool {
+	deny = strings.TrimSpace(deny)
+	if len(deny) < len("read") || !strings.EqualFold(deny[:len("read")], "read") {
+		return false
+	}
+	rest := deny[len("read"):]
+	if rest == "" {
+		return true
+	}
+	next, _ := utf8.DecodeRuneInString(rest)
+	return !unicode.IsLetter(next) && !unicode.IsDigit(next)
 }
 
 // threadConfig is the thread/start and thread/resume `config` override.
