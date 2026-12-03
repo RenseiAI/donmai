@@ -99,6 +99,36 @@ func TestResume_RefusalRememberedForTheSession(t *testing.T) {
 	}
 }
 
+// TestResume_RefusalRememberedOnAProviderThatAsked: a provider that did not
+// open the session starts the program to ask, once; when the answer
+// advertises neither method, its next Resume of that session returns the
+// same refusal without starting the program again.
+func TestResume_RefusalRememberedOnAProviderThatAsked(t *testing.T) {
+	t.Parallel()
+	f, sid := resumeFixture(t, "", "say stored")
+	fresh, err := New(Options{ClientInfo: testClient, BinaryPath: f.program, StopGrace: f.provider.stopGrace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := filepath.Join(t.TempDir(), "runs")
+	spec := f.spec("", "say asked")
+	spec.Env[stubRunsEnv] = runs
+	_, first := fresh.Resume(injectCtx(t), sid, spec)
+	if !errors.Is(first, agent.ErrUnsupported) || !errors.Is(first, agent.ErrSpawnFailed) {
+		t.Fatalf("first Resume = %v, want ErrUnsupported under ErrSpawnFailed", first)
+	}
+	if n := runCount(t, runs); n != 1 {
+		t.Fatalf("the first Resume started the program %d times, want 1", n)
+	}
+	_, second := fresh.Resume(injectCtx(t), sid, spec)
+	if second == nil || second.Error() != first.Error() {
+		t.Fatalf("second Resume = %v, want %v", second, first)
+	}
+	if n := runCount(t, runs); n != 1 {
+		t.Fatalf("the program was started %d times across both Resumes, want 1", n)
+	}
+}
+
 // TestNoReopenMemory_Bounded: the memory keeps at most
 // maxRememberedNoReopen ids and forgets the oldest first.
 func TestNoReopenMemory_Bounded(t *testing.T) {
