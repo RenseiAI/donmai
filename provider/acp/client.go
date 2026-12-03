@@ -147,6 +147,9 @@ type Client struct {
 	// testAfterTurnAnswer, set only by tests, runs in Prompt after the
 	// turn's answer has been read and before the turn is released.
 	testAfterTurnAnswer func()
+	// testAfterSteerAdmitted, set only by tests, runs in Steer after the
+	// first admission check and before the recheck under the lock.
+	testAfterSteerAdmitted func()
 	// unansweredSteers counts, per session, steering prompts settled
 	// without an answer because their turn ended first; guarded by mu.
 	unansweredSteers map[string]int

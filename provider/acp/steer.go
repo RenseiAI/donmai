@@ -86,6 +86,9 @@ func (c *Client) Steer(ctx context.Context, req PromptRequest) error {
 		return fmt.Errorf("acp: steer: %w: %w", ErrNotSent, c.closeErr)
 	}
 
+	if c.testAfterSteerAdmitted != nil {
+		c.testAfterSteerAdmitted()
+	}
 	id := c.nextID.Add(1)
 	ch := make(chan inbound, 1)
 	c.mu.Lock()

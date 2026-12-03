@@ -302,15 +302,25 @@ func runStubAgent(script string) int {
 	return 0
 }
 
+// stubSaveMu serializes a stub process's report writes: the snapshot is
+// taken and renamed into place under it, so concurrent request goroutines
+// never share the temporary file and the last rename carries the newest
+// snapshot. The temporary name carries the process id, so two stub
+// processes of one test (a resumed session beside the old one) never share
+// it either; each rename replaces the report whole.
+var stubSaveMu sync.Mutex
+
 func (a *stubAgent) save() {
 	path := os.Getenv(stubReportEnv)
 	if path == "" {
 		return
 	}
+	stubSaveMu.Lock()
+	defer stubSaveMu.Unlock()
 	a.mu.Lock()
 	b, _ := json.Marshal(a.report)
 	a.mu.Unlock()
-	tmp := path + ".tmp"
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
 	if os.WriteFile(tmp, b, 0o600) == nil { //nolint:gosec // G703: the test names the report path.
 		_ = os.Rename(tmp, path) //nolint:gosec // G703: as above.
 	}

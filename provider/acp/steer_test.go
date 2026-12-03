@@ -123,3 +123,42 @@ func TestSteer_ContextEndsAfterSending(t *testing.T) {
 		t.Fatalf("Prompt: %v", err)
 	}
 }
+
+// TestSteer_RecheckedWhenTheTurnIsAnsweredWhileAdmitting: a turn answered
+// after Steer's first admission check and before it registers the steering
+// prompt is caught by the recheck under the lock: nothing is written.
+func TestSteer_RecheckedWhenTheTurnIsAnsweredWhileAdmitting(t *testing.T) {
+	t.Parallel()
+	pa := newPipeAgent(t, nil)
+	admitted, proceed := make(chan struct{}), make(chan struct{})
+	acp.SetAfterSteerAdmittedHook(pa.client, func() {
+		close(admitted)
+		<-proceed
+	})
+	answered, release := make(chan struct{}), make(chan struct{})
+	acp.SetAfterTurnAnswerHook(pa.client, func() {
+		close(answered)
+		<-release
+	})
+	pa.initialize(`{}`)
+	turn := promptAsync(context.Background(), pa.client, "s1", "turn")
+	tm := pa.recv()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	steered := steerAsync(ctx, pa.client, "s1", "steer")
+	<-admitted
+	// The turn's answer is read while Steer sits between its two checks;
+	// the turn stays registered until release.
+	answerTurn(pa, tm)
+	<-answered
+	close(proceed)
+	err := waitErr(t, steered)
+	close(release)
+	if err := waitErr(t, turn); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	if !errors.Is(err, acp.ErrTurnAnswered) || !errors.Is(err, acp.ErrNotSent) {
+		t.Fatalf("Steer answered during admission = %v, want ErrTurnAnswered before sending", err)
+	}
+	pa.expectSilence(100 * time.Millisecond)
+}
