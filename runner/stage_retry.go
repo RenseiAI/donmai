@@ -56,9 +56,21 @@ func spawnRetryAllowed(qw QueuedWork, attempt int, err error) bool {
 // deliveryUnsupported reports whether err carries a typed delivery refusal
 // with code delivery_unsupported, from prompt or tool/lifecycle adaptation.
 func deliveryUnsupported(err error) bool {
-	if agent.IsPromptAdaptationError(err, agent.PromptDenialDeliveryUnsupported) {
-		return true
+	_, _, ok := deliveryDenial(err)
+	return ok
+}
+
+// deliveryDenial returns the code and channel of the typed delivery
+// refusal with code delivery_unsupported that err carries, from prompt or
+// tool/lifecycle adaptation, or false when it carries none.
+func deliveryDenial(err error) (code, channel string, ok bool) {
+	var prompt *agent.PromptAdaptationError
+	if errors.As(err, &prompt) && prompt.Code == agent.PromptDenialDeliveryUnsupported {
+		return string(prompt.Code), string(prompt.Channel), true
 	}
 	var tool *agent.ToolAdaptationError
-	return errors.As(err, &tool) && tool.Code == agent.ToolDenialDeliveryUnsupported
+	if errors.As(err, &tool) && tool.Code == agent.ToolDenialDeliveryUnsupported {
+		return string(tool.Code), string(tool.Channel), true
+	}
+	return "", "", false
 }

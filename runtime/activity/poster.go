@@ -567,6 +567,12 @@ type payload struct {
 	// otherwise.
 	ContextKey   string `json:"contextKey,omitempty"`
 	ContextValue string `json:"contextValue,omitempty"`
+	// NoticeCode / NoticeData carry a notice's code and its allowed raw
+	// data, next to its text in Content. Set only for a notice whose code
+	// is on agent.WireNoticeKeys, with only the keys listed for it;
+	// omitted otherwise.
+	NoticeCode string            `json:"noticeCode,omitempty"`
+	NoticeData map[string]string `json:"noticeData,omitempty"`
 }
 
 // postActivity issues one POST to /api/sessions/<id>/activity. Returns:
@@ -917,6 +923,7 @@ func mapEvent(ev agent.Event, ts time.Time, providerName string, durationMs int6
 			out.Type = "context"
 		}
 		out.Content = text
+		out.NoticeCode, out.NoticeData = agent.WireNotice(e)
 		return out, true
 	case agent.InteractiveRequestEvent:
 		out.Type = "context"

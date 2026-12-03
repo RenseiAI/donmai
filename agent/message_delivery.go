@@ -5,7 +5,9 @@ import "fmt"
 // MessageDeliveryNoticeCode is the NoticeEvent.Code with which a runner
 // reports a message for a running session that it accepted but could not
 // confirm as delivered. Raw carries the outcome, its reason and the
-// message's delivery id; it never carries the message's text.
+// message's delivery id (and, for a session refused a wake by a typed
+// capability denial, the denial code and channel); it never carries the
+// message's text.
 const MessageDeliveryNoticeCode = "message_delivery"
 
 // MessageDeliveryOutcome names what became of an accepted message that was
@@ -26,10 +28,11 @@ const (
 // The fixed phrases a message-delivery notice's text begins with, one per
 // outcome, followed by ": " and the reason. A client may match a notice's
 // text on its prefix to tell the outcomes apart: the phrases are stable,
-// plain lowercase ASCII, and neither contains the other. Match on them
-// because the activity wire carries a notice's text and severity only:
-// its Code (MessageDeliveryNoticeCode) and Raw (outcome, reason and
-// delivery id) are not carried there today. A message not delivered may be
+// plain lowercase ASCII, and neither contains the other. The activity
+// wire also carries the notice's code as noticeCode and its raw data, the
+// keys WireNoticeKeys lists for MessageDeliveryNoticeCode, as noticeData,
+// so a client that reads those can tell which message (deliveryId) had
+// which outcome without matching the text. A message not delivered may be
 // sent again; a message whose delivery is unknown must not be.
 const (
 	MessageNotDeliveredPhrase    = "message not delivered"
@@ -52,4 +55,16 @@ func MessageDeliveryNotice(outcome MessageDeliveryOutcome, reason, deliveryID st
 		Text:     text,
 		Raw:      map[string]string{"outcome": string(outcome), "reason": reason, "deliveryId": deliveryID},
 	}
+}
+
+// MessageDeliveryDeniedNotice is the not-delivered notice for an idle
+// session that could not be woken because the program lacks a capability
+// the wake needs: MessageDeliveryNotice's, whose raw data also carries
+// denial (the typed denial code) and channel (the denied channel).
+func MessageDeliveryDeniedNotice(reason, deliveryID, denial, channel string) NoticeEvent {
+	n := MessageDeliveryNotice(MessageNotDelivered, reason, deliveryID)
+	if raw, ok := n.Raw.(map[string]string); ok {
+		raw["denial"], raw["channel"] = denial, channel
+	}
+	return n
 }
