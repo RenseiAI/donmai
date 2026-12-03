@@ -28,7 +28,13 @@ func translateInstructions(spec agent.Spec) agent.TranslationReport {
 		}
 		add(line)
 	}
-	if requested := requestedSandboxMode(spec); readOnlyShell(spec) {
+	if requested := requestedSandboxMode(spec); readShellProfile(spec) {
+		add(agent.TranslationLine{
+			Instruction: agent.InstructionSandbox, Requested: requested, Outcome: agent.TranslationApproximated,
+			Native: "thread/start, thread/resume and turn/start permissions=" + codexReadShellProfileID + " (extends :read-only, network off, denied read paths none)",
+			Note:   "tightened: the tool-permission lists forbid running commands but admit reading outside the denied paths, and Codex reads files only through its shell",
+		})
+	} else if readOnlyShell(spec) {
 		add(agent.TranslationLine{
 			Instruction: agent.InstructionSandbox, Requested: requested, Outcome: agent.TranslationApproximated,
 			Native: "thread/start.sandbox=read-only, turn/start.sandboxPolicy=readOnly without network",

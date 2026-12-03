@@ -51,6 +51,15 @@ func readOnlyShell(spec agent.Spec) bool {
 	return err == nil && deny.readOnlyShell
 }
 
+// readShellProfile reports whether the forced read-only shell runs under the
+// permission profile (the lists also deny reading some paths). Its requests
+// select the profile with `permissions` and carry no sandbox or
+// sandboxPolicy.
+func readShellProfile(spec agent.Spec) bool {
+	deny, err := translateDenies(spec)
+	return err == nil && deny.usesProfile()
+}
+
 // resolveSandboxMode is the codex thread/start sandbox parameter: the
 // requested mode, or read-only when the lists force a read-only shell.
 func resolveSandboxMode(spec agent.Spec) string {
@@ -147,7 +156,9 @@ func threadStartParams(spec agent.Spec, deny denyPlan) map[string]any {
 	if config := deny.threadConfig(); config != nil {
 		params["config"] = config
 	}
-	if mode := resolveSandboxMode(spec); mode != "" {
+	if deny.usesProfile() {
+		params["permissions"] = codexReadShellProfileID
+	} else if mode := resolveSandboxMode(spec); mode != "" {
 		params["sandbox"] = mode
 	}
 	return params
@@ -161,7 +172,10 @@ func threadResumeParams(threadID string, deny denyPlan) map[string]any {
 	if config := deny.threadConfig(); config != nil {
 		params["config"] = config
 	}
-	if deny.readOnlyShell {
+	switch {
+	case deny.usesProfile():
+		params["permissions"] = codexReadShellProfileID
+	case deny.readOnlyShell:
 		params["sandbox"] = "read-only"
 	}
 	return params
@@ -208,7 +222,10 @@ func turnStartParams(threadID string, spec agent.Spec, input []map[string]any) m
 	if spec.Effort != "" {
 		params["effort"] = string(spec.Effort)
 	}
-	if policy := resolveSandboxPolicy(spec); policy != nil {
+	// A per-turn sandboxPolicy would replace the read-only shell's profile.
+	if readShellProfile(spec) {
+		params["permissions"] = codexReadShellProfileID
+	} else if policy := resolveSandboxPolicy(spec); policy != nil {
 		params["sandboxPolicy"] = policy
 	}
 	if len(spec.ResponseSchema) > 0 {

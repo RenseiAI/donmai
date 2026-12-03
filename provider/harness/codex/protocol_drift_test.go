@@ -121,6 +121,9 @@ func TestCodexRequestParamDrift(t *testing.T) {
 	readOnly := spec
 	readOnly.PermissionConfig = &agent.PermissionConfig{DisallowPatterns: []string{"Bash"}}
 	readOnlyPlan := NewSpawnPlan(readOnly)
+	profiled := spec
+	profiled.PermissionConfig = &agent.PermissionConfig{DisallowPatterns: []string{"Bash", "Read(~/.ssh/**)"}}
+	profiledPlan := NewSpawnPlan(profiled)
 	for _, request := range []struct {
 		method string
 		params map[string]any
@@ -133,6 +136,9 @@ func TestCodexRequestParamDrift(t *testing.T) {
 		{method: "thread/start", params: readOnlyPlan.ThreadStart, must: []string{"sandbox"}},
 		{method: "thread/resume", params: readOnlyPlan.ThreadResume, must: []string{"threadId", "sandbox"}},
 		{method: "turn/start", params: readOnlyPlan.TurnStart, must: []string{"sandboxPolicy"}},
+		{method: "thread/start", params: profiledPlan.ThreadStart, must: []string{"config", "permissions"}},
+		{method: "thread/resume", params: profiledPlan.ThreadResume, must: []string{"threadId", "config", "permissions"}},
+		{method: "turn/start", params: profiledPlan.TurnStart, must: []string{"permissions"}},
 	} {
 		known := inventory.RequestParams[request.method]
 		if len(known) == 0 {
