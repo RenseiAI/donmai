@@ -49,6 +49,10 @@
 //   - advertises the subagents capability only when [Options.Subagents] is
 //     set, and types the agent's subagent_update announcements and the
 //     "session" content of its tool calls whether or not it was advertised;
+//   - reads the older model listing of a session (models in the session/new,
+//     session/load and session/resume results) and calls session/set_model,
+//     which the version 1 schema of this release no longer defines; see
+//     [SessionState.Models];
 //   - answers any other agent request with "method not found", reports
 //     unknown notifications and malformed frames, and keeps running.
 //

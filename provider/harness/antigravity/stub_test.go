@@ -34,6 +34,16 @@ package antigravity
 //	          turn is answered before it
 //	steer-queue   the turn is answered, then the steering prompt is run as
 //	          the next turn
+//	modellist  session/new also lists models the older way (stubListValues,
+//	          current stubListCurrent); session/set_model sets one
+//	modellist-bad  session/new lists models the older way, unreadably
+//	models-bad  session/new offers a model option whose values are unreadable
+//	modellist-seterror  with modellist: session/set_model fails
+//	opt-<s>, list-<s>  the model option and the older model list, each
+//	          empty, bad (unreadable), a (offers gemini-4-neon-high and -low,
+//	          current -low) or other (offers gemini-4-flash); see stubGrid
+//	models-longid  a model option with a 5000-character id and unreadable values
+//	modellist-huge  a model list whose models are a 100 KB string
 //
 // Prompts are scripted by their text:
 //
@@ -62,6 +72,10 @@ package antigravity
 //	announce-root  a child announces the root session as its own child
 //	suspended-elsewhere  an unknown session announces a child that then
 //	          speaks; the root's only message is a suspension notice
+//	subagent-repeat-id  when the client advertised subagents: a child and a
+//	          grandchild whose tool calls repeat their parent's ids
+//	subagent-slash-ids  when the client advertised subagents: children "a"
+//	          and "a/b" whose call ids would read the same unescaped
 //	suspended-error     an error answer whose data carries TOS_VIOLATION
 //	validation-error    an error answer whose data carries VALIDATION_REQUIRED
 //	subscription-error  an error answer whose data carries SUBSCRIPTION_REQUIRED
@@ -131,6 +145,8 @@ type stubReport struct {
 	// Ran lists every prompt text the stub ran, as a turn or folded into
 	// one.
 	Ran []string `json:"ran"`
+	// ModelSets lists the modelId of every session/set_model.
+	ModelSets []string `json:"modelSets"`
 }
 
 // stubHold is how long a "hold" turn waits for a steering prompt.
@@ -432,6 +448,13 @@ func (a *stubAgent) request(m stubMsg) {
 			a.fail(m.ID, -32000, msg)
 			return
 		}
+		if res, ok := stubModelSurfaces(a.flags); ok {
+			if a.flags["resume"] || a.flags["load"] {
+				res["sessionId"] = fmt.Sprintf("stub-session-%d", os.Getpid())
+			}
+			a.result(m.ID, res)
+			return
+		}
 		if a.flags["resume"] || a.flags["load"] {
 			a.result(m.ID, map[string]any{"sessionId": fmt.Sprintf("stub-session-%d", os.Getpid())})
 			return
@@ -442,6 +465,9 @@ func (a *stubAgent) request(m stubMsg) {
 		}
 		a.result(m.ID, map[string]any{"sessionId": "stub-session-1"})
 	case "session/set_config_option":
+		if a.gridSetConfig(m) {
+			return
+		}
 		var p struct {
 			ConfigID string `json:"configId"`
 			Value    string `json:"value"`
@@ -460,6 +486,8 @@ func (a *stubAgent) request(m stubMsg) {
 		default:
 			a.result(m.ID, map[string]any{"configOptions": stubConfigOptions(p.Value)})
 		}
+	case "session/set_model":
+		a.setModel(m)
 	case "session/prompt":
 		if a.steer(m) {
 			return
@@ -599,6 +627,10 @@ func (a *stubAgent) prompt(m stubMsg) {
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 30, "size": 100, "cost": map[string]any{"amount": 0.4, "currency": "USD"}})
 		a.chunk(sid, "m1", "Done.")
 		end("end_turn")
+	case text == "subagent-repeat-id":
+		a.repeatIDs(sid, end)
+	case text == "subagent-slash-ids":
+		a.slashedIDs(sid, end)
 	case text == "cost-eur":
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 0.3, "currency": "USD"}})
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 1, "currency": "EUR"}})

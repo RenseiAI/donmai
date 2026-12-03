@@ -17,6 +17,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 - Cache writes now count at full weight toward the token cap by default (`cacheWriteWeight` 1.0); they counted as nothing before, so an existing session that rebuilds its cache reaches the same cap sooner. Cache reads keep their default weight of 0.1 (`cacheReadWeight`).
 
+### Fixes
+
+- The model gateway no longer reports an abnormal model turn as a clean finish. A Chat Completions reply whose upstream finish reason is an error, unknown or missing is now served as a 502 error; a streamed one ends with an error object and `finish_reason: "error"`, on a chunk of its own after any content. A stream that stopped before any finish reason ends with a terminal whose message says the stream ended without a finish reason, so a client that retries transient stream drops retries it; an abnormal finish the upstream reported does not read as such a drop. A Responses reply with an error, unknown or missing finish is never `completed`: it is `failed` with an error object (or `response.failed` when streamed), or a 502 when the upstream reply cannot be represented. Finish values that OpenAI-compatible providers document are matched without regard to case and read as their documented class: for example `eos` as a stop, `model_length` as a length truncation, `sensitive` as a content filter. The raw value of an unrecognized finish is logged once per reply or stream.
+
 ## v0.73.23 — 2026-12-02
 
 ### Chores

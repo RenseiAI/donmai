@@ -221,7 +221,29 @@ const (
 	FinishLength        FinishReason = "length"
 	FinishContentFilter FinishReason = "content_filter"
 	FinishError         FinishReason = "error"
+	// FinishUnknown records an upstream that ended a turn with a finish
+	// reason no codec recognizes, or without one. It is abnormal: no surface
+	// may serve it as a clean stop.
+	FinishUnknown FinishReason = "unknown"
 )
+
+// FinishReasons lists every canonical finish reason, so a test can require
+// each codec to classify all of them.
+func FinishReasons() []FinishReason {
+	return []FinishReason{FinishStop, FinishToolCalls, FinishLength, FinishContentFilter, FinishError, FinishUnknown}
+}
+
+// Normal reports whether finish ends a turn the model completed on its own
+// terms: a stop, tool calls, or a documented truncation (length, content
+// filter). An error, an unknown or a missing finish is abnormal.
+func (f FinishReason) Normal() bool {
+	switch f {
+	case FinishStop, FinishToolCalls, FinishLength, FinishContentFilter:
+		return true
+	default:
+		return false
+	}
+}
 
 // Usage is the token accounting an upstream reports. Cache fields are populated
 // only where the upstream reports them.
