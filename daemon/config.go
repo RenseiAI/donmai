@@ -701,14 +701,19 @@ type AntigravityHarnessConfig struct {
 	// states it to every worker it spawns (DONMAI_ANTIGRAVITY_PROGRAM), so
 	// a session's provider runs the same program. Read at daemon start.
 	BinaryPath string `yaml:"binaryPath,omitempty" json:"binaryPath,omitempty"`
-	// UsageReadIntervalSeconds turns on a periodic login and usage read
-	// every this many seconds, the first one interval after the daemon
-	// starts. Absent or zero means no periodic read: the program is read
-	// only on demand and when a session starts. There is no default
-	// interval. A value is refused below 300 (the contract's five-minute
-	// refresh bound) or above the largest duration the daemon can hold.
-	// Read at daemon start.
-	UsageReadIntervalSeconds int64 `yaml:"usageReadIntervalSeconds,omitempty" json:"usageReadIntervalSeconds,omitempty"`
+	// UsageReadIntervalSeconds is the host's say in the periodic login and
+	// usage read (computeAntigravityReadInterval). Absent (nil) states no
+	// local opinion: a pushed interval applies, and a standalone or
+	// never-governed host has no periodic read. An explicit 0 switches the
+	// periodic read off. 300 or more slows a pushed interval to this one,
+	// and alone sets the interval on a standalone or never-governed host;
+	// on a host where every registration is governed it never starts a
+	// periodic read by itself. The read is otherwise only on demand and
+	// when a session starts. There is no default interval. A value is
+	// refused below 300 (the contract's five-minute refresh bound) or above
+	// the largest duration the daemon can hold. A pointer, so that a
+	// rewrite of daemon.yaml keeps an explicit 0. Read at daemon start.
+	UsageReadIntervalSeconds *int64 `yaml:"usageReadIntervalSeconds,omitempty" json:"usageReadIntervalSeconds,omitempty"`
 }
 
 // RepoKeeperConfig configures the per-host repository keeper. The zero value
@@ -1395,7 +1400,7 @@ func validateConfig(c *Config) error {
 	if p := c.Harness.Antigravity.BinaryPath; p != "" && !filepath.IsAbs(p) {
 		return errors.New("harness.antigravity.binaryPath must be an absolute path")
 	}
-	if s := c.Harness.Antigravity.UsageReadIntervalSeconds; s != 0 && (s < antigravityMinReadIntervalSeconds || s > antigravityMaxReadIntervalSeconds) {
+	if s := c.Harness.Antigravity.UsageReadIntervalSeconds; s != nil && *s != 0 && !validAntigravityReadInterval(*s) {
 		return fmt.Errorf("harness.antigravity.usageReadIntervalSeconds must be 0 (no periodic read) or between %d and %d", antigravityMinReadIntervalSeconds, antigravityMaxReadIntervalSeconds)
 	}
 	for harness, homes := range c.QuotaProbeHomes {

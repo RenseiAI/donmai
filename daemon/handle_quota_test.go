@@ -338,18 +338,22 @@ func TestDaemon_QuotaProbesDefaultDisabled(t *testing.T) {
 		agent.UsageHarnessAntigravity: "/bin/false",
 	}})
 	probes := dOpts.quotaProbes()
-	// Antigravity has no periodic read without a configured interval:
-	// there is no default one.
-	if len(probes) != 2 || probes[agent.UsageHarnessAntigravity] != nil {
-		t.Fatalf("configured quota probes = %d, want codex and claude and no periodic Antigravity read", len(probes))
+	// The Antigravity probe exists whenever the program is known; it is
+	// never due while no interval is in force, and there is no default one.
+	if len(probes) != 3 || probes[agent.UsageHarnessAntigravity] == nil {
+		t.Fatalf("configured quota probes = %d, want codex, claude and antigravity", len(probes))
 	}
 	for _, harness := range []string{agent.UsageHarnessCodex, agent.UsageHarnessClaude} {
 		if probes[harness] == nil {
 			t.Errorf("no probe for %s", harness)
 		}
 	}
-	dOpts.config = &Config{Harness: HarnessConfig{Antigravity: AntigravityHarnessConfig{UsageReadIntervalSeconds: 3600}}}
-	if probes := dOpts.quotaProbes(); probes[agent.UsageHarnessAntigravity] == nil {
-		t.Error("no periodic Antigravity read with harness.antigravity.usageReadIntervalSeconds set")
+	if interval := dOpts.antigravityReadInterval(); interval != 0 {
+		t.Errorf("antigravity read interval with nothing configured = %v, want none", interval)
+	}
+	hour := int64(3600)
+	dOpts.config = &Config{Harness: HarnessConfig{Antigravity: AntigravityHarnessConfig{UsageReadIntervalSeconds: &hour}}}
+	if interval := dOpts.antigravityReadInterval(); interval != time.Hour {
+		t.Errorf("antigravity read interval with harness.antigravity.usageReadIntervalSeconds 3600 = %v, want 1h", interval)
 	}
 }

@@ -957,6 +957,14 @@ type HostObservationMark struct {
 	// Refused is set while the login's account is refused: the daemon
 	// runs its program again only for a rescan that asks to retry it.
 	Refused bool `json:"refused,omitempty"`
+	// UsageReadIntervalSeconds is the Antigravity login's periodic read
+	// interval in force, in seconds (0: no periodic read); nil on every
+	// other item.
+	UsageReadIntervalSeconds *int64 `json:"usageReadIntervalSeconds,omitempty"`
+	// UsageReadIntervalSource says who decided that interval: "policy" (a
+	// pushed value), "host" (the host value), or "" when nobody asked for
+	// one; nil on every other item.
+	UsageReadIntervalSource *string `json:"usageReadIntervalSource,omitempty"`
 }
 
 // HostObservationsScan is the body of a local rescan

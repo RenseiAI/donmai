@@ -311,9 +311,10 @@ What may start a read:
   adapter's own usage time limit (`antigravity.DefaultUsageTimeout`, 60 s),
   and what it records reaches later reports;
 - an Antigravity session starting (in the background);
-- the periodic read, only when `usageReadIntervalSeconds` is set. It first
-  asks one interval after the daemon starts, or later if another trigger
-  started the program in between (see the settings table below).
+- the periodic read, only while an interval is in force (see "Periodic
+  read interval" below). It first asks one interval after the daemon
+  starts, or later if another trigger started the program in between (see
+  the settings table below).
 
 Nothing reads at daemon start, on a heartbeat, or when another harness's
 session starts. Whatever the trigger:
@@ -388,17 +389,64 @@ does not stop reads, a persisted policy the daemon cannot read counts as
 governed with nothing enabled, and a standalone daemon with no registration
 reads.
 
+**Periodic read interval.** A tenant can ask for a periodic read with
+`usageReadIntervalSeconds` on its `observations.policy` item for this login
+(kind `subscription-login`, slot `default`, harness `antigravity`), and the
+host can state its own value in `daemon.yaml`. The sign-in is one account on
+the host, so there is one interval for the host, never one per tenant:
+
+- the **pushed interval** is the longest value among the registrations whose
+  policy enables the item. A value on a disabled item, or on any other item,
+  counts for nothing. Valid values are `0` (no interval asked) or `300` up to
+  `9223372036`; any other value (below 300, negative, above the maximum, not
+  a whole number) is never rounded: the daemon treats it as absent for that
+  item, logs it once for that push, and applies the rest of the push. The
+  value is part of the persisted policy, so after a restart the daemon
+  computes the interval from it without waiting for a new push. A policy
+  file written before the field existed loads as before.
+- with a pushed interval, the host can slow the read or switch it off, never
+  speed it up: host key absent, the pushed interval; host `0`, no periodic
+  read; host `300` or more, the longer of the two.
+- with no pushed interval and **every registration governed** (each one has
+  a pushed or persisted policy), there is no periodic read. **A host value
+  alone does not start one on such a host.** It did before this rule.
+- with no pushed interval and no registration at all, or at least one
+  registration that has never received a policy, the host value alone
+  decides, as on a standalone daemon: absent or `0`, no periodic read; `300`
+  or more, that interval.
+
+The floor stays 300 seconds whatever is sent, at most one program start per
+five minutes across all triggers, a refused account stays unread, and a
+disabled item is never read, whatever the interval. A change of the
+interval in force never starts a read by itself: the poller asks for the
+interval at least once a minute, and when it has changed, the next periodic
+read is one new interval after the poller saw the change. Reads on demand
+and at session start are unchanged.
+
+The local listing (`GET /api/daemon/observations`, the scan response, and
+`donmai host observations`) reports the interval in force on the Antigravity
+login's mark only: `usageReadIntervalSeconds` (`0`: no periodic read) and
+`usageReadIntervalSource`: `policy` (a pushed value decided), `host` (the host
+value decided, including an explicit `0` and a host value longer than the
+pushed one), or empty (nobody asked for one). It never names a tenant or a
+registration, and the daemon tells no control plane the interval in force.
+`donmai host observations` says, for the login, "a periodic read runs every
+N seconds, set by policy", "... set by this host's configuration", or that
+the periodic read is switched off on this host; it says nothing when nobody
+asked for one. Its `--json` output carries the two fields as the daemon
+sends them.
+
 | Setting | Default | Notes |
 |---|---|---|
 | `harness.antigravity.binaryPath` in `daemon.yaml` | absent: the program found as `agy` on `PATH` when the daemon started | Must be absolute. The daemon's usage read runs it, and the daemon states it as `DONMAI_ANTIGRAVITY_PROGRAM` in every spawned worker's environment, so a session's provider runs the same program; an embedder-composed `SpawnerOptions.BaseEnv` value keeps priority, and a work item cannot set it (host-owned). The adapter still refuses a program not named `agy` or `antigravity`. Read at daemon start. |
-| `harness.antigravity.usageReadIntervalSeconds` in `daemon.yaml` | absent: no periodic read | Zero or absent means reads happen only on demand and at session start. Otherwise at least `300` (the five-minute bound) and at most `9223372036` (the longest duration the daemon holds); anything else is refused. The periodic read asks one interval after the latest of: the daemon's start, its own last ask, and the last program start by any trigger. An ask counts even when it ran nothing (inside the five-minute window, under a refusal, with the item disabled, or joining a read already running). Read at daemon start. |
+| `harness.antigravity.usageReadIntervalSeconds` in `daemon.yaml` | absent: no local opinion | The host's say in the periodic read interval (see "Periodic read interval" above). Absent: a pushed interval applies; on a standalone or never-governed host, no periodic read. `0`: no periodic read, whatever is pushed. `300` or more: slows a pushed interval to this one, and alone sets the interval on a standalone host or one with a registration that never received a policy; on a host where every registration is governed and none asks for an interval, it does not start a periodic read. At most `9223372036` (the longest duration the daemon holds); anything else is refused. A rewrite of `daemon.yaml` keeps an explicit `0`. The periodic read asks one interval after the latest of: the daemon's start, the moment the poller saw the interval in force change, its own last ask, and the last program start by any trigger. An ask counts even when it ran nothing (inside the five-minute window, under a refusal, with the item disabled, or joining a read already running). Read at daemon start. |
 | `Options.AntigravityStateDir` (embedders) | empty: the refusal and the last program start are kept in memory only | `donmai daemon run` sets `<state home>/antigravity`. |
 
 ```yaml
 harness:
   antigravity:
     binaryPath: /usr/local/bin/agy   # absent: agy on PATH
-    usageReadIntervalSeconds: 3600   # absent: no periodic read
+    usageReadIntervalSeconds: 3600   # absent: no local opinion; 0: no periodic read
 ```
 
 What the item reports, from the latest read the daemon recorded:

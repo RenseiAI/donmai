@@ -8,7 +8,13 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
-No unreleased changes.
+### Features
+
+- A control plane's `observations.policy` item for the Antigravity sign-in can carry `usageReadIntervalSeconds`, asking for a periodic sign-in and usage read. The longest value among the registrations that enable the item applies to the whole host; the host's `harness.antigravity.usageReadIntervalSeconds` can only slow it (the longer of the two) or switch it off (an explicit `0`). A value outside `0` or `300` to the maximum is treated as absent and logged, and the rest of the push applies. The value is persisted with the policy. A change never starts a read by itself: the next periodic read is one new interval after the daemon sees it, and the five-minute bound, the refusal record and a disabled item still hold. The local observation listing reports the interval in force and its source (`policy`, `host`, or empty) on the Antigravity item only, and `host observations` says it in plain words.
+
+### Changes
+
+- On a host where every registration has received an observations policy and none asks for an interval, `harness.antigravity.usageReadIntervalSeconds` alone no longer starts a periodic Antigravity read. A standalone host, or one with a registration that never received a policy, keeps the host value as before. `daemon.yaml` now keeps an explicit `usageReadIntervalSeconds: 0` when the daemon rewrites it.
 
 ## v0.73.26 — 2026-12-03
 

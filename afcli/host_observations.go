@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/observation"
 )
 
@@ -79,6 +80,7 @@ func newHostObservationsCmd(newClient func(afclient.DaemonConfig) hostObservatio
 				return enc.Encode(obs)
 			}
 			writeObservationChecklist(cmd.OutOrStdout(), obs)
+			writeReadIntervalNotes(cmd.OutOrStdout(), obs)
 			writeRefusalNotes(cmd.OutOrStdout(), obs, cmd.CommandPath(), retryRefused)
 			return nil
 		},
@@ -147,6 +149,36 @@ func writeObservationChecklist(w io.Writer, obs *afclient.HostObservations) {
 			line = append(line, "NEW")
 		}
 		_, _ = fmt.Fprintln(w, strings.Join(line, "  "))
+	}
+}
+
+// writeReadIntervalNotes says, for the Antigravity login, how often the
+// daemon reads it periodically and who set that: a pushed policy, or this
+// host's configuration, which can also switch the read off. Nothing is
+// said when nobody asked for a periodic read (reads happen on demand and
+// when a session starts). It names no registration.
+func writeReadIntervalNotes(w io.Writer, obs *afclient.HostObservations) {
+	harnesses := map[string]string{}
+	for _, it := range obs.Report.Items {
+		var attrs observation.SubscriptionLogin
+		if json.Unmarshal(it.Attributes, &attrs) == nil {
+			harnesses[it.ItemKey+"/"+it.Slot] = attrs.Harness
+		}
+	}
+	for _, m := range obs.Marks {
+		harness := harnesses[m.ItemKey+"/"+m.Slot]
+		if harness != agent.UsageHarnessAntigravity || m.UsageReadIntervalSeconds == nil || m.UsageReadIntervalSource == nil {
+			continue
+		}
+		seconds := *m.UsageReadIntervalSeconds
+		switch source := *m.UsageReadIntervalSource; {
+		case source == "policy" && seconds > 0:
+			_, _ = fmt.Fprintf(w, "%s: a periodic read runs every %d seconds, set by policy.\n", harness, seconds)
+		case source == "host" && seconds > 0:
+			_, _ = fmt.Fprintf(w, "%s: a periodic read runs every %d seconds, set by this host's configuration.\n", harness, seconds)
+		case source == "host":
+			_, _ = fmt.Fprintf(w, "%s: the periodic read is switched off on this host (harness.antigravity.usageReadIntervalSeconds is 0 in daemon.yaml).\n", harness)
+		}
 	}
 }
 
