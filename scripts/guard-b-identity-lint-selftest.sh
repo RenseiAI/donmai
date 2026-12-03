@@ -45,6 +45,19 @@ fail() {
   FAIL=$((FAIL + 1))
 }
 
+# text_has <text> <grep-args>... — whether <text> matches. The text reaches
+# grep on a here-string, never through a pipe. Under `set -o pipefail`,
+# `printf "$out" | grep -q` reports a match as a miss when grep exits at its
+# first match while printf still has lines to write: the writer dies of
+# SIGPIPE (status 141) and the pipeline fails although grep succeeded. That
+# is a timing race, and a loaded machine loses it. Same helper and the same
+# two cases as scripts/guard-b-lint-selftest.sh.
+text_has() {
+  local text="$1"
+  shift
+  grep -q "$@" <<<"$text"
+}
+
 # Fragments: joined only at runtime, never a banned literal in source.
 U='R'
 L='r'
@@ -83,7 +96,7 @@ check_author_red() {
     fail "tracker ID in author name did not fail the wrapper (rc=$rc)"
     return
   fi
-  if ! printf '%s\n' "$out" | grep -q "author.name matches a guard-b rule"; then
+  if ! text_has "$out" "author.name matches a guard-b rule"; then
     fail "wrapper failed, but not on TRACKER_ID for the author name"
     return
   fi
@@ -111,7 +124,7 @@ check_coauthor_red() {
     fail "tracker ID in Co-authored-by trailer did not fail the wrapper (rc=$rc)"
     return
   fi
-  if ! printf '%s\n' "$out" | grep -q "Co-authored-by matches a guard-b rule"; then
+  if ! text_has "$out" "Co-authored-by matches a guard-b rule"; then
     fail "wrapper failed, but not on TRACKER_ID for the trailer"
     return
   fi
@@ -139,7 +152,7 @@ check_committer_red() {
     fail "tracker slug in committer email did not fail the wrapper (rc=$rc)"
     return
   fi
-  if ! printf '%s\n' "$out" | grep -q "committer.email matches a guard-b rule"; then
+  if ! text_has "$out" "committer.email matches a guard-b rule"; then
     fail "wrapper failed, but not on TRACKER_ID_SLUG for the committer email"
     return
   fi
@@ -313,8 +326,39 @@ else
   PASS=$((PASS + 1))
 fi
 
+# ---- A match must survive an output larger than a pipe buffer ----------------
+# The first line matches and the rest is larger than any pipe buffer, so a
+# reader that stops at its first match leaves the writer mid-write. Piped
+# into `grep -q` under pipefail this fails every time; text_has must not.
+check_match_survives_large_output() {
+  local big
+  big="$(printf 'needle-on-line-one\n'; head -c 1048576 /dev/zero | tr '\0' 'x')"
+  if ! text_has "$big" 'needle-on-line-one'; then
+    fail "a match on the first line of a large output was reported as a miss"
+    return
+  fi
+  PASS=$((PASS + 1))
+}
+check_match_survives_large_output
+
+# ---- No check in this file matches through a pipe ---------------------------
+# The case above proves text_has is safe; this proves every check uses it. The
+# pattern is written so that this function's own lines do not match it.
+check_no_match_through_a_pipe() {
+  local pat hits
+  pat='[|][[:space:]]*grep[[:space:]]+-[a-zA-Z]*q'
+  hits="$(grep -n -E "$pat" "${BASH_SOURCE[0]}" | grep -v -E '^[0-9]+:[[:space:]]*#' || true)"
+  if [[ -n "$hits" ]]; then
+    fail "a check pipes into an early-exit grep under pipefail; use text_has"
+    printf '%s\n' "$hits" | sed 's/^/    /' >&2
+    return
+  fi
+  PASS=$((PASS + 1))
+}
+check_no_match_through_a_pipe
+
 # ---- Report -----------------------------------------------------------------
-N=16
+N=18
 echo ""
 if [[ $FAIL -eq 0 ]]; then
   echo "guard-b identity-lint self-test: OK — $PASS/$N checks behaved as specified."
