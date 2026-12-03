@@ -14,6 +14,8 @@ import (
 	claudeprovider "github.com/RenseiAI/donmai/provider/harness/claude"
 	codexprovider "github.com/RenseiAI/donmai/provider/harness/codex"
 	museprovider "github.com/RenseiAI/donmai/provider/harness/muse"
+	ollamaprovider "github.com/RenseiAI/donmai/provider/harness/ollama"
+	piprovider "github.com/RenseiAI/donmai/provider/harness/pi"
 )
 
 func nativePolicySelection() codeIntelDeliverySelection {
@@ -177,8 +179,10 @@ func TestRequirePreparedNativeCodeIntelPolicyUsesExactValueFreeComparison(t *tes
 }
 
 // interviewPolicyHarnesses are the real capabilities of the two harnesses that
-// enforce through PermissionConfig and never read the flat deny list, and of
-// one that takes the flat list.
+// enforce through PermissionConfig instead of the flat deny list, and of three
+// that keep the flat list: Claude (takes the flat list), Pi (takes the flat
+// list and also declares PermissionConfig) and Ollama (declares neither). Only
+// the first two satisfy both halves of the capability condition.
 func interviewPolicyHarnesses() []struct {
 	name             string
 	caps             agent.Capabilities
@@ -192,6 +196,8 @@ func interviewPolicyHarnesses() []struct {
 		{"codex", (&codexprovider.Provider{}).Capabilities(), true},
 		{"muse", (&museprovider.Provider{}).Capabilities(), true},
 		{"claude", (&claudeprovider.Provider{}).Capabilities(), false},
+		{"pi", (&piprovider.Provider{}).Capabilities(), false},
+		{"ollama", (&ollamaprovider.Provider{}).Capabilities(), false},
 	}
 }
 
@@ -303,6 +309,34 @@ func TestTranslateSpecForCodeIntelDeliveryInterviewDeniesMatchAcrossPaths(t *tes
 				}
 			}
 		})
+	}
+}
+
+// TestTranslateSpecForCodeIntelDeliveryEmptyTailLeavesPermissionConfig: on
+// the first translation path, a session that is not an interview and carries
+// no additional denies has an empty deny tail, and the Spec keeps exactly the
+// PermissionConfig translateSpec produced. An interactive session gets no
+// runner default denies, so on Codex that PermissionConfig is nil, and an empty
+// one must not appear from nowhere.
+func TestTranslateSpecForCodeIntelDeliveryEmptyTailLeavesPermissionConfig(t *testing.T) {
+	t.Parallel()
+	caps := (&codexprovider.Provider{}).Capabilities()
+	qw := QueuedWork{QueuedWork: prompt.QueuedWork{Mode: prompt.InteractiveRunMode}}
+	for _, selection := range []codeIntelDeliverySelection{nativePolicySelection(), {Route: codeIntelDeliveryLegacy}} {
+		in := SpecInputs{Autonomous: false}
+		legacyInput := in
+		legacyInput.CodeIntelDeliveryRoute = selection.Route
+		want := translateSpec(qw, caps, legacyInput)
+		if want.PermissionConfig != nil {
+			t.Fatalf("translateSpec PermissionConfig = %+v; this row needs a session it leaves nil", want.PermissionConfig)
+		}
+		got, err := translateSpecForCodeIntelDelivery(qw, caps, in, selection, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.PermissionConfig, want.PermissionConfig) || !reflect.DeepEqual(got.DisallowedTools, want.DisallowedTools) {
+			t.Fatalf("route %v: PermissionConfig = %+v, DisallowedTools = %v; want %+v, %v", selection.Route, got.PermissionConfig, got.DisallowedTools, want.PermissionConfig, want.DisallowedTools)
+		}
 	}
 }
 

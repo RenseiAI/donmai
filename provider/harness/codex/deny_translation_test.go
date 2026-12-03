@@ -338,6 +338,8 @@ func TestCodexReadOnlyShellOpensOnlyForUnrestrictedReading(t *testing.T) {
 		{name: "deny padded Read", deny: []string{" Read "}},
 		{name: "deny a Read-prefixed tool name", deny: []string{"ReadMcpResource"}, readShell: true},
 		{name: "deny Reader", deny: []string{"Reader"}, readShell: true},
+		{name: "deny Read followed by a digit", deny: []string{"Read1"}, readShell: true},
+		{name: "deny a name shorter than Read", deny: []string{"LS"}, readShell: true},
 		{name: "allow only Grep", allow: []string{"Grep"}},
 		{name: "allow only Glob", allow: []string{"Glob"}},
 		{name: "allow only a scoped Read", allow: []string{"Read(docs/**)"}},
