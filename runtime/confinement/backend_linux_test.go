@@ -1365,14 +1365,26 @@ func TestLandlockStage_RefusesExecWhenRestrictionDidNotTake(t *testing.T) {
 // without running (see stageThreadEnv, mode "nnp-noop"). The domain is in
 // force and the thread id matches, but no_new_privs is 0, so the stage must
 // refuse with exit code 2, name no_new_privs, run no harness and let no
-// effect cross. It needs Landlock and an unprivileged user namespace, and
-// reports a skip where either is missing.
+// effect cross. It needs Landlock and an unprivileged user namespace that
+// holds its capabilities, and reports a skip where either is missing.
 func TestLandlockStage_RefusesExecWithoutNoNewPrivs(t *testing.T) {
 	if abi := landlockABI(); abi < landlockMinABI {
 		t.Skipf("Landlock ABI %d on this kernel; the stage needs %d", abi, landlockMinABI)
 	}
 	launch := runScopeCheckIn(t, true, "nnp-noop", true)
+	var exit *exec.ExitError
+	if launch.launch.err != nil && !errors.As(launch.launch.err, &exit) {
+		t.Skipf("the launch could not start in a user namespace of its own: %v", launch.launch.err)
+	}
 	verdict := launch.threadRecord(t)
+	// A security module that restricts unprivileged user namespaces (the
+	// AppArmor default on recent Ubuntu) leaves the namespace without
+	// usable capabilities, so the filter cannot be installed without
+	// no_new_privs: the mode cannot be put in force on this host. The Linux
+	// confinement CI job lifts that restriction and fails on any skip.
+	if strings.HasPrefix(verdict, "noop mode=nnp-noop failed: seccomp: permission denied") {
+		t.Skipf("this host refuses a seccomp filter without no_new_privs inside an unprivileged user namespace: %s", verdict)
+	}
 	if !strings.HasPrefix(verdict, "noop mode=nnp-noop seccomp=2 ") || !strings.Contains(verdict, "no_new_privs=0") {
 		t.Fatalf("the stage did not run with no_new_privs left unset: %s\n%s", verdict, launch.launch.output)
 	}
