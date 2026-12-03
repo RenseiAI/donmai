@@ -39,6 +39,7 @@ func TestExecutionSecurityRenderMatrix(t *testing.T) {
 	)
 	best, none := agent.DenyBaselineBestEffort, agent.DenyBaselineUnavailable
 	wantDenyBaseline := map[agent.HarnessName]map[agent.PromptSessionMode]agent.DenyBaselineStatus{
+		agent.HarnessAntigravity:  {auto: best},
 		agent.HarnessClaudeCode:   {auto: best, human: best},
 		agent.HarnessCodex:        {auto: best, human: none},
 		agent.HarnessGeminiDirect: {auto: best},

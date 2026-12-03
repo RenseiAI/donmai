@@ -97,6 +97,21 @@ var cellSmokeProofs = []CellSmokeProof{
 			{Lane: "TestOpenCodeHarnessSmoke_RealBinary_Teardown"},
 		},
 	},
+	{
+		// The stand-in lanes drive `agent run` end to end against a scripted
+		// program installed as agy: a turn to its one terminal result, a
+		// mid-turn teardown, and the refusal outcomes. The stand-in is not
+		// the user's program and no sign-in is involved, so none of them
+		// confers a completed turn: the host sign-in cell cannot read stable
+		// on them, and stays unproven until a person signs in and a lane
+		// drives the real program.
+		Cell: CellKey{Harness: agent.HarnessAntigravity, Endpoint: agent.CompanyGoogle, Host: agent.HostOAuthCLI},
+		Lanes: []SmokeLaneProof{
+			{Lane: "TestAntigravityHarnessSmoke_StubAgent_CompletedTurn"},
+			{Lane: "TestAntigravityHarnessSmoke_StubAgent_Teardown"},
+			{Lane: "TestAntigravityHarnessSmoke_StubAgent_Refusals"},
+		},
+	},
 	// Deliberately absent:
 	//
 	// - opencode x openai x gateway: the gateway completed-turn lane drives

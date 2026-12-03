@@ -59,13 +59,20 @@ func (*Provider) Manifest() agent.HarnessManifest {
 			// terminal is not one of its permitted interfaces.
 			SupportsInteractivePTY: false,
 			NoticeDelivery:         agent.NoticeDeliveryNone,
-			// The adapter speaks only ACP to the program; which model
-			// protocol and host the program uses is the program's own, so
-			// the adapter claims none.
-			Drives:      nil,
-			DrivesHosts: nil,
+			// The adapter speaks only ACP to the program, on the user's own
+			// sign-in; which model protocol the program uses is its own.
+			Drives:      []agent.WireProtocol{agent.ProtoACP},
+			DrivesHosts: []agent.ServingHost{agent.HostOAuthCLI},
 			Transport:   agent.TransportSubprocessRPC,
 		},
+		// No smoke lane has driven a completed turn on a host sign-in.
+		Stability: agent.StabilityUnstable,
+		// The program finds its sign-in through the home and configuration
+		// locations of the process it inherits; the session never sets one.
+		InheritsProcessEnv: true,
+		// Reached only by name until the real program is proven: a host
+		// that has it installed is not offered it for default routing.
+		ExplicitSelectionOnly: true,
 		PromptDelivery: []agent.PromptDeliveryProfile{{
 			ID: "antigravity/acp/prompt-v1", Mode: agent.PromptModeAutonomous,
 			SystemDelivery: agent.PromptDeliveryACPSystemPromptAppend, BaseAppendDelivery: agent.PromptDeliveryACPSystemPromptAppend,

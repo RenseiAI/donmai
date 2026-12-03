@@ -715,6 +715,17 @@ func (v *ProviderView) Names() []string {
 	return out
 }
 
+// ExplicitSelectionOnly reports whether the named provider's harness is
+// reached only by a session naming it (agent.HarnessManifest
+// ExplicitSelectionOnly), so nothing may pick it as a default.
+func (v *ProviderView) ExplicitSelectionOnly(name string) bool {
+	if v == nil || v.reg == nil {
+		return false
+	}
+	p, err := v.reg.Resolve(agent.ProviderName(name))
+	return err == nil && agent.IsExplicitSelectionOnly(p)
+}
+
 // Capabilities returns the typed capability struct serialised to a
 // flat map[string]any for the named provider, or (nil, false) when the
 // provider is not registered. The map shape matches the JSON encoding

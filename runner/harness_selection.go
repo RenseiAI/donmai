@@ -637,6 +637,10 @@ func recognizedHarnessToken(token string) (agent.HarnessName, bool) {
 		return agent.HarnessShell, true
 	case string(agent.HarnessMuse):
 		return agent.HarnessMuse, true
+	case string(agent.HarnessAntigravity):
+		// Only the contract's harness name; the retired wrapper's tokens
+		// ("agy", "agy-cli") stay unknown.
+		return agent.HarnessAntigravity, true
 	default:
 		return "", false
 	}

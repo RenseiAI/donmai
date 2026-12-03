@@ -45,8 +45,11 @@ const (
 	// ProviderMuse is the legacy wire enum for the muse harness
 	// (HarnessMuse). Required because the runner registry and matrix
 	// key on ProviderName.
-	ProviderMuse  ProviderName = "muse"
-	ProviderJules ProviderName = "jules"
+	ProviderMuse ProviderName = "muse"
+	// ProviderAntigravity is the wire enum for the antigravity harness
+	// (HarnessAntigravity); it anchors the harness's host sign-in cell.
+	ProviderAntigravity ProviderName = "antigravity"
+	ProviderJules       ProviderName = "jules"
 	// ProviderShell is the bare interactive-only PTY harness
 	// (provider/harness/shell, W4). It drives no model endpoint and so is
 	// intentionally absent from the matrix's legacy-alias cell coverage
