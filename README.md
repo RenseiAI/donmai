@@ -121,8 +121,10 @@ checks do not verify account entitlement or a successful model turn. Each
 Claude Code check has a time limit: 3 seconds for `claude --version`, 5
 seconds for `claude auth status --json`, and 0.5 seconds for each process
 listing that confirms the check's process has stopped. A check that does not
-finish in time stops setup with an error that says so, instead of reporting
-the profile as missing or signed out; run setup again. Keep
+finish in time is run once more, with a warning that names the CLI. If it
+still does not finish, that profile is not offered; when no other profile
+passed, setup stops with an error that says the check did not finish, instead
+of reporting the profile as missing or signed out. Run setup again. Keep
 `GITHUB_TOKEN` in the shell running setup or a foreground host so Donmai can
 verify the repository, read issues, and publish authenticated session receipts.
 
