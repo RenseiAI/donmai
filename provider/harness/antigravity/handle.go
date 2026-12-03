@@ -120,6 +120,11 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec, resumeFrom string
 		return nil, fmt.Errorf("%w: antigravity: session state directory: %w", agent.ErrSpawnFailed, err)
 	}
 	args := launchArgs(logFile, spec)
+	if resumeFrom != "" && p.noReopen.known(resumeFrom) {
+		err := openSessionFailed(errNoReopenMethod())
+		p.logger.Info("antigravity: session start refused without starting the program", "cwd", spec.Cwd, "reason", safeReason(err))
+		return nil, err
+	}
 
 	h := &Handle{
 		p:        p,
@@ -239,7 +244,7 @@ func (h *Handle) handshake(ctx context.Context, login loginType, spec agent.Spec
 			h.setCondition(cond)
 			return fmt.Errorf("%w: %w", agent.ErrSpawnFailed, cond)
 		}
-		return fmt.Errorf("%w: antigravity: open session: %w", agent.ErrSpawnFailed, safeError(err))
+		return openSessionFailed(err)
 	}
 	h.sessionID.Store(sess.SessionID)
 	h.mapper.setRoot(sess.SessionID)

@@ -195,6 +195,21 @@
 // agent.ErrUnsupported and no new session is started in its place; an
 // unknown id fails with agent.ErrSessionNotFound.
 //
+// What a launch's initialize answer said about reopening is remembered, by
+// the Provider and in memory only, for the program session it opened, when
+// the answer advertised neither method: a later Resume of that session is
+// refused with the same error before the program starts, after the same
+// checks, so the end-of-session steering fallback and each wake of an idle
+// session no longer start the program only to read that answer again. Only
+// such session ids are kept, never an answer about sign-in, nothing on disk
+// and nothing shared with another Provider; a session the Provider does not
+// know (a resume in a new process, say) starts the program and asks. The
+// memory is bounded at maxRememberedNoReopen (256) ids, oldest forgotten
+// first, because a Provider may outlive many sessions in an embedder; a
+// forgotten id costs one launch that asks again. A program updated during
+// the session to advertise reopening is seen only once that session is
+// forgotten or in a new process.
+//
 // Model and effort: the program names effort inside the model name. A
 // session that asks for a model or an effort has it mapped by ChooseModel
 // to one of the values the program offered at session/new, set when it is

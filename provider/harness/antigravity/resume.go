@@ -23,6 +23,9 @@ import (
 // advertises neither fails Resume with an error wrapping agent.ErrUnsupported
 // (and agent.ErrSpawnFailed); a new session is never started in its place.
 // A session id the program does not know fails with agent.ErrSessionNotFound.
+// A session whose program answered initialize advertising neither method is
+// remembered (resume_memory.go), and its later Resume returns the same
+// error without starting the program.
 func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec) (agent.Handle, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return nil, fmt.Errorf("%w: antigravity: Resume needs the program's session id: %w", agent.ErrSpawnFailed, agent.ErrSessionNotFound)
@@ -67,14 +70,18 @@ const (
 // carries the system prompt on every session lifecycle request, so a
 // resumed session never runs with less than the session's spec asks for.
 func (h *Handle) openSession(ctx context.Context, req acp.NewSessionRequest) (acp.NewSessionResponse, error) {
-	if h.resumeFrom == "" {
-		return h.proc.NewSession(ctx, req)
-	}
 	ir, _ := h.proc.Agent()
 	method, ok := reopenMethod(ir.AgentCapabilities)
+	if h.resumeFrom == "" {
+		resp, err := h.proc.NewSession(ctx, req)
+		if err == nil && !ok {
+			h.p.noReopen.remember(resp.SessionID)
+		}
+		return resp, err
+	}
 	if !ok {
-		return acp.NewSessionResponse{}, fmt.Errorf("the program advertises neither %s nor %s, so the session cannot be resumed; no new session was started in its place: %w",
-			reopenResume, reopenLoad, agent.ErrUnsupported)
+		h.p.noReopen.remember(h.resumeFrom)
+		return acp.NewSessionResponse{}, errNoReopenMethod()
 	}
 	reopen := acp.LoadSessionRequest{
 		SessionID:             h.resumeFrom,
@@ -100,6 +107,20 @@ func (h *Handle) openSession(ctx context.Context, req acp.NewSessionRequest) (ac
 	}
 	h.logger.Info("antigravity: session reopened", "method", method)
 	return acp.NewSessionResponse{SessionID: h.resumeFrom, SessionState: resp.SessionState}, nil
+}
+
+// errNoReopenMethod is the refusal of a Resume whose program advertises
+// neither reopening method, whether its initialize answer was just read or
+// remembered from the launch that opened the session (resume_memory.go).
+func errNoReopenMethod() error {
+	return fmt.Errorf("the program advertises neither %s nor %s, so the session cannot be resumed; no new session was started in its place: %w",
+		reopenResume, reopenLoad, agent.ErrUnsupported)
+}
+
+// openSessionFailed is how start reports a session that could not be opened
+// or reopened for a reason other than a typed condition.
+func openSessionFailed(err error) error {
+	return fmt.Errorf("%w: antigravity: open session: %w", agent.ErrSpawnFailed, safeError(err))
 }
 
 // reopenMethod picks how a stored session is reopened from what the program

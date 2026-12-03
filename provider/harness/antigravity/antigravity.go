@@ -93,6 +93,7 @@ type Provider struct {
 	usageTimeout time.Duration
 	logger       *slog.Logger
 	fsys         fileSystem
+	noReopen     noReopenMemory
 
 	beforePermission func()
 	inherited        func() []string
