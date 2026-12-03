@@ -1192,7 +1192,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	}
 
 	// 6. Translate to agent.Spec.
-	composedEnv := envToMap(r.envc.Compose(hostEnv(), agent.Spec{Env: specEnv}))
+	composedEnv := sessionSpecEnv(r.envc, provider, specEnv)
 	spec, err := translateSpecForCodeIntelDelivery(qw, caps, SpecInputs{
 		Cwd:                wpath,
 		Prompt:             userPrompt,

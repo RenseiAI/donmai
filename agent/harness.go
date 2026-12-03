@@ -168,6 +168,31 @@ type HarnessManifest struct {
 	// stable. A harness whose support cells are not yet proven by a smoke
 	// lane declares the tier the evidence supports, not the default.
 	Stability string `json:"stability,omitempty"`
+	// InheritsProcessEnv declares that the adapter starts its program with
+	// the environment of the process it runs in and layers Spec.Env over it
+	// itself. The runner then fills Spec.Env with its own session variables
+	// only, never with a copy of its process environment, so no home,
+	// profile or configuration-location variable reaches the program through
+	// Spec.Env. A harness whose program keeps its sign-in under such a
+	// location declares it, because setting one would point the program at
+	// another sign-in. False keeps the historical contract: Spec.Env carries
+	// the runner's whole composed environment.
+	InheritsProcessEnv bool `json:"inheritsProcessEnv,omitempty"`
+	// ExplicitSelectionOnly declares that the harness is never offered as a
+	// default routing candidate: a session reaches it only by naming it (an
+	// explicit harness, or a legacy provider or runner that names it). It
+	// exists for a harness whose behaviour against the real program has not
+	// been proven, so a host that merely has the program installed never
+	// sends it sessions nobody asked it to take. Removing the declaration is
+	// a deliberate, reviewed change, made once the evidence supports it.
+	ExplicitSelectionOnly bool `json:"explicitSelectionOnly,omitempty"`
+}
+
+// IsExplicitSelectionOnly reports whether provider declares, through its
+// harness manifest, that only a session naming it may select it.
+func IsExplicitSelectionOnly(provider Provider) bool {
+	harness, ok := provider.(HarnessProvider)
+	return ok && harness.Manifest().ExplicitSelectionOnly
 }
 
 // SpecAdmissionDenialCode classifies a typed denial of a requested Spec

@@ -36,8 +36,16 @@ func TestSubscriptionProviders_Rules(t *testing.T) {
 		}
 		return rows
 	}
-	plan := func(p *spRows) *SubscriptionPlan { return &(*p)[1].Plans[0] } // openai-chatgpt "free" (low-cap)
-	openai := func(p *spRows) *SubscriptionIssuer { return &(*p)[1] }
+	openai := func(p *spRows) *SubscriptionIssuer {
+		for i := range *p {
+			if (*p)[i].ID == "openai-chatgpt" {
+				return &(*p)[i]
+			}
+		}
+		t.Fatal("openai-chatgpt issuer missing")
+		return nil
+	}
+	plan := func(p *spRows) *SubscriptionPlan { return &openai(p).Plans[0] } // openai-chatgpt "free" (low-cap)
 	cases := []struct {
 		name   string
 		mutate func(*spRows)
@@ -109,5 +117,41 @@ func TestSubscriptionProviders_MatrixJSONMatchesFullDocument(t *testing.T) {
 	err := json.Unmarshal(arrays[0].Bytes(), &issuers)
 	if err != nil || len(issuers) == 0 || bytes.Contains(arrays[0].Bytes(), []byte("null")) || slices.ContainsFunc(issuers, func(p SubscriptionIssuer) bool { return len(p.Plans) == 0 }) {
 		t.Fatalf("subscriptionProviders = %s (err %v); want a non-empty array, every issuer with plans, no nulls", arrays[0].String(), err)
+	}
+}
+
+// TestSubscriptionIssuers_EveryHostSignInCellHasAnIssuer pins the direction
+// the issuer validation does not check: a cell driven on the user's own
+// sign-in has an issuer naming its harness and endpoint, so a reported plan
+// of that sign-in always finds its catalogue row.
+func TestSubscriptionIssuers_EveryHostSignInCellHasAnIssuer(t *testing.T) {
+	t.Parallel()
+	built, err := Build()
+	if err != nil {
+		t.Fatalf("Build(): %v", err)
+	}
+	issued := map[CellKey]bool{}
+	for _, spec := range subscriptionIssuers {
+		for _, c := range built.Matrix.Cells {
+			if slices.Contains(spec.harnesses, c.Harness) && slices.Contains(spec.endpoints, c.Endpoint) {
+				issued[c.Key()] = true
+			}
+		}
+	}
+	// Muse's sign-in has no catalogued issuer yet; the exception is named
+	// here so a new host sign-in cell cannot join it silently.
+	noIssuerYet := map[agent.HarnessName]bool{agent.HarnessMuse: true}
+	checked := 0
+	for _, c := range built.Matrix.Cells {
+		if c.Host != agent.HostOAuthCLI || !slices.Equal(c.AuthModes, []agent.AuthMode{agent.AuthHostSession}) || noIssuerYet[c.Harness] {
+			continue
+		}
+		checked++
+		if !issued[c.Key()] {
+			t.Errorf("host sign-in cell %+v has no subscription issuer", c.Key())
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no host sign-in cell checked")
 	}
 }

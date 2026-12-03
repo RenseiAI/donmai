@@ -39,6 +39,12 @@ func TestHarnessTierDoesNotExceedItsCells(t *testing.T) {
 	if declared[agent.HarnessGeminiDirect] != agent.StabilityUnstable {
 		t.Fatalf("gemini-direct tier = %q, want %q while none of its cells is smoked", declared[agent.HarnessGeminiDirect], agent.StabilityUnstable)
 	}
+	// A host sign-in cell is supported only once a lane drives a completed
+	// turn on it; until then the harness declares the tier its cells prove
+	// instead of reading stable by default.
+	if declared[agent.HarnessAntigravity] == "" {
+		t.Fatalf("antigravity declares no tier; an empty tier reads stable while none of its cells is proven")
+	}
 	for name, tier := range declared {
 		if tierRank(tier) < 0 {
 			t.Errorf("%s declares unknown tier %q", name, tier)

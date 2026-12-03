@@ -150,6 +150,9 @@ type Client struct {
 	// testAfterSteerAdmitted, set only by tests, runs in Steer after the
 	// first admission check and before the recheck under the lock.
 	testAfterSteerAdmitted func()
+	// testBeforeTurnWrite, set only by tests, runs in Prompt after the turn
+	// is registered and before its session/prompt is written.
+	testBeforeTurnWrite func()
 	// unansweredSteers counts, per session, steering prompts settled
 	// without an answer because their turn ended first; guarded by mu.
 	unansweredSteers map[string]int
@@ -640,6 +643,9 @@ func (c *Client) Prompt(ctx context.Context, req PromptRequest) (PromptResponse,
 		c.mu.Unlock()
 	}()
 
+	if c.testBeforeTurnWrite != nil {
+		c.testBeforeTurnWrite()
+	}
 	var raw json.RawMessage
 	err = c.call(ctx, MethodSessionPrompt, req, &raw, &abandonHooks{
 		locked: func(id int64) {

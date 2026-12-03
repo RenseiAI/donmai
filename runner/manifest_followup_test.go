@@ -320,7 +320,9 @@ const followUpRepository = "https://github.com/example/repo"
 
 // scriptedSession configures runScriptedSession.
 type scriptedSession struct {
-	endpoint     *agent.EndpointBinding
+	endpoint *agent.EndpointBinding
+	// harness, when set, is the session profile's explicit harness name.
+	harness      string
 	workType     string
 	workTypeRole string
 	skipSteering bool
@@ -526,7 +528,7 @@ func runScriptedSession(t *testing.T, cfg scriptedSession) (*Result, *verdictScr
 		WorkerID:        "worker-1",
 		AuthToken:       "tok",
 		PlatformURL:     platform.URL,
-		ResolvedProfile: ResolvedProfile{Provider: agent.ProviderStub, Endpoint: cfg.endpoint},
+		ResolvedProfile: ResolvedProfile{Provider: agent.ProviderStub, Harness: cfg.harness, Endpoint: cfg.endpoint},
 	}
 	qw.WorkType = cfg.workType
 	qw.WorkTypeRole = cfg.workTypeRole

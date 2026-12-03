@@ -117,6 +117,7 @@
       "contractAbi": "model-endpoint/v1",
       "speaks": [
         "gemini-generate",
+        "acp",
         "openai-chat"
       ],
       "hosts": [
@@ -151,6 +152,18 @@
             "GOOGLE_APPLICATION_CREDENTIALS",
             "GOOGLE_VERTEX_PROJECT_ID"
           ]
+        },
+        {
+          "host": "oauth-cli",
+          "protocol": "acp",
+          "authModes": [
+            "host-session"
+          ],
+          "bringsOwnAuth": true,
+          "needsApiKey": false,
+          "costModel": "host-subscription",
+          "baseUrlTmpl": "",
+          "envKeys": []
         },
         {
           "host": "local",

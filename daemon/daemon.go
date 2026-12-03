@@ -421,6 +421,13 @@ type ProviderRegistry interface {
 	Capabilities(name string) (caps map[string]any, ok bool)
 }
 
+// explicitSelectionOnlyRegistry is the optional ProviderRegistry surface
+// naming providers a session reaches only by naming them; nothing picks
+// them as a default.
+type explicitSelectionOnlyRegistry interface {
+	ExplicitSelectionOnly(name string) bool
+}
+
 // WorkareaCapabilityProvider is the optional exact-executor registration
 // surface. Registries that do not implement it advertise no session-root-v1
 // capability and remain valid for singular legacy work.
@@ -4421,8 +4428,15 @@ func (d *Daemon) recordOSSRoutingDecision(sessionID string) {
 	}
 	chosenLLM := "stub"
 	if d.opts.ProviderRegistry != nil {
-		if names := d.opts.ProviderRegistry.Names(); len(names) > 0 {
-			chosenLLM = names[0]
+		explicitOnly, _ := d.opts.ProviderRegistry.(explicitSelectionOnlyRegistry)
+		for _, name := range d.opts.ProviderRegistry.Names() {
+			// A provider reached only by name is never recorded as the
+			// default choice.
+			if explicitOnly != nil && explicitOnly.ExplicitSelectionOnly(name) {
+				continue
+			}
+			chosenLLM = name
+			break
 		}
 	}
 	decision := afclient.RoutingDecision{

@@ -7,7 +7,7 @@ package runner
 // session. Instead, on the session-start critical path, it POSTs the work type
 // + its host-registered candidate providers to the platform, which owns the
 // Redis read via `@donmai/core`'s Thompson sampler over RedisPosteriorStore
-// (see platform/src/app/api/sessions/[id]/routing-select/route.ts).
+// (the session's routing-select endpoint).
 //
 // Posture (mirrors A2 / recordRoutingFeedback):
 //   - ON by default. Gated by ROUTING_SELECTOR_ENABLED (default ON): an
@@ -57,8 +57,8 @@ func routingSelectorEnabled() bool {
 // back to the statically-resolved provider rather than stall the spawn.
 const routingSelectTimeout = 3 * time.Second
 
-// routingSelectRequest mirrors the platform handler's RoutingSelectRequest at
-// platform/src/app/api/sessions/[id]/routing-select/route.ts.
+// routingSelectRequest mirrors the request body of the session's
+// routing-select endpoint.
 type routingSelectRequest struct {
 	WorkType   string   `json:"workType"`
 	Candidates []string `json:"candidates"`
@@ -102,11 +102,16 @@ func (r *Runner) selectProviderByPosterior(parentCtx context.Context, qw QueuedW
 	}
 
 	// Candidate set = host-registered providers, minus the deterministic
-	// test-only stub provider (never a real routing target).
+	// test-only stub provider (never a real routing target) and every
+	// provider whose harness declares ExplicitSelectionOnly: a session
+	// reaches those only by naming them.
 	candidates := make([]string, 0)
 	for _, n := range r.registry.Names() {
 		name := string(n)
 		if name == "" || name == string(agent.ProviderStub) {
+			continue
+		}
+		if provider, err := r.registry.Resolve(n); err != nil || agent.IsExplicitSelectionOnly(provider) {
 			continue
 		}
 		candidates = append(candidates, name)
