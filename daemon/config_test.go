@@ -1717,7 +1717,8 @@ func TestLoadConfig_QuotaProbeHomesRoundTripAndValidation(t *testing.T) {
 	cx, cy := filepath.Join(dir, "cx"), filepath.Join(dir, "cy")
 	path := filepath.Join(dir, "daemon.yaml")
 	cfg := &Config{Machine: MachineConfig{ID: "m"}, Orchestrator: OrchestratorConfig{URL: "https://example.test"}, QuotaProbeHomes: map[string][]string{"claude": {a, b}, "codex": {cx, cy}}}
-	cfg.Harness.Antigravity.UsageReadIntervalSeconds = 300
+	floor := int64(300)
+	cfg.Harness.Antigravity.UsageReadIntervalSeconds = &floor
 	if err := WriteConfig(path, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -1725,8 +1726,8 @@ func TestLoadConfig_QuotaProbeHomesRoundTripAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := loaded.Harness.Antigravity.UsageReadIntervalSeconds; got != 300 {
-		t.Fatalf("usageReadIntervalSeconds = %d, want the five-minute floor 300 accepted", got)
+	if got := loaded.Harness.Antigravity.UsageReadIntervalSeconds; got == nil || *got != 300 {
+		t.Fatalf("usageReadIntervalSeconds = %v, want the five-minute floor 300 accepted", got)
 	}
 	if len(loaded.QuotaProbeHomes["claude"]) != 2 || len(loaded.QuotaProbeHomes["codex"]) != 2 {
 		t.Fatalf("homes = %v, want two per harness", loaded.QuotaProbeHomes)

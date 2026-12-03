@@ -218,9 +218,10 @@ func ResolveQuotaProbeBinaries() map[string]string {
 	if path, err := providermuse.ResolveMuseBinary(""); err == nil && path != "" {
 		out["muse"] = path
 	}
-	// The daemon's Antigravity slot reads this program only on demand and
-	// at session start unless the operator sets a periodic interval; a
-	// configured harness.antigravity.binaryPath takes precedence over it.
+	// The daemon's Antigravity slot reads this program on demand and at
+	// session start, and periodically only while an interval is in force
+	// (from a pushed policy or the host value); a configured
+	// harness.antigravity.binaryPath takes precedence over it.
 	if path, err := lookAntigravityProgram(); err == nil && path != "" {
 		out["antigravity"] = path
 	}
