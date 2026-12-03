@@ -8,6 +8,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
+No unreleased changes.
+
+## v0.73.24 — 2026-12-03
+
 ### Features
 
 - A launch can carry an optional `coordinationGuidance` block that the runner renders verbatim in the system prompt, after the operating rules and before the repository-specific and kit sections. An absent or empty block leaves the system prompt byte-identical. The block has no size limit and is never evaluated as a template. A launch with a receipted operational payload takes the block only from inside that payload.
