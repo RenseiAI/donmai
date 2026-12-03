@@ -58,6 +58,13 @@ var (
 	// from ErrSpawnFailed which is per-session.
 	ErrProviderUnavailable = errors.New("agent: provider runtime unavailable")
 
+	// ErrProbeUnfinished marks a native CLI check (version or host login)
+	// that reached no verdict: it did not answer within its time limit, or
+	// its process could not be confirmed stopped. It travels with
+	// ErrProviderUnavailable and means "unknown", never "not installed" or
+	// "not signed in".
+	ErrProbeUnfinished = errors.New("agent: native check did not finish")
+
 	// ErrInvalidScope is returned by ValidateScope when a ProviderScope
 	// violates the base-contract scope rules (002-provider-base-contract.md
 	// §"Scope resolution"): an unknown level, or a non-global level with an

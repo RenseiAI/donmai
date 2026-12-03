@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -217,6 +218,49 @@ func TestSetupResolverRefusesUnprovenClaudeModelBeforeLogin(t *testing.T) {
 	}
 	if len(profiles) != 1 || profiles[0].Model != "supported" || strings.Join(steps, ",") != "version:old-unsupported,version:supported,login" {
 		t.Fatalf("unsupported Claude model offered or ordering wrong: profiles=%+v steps=%v", profiles, steps)
+	}
+}
+
+// An unfinished check is "unknown", never "not installed or signed out":
+// Profiles must say so instead of returning a list that omits the profile.
+func TestSetupResolverProfilesSeparatesUnfinishedCheckFromRefusal(t *testing.T) {
+	unfinished := fmt.Errorf("%w: %w: synthetic check did not answer", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished)
+	refused := fmt.Errorf("%w: synthetic signed-out host", agent.ErrProviderUnavailable)
+	for _, tt := range []struct {
+		name           string
+		version, login error
+		wantUnfinished bool
+	}{
+		{name: "version check unfinished", version: unfinished, wantUnfinished: true},
+		{name: "login check unfinished", login: unfinished, wantUnfinished: true},
+		{name: "version refused", version: refused},
+		{name: "login refused", login: refused},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver := setupResolver{
+				lookPath: func(name string) (string, error) {
+					if name == "claude" {
+						return "/synthetic/claude", nil
+					}
+					return "", errors.New("codex absent")
+				},
+				models: func(string) []agent.ModelDesc {
+					return []agent.ModelDesc{{ID: "claude-sonnet-5", HumanLabel: "Synthetic", Hosts: []agent.ServingHost{agent.HostOAuthCLI}}}
+				},
+				checkModelVersion: func(context.Context, string, string) error { return tt.version },
+				checkLogin:        func(context.Context, string, string) error { return tt.login },
+			}
+			profiles, err := resolver.Profiles(context.Background())
+			if len(profiles) != 0 {
+				t.Fatalf("unproven profile offered: %+v", profiles)
+			}
+			if got := errors.Is(err, agent.ErrProbeUnfinished); got != tt.wantUnfinished {
+				t.Fatalf("Profiles error = %v, unfinished=%v want %v", err, got, tt.wantUnfinished)
+			}
+			if !tt.wantUnfinished && err != nil {
+				t.Fatalf("definite refusal became an error: %v", err)
+			}
+		})
 	}
 }
 

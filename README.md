@@ -117,7 +117,12 @@ codex -c 'cli_auth_credentials_store="file"' login status
 
 The Codex status should say `Logged in using ChatGPT`. Setup offers only
 installed profiles whose local login and model-version checks pass. Those
-checks do not verify account entitlement or a successful model turn. Keep
+checks do not verify account entitlement or a successful model turn. Each
+Claude Code check has a time limit: 3 seconds for `claude --version`, 5
+seconds for `claude auth status --json`, and 0.5 seconds for each process
+listing that confirms the check's process has stopped. A check that does not
+finish in time stops setup with an error that says so, instead of reporting
+the profile as missing or signed out; run setup again. Keep
 `GITHUB_TOKEN` in the shell running setup or a foreground host so Donmai can
 verify the repository, read issues, and publish authenticated session receipts.
 

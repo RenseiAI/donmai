@@ -69,6 +69,9 @@ func (s setupResolver) Profiles(ctx context.Context) ([]daemon.LocalRuntimeSetup
 		return nil, errors.New("native setup resolver is incomplete")
 	}
 	var profiles []daemon.LocalRuntimeSetupProfile
+	// A check that reached no verdict is not evidence that a profile is
+	// missing or signed out; offering a list without it would be a guess.
+	var unfinished []error
 	for _, choice := range []struct{ harness, binary, label string }{{"codex", "codex", "Codex"}, {"claude-code", "claude", "Claude Code"}} {
 		binary, err := s.lookPath(choice.binary)
 		if err != nil || binary == "" {
@@ -79,15 +82,27 @@ func (s setupResolver) Profiles(ctx context.Context) ([]daemon.LocalRuntimeSetup
 				continue
 			}
 			if choice.harness == "claude-code" {
-				if s.checkModelVersion == nil || s.checkModelVersion(ctx, binary, model.ID) != nil {
+				if s.checkModelVersion == nil {
+					continue
+				}
+				if err := s.checkModelVersion(ctx, binary, model.ID); err != nil {
+					if errors.Is(err, agent.ErrProbeUnfinished) {
+						unfinished = append(unfinished, err)
+					}
 					continue
 				}
 			}
 			if err := s.checkLogin(ctx, choice.harness, binary); err != nil {
+				if errors.Is(err, agent.ErrProbeUnfinished) {
+					unfinished = append(unfinished, err)
+				}
 				continue
 			}
 			profiles = append(profiles, daemon.LocalRuntimeSetupProfile{Label: fmt.Sprintf("%s / %s", choice.label, model.HumanLabel), Harness: choice.harness, Model: model.ID, ModelAuthor: map[string]string{"codex": "openai", "claude-code": "anthropic"}[choice.harness]})
 		}
+	}
+	if len(unfinished) > 0 {
+		return nil, fmt.Errorf("an installed native CLI did not answer its version or login check in time, so setup cannot tell whether it is installed and signed in; retry when the machine is less busy: %w", errors.Join(unfinished...))
 	}
 	return profiles, nil
 }

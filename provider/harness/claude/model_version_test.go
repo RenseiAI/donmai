@@ -92,8 +92,8 @@ printf '2.1.197 (Claude Code)\n'
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if err := CheckModelBinaryVersion(ctx, busy, sonnet5ModelID); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("timed-out probe error = %v, want deadline", err)
+	if err := CheckModelBinaryVersion(ctx, busy, sonnet5ModelID); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, agent.ErrProbeUnfinished) {
+		t.Fatalf("timed-out probe error = %v, want deadline marked unfinished", err)
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("timed-out probe held caller for %s", elapsed)

@@ -73,8 +73,8 @@ printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}\n'
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	if err := CheckHostSessionLogin(ctx, busy); !errors.Is(err, agent.ErrProviderUnavailable) {
-		t.Fatalf("timed-out login status: %v", err)
+	if err := CheckHostSessionLogin(ctx, busy); !errors.Is(err, agent.ErrProviderUnavailable) || !errors.Is(err, agent.ErrProbeUnfinished) {
+		t.Fatalf("timed-out login status not marked unfinished: %v", err)
 	}
 	if elapsed := time.Since(started); elapsed > 2*time.Second {
 		t.Fatalf("login status held caller for %s", elapsed)

@@ -124,12 +124,19 @@ func runLoginStatus(ctx context.Context, binary string, baseEnv []string) (raw [
 	command.Stdout, command.Stderr = &stdout, &stderr
 	quiescent, err = runOwnedModelVersionProbe(probeCtx, command)
 	if !quiescent {
-		return nil, false, fmt.Errorf("%w: Claude host login could not prove child quiescence: %v", agent.ErrProviderUnavailable, err)
+		return nil, false, fmt.Errorf("%w: %w: Claude host login could not prove child quiescence: %v", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, err)
 	}
 	// A cancelled or expired check never ran: it carries no verdict,
 	// even when the child also wrote a refusal-shaped line or document.
 	if probeCtx.Err() != nil {
-		return nil, false, fmt.Errorf("%w: Claude host login: %w", agent.ErrProviderUnavailable, probeCtx.Err())
+		if ctx.Err() == nil {
+			return nil, false, fmt.Errorf("%w: %w: Claude host login did not answer within %s: %w", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, hostLoginTimeout, probeCtx.Err())
+		}
+		return nil, false, fmt.Errorf("%w: %w: Claude host login: %w", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, probeCtx.Err())
+	}
+	// The owned-process check could not run, so the CLI was never asked.
+	if errors.Is(err, agent.ErrProbeUnfinished) {
+		return nil, false, fmt.Errorf("%w: Claude host login: %w", agent.ErrProviderUnavailable, err)
 	}
 	// An explicit logged-out status document answers even when the CLI
 	// exits nonzero: a signed-out `auth status --json` reports
