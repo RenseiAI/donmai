@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -83,70 +84,209 @@ func isGettidAssign(stmt ast.Stmt) bool {
 	return ok && calleeName(call) == "unix.Gettid"
 }
 
-// comparesThread reports whether ifStmt reads unix.Gettid() and the
-// recorded id in its condition and returns from its body without execing.
+// comparesThread reports whether ifStmt is exactly the thread comparison:
+// `if current := unix.Gettid(); current != recorded { return refuse(...) }`
+// (or `unix.Gettid() != recorded` without the init, either operand order),
+// with no else. Any other condition — a conjunction, a constant, another
+// operator — is not the comparison, so a condition made always false is
+// caught rather than accepted because it still mentions the two values.
 func comparesThread(ifStmt *ast.IfStmt, recorded string) bool {
-	cond := &ast.BlockStmt{List: []ast.Stmt{&ast.ExprStmt{X: ifStmt.Cond}}}
-	if ifStmt.Init != nil {
-		cond.List = append(cond.List, ifStmt.Init)
+	if ifStmt.Else != nil {
+		return false
 	}
-	reads := false
-	ast.Inspect(cond, func(n ast.Node) bool {
-		if ident, ok := n.(*ast.Ident); ok && ident.Name == recorded {
-			reads = true
+	current := ""
+	if ifStmt.Init != nil {
+		assign, ok := ifStmt.Init.(*ast.AssignStmt)
+		if !ok || assign.Tok != token.DEFINE || !isGettidAssign(assign) {
+			return false
+		}
+		current = identName(assign.Lhs[0])
+	}
+	isCurrent := func(expr ast.Expr) bool {
+		if current != "" {
+			return identName(expr) == current
+		}
+		call, ok := expr.(*ast.CallExpr)
+		return ok && calleeName(call) == "unix.Gettid" && len(call.Args) == 0
+	}
+	cond, ok := ifStmt.Cond.(*ast.BinaryExpr)
+	if !ok || cond.Op != token.NEQ {
+		return false
+	}
+	if !(isCurrent(cond.X) && identName(cond.Y) == recorded) && !(isCurrent(cond.Y) && identName(cond.X) == recorded) {
+		return false
+	}
+	if len(ifStmt.Body.List) != 1 {
+		return false
+	}
+	ret, ok := ifStmt.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		return false
+	}
+	call, ok := ret.Results[0].(*ast.CallExpr)
+	return ok && calleeName(call) == "refuse"
+}
+
+// packageSource is one parsed non-test file of the package.
+type packageSource struct {
+	name string
+	file *ast.File
+}
+
+// packageSources parses every non-test Go file of the package, whatever its
+// build constraints, in name order, with one file set for positions.
+func packageSources(t *testing.T) (*token.FileSet, []packageSource) {
+	t.Helper()
+	names, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	var sources []packageSource
+	for _, name := range names {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution|parser.ParseComments)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		sources = append(sources, packageSource{name: name, file: file})
+	}
+	if len(sources) == 0 {
+		t.Fatal("no non-test source files in the package")
+	}
+	return fset, sources
+}
+
+// writesTo returns the positions under node where the identifier name is
+// written: an assignment or definition, an increment or decrement, a range
+// clause, or taking its address (a write through the pointer).
+func writesTo(node ast.Node, name string) []token.Pos {
+	var at []token.Pos
+	ast.Inspect(node, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range n.Lhs {
+				if identName(lhs) == name {
+					at = append(at, lhs.Pos())
+				}
+			}
+		case *ast.IncDecStmt:
+			if identName(n.X) == name {
+				at = append(at, n.Pos())
+			}
+		case *ast.RangeStmt:
+			for _, e := range []ast.Expr{n.Key, n.Value} {
+				if e != nil && identName(e) == name {
+					at = append(at, e.Pos())
+				}
+			}
+		case *ast.UnaryExpr:
+			if n.Op == token.AND && identName(n.X) == name {
+				at = append(at, n.Pos())
+			}
 		}
 		return true
 	})
-	if !reads || !callsIn(cond, false)["unix.Gettid"] || callsIn(ifStmt.Body, false)["unix.Exec"] {
-		return false
-	}
-	returns := false
-	for _, stmt := range ifStmt.Body.List {
-		if _, ok := stmt.(*ast.ReturnStmt); ok {
-			returns = true
-		}
-	}
-	return returns
+	return at
+}
+
+// stageExecCalls are the calls that replace the process image.
+var stageExecCalls = []string{"unix.Exec", "syscall.Exec"}
+
+// stageRawPrimitives are the raw kernel interfaces of the per-thread steps,
+// each allowed in exactly one function of the package.
+var stageRawPrimitives = map[string]string{
+	"SYS_LANDLOCK_RESTRICT_SELF": "landlockRestrictSelf",
+	"PR_SET_NO_NEW_PRIVS":        "landlockNoNewPrivs",
 }
 
 // TestLandlockStage_LocksItsThreadThroughExec pins the stage's thread rule
-// in the source: the one function that execs the harness locks its
-// goroutine to its thread with an unconditional runtime.LockOSThread()
-// before the first call that must share the exec's thread, execs in its own
-// body (not in a goroutine, a deferred call or a function literal), and
-// nothing in the file ever unlocks. It records its thread id right after
-// the lock and, in the statement right before the exec and after the test
-// seam, refuses if the current thread differs. The per-thread system calls
-// are reached only through that function, so no other path runs them on a
-// thread the exec may not use.
+// in the source of the whole package (every non-test file, whatever its
+// build constraints): exactly one exec call exists, in one function of
+// stage_linux.go, which locks its goroutine to its thread with an
+// unconditional runtime.LockOSThread() before the first call that must share
+// the exec's thread and execs in its own body (not in a goroutine, a
+// deferred call or a function literal); nothing in the package ever unlocks.
+// It records its thread id right after the lock, writes it nowhere else, and
+// after the test seam compares it with the current thread id in the exact
+// form `current != recorded`, returning a refusal. The per-thread steps are
+// reached only through that function, and their raw kernel interfaces appear
+// only in the one function each that wraps them, so no other path runs them
+// on a thread the exec may not use.
 func TestLandlockStage_LocksItsThreadThroughExec(t *testing.T) {
-	file := parseStageSource(t, stageSourceFile)
+	fset, sources := packageSources(t)
 	var execFn *ast.FuncDecl
+	execFile := ""
 	callers := map[string][]string{}
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil {
-			continue
-		}
-		all := callsIn(fn.Body, false)
-		for name := range all {
-			callers[name] = append(callers[name], fn.Name.Name)
-		}
-		if all["unix.Exec"] {
-			if execFn != nil {
-				t.Fatalf("%s execs in both %s and %s; the stage must exec from one locked function", stageSourceFile, execFn.Name.Name, fn.Name.Name)
+	for _, src := range sources {
+		for _, decl := range src.file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
 			}
-			execFn = fn
+			all := callsIn(fn.Body, false)
+			for name := range all {
+				callers[name] = append(callers[name], fn.Name.Name)
+			}
+			for _, exec := range stageExecCalls {
+				if !all[exec] || fn == execFn {
+					continue
+				}
+				if execFn != nil {
+					t.Fatalf("the package execs in both %s (%s) and %s (%s); the stage must exec from one locked function", execFn.Name.Name, execFile, fn.Name.Name, src.name)
+				}
+				execFn, execFile = fn, src.name
+			}
+		}
+		// Anywhere in the file, package-level function literals included:
+		// one exec call in the package, no unlock, and each raw per-thread
+		// interface inside the one function that wraps it.
+		ast.Inspect(src.file, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok && calleeName(call) == "runtime.UnlockOSThread" {
+				t.Errorf("%s calls runtime.UnlockOSThread; the stage's thread must stay locked through the exec", fset.Position(call.Pos()))
+			}
+			return true
+		})
+		for _, decl := range src.file.Decls {
+			owner := ""
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				owner = fn.Name.Name
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok && (identName(sel.X) == "unix" || identName(sel.X) == "syscall") {
+					if want, raw := stageRawPrimitives[sel.Sel.Name]; raw && owner != want {
+						t.Errorf("%s names %s.%s outside %s; the per-thread step must have one path", fset.Position(sel.Pos()), identName(sel.X), sel.Sel.Name, want)
+					}
+					if sel.Sel.Name == "SYS_EXECVE" || sel.Sel.Name == "SYS_EXECVEAT" {
+						t.Errorf("%s execs through a raw system call; the stage execs once, through unix.Exec", fset.Position(sel.Pos()))
+					}
+				}
+				return true
+			})
 		}
 	}
 	if execFn == nil {
-		t.Fatalf("%s has no unix.Exec call; the stage execs the harness", stageSourceFile)
+		t.Fatalf("the package has no exec call; the stage execs the harness")
+	}
+	if execFile != stageSourceFile {
+		t.Fatalf("the package execs from %s in %s; the stage execs from %s", execFn.Name.Name, execFile, stageSourceFile)
+	}
+	execs := 0
+	for _, src := range sources {
+		ast.Inspect(src.file, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok && slices.Contains(stageExecCalls, calleeName(call)) {
+				execs++
+			}
+			return true
+		})
+	}
+	if execs != 1 {
+		t.Fatalf("the package has %d exec calls; the stage execs exactly once, from %s", execs, execFn.Name.Name)
 	}
 	if !callsIn(execFn.Body, true)["unix.Exec"] {
 		t.Fatalf("%s execs only inside a goroutine, a deferred call or a function literal; the exec must run in its own body, on the locked thread", execFn.Name.Name)
-	}
-	if callers["runtime.UnlockOSThread"] != nil {
-		t.Fatalf("%s calls runtime.UnlockOSThread in %v; the stage's thread must stay locked through the exec", stageSourceFile, callers["runtime.UnlockOSThread"])
 	}
 
 	lock, first := -1, -1
@@ -194,6 +334,19 @@ func TestLandlockStage_LocksItsThreadThroughExec(t *testing.T) {
 	}
 	if record < 0 || record < lock || (first >= 0 && record > first) {
 		t.Fatalf("%s does not record its thread id with unix.Gettid() between runtime.LockOSThread() (statement %d) and the first per-thread step (statement %d) (recorded at %d)", execFn.Name.Name, lock+1, first+1, record+1)
+	}
+	// Recorded once, by definition, and never written again: a second
+	// recording (before the seam, say) would compare the exec's thread with
+	// itself.
+	if assign := execFn.Body.List[record].(*ast.AssignStmt); assign.Tok != token.DEFINE {
+		t.Fatalf("%s records its thread id into %s by assignment; it must define it right after the lock", execFn.Name.Name, recorded)
+	}
+	if writes := writesTo(execFn.Body, recorded); len(writes) != 1 {
+		var at []string
+		for _, pos := range writes {
+			at = append(at, fset.Position(pos).String())
+		}
+		t.Fatalf("%s writes the recorded thread id %s %d times (%s); it is recorded once, right after the lock, and never re-recorded", execFn.Name.Name, recorded, len(writes), strings.Join(at, ", "))
 	}
 	if check < 0 {
 		t.Fatalf("%s does not compare unix.Gettid() with %s and return before the exec: a thread that never restricted itself could exec the harness", execFn.Name.Name, recorded)
@@ -368,6 +521,9 @@ func TestLandlockStage_ObservesItsRestrictionBeforeExec(t *testing.T) {
 	if applied == "" || observed < 0 {
 		t.Fatalf("landlockApply does not pass the witness restrictLandlockFull returns to observeRestriction and return its refusal")
 	}
+	if writes := writesTo(apply.Body, applied); len(writes) != 1 {
+		t.Fatalf("landlockApply writes the witness %s %d times; the witness it observes must be the one restrictLandlockFull returned", applied, len(writes))
+	}
 	if exec < 0 || observed != exec-1 {
 		t.Fatalf("landlockApply observes its restriction at statement %d; want the statement right before the exec (statement %d)", observed+1, exec+1)
 	}
@@ -460,11 +616,91 @@ func TestStageBeforeExec_OnlyTestsAssignIt(t *testing.T) {
 				if ident, ok := n.X.(*ast.Ident); ok && ident.Name == seam && n.Op == token.AND {
 					t.Errorf("%s takes the address of %s; only _test.go files may set it", name, seam)
 				}
+			case *ast.RangeStmt:
+				for _, e := range []ast.Expr{n.Key, n.Value} {
+					if e != nil && identName(e) == seam {
+						t.Errorf("%s assigns %s in a range clause; only _test.go files may", name, seam)
+					}
+				}
 			}
 			return true
 		})
 	}
 	if !declared {
 		t.Fatalf("no non-test file declares %s; update this test with the seam", seam)
+	}
+}
+
+// TestStageBeforeExec_UsedOnlyByTheStage pins every use of the seam in the
+// package's non-test files, whatever their build constraints, to a list: its
+// declaration, and in landlockApply exactly one
+// `if stageBeforeExec != nil { stageBeforeExec() }`. Any other mention — an
+// assignment in any form, a range clause, its address, passing it on, a
+// second call, a linkname directive naming it — fails, so a form of writing
+// it that TestStageBeforeExec_OnlyTestsAssignIt does not know still cannot
+// reach production.
+func TestStageBeforeExec_UsedOnlyByTheStage(t *testing.T) {
+	const seam = "stageBeforeExec"
+	fset, sources := packageSources(t)
+	allowed := map[*ast.Ident]bool{}
+	guarded := 0
+	for _, src := range sources {
+		for _, decl := range src.file.Decls {
+			switch decl := decl.(type) {
+			case *ast.GenDecl:
+				for _, spec := range decl.Specs {
+					if value, ok := spec.(*ast.ValueSpec); ok {
+						for _, ident := range value.Names {
+							if ident.Name == seam && len(value.Values) == 0 && src.name == stageSourceFile {
+								allowed[ident] = true
+							}
+						}
+					}
+				}
+			case *ast.FuncDecl:
+				if decl.Body == nil || decl.Recv != nil || decl.Name.Name != "landlockApply" || src.name != stageSourceFile {
+					continue
+				}
+				for _, stmt := range decl.Body.List {
+					ifStmt, ok := stmt.(*ast.IfStmt)
+					if !ok || ifStmt.Init != nil || ifStmt.Else != nil || len(ifStmt.Body.List) != 1 {
+						continue
+					}
+					cond, ok := ifStmt.Cond.(*ast.BinaryExpr)
+					if !ok || cond.Op != token.NEQ || identName(cond.X) != seam || identName(cond.Y) != "nil" {
+						continue
+					}
+					expr, ok := ifStmt.Body.List[0].(*ast.ExprStmt)
+					if !ok {
+						continue
+					}
+					call, ok := expr.X.(*ast.CallExpr)
+					if !ok || identName(call.Fun) != seam || len(call.Args) != 0 {
+						continue
+					}
+					guarded++
+					allowed[cond.X.(*ast.Ident)] = true
+					allowed[call.Fun.(*ast.Ident)] = true
+				}
+			}
+		}
+	}
+	if guarded != 1 {
+		t.Fatalf("landlockApply calls the seam through %d `if %s != nil { %s() }` statements; want exactly one", guarded, seam, seam)
+	}
+	for _, src := range sources {
+		ast.Inspect(src.file, func(n ast.Node) bool {
+			if ident, ok := n.(*ast.Ident); ok && ident.Name == seam && !allowed[ident] {
+				t.Errorf("%s mentions %s outside its declaration and its one guarded call", fset.Position(ident.Pos()), seam)
+			}
+			return true
+		})
+		for _, group := range src.file.Comments {
+			for _, comment := range group.List {
+				if strings.Contains(comment.Text, "go:linkname") && strings.Contains(comment.Text, seam) {
+					t.Errorf("%s names %s in a linkname directive", fset.Position(comment.Pos()), seam)
+				}
+			}
+		}
 	}
 }
