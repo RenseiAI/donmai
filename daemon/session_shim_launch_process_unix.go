@@ -83,9 +83,15 @@ func (p osShimLaunchProcess) Alive() (bool, error) {
 // direct child.
 //
 // The GROUP, not the pid: startShimProcess puts every shim in a session of its
-// own (configureShimProcess), so the worker is a group leader and its harness
-// descends from it. Signalling only the leader would leave that harness running
-// — which is the exact shape of the incident this exists to end.
+// own (configureShimProcess), so the worker is a group leader, and the group
+// holds the worker and every descendant that stays in its group. Signalling only
+// the leader would leave those descendants running.
+//
+// The PTY harness is NOT in the group: the PTY start makes it the leader of a
+// session of its own, so neither the group signal nor the group probe below
+// reaches it. It ends through the shim's own teardown, which closes the PTY and
+// reaps the harness's group. Likewise any member that moves itself to another
+// group or session escapes both the signal and the probe.
 //
 // SIGTERM first, then SIGKILL after a bounded grace, then a bounded reap. The
 // reap is not optional politeness: without it the daemon's own child list keeps
@@ -159,9 +165,13 @@ func (p osShimLaunchProcess) StopAndReap() error {
 }
 
 // awaitGroupGone polls until the launched worker is reaped and its process
-// group has no member left, or maxWait elapses. Only ESRCH counts as gone: a
-// group that still answers, or answers EPERM, still holds a process this stop
-// has not seen end.
+// group has no member left, or maxWait elapses. Only ESRCH counts as gone
+// HERE: a group that still answers, or answers EPERM, keeps the wait going and
+// sends StopAndReap on to SIGKILL. That is not the stop's final word on EPERM.
+// A zombie-only group answers EPERM on BSD/macOS, so when the SIGKILL itself is
+// refused that way, stopFailureMeansGone reports the stop a success once the
+// leader is reaped. Measured on macOS: the stop waits out the grace and
+// returns nil.
 func (p osShimLaunchProcess) awaitGroupGone(maxWait time.Duration) bool {
 	deadline := time.Now().Add(maxWait)
 	for {
