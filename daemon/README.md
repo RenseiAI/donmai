@@ -463,6 +463,22 @@ to swap, independent of any platform request). Configuring `cdnBase` alone
 at link time with `-ldflags "-X github.com/RenseiAI/donmai/daemon.UpdateCDNBase=<origin>"`;
 an explicit `cdnBase` always wins.
 
+### Managed update-trust transport (heartbeat adapter)
+
+An embedder can opt one heartbeat into managed trust projections without
+touching daemon enrollment, persistence, or verification. Enabling
+`ManagedUpdateTrustEnabled` with a positive `ManagedUpdateTrustResponseBudgetBytes`
+and an `OnManagedUpdateTrustObservation` callback sends
+`managedUpdateTrust:{version:1,enabled:true}` on every beat; every completed
+beat (including the auth-refresh retry) then delivers one observation:
+`configured` with the exact policy bytes and digest, `unconfigured` (the
+coordinator carries no opinion), or `refused`. Configured needs an
+acknowledged 2xx from the configured orchestrator origin and a digest equal
+to the lowercase SHA-256 of the decoded `policyJson` bytes; anything else
+refuses without policy bytes while host-status/mutation delivery and the
+next beat continue. Disabled keeps the exact legacy wire. The adapter holds
+no persistent state and never validates signing roots.
+
 ## Scheduled checks
 
 When the config opts in, `Start` owns one cancellable, non-overlapping

@@ -3,15 +3,19 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/daemon/seatstate"
@@ -190,6 +194,23 @@ type HeartbeatOptions struct {
 	// Optional — leave nil to ignore remote trust rotations.
 	OnManagedUpdateTrust func(projection *ManagedUpdateTrustProjection)
 
+	// ManagedUpdateTrustEnabled opts this heartbeat into the
+	// managed-update-trust transport: an enrolled beat carries
+	// managedUpdateTrust:{version:1,enabled:true} and every completed beat
+	// delivers one observation to OnManagedUpdateTrustObservation. Disabled
+	// keeps the exact legacy wire; the callback alone never enrolls. Enabled
+	// but invalid options (missing callback, non-positive budget, or no
+	// explicit caller-owned client with a deadline) refuse enrollment
+	// with a log and behave as disabled.
+	ManagedUpdateTrustEnabled bool
+	// ManagedUpdateTrustResponseBudgetBytes bounds one heartbeat response
+	// body read while enrolled. A beyond-budget body refuses trust without failing the beat.
+	ManagedUpdateTrustResponseBudgetBytes int
+	// OnManagedUpdateTrustObservation receives one observation per completed
+	// beat while enrolled, including the auth-refresh retry. A returned error is logged and never interrupts other delivery; delivery
+	// is stateless, so a repeated digest is delivered again.
+	OnManagedUpdateTrustObservation func(ManagedUpdateTrustObservation) error
+
 	// GetSeatStates returns one three-axis report per in-flight seat for
 	// this beat (session presence, activity with its decided-by rung,
 	// resumability, plus the orthogonal needs-input count). Called once
@@ -254,6 +275,10 @@ type HeartbeatService struct {
 	workerID string // mutable: refreshed by OnReregister
 	jwt      string // mutable: refreshed by OnReregister
 
+	// managedTrustExplicitClient records whether the embedder supplied its
+	// own HTTP client. The trust transport never enrolls on the default.
+	managedTrustExplicitClient bool
+
 	// lastAllowlistHash tracks the most recently transmitted allowlist
 	// hash so we only re-send the full entry list when it changes. Empty
 	// string forces the next beat to include the list (covers the boot
@@ -303,6 +328,7 @@ func NewHeartbeatService(opts HeartbeatOptions) *HeartbeatService {
 	if opts.LogInfo == nil {
 		opts.LogInfo = func(string, ...any) {}
 	}
+	explicitClient := opts.HTTPClient != nil
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = &http.Client{Timeout: 5 * time.Second}
 	}
@@ -312,6 +338,9 @@ func NewHeartbeatService(opts HeartbeatOptions) *HeartbeatService {
 		jwt:              opts.RuntimeJWT,
 		shimProjection:   opts.GetSessionShim,
 		shimAcknowledged: opts.OnSessionShimAcknowledged,
+		// The trust transport's explicit-client gate reads this, not the
+		// defaulted client above.
+		managedTrustExplicitClient: explicitClient,
 	}
 }
 
@@ -667,6 +696,9 @@ func (h *HeartbeatService) sendOneSerialized(ctx context.Context) error {
 	jwt := h.jwt
 	h.mu.Unlock()
 	if stubModeRequested() || strings.HasPrefix(jwt, "stub.") {
+		// Stub and no-credential beats never reach the transport, so they
+		// can never carry an authenticated projection.
+		h.reportManagedUpdateTrust(nil, "stub-credentials")
 		return nil
 	}
 	resp, err := h.callEndpoint(ctx, payload, ackApplied, ackFailures)
@@ -683,6 +715,7 @@ func (h *HeartbeatService) sendOneSerialized(ctx context.Context) error {
 		h.dropConfirmedScanReport(sentScanReport)
 		h.clearPendingScanUnacked()
 		h.handleHeartbeatResponse(ctx, resp)
+		h.reportManagedUpdateTrust(resp, "")
 		if payload.SessionShim != nil && onSessionShimAcknowledged != nil {
 			onSessionShimAcknowledged(cloneSessionShimHeartbeatProjection(*payload.SessionShim))
 		}
@@ -711,6 +744,7 @@ func (h *HeartbeatService) sendOneSerialized(ctx context.Context) error {
 		newWorkerID, newJWT, regErr := h.opts.OnReregister(ctx, reason)
 		if regErr != nil {
 			h.opts.LogWarn("daemon runtime-token refresh failed: %v", regErr)
+			h.reportManagedUpdateTrust(nil, "refresh-failed")
 			return fmt.Errorf("heartbeat runtime-token refresh: %w", regErr)
 		}
 		h.mu.Lock()
@@ -725,6 +759,7 @@ func (h *HeartbeatService) sendOneSerialized(ctx context.Context) error {
 		if retryErr != nil {
 			h.noteSessionShimRevisionStaleBeat(retryErr)
 			h.opts.LogWarn("daemon heartbeat post-refresh also failed: %v", retryErr)
+			h.reportManagedUpdateTrust(nil, "transport-failure")
 			return retryErr
 		}
 		if retryPayload.SessionShim != nil && !retryResp.Acknowledged {
@@ -737,10 +772,16 @@ func (h *HeartbeatService) sendOneSerialized(ctx context.Context) error {
 		h.dropConfirmedScanReport(sentScanReport)
 		h.clearPendingScanUnacked()
 		h.handleHeartbeatResponse(ctx, retryResp)
+		h.reportManagedUpdateTrust(retryResp, "")
 		return nil
 	}
 	h.noteSessionShimRevisionStaleBeat(err)
 	h.opts.LogWarn("daemon heartbeat HTTP call failed: %v — orchestrator will detect via missed heartbeats", err)
+	if isAuthFailure(err) {
+		h.reportManagedUpdateTrust(nil, "authentication-failed")
+	} else {
+		h.reportManagedUpdateTrust(nil, "transport-failure")
+	}
 	return err
 }
 
@@ -879,6 +920,10 @@ type heartbeatRequestBody struct {
 	// configured — including the zero summary of an empty seat set — and
 	// absent when seat state is untracked.
 	SeatSummary *seatstate.Summary `json:"seatSummary,omitempty"`
+	// ManagedUpdateTrust enrolls this beat for a managed trust projection.
+	// Omitted unless the embedder explicitly enabled the transport; never
+	// sent for disabled or invalid options.
+	ManagedUpdateTrust *managedUpdateTrustEnrollment `json:"managedUpdateTrust,omitempty"`
 }
 
 type heartbeatLoadFields struct {
@@ -974,8 +1019,216 @@ type heartbeatResponseBody struct {
 	// Additive: older servers omit it and newer daemons ignore unknown
 	// members inside it.
 	UpdateDefaults json.RawMessage `json:"updateDefaults,omitempty"`
-	// ManagedUpdateTrust carries the managed update-trust projection.
-	ManagedUpdateTrust *ManagedUpdateTrustProjection `json:"managedUpdateTrust,omitempty"`
+	// ManagedUpdateTrust carries the raw managed trust projection. Raw so a
+	// malformed trust member never poisons host-status/mutation decoding:
+	// the legacy typed consumer and the observation adapter each decode it
+	// independently. Nil when the server omits the member.
+	ManagedUpdateTrust json.RawMessage `json:"managedUpdateTrust,omitempty"`
+
+	// managedTrustFault records a transport-level trust refusal decided
+	// while reading the response (overflow, unreadable or unparseable body).
+	// Empty on the disabled path and whenever the body decoded within budget.
+	managedTrustFault string
+	// managedTrustRequestURL is the final request URL after redirects, for
+	// origin binding of configured data. Empty on the disabled path.
+	managedTrustRequestURL string
+}
+
+// ManagedUpdateTrustObservationKind names one beat's managed-update-trust
+// outcome: configured (validated policy bytes), unconfigured (no coordinator opinion),
+// or refused (anything else, including unavailable).
+type ManagedUpdateTrustObservationKind string
+
+// Managed trust observation kinds, one per completed enrolled beat.
+const (
+	// ManagedUpdateTrustConfigured carries validated policy bytes and digest.
+	ManagedUpdateTrustConfigured ManagedUpdateTrustObservationKind = "configured"
+	// ManagedUpdateTrustUnconfigured means the coordinator carries no opinion.
+	ManagedUpdateTrustUnconfigured ManagedUpdateTrustObservationKind = "unconfigured"
+	// ManagedUpdateTrustRefused carries no policy bytes; Reason names the guard.
+	ManagedUpdateTrustRefused ManagedUpdateTrustObservationKind = "refused"
+)
+
+// ManagedUpdateTrustObservation is one beat's trust projection. PolicyJSON/Digest are set only for
+// configured observations; Reason names the refusal.
+type ManagedUpdateTrustObservation struct {
+	Kind       ManagedUpdateTrustObservationKind
+	PolicyJSON []byte
+	Digest     string
+	Reason     string
+}
+
+// managedUpdateTrustEnrollmentVersion is the only enrollment version sent.
+const managedUpdateTrustEnrollmentVersion = 1
+
+type managedUpdateTrustEnrollment struct {
+	Version int  `json:"version"`
+	Enabled bool `json:"enabled"`
+}
+
+// managedUpdateTrustBudget reports the response budget when enrolled,
+// else false. Invalid enabled options refuse enrollment with a log.
+func (h *HeartbeatService) managedUpdateTrustBudget() (int, bool) {
+	if !h.opts.ManagedUpdateTrustEnabled {
+		return 0, false
+	}
+	if h.opts.OnManagedUpdateTrustObservation == nil {
+		h.opts.LogWarn("daemon heartbeat managed trust enrollment refused: observation callback is missing")
+		return 0, false
+	}
+	if h.opts.ManagedUpdateTrustResponseBudgetBytes <= 0 {
+		h.opts.LogWarn("daemon heartbeat managed trust enrollment refused: response budget must be positive")
+		return 0, false
+	}
+	client := h.opts.HTTPClient
+	if !h.managedTrustExplicitClient || client == nil || client.Timeout <= 0 {
+		h.opts.LogWarn("daemon heartbeat managed trust enrollment refused: explicit HTTP client with deadline policy is required")
+		return 0, false
+	}
+	return h.opts.ManagedUpdateTrustResponseBudgetBytes, true
+}
+
+// reportManagedUpdateTrust delivers one observation per completed beat when
+// enrolled: a non-empty fault refuses directly, otherwise the response
+// classifies. A callback error is logged and never interrupts other delivery.
+func (h *HeartbeatService) reportManagedUpdateTrust(resp *heartbeatResponseBody, fault string) {
+	if _, ok := h.managedUpdateTrustBudget(); !ok {
+		return
+	}
+	obs := ManagedUpdateTrustObservation{Kind: ManagedUpdateTrustRefused, Reason: fault}
+	if fault == "" {
+		obs = h.classifyManagedUpdateTrust(resp)
+	}
+	if h.opts.OnManagedUpdateTrustObservation == nil {
+		return
+	}
+	if err := h.opts.OnManagedUpdateTrustObservation(obs); err != nil {
+		h.opts.LogWarn("daemon heartbeat managed trust observation callback failed: %v", err)
+	}
+}
+
+// classifyManagedUpdateTrust maps a completed beat to configured,
+// unconfigured, or refused. Configured needs an acknowledged 2xx whose final URL shares the
+// orchestrator origin, a strict envelope, and a digest equal to the
+// lowercase SHA-256 of the decoded policyJson bytes.
+func (h *HeartbeatService) classifyManagedUpdateTrust(resp *heartbeatResponseBody) ManagedUpdateTrustObservation {
+	refuse := func(reason string) ManagedUpdateTrustObservation {
+		return ManagedUpdateTrustObservation{Kind: ManagedUpdateTrustRefused, Reason: reason}
+	}
+	if resp == nil {
+		return refuse("missing-response")
+	}
+	if resp.managedTrustFault != "" {
+		return refuse(resp.managedTrustFault)
+	}
+	if !resp.Acknowledged {
+		return refuse("not-acknowledged")
+	}
+	raw := bytes.TrimSpace(resp.ManagedUpdateTrust)
+	if len(raw) == 0 {
+		return refuse("missing-projection")
+	}
+	if !heartbeatOriginMatches(h.opts.OrchestratorURL, resp.managedTrustRequestURL) {
+		return refuse("wrong-origin")
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &members); err != nil {
+		return refuse("malformed-envelope")
+	}
+	stateRaw, ok := members["state"]
+	if !ok || string(bytes.TrimSpace(stateRaw)) == "null" {
+		return refuse("missing-state")
+	}
+	var state string
+	if err := json.Unmarshal(stateRaw, &state); err != nil {
+		return refuse("malformed-state")
+	}
+	switch state {
+	case "configured":
+		if len(members) != 3 {
+			return refuse("mixed-shape")
+		}
+		policyRaw, ok := members["policyJson"]
+		digestRaw, dok := members["digest"]
+		if !ok || !dok || string(bytes.TrimSpace(policyRaw)) == "null" || string(bytes.TrimSpace(digestRaw)) == "null" {
+			return refuse("mixed-shape")
+		}
+		var policyStr, digestStr string
+		if err := json.Unmarshal(policyRaw, &policyStr); err != nil {
+			return refuse("malformed-policy")
+		}
+		if err := json.Unmarshal(digestRaw, &digestStr); err != nil {
+			return refuse("malformed-digest")
+		}
+		if len(policyStr) == 0 || !utf8.ValidString(policyStr) {
+			return refuse("malformed-policy")
+		}
+		if len(policyStr) > ManagedUpdatePolicyMaxBytes {
+			return refuse("oversized-policy")
+		}
+		sum := sha256.Sum256([]byte(policyStr))
+		if digestStr != hex.EncodeToString(sum[:]) {
+			return refuse("digest-mismatch")
+		}
+		return ManagedUpdateTrustObservation{Kind: ManagedUpdateTrustConfigured, PolicyJSON: []byte(policyStr), Digest: digestStr}
+	case "unconfigured":
+		if len(members) != 1 {
+			return refuse("mixed-shape")
+		}
+		return ManagedUpdateTrustObservation{Kind: ManagedUpdateTrustUnconfigured}
+	case "unavailable":
+		if len(members) != 1 {
+			return refuse("mixed-shape")
+		}
+		return refuse("unavailable")
+	default:
+		return refuse("unknown-state")
+	}
+}
+
+// heartbeatOriginMatches reports whether the final request URL shares the
+// configured orchestrator origin (scheme, host, effective port).
+func heartbeatOriginMatches(configuredURL, finalURL string) bool {
+	cu, err := url.Parse(configuredURL)
+	if err != nil || cu.Scheme == "" || cu.Host == "" {
+		return false
+	}
+	fu, err := url.Parse(finalURL)
+	if err != nil || fu.Scheme == "" || fu.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(cu.Scheme, fu.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(cu.Hostname(), fu.Hostname()) {
+		return false
+	}
+	return heartbeatEffectivePort(cu) == heartbeatEffectivePort(fu)
+}
+
+func heartbeatEffectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+// managedTrustRawIsNewEnvelope reports whether a raw trust member uses the
+// state-envelope shape. The legacy consumer skips such members.
+func managedTrustRawIsNewEnvelope(raw json.RawMessage) bool {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &members); err != nil {
+		return false
+	}
+	_, ok := members["state"]
+	return ok
 }
 
 func (h *HeartbeatService) callEndpoint(
@@ -998,6 +1251,7 @@ func (h *HeartbeatService) callEndpoint(
 		ids := payload.EnabledProjectIDs
 		enabledProjectIDs = &ids
 	}
+	trustBudget, trustEnrolled := h.managedUpdateTrustBudget()
 	body := heartbeatRequestBody{
 		Status:                 strings.TrimSpace(string(payload.Status)),
 		ActiveCount:            payload.ActiveSessions,
@@ -1017,6 +1271,9 @@ func (h *HeartbeatService) callEndpoint(
 		Observations:           payload.Observations,
 		Seats:                  payload.Seats,
 		SeatSummary:            payload.SeatSummary,
+	}
+	if trustEnrolled {
+		body.ManagedUpdateTrust = &managedUpdateTrustEnrollment{Version: managedUpdateTrustEnrollmentVersion, Enabled: true}
 	}
 	// NB: region is deliberately NOT sent on the heartbeat leg. The platform's
 	// heartbeat route parses no `region` key — region is a register-time-only
@@ -1044,16 +1301,44 @@ func (h *HeartbeatService) callEndpoint(
 		snippet := strings.TrimSpace(string(errBuf))
 		return nil, &heartbeatHTTPError{status: res.StatusCode, body: snippet}
 	}
-	// Parse response body (Phase 2). Pre-Phase-2 platforms send only
-	// {acknowledged, serverTime, pendingWorkCount} — the additional
-	// fields unmarshal as zero values.
-	var resp heartbeatResponseBody
-	if err := json.NewDecoder(res.Body).Decode(&resp); err != nil {
-		// Unparseable response body — log and fall back to "ACK accepted,
-		// no mutations to apply". The next beat will re-try the round trip.
-		h.opts.LogWarn("daemon heartbeat response unparseable: %v", err)
-		return &heartbeatResponseBody{Acknowledged: true}, nil
+	if !trustEnrolled {
+		// Parse response body (Phase 2). Pre-Phase-2 platforms send only
+		// {acknowledged, serverTime, pendingWorkCount} — the additional
+		// fields unmarshal as zero values.
+		var resp heartbeatResponseBody
+		if err := json.NewDecoder(res.Body).Decode(&resp); err != nil {
+			// Unparseable response body — log and fall back to "ACK accepted,
+			// no mutations to apply". The next beat will re-try the round trip.
+			h.opts.LogWarn("daemon heartbeat response unparseable: %v", err)
+			return &heartbeatResponseBody{Acknowledged: true}, nil
+		}
+		return &resp, nil
 	}
+	finalURL := ""
+	if res.Request != nil && res.Request.URL != nil {
+		finalURL = res.Request.URL.String()
+	}
+	// Enrolled reads are bounded by the supplied budget so one oversized
+	// body cannot grow the daemon; overflow is a trust refusal, never a
+	// beat failure, so the beat still reports liveness.
+	data, err := io.ReadAll(io.LimitReader(res.Body, int64(trustBudget)+1))
+	if err != nil {
+		h.opts.LogWarn("daemon heartbeat response unreadable: %v", err)
+		return &heartbeatResponseBody{Acknowledged: true, managedTrustFault: "unreadable-response", managedTrustRequestURL: finalURL}, nil
+	}
+	if len(data) > trustBudget {
+		h.opts.LogWarn("daemon heartbeat managed trust response exceeds budget")
+		return &heartbeatResponseBody{Acknowledged: true, managedTrustFault: "response-exceeds-budget", managedTrustRequestURL: finalURL}, nil
+	}
+	var resp heartbeatResponseBody
+	if err := json.Unmarshal(data, &resp); err != nil {
+		// Unparseable body falls back to "ACK accepted" exactly like the
+		// disabled path — but never to a valid trust projection: with no
+		// trust bytes the beat classifies as a refusal.
+		h.opts.LogWarn("daemon heartbeat response unparseable: %v", err)
+		return &heartbeatResponseBody{Acknowledged: true, managedTrustFault: "unparseable-response", managedTrustRequestURL: finalURL}, nil
+	}
+	resp.managedTrustRequestURL = finalURL
 	return &resp, nil
 }
 
@@ -1151,7 +1436,14 @@ func (h *HeartbeatService) handleHeartbeatResponse(ctx context.Context, resp *he
 		h.opts.OnHostStatus(*resp.HostStatus)
 	}
 	if resp.ManagedUpdateTrust != nil && h.opts.OnManagedUpdateTrust != nil {
-		h.opts.OnManagedUpdateTrust(resp.ManagedUpdateTrust)
+		// Legacy shape only: a state envelope belongs to the observation
+		// adapter and must never trip the legacy rotation consumer.
+		if raw := resp.ManagedUpdateTrust; len(bytes.TrimSpace(raw)) > 0 && !managedTrustRawIsNewEnvelope(raw) {
+			var proj ManagedUpdateTrustProjection
+			if err := json.Unmarshal(raw, &proj); err == nil {
+				h.opts.OnManagedUpdateTrust(&proj)
+			}
+		}
 	}
 	if len(resp.PendingMutations) > 0 && h.opts.OnPendingMutations != nil {
 		applied, failures := h.opts.OnPendingMutations(ctx, resp.PendingMutations)

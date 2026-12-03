@@ -3,7 +3,10 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1367,5 +1370,410 @@ func TestHeartbeatRequestBody_QuotaAuthCheckGolden(t *testing.T) {
 				t.Fatalf("quota on the wire =\n%s\nwant\n%s", got, tt.want)
 			}
 		})
+	}
+}
+
+// errManagedTrustTestCallback simulates an embedder refusing an observation.
+var errManagedTrustTestCallback = errors.New("test callback refusal")
+
+// Managed-update-trust transport: every test drives sendOneResult over local
+// HTTP fixtures. The envelope wire is NEW (the adapter owns it); the digest
+// is the lowercase SHA-256 of the exact policy bytes.
+func managedTrustTestPolicy() (policy, digest string) {
+	const doc = `{"version":1,"signers":[{"issuer":"https://example.invalid","subject":"test@example.invalid"}],"publicRootsPem":[]}`
+	sum := sha256.Sum256([]byte(doc))
+	return doc, hex.EncodeToString(sum[:])
+}
+
+func managedTrustConfigured() string {
+	policy, digest := managedTrustTestPolicy()
+	quoted, _ := json.Marshal(policy)
+	return `{"state":"configured","policyJson":` + string(quoted) + `,"digest":"` + digest + `"}`
+}
+
+type managedTrustCapture struct {
+	mu           sync.Mutex
+	observations []ManagedUpdateTrustObservation
+	warns        []string
+}
+
+func (c *managedTrustCapture) observe(obs ManagedUpdateTrustObservation) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.observations = append(c.observations, obs)
+	return nil
+}
+
+func managedTrustTestOptions(srvURL string, mc *managedTrustCapture) HeartbeatOptions {
+	return HeartbeatOptions{
+		WorkerID: "trust-worker", Hostname: "trust-host",
+		OrchestratorURL: srvURL, RuntimeJWT: "trust.jwt",
+		HTTPClient:                            &http.Client{Timeout: 5 * time.Second},
+		GetActiveCount:                        func() int { return 0 },
+		GetMaxCount:                           func() int { return 1 },
+		GetStatus:                             func() RegistrationStatus { return RegistrationIdle },
+		ManagedUpdateTrustEnabled:             true,
+		ManagedUpdateTrustResponseBudgetBytes: 1 << 20,
+		OnManagedUpdateTrustObservation:       mc.observe,
+		LogWarn:                               func(string, ...any) {},
+	}
+}
+
+// AC-1: an enrolled beat sends the exact enrollment member and delivers the
+// exact policy bytes/digest on both the normal path and the 401-refresh
+// retry. Mutant: omit enrollment or skip retry delivery.
+func TestHeartbeatManagedUpdateTrust_EnrolledBeatDeliversExactPolicy(t *testing.T) {
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	configured := managedTrustConfigured()
+	policy, digest := managedTrustTestPolicy()
+
+	var (
+		mu       sync.Mutex
+		requests [][]byte
+		phase    atomic.Int32
+		seen401  atomic.Bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		requests = append(requests, buf)
+		mu.Unlock()
+		if phase.Load() == 1 && !seen401.Load() {
+			seen401.Store(true)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"Runtime token expired"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":` + configured + `}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := &managedTrustCapture{}
+	opts := managedTrustTestOptions(srv.URL, mc)
+	opts.OnReregister = func(context.Context, string) (string, string, error) {
+		return "trust-worker", "fresh.jwt", nil
+	}
+	hs := NewHeartbeatService(opts)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := hs.sendOneResult(ctx); err != nil {
+		t.Fatalf("enrolled beat: %v", err)
+	}
+	phase.Store(1)
+	if err := hs.sendOneResult(ctx); err != nil {
+		t.Fatalf("enrolled beat after 401: %v", err)
+	}
+
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if len(mc.observations) != 2 {
+		t.Fatalf("observations = %d, want 2 (normal + refresh retry)", len(mc.observations))
+	}
+	for i, obs := range mc.observations {
+		if obs.Kind != ManagedUpdateTrustConfigured || string(obs.PolicyJSON) != policy || obs.Digest != digest {
+			t.Fatalf("observation %d kind = %q, want exact configured bytes/digest", i, obs.Kind)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requests) != 3 {
+		t.Fatalf("requests = %d, want 3 (normal + 401 + retry)", len(requests))
+	}
+	for i, raw := range requests {
+		var body map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatalf("request %d malformed: %v", i, err)
+		}
+		if got := string(body["managedUpdateTrust"]); got != `{"version":1,"enabled":true}` {
+			t.Fatalf("request %d enrollment = %s, want exact member", i, got)
+		}
+	}
+}
+
+// AC-2: malformed envelopes, wrong digests, missing/unavailable members,
+// oversized bodies, cross-origin finals, and terminal auth failures all
+// refuse with no configured event while the beat stays live.
+// Mutant: bypass any guard.
+func TestHeartbeatManagedUpdateTrust_RefusesUntrustedProjections(t *testing.T) {
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	valid := managedTrustConfigured()
+	policy, digest := managedTrustTestPolicy()
+	policyQuoted, _ := json.Marshal(policy)
+	big, _ := json.Marshal(strings.Repeat("a", ManagedUpdatePolicyMaxBytes+1))
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":` + valid + `}`))
+	}))
+	t.Cleanup(target.Close)
+
+	var (
+		respBody atomic.Value
+		mode     atomic.Int32 // 0: body verbatim; 1: redirect to target; 2: 401
+	)
+	respBody.Store(`{"acknowledged":true}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 1:
+			http.Redirect(w, r, target.URL+"/api/workers/trust-worker/heartbeat", http.StatusTemporaryRedirect)
+		case 2:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"Runtime token expired"}`))
+		default:
+			_, _ = w.Write([]byte(respBody.Load().(string)))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	tests := []struct {
+		name       string
+		set        func()
+		budget     int
+		wantReason string
+		wantErr    bool
+	}{
+		{"unknown state", func() {
+			respBody.Store(`{"acknowledged":true,"managedUpdateTrust":{"state":"future"}}`)
+		}, 0, "unknown-state", false},
+		{"wrong digest", func() {
+			respBody.Store(`{"acknowledged":true,"managedUpdateTrust":{"state":"configured","policyJson":` + string(policyQuoted) + `,"digest":"` + strings.Repeat("0", 64) + `"}}`)
+		}, 0, "digest-mismatch", false},
+		{"uppercase digest", func() {
+			respBody.Store(`{"acknowledged":true,"managedUpdateTrust":{"state":"configured","policyJson":` + string(policyQuoted) + `,"digest":"` + strings.ToUpper(digest) + `"}}`)
+		}, 0, "digest-mismatch", false},
+		{"missing member", func() { respBody.Store(`{"acknowledged":true}`) }, 0, "missing-projection", false},
+		{"unavailable", func() {
+			respBody.Store(`{"acknowledged":true,"managedUpdateTrust":{"state":"unavailable"}}`)
+		}, 0, "unavailable", false},
+		{"oversized policy", func() {
+			respBody.Store(`{"acknowledged":true,"managedUpdateTrust":{"state":"configured","policyJson":` + string(big) + `,"digest":"` + strings.Repeat("0", 64) + `"}}`)
+		}, 0, "oversized-policy", false},
+		{"response overflow", func() {
+			respBody.Store(`{"acknowledged":true,"managedUpdateTrust":` + valid + `}`)
+		}, 16, "response-exceeds-budget", false},
+		{"unparseable body", func() { respBody.Store(`{"acknowledged":`) }, 0, "unparseable-response", false},
+		{"not acknowledged", func() {
+			respBody.Store(`{"acknowledged":false,"managedUpdateTrust":` + valid + `}`)
+		}, 0, "not-acknowledged", false},
+		{"cross-origin final", func() { mode.Store(1) }, 0, "wrong-origin", false},
+		{"terminal auth failure", func() { mode.Store(2) }, 0, "authentication-failed", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mode.Store(0)
+			tt.set()
+			mc := &managedTrustCapture{}
+			opts := managedTrustTestOptions(srv.URL, mc)
+			if tt.budget > 0 {
+				opts.ManagedUpdateTrustResponseBudgetBytes = tt.budget
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			err := NewHeartbeatService(opts).sendOneResult(ctx)
+			if tt.wantErr && err == nil {
+				t.Fatalf("expected beat error, got nil")
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("beat failed on rejected trust data: %v", err)
+			}
+			mc.mu.Lock()
+			defer mc.mu.Unlock()
+			if len(mc.observations) != 1 {
+				t.Fatalf("observations = %d, want 1", len(mc.observations))
+			}
+			obs := mc.observations[0]
+			if obs.Kind != ManagedUpdateTrustRefused || obs.Reason != tt.wantReason {
+				t.Fatalf("observation = (%q, %q), want (refused, %q)", obs.Kind, obs.Reason, tt.wantReason)
+			}
+			if len(obs.PolicyJSON) != 0 || obs.Digest != "" {
+				t.Fatalf("refusal carries policy bytes/digest")
+			}
+		})
+	}
+}
+
+// AC-3: disabled hosts ignore projections (callback presence never enrolls)
+// and unconfigured stays distinct. Mutant: remove the enable check.
+func TestHeartbeatManagedUpdateTrust_DisabledIgnoresUnconfiguredDistinct(t *testing.T) {
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	configured := managedTrustConfigured()
+
+	var (
+		mu       sync.Mutex
+		requests [][]byte
+		respBody atomic.Value
+	)
+	respBody.Store(`{"acknowledged":true,"managedUpdateTrust":` + configured + `}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		requests = append(requests, buf)
+		mu.Unlock()
+		_, _ = w.Write([]byte(respBody.Load().(string)))
+	}))
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	offCap := &managedTrustCapture{}
+	offOpts := managedTrustTestOptions(srv.URL, offCap)
+	offOpts.ManagedUpdateTrustEnabled = false
+	if err := NewHeartbeatService(offOpts).sendOneResult(ctx); err != nil {
+		t.Fatalf("disabled beat: %v", err)
+	}
+	var disabledBody map[string]json.RawMessage
+	if err := json.Unmarshal(requests[0], &disabledBody); err != nil {
+		t.Fatalf("disabled request malformed: %v", err)
+	}
+	if _, enrolled := disabledBody["managedUpdateTrust"]; enrolled {
+		t.Fatalf("disabled beat enrolled: %s", requests[0])
+	}
+	offCap.mu.Lock()
+	offN := len(offCap.observations)
+	offCap.mu.Unlock()
+	if offN != 0 {
+		t.Fatalf("disabled beat delivered %d observations", offN)
+	}
+
+	respBody.Store(`{"acknowledged":true,"managedUpdateTrust":{"state":"unconfigured"}}`)
+	unCap := &managedTrustCapture{}
+	if err := NewHeartbeatService(managedTrustTestOptions(srv.URL, unCap)).sendOneResult(ctx); err != nil {
+		t.Fatalf("unconfigured beat: %v", err)
+	}
+	unCap.mu.Lock()
+	defer unCap.mu.Unlock()
+	if len(unCap.observations) != 1 || unCap.observations[0].Kind != ManagedUpdateTrustUnconfigured {
+		t.Fatalf("want one unconfigured observation")
+	}
+	if len(unCap.observations[0].PolicyJSON) != 0 || unCap.observations[0].Digest != "" {
+		t.Fatalf("unconfigured carries policy bytes/digest")
+	}
+}
+
+// AC-3 duplicate half: a repeated valid digest delivers configured again for
+// consumer recovery. Mutant: suppress duplicates.
+func TestHeartbeatManagedUpdateTrust_RepeatedDigestDeliversAgain(t *testing.T) {
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	configured := managedTrustConfigured()
+	policy, digest := managedTrustTestPolicy()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":` + configured + `}`))
+	}))
+	t.Cleanup(srv.Close)
+	mc := &managedTrustCapture{}
+	hs := NewHeartbeatService(managedTrustTestOptions(srv.URL, mc))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for i := 0; i < 2; i++ {
+		if err := hs.sendOneResult(ctx); err != nil {
+			t.Fatalf("duplicate beat %d: %v", i, err)
+		}
+	}
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if len(mc.observations) != 2 {
+		t.Fatalf("duplicate digest observations = %d, want 2", len(mc.observations))
+	}
+	for i, o := range mc.observations {
+		if o.Kind != ManagedUpdateTrustConfigured || string(o.PolicyJSON) != policy || o.Digest != digest {
+			t.Fatalf("duplicate observation %d mismatch", i)
+		}
+	}
+}
+
+// AC-4: a failing observation callback never interrupts host-status or
+// mutation delivery, and the next valid heartbeat recovers.
+// Mutant: return early on callback error.
+func TestHeartbeatManagedUpdateTrust_CallbackErrorPreservesDelivery(t *testing.T) {
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	configured := managedTrustConfigured()
+	policy, digest := managedTrustTestPolicy()
+
+	var (
+		mu       sync.Mutex
+		requests [][]byte
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		requests = append(requests, buf)
+		n := len(requests)
+		mu.Unlock()
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"acknowledged":true,"hostStatus":{"status":"pool_deleted"},` +
+				`"pendingMutations":[{"id":"m1","op":"pool.deleted","params":{},"requestedAt":"2026-01-01T00:00:00Z","requestedBy":"test"}],` +
+				`"managedUpdateTrust":` + configured + `}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"acknowledged":true,"hostStatus":{"status":"ok"},"managedUpdateTrust":` + configured + `}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	mc := &managedTrustCapture{}
+	var calls atomic.Int32
+	var statuses atomic.Value
+	statuses.Store([]string{})
+	var gotMutations atomic.Int64
+	opts := managedTrustTestOptions(srv.URL, mc)
+	opts.OnManagedUpdateTrustObservation = func(obs ManagedUpdateTrustObservation) error {
+		_ = mc.observe(obs)
+		if calls.Add(1) == 1 {
+			return errManagedTrustTestCallback
+		}
+		return nil
+	}
+	opts.OnHostStatus = func(detail HostStatusDetail) {
+		statuses.Store(append(statuses.Load().([]string), detail.Status))
+	}
+	opts.OnPendingMutations = func(_ context.Context, muts []PendingMutation) ([]string, []HeartbeatMutationFailure) {
+		gotMutations.Store(int64(len(muts)))
+		return []string{"m1"}, nil
+	}
+	opts.LogWarn = func(msg string, _ ...any) {
+		mc.mu.Lock()
+		defer mc.mu.Unlock()
+		mc.warns = append(mc.warns, msg)
+	}
+	hs := NewHeartbeatService(opts)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := hs.sendOneResult(ctx); err != nil {
+		t.Fatalf("beat with failing callback: %v", err)
+	}
+	if err := hs.sendOneResult(ctx); err != nil {
+		t.Fatalf("recovery beat: %v", err)
+	}
+
+	if got := statuses.Load().([]string); len(got) != 2 || got[0] != "pool_deleted" || got[1] != "ok" {
+		t.Fatalf("host statuses = %v, want [pool_deleted ok]", got)
+	}
+	if gotMutations.Load() != 1 {
+		t.Fatalf("pending mutations delivered = %d, want 1", gotMutations.Load())
+	}
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if len(mc.observations) != 2 {
+		t.Fatalf("observations = %d, want 2", len(mc.observations))
+	}
+	for i, o := range mc.observations {
+		if o.Kind != ManagedUpdateTrustConfigured || string(o.PolicyJSON) != policy || o.Digest != digest {
+			t.Fatalf("observation %d mismatch", i)
+		}
+	}
+	warned := false
+	for _, w := range mc.warns {
+		warned = warned || strings.Contains(w, "observation callback failed")
+	}
+	if !warned {
+		t.Fatalf("callback error was not logged: %q", mc.warns)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var second map[string]json.RawMessage
+	if err := json.Unmarshal(requests[1], &second); err != nil {
+		t.Fatalf("second request malformed: %v", err)
+	}
+	if got := string(second["appliedMutations"]); got != `["m1"]` {
+		t.Fatalf("appliedMutations = %s, want [\"m1\"]", got)
 	}
 }
