@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/sigstore/sigstore-go/pkg/testing/ca"
+	"github.com/sigstore/sigstore-go/pkg/verify"
 
 	"github.com/RenseiAI/donmai/internal/testexec"
 )
@@ -312,5 +313,192 @@ func TestUpdater_RunUpdate_SwapsWhenVerified(t *testing.T) {
 	}
 	if string(swapped) != string(newBinary) {
 		t.Errorf("swapped binary content = %q, want %q", swapped, newBinary)
+	}
+}
+
+// Synthetic independent trust domains for the RunUpdate installation
+// contract tests below. The customer domain is the enrolled identity the
+// verifier trusts (exact SAN + issuer pinned against the customer test
+// CA's material); the vendor domain is an independent synthetic CA that is
+// never trusted — never a production key. Two separate VirtualSigstore
+// instances guarantee the roots do not overlap.
+const (
+	customerSignerSAN    = updateSignerSAN
+	customerSignerIssuer = updateSignerIssuer
+	fixtureVendorSAN     = "vendor-signer@example.com"
+	fixtureVendorIssuer  = "https://vendor-issuer.example"
+)
+
+// fixtureEntityVerifier is a test-only BinaryVerifier adapter bridging the
+// wire contract (RunUpdate downloads a signature artifact and passes the
+// ACTUAL downloaded binary hash plus the artifact string) to the hermetic
+// in-memory contract (VirtualSigstore TestEntity, which is a
+// verify.SignedEntity, not a serialized bundle). Each served signature
+// artifact is an opaque token bound to one generated signed entity; the
+// adapter passes the actual downloaded hash unchanged to the real
+// sigstoreBinaryVerifier.verifyEntity and returns its decision unchanged.
+// Unknown tokens are refused. This adapter exercises installation through
+// real cryptographic verification; it does not cover bundle
+// serialization (bundle parsing stays covered by the existing
+// RejectsGarbageBundle tests).
+type fixtureEntityVerifier struct {
+	inner    *sigstoreBinaryVerifier
+	entities map[string]verify.SignedEntity
+}
+
+func (f *fixtureEntityVerifier) Verify(_ context.Context, contentHash, signatureValue string) (bool, string) {
+	entity, ok := f.entities[strings.TrimSpace(signatureValue)]
+	if !ok {
+		return false, "unknown fixture signature token"
+	}
+	return f.inner.verifyEntity(entity, contentHash)
+}
+
+// runUpdateWithFixtureEntity serves a newer manifest, the served binary
+// bytes, and one fixture signature token over fixture-local HTTP, then
+// drives the production RunUpdate with the real verifier adapter. The
+// manifest SHA256 always matches the served bytes (even in tamper cases)
+// so a refusal exercises the signature guard, not the checksum gate. It
+// returns the result and the current-executable bytes after the attempt.
+func runUpdateWithFixtureEntity(t *testing.T, inner *sigstoreBinaryVerifier, token string, entity verify.SignedEntity, servedBinary []byte) (*UpdateResult, string) {
+	t.Helper()
+	entities := map[string]verify.SignedEntity{}
+	if entity != nil {
+		entities[token] = entity
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/latest.json"):
+			_ = json.NewEncoder(w).Encode(VersionManifest{Version: "9.9.9", SHA256: hexSHA256(servedBinary)})
+		case strings.HasSuffix(r.URL.Path, ".sigstore"):
+			_, _ = w.Write([]byte(token))
+		default:
+			_, _ = w.Write(servedBinary)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	const oldContent = "old-binary-content"
+	current := filepath.Join(t.TempDir(), "donmai-daemon")
+	if err := testexec.WriteFile(current, []byte(oldContent), 0o755); err != nil { //nolint:gosec
+		t.Fatalf("write current binary: %v", err)
+	}
+	u := NewUpdater(UpdaterOptions{
+		CurrentVersion:    "0.1.0",
+		CurrentBinaryPath: current,
+		Config:            AutoUpdateConfig{Channel: ChannelStable},
+		CDNBase:           srv.URL,
+		Verifier:          &fixtureEntityVerifier{inner: inner, entities: entities},
+		SkipExit:          true,
+	})
+	res, err := u.RunUpdate(context.Background())
+	if err != nil {
+		t.Fatalf("RunUpdate: %v", err)
+	}
+	after, err := os.ReadFile(current) //nolint:gosec
+	if err != nil {
+		t.Fatalf("read current binary: %v", err)
+	}
+	return res, string(after)
+}
+
+// TestUpdater_RunUpdate_CustomerSignedInstallsRealVerification (AC-1)
+// drives the production RunUpdate with a customer-signed binary through
+// the real sigstoreBinaryVerifier: only authorized signed bytes replace
+// the temporary executable.
+func TestUpdater_RunUpdate_CustomerSignedInstallsRealVerification(t *testing.T) {
+	v, customerVS := newHermeticBinaryVerifier(t, []UpdateSigner{{SAN: customerSignerSAN, Issuer: customerSignerIssuer}})
+	newBinary := []byte("customer-signed-binary-v2")
+	entity, err := customerVS.Sign(customerSignerSAN, customerSignerIssuer, newBinary)
+	if err != nil {
+		t.Fatalf("customerVS.Sign: %v", err)
+	}
+	res, after := runUpdateWithFixtureEntity(t, v, "customer-sig", entity, newBinary)
+	if !res.Updated || res.Version != "9.9.9" {
+		t.Fatalf("expected applied update to 9.9.9, got %+v", res)
+	}
+	if after != string(newBinary) {
+		t.Errorf("executable bytes = %q, want customer-signed bytes %q", after, newBinary)
+	}
+}
+
+// TestUpdater_RunUpdate_RefusesUntrustedSignaturesRealVerification (AC-2)
+// proves each untrusted variant refuses installation and preserves the
+// existing executable bytes: a vendor-only signature under an independent
+// root, a wrong issuer, a wrong subject, and the customer identity
+// asserted under an independent untrusted root.
+func TestUpdater_RunUpdate_RefusesUntrustedSignaturesRealVerification(t *testing.T) {
+	v, customerVS := newHermeticBinaryVerifier(t, []UpdateSigner{{SAN: customerSignerSAN, Issuer: customerSignerIssuer}})
+	vendorVS, err := ca.NewVirtualSigstore()
+	if err != nil {
+		t.Fatalf("NewVirtualSigstore (vendor): %v", err)
+	}
+	newBinary := []byte("customer-signed-binary-v2")
+
+	vendorEntity, err := vendorVS.Sign(fixtureVendorSAN, fixtureVendorIssuer, newBinary)
+	if err != nil {
+		t.Fatalf("vendorVS.Sign vendor identity: %v", err)
+	}
+	wrongIssuerEntity, err := customerVS.Sign(customerSignerSAN, "https://wrong-issuer.example", newBinary)
+	if err != nil {
+		t.Fatalf("customerVS.Sign wrong issuer: %v", err)
+	}
+	wrongSubjectEntity, err := customerVS.Sign("someone-else@example.com", customerSignerIssuer, newBinary)
+	if err != nil {
+		t.Fatalf("customerVS.Sign wrong subject: %v", err)
+	}
+	crossRootEntity, err := vendorVS.Sign(customerSignerSAN, customerSignerIssuer, newBinary)
+	if err != nil {
+		t.Fatalf("vendorVS.Sign customer identity: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		token  string
+		entity verify.SignedEntity
+	}{
+		{"vendor-only signature under independent root", "vendor-sig", vendorEntity},
+		{"wrong issuer", "wrong-issuer-sig", wrongIssuerEntity},
+		{"wrong subject", "wrong-subject-sig", wrongSubjectEntity},
+		{"matching identity under independent untrusted root", "cross-root-sig", crossRootEntity},
+		{"unknown signature token", "unknown-sig", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, after := runUpdateWithFixtureEntity(t, v, tc.token, tc.entity, newBinary)
+			if res.Updated {
+				t.Fatalf("expected Updated=false for %s, got %+v", tc.name, res)
+			}
+			if !strings.Contains(res.Reason, "sig-rejected") {
+				t.Errorf("Reason = %q for %s, want sig-rejected refusal", res.Reason, tc.name)
+			}
+			if after != "old-binary-content" {
+				t.Errorf("executable bytes = %q for %s, want preserved old-binary-content", after, tc.name)
+			}
+		})
+	}
+}
+
+// TestUpdater_RunUpdate_RefusesTamperedBinaryRealVerification (AC-3)
+// serves bytes that differ from the signed bytes while the manifest SHA256
+// still matches the served bytes, so refusal must come from the signature
+// digest binding — and the existing executable stays untouched.
+func TestUpdater_RunUpdate_RefusesTamperedBinaryRealVerification(t *testing.T) {
+	v, customerVS := newHermeticBinaryVerifier(t, []UpdateSigner{{SAN: customerSignerSAN, Issuer: customerSignerIssuer}})
+	signedBytes := []byte("signed-content-original")
+	servedBytes := []byte("tampered-content-served")
+	entity, err := customerVS.Sign(customerSignerSAN, customerSignerIssuer, signedBytes)
+	if err != nil {
+		t.Fatalf("customerVS.Sign: %v", err)
+	}
+	res, after := runUpdateWithFixtureEntity(t, v, "customer-sig", entity, servedBytes)
+	if res.Updated {
+		t.Fatalf("expected Updated=false for tampered bytes, got %+v", res)
+	}
+	if !strings.Contains(res.Reason, "sig-rejected") {
+		t.Errorf("Reason = %q, want sig-rejected refusal", res.Reason)
+	}
+	if after != "old-binary-content" {
+		t.Errorf("executable bytes = %q, want preserved old-binary-content", after)
 	}
 }
