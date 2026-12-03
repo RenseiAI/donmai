@@ -1,0 +1,203 @@
+name: Merge-queue smokes
+
+# Runs the black-box smoke suite (RenseiAI/donmai-smokes at its main) against
+# the commit the merge queue is about to land, so a change that breaks a smoke
+# lane shows up on its own pull request instead of first at the release gate.
+#
+# This job copies the release gate in release.yml (job `harness-smoke`): the
+# same two-repository layout, toolchain, pre-build, vet, test command, outcome
+# tally and must-run guards. The one difference is the donmai commit under
+# test: here it is the merge group's commit, there it is the release tag.
+# The first step fails if the test command below is no longer found verbatim
+# in release.yml, so the two cannot drift apart silently.
+#
+# It reports only. It runs as its own workflow beside the other queue checks,
+# nothing `needs:` it, and whether it is required is a repository setting.
+
+on:
+  # Merge queue only: pull requests and pushes to main already run CI, and the
+  # smoke repository runs this suite against main every night.
+  merge_group:
+
+concurrency:
+  group: merge-queue-smokes-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-suite:
+    name: smoke suite (donmai-smokes @ main, merge-group commit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout donmai (merge-group commit under test)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          path: donmai
+          ref: ${{ github.event.merge_group.head_sha }}
+
+      # The smoke test command must stay the release gate's command. This
+      # takes the one `go test` line from this file and requires the same
+      # line, ignoring indentation, in release.yml.
+      - name: Guard — smoke test command matches the release gate
+        working-directory: donmai
+        run: |
+          set -euo pipefail
+          self=.github/workflows/merge-queue-smokes.yml
+          release=.github/workflows/release.yml
+          test -f "$self" || { echo "::error::${self} not found; update this guard if the file was renamed."; exit 1; }
+          test -f "$release" || { echo "::error::${release} not found."; exit 1; }
+          count=$(grep -cE '^[[:space:]]+GOWORK=off go test ' "$self" || true)
+          if [ "$count" -ne 1 ]; then
+            echo "::error::expected exactly one smoke test command line in ${self}, found ${count}."
+            exit 1
+          fi
+          cmd=$(grep -E '^[[:space:]]+GOWORK=off go test ' "$self" | sed -E 's/^[[:space:]]+//')
+          if ! sed -E 's/^[[:space:]]+//' "$release" | grep -Fxq -- "$cmd"; then
+            echo "::error::the smoke test command in ${self} is not in ${release}; change both together. Command: ${cmd}"
+            exit 1
+          fi
+          echo "Smoke test command matches the release gate: ${cmd}"
+
+      # donmai-smokes is the harness, pinned to main, checked out beside
+      # donmai exactly as the release gate does.
+      - name: Checkout donmai-smokes (harness, @main)
+        uses: actions/checkout@v7
+        with:
+          repository: RenseiAI/donmai-smokes
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+          path: donmai-smokes
+
+      - name: Record donmai ref under test
+        working-directory: donmai
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          subject="$(git log -1 --pretty=%s)"
+          {
+            echo "### donmai under test (merge queue)"
+            echo
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| SHA | \`${sha}\` |"
+            echo "| subject | ${subject} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "DONMAI_SHA_UNDER_TEST=${sha}" >> "$GITHUB_ENV"
+          echo "donmai under test: ${sha} — ${subject}"
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: donmai-smokes/go.mod
+          cache: true
+          cache-dependency-path: donmai-smokes/go.mod
+
+      # `pi` and `opencode` are node scripts the harness installs on demand;
+      # without node the real-binary lanes skip.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Pre-build donmai binary (fail fast on a broken build)
+        working-directory: donmai
+        run: |
+          set -euo pipefail
+          if ! GOWORK='' go build -o "${RUNNER_TEMP}/donmai-prebuild" ./cmd/donmai; then
+            echo "::error::donmai@${DONMAI_SHA_UNDER_TEST} (the merge-group commit) failed to build — the smoke suite did not run."
+            exit 1
+          fi
+          echo "donmai@${DONMAI_SHA_UNDER_TEST} build OK"
+
+      - name: go vet (donmai-smokes)
+        working-directory: donmai-smokes
+        run: go vet ./...
+
+      # Same command as the release gate (checked by the first guard). -v is
+      # logged so the guards below can require PASS, not SKIP: `go test`
+      # exits 0 for both.
+      - name: go test (donmai-smokes, full suite incl. step20 pi lane)
+        working-directory: donmai-smokes
+        run: |
+          set -o pipefail
+          GOWORK=off go test -race -v ./... -timeout 20m 2>&1 | tee "${RUNNER_TEMP}/gotest.log"
+
+      - name: Test outcome tally (pass / fail / skip)
+        if: always()
+        working-directory: donmai-smokes
+        run: |
+          set -uo pipefail
+          LOG="${RUNNER_TEMP}/gotest.log"
+          if [ ! -f "$LOG" ]; then
+            echo "no gotest.log (suite did not run) — nothing to tally"
+            exit 0
+          fi
+          pass=$(grep -cE '^\s*--- PASS: ' "$LOG" || true)
+          fail=$(grep -cE '^\s*--- FAIL: ' "$LOG" || true)
+          skip=$(grep -cE '^\s*--- SKIP: ' "$LOG" || true)
+          {
+            echo "### Test outcomes (merge-queue smokes) — includes subtests"
+            echo
+            echo "| PASS | FAIL | SKIP |"
+            echo "| ---: | ---: | ---: |"
+            echo "| ${pass} | ${fail} | ${skip} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$skip" -gt 0 ]; then
+            {
+              echo
+              echo "<details><summary>${skip} skipped test(s)</summary>"
+              echo
+              echo '```'
+              grep -E '^\s*--- SKIP: ' "$LOG" | sed -E 's/^[[:space:]]*--- SKIP: //' | sort
+              echo '```'
+              echo
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "outcomes: PASS=${pass} FAIL=${fail} SKIP=${skip}"
+          grep -E '^\s*--- SKIP: ' "$LOG" || true
+
+      # The live-daemon lifecycle smoke is the suite's reason to exist; a SKIP
+      # means the suite proved nothing even though `go test` exited 0.
+      - name: Guard — daemon-lifecycle smoke must actually execute
+        working-directory: donmai-smokes
+        run: |
+          LOG="${RUNNER_TEMP}/gotest.log"
+          if grep -Eq '^\s*--- SKIP: TestAfDaemonLifecycle\b' "$LOG"; then
+            echo "::error::TestAfDaemonLifecycle SKIPPED — the live-daemon lifecycle smoke did not run against donmai@${DONMAI_SHA_UNDER_TEST:-unknown} (the merge-group commit)."
+            exit 1
+          fi
+          if ! grep -Eq '^\s*--- PASS: TestAfDaemonLifecycle\b' "$LOG"; then
+            echo "::error::TestAfDaemonLifecycle did not report PASS — daemon-lifecycle coverage did not execute against donmai@${DONMAI_SHA_UNDER_TEST:-unknown} (the merge-group commit)."
+            exit 1
+          fi
+          echo "Gate-liveness OK: daemon-lifecycle canary executed (PASS observed, no SKIP)."
+
+      # The pi harness real-binary lane sits behind several independent skip
+      # paths; a silent SKIP on any of them must fail this check.
+      - name: Guard — pi harness real-binary lane must actually execute
+        working-directory: donmai-smokes
+        run: |
+          LOG="${RUNNER_TEMP}/gotest.log"
+          fail=0
+          for name in TestPiHarnessSmoke_RealBinary_HandshakeCompletes \
+                      TestPiHarnessSmoke_RealBinary_Teardown \
+                      TestPiHarnessSmoke_RealBinary_CompletedTurn; do
+            if grep -Eq "^\s*--- SKIP: ${name}\b" "$LOG"; then
+              echo "::error::${name} SKIPPED against donmai@${DONMAI_SHA_UNDER_TEST:-unknown} (the merge-group commit) — the pi harness real-binary lane did not run."
+              fail=1
+            elif ! grep -Eq "^\s*--- PASS: ${name}\b" "$LOG"; then
+              echo "::error::${name} did not report PASS against donmai@${DONMAI_SHA_UNDER_TEST:-unknown} (the merge-group commit) — pi harness real-binary coverage did not execute."
+              fail=1
+            fi
+          done
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Gate-liveness OK: pi harness real-binary lane executed against the merge-group commit (PASS observed for all 3 canaries, no SKIP)."
