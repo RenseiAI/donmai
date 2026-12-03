@@ -59,11 +59,16 @@ const (
 	reopenLoad   = "session/load"
 )
 
-// openSession creates the session's program session: session/new, or for a
-// resumed session the reopening method initialize advertised.
-func (h *Handle) openSession(ctx context.Context) (acp.NewSessionResponse, error) {
+// openSession creates the session's program session from req: session/new,
+// or for a resumed session the reopening method initialize advertised. A
+// resumed session is sent the same working directory, MCP servers and
+// appended instructions as a new one: the program runs in a new process
+// that has none of the old process's MCP connections, and the protocol
+// carries the system prompt on every session lifecycle request, so a
+// resumed session never runs with less than the session's spec asks for.
+func (h *Handle) openSession(ctx context.Context, req acp.NewSessionRequest) (acp.NewSessionResponse, error) {
 	if h.resumeFrom == "" {
-		return h.proc.NewSession(ctx, acp.NewSessionRequest{Cwd: h.cwd})
+		return h.proc.NewSession(ctx, req)
 	}
 	ir, _ := h.proc.Agent()
 	method, ok := reopenMethod(ir.AgentCapabilities)
@@ -71,13 +76,20 @@ func (h *Handle) openSession(ctx context.Context) (acp.NewSessionResponse, error
 		return acp.NewSessionResponse{}, fmt.Errorf("the program advertises neither %s nor %s, so the session cannot be resumed; no new session was started in its place: %w",
 			reopenResume, reopenLoad, agent.ErrUnsupported)
 	}
-	req := acp.LoadSessionRequest{SessionID: h.resumeFrom, Cwd: h.cwd}
+	reopen := acp.LoadSessionRequest{
+		SessionID:             h.resumeFrom,
+		Cwd:                   req.Cwd,
+		AdditionalDirectories: req.AdditionalDirectories,
+		MCPServers:            req.MCPServers,
+		SystemPrompt:          req.SystemPrompt,
+		Meta:                  req.Meta,
+	}
 	var resp acp.LoadSessionResponse
 	var err error
 	if method == reopenResume {
-		resp, err = h.proc.ResumeSession(ctx, req)
+		resp, err = h.proc.ResumeSession(ctx, reopen)
 	} else {
-		resp, err = h.proc.LoadSession(ctx, req)
+		resp, err = h.proc.LoadSession(ctx, reopen)
 	}
 	var r *acp.RPCError
 	if errors.As(err, &r) && r.Code == acp.CodeResourceNotFound {

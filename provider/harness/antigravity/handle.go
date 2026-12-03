@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -45,6 +46,9 @@ type LaunchRecord struct {
 	// value; SystemSubtypeModelSelection carries the whole selection.
 	ModelRequested string `json:"modelRequested,omitempty"`
 	ModelApplied   bool   `json:"modelApplied"`
+	// Rendering says how the session's tool policy, sandbox and context
+	// reached the program, channel by channel (context.go).
+	Rendering []ChannelReport `json:"rendering"`
 }
 
 // Handle is one session: one program process, one ACP session, one turn.
@@ -54,11 +58,11 @@ type Handle struct {
 	proc    *acp.Process
 	mapper  *mapper
 	cwd     string
-	skip    bool
 	launch  LaunchRecord
 	methods []acp.AuthMethod
 	stderr  *stderrTail
 	model   modelRequest
+	policy  toolPolicy
 
 	sessionID atomic.Value // string
 
@@ -100,6 +104,9 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec, resumeFrom string
 	if err := p.program.checkOutsideWorkspace(spec.Cwd); err != nil {
 		return nil, fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, err)
 	}
+	if err := checkContextPolicy(spec); err != nil {
+		return nil, fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, err)
+	}
 	inherited := os.Environ
 	if p.inherited != nil {
 		inherited = p.inherited
@@ -119,7 +126,6 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec, resumeFrom string
 		logger:   p.logger.With("cwd", spec.Cwd),
 		mapper:   newMapper(login == loginHost),
 		cwd:      filepath.Clean(spec.Cwd),
-		skip:     skipsPermissions(spec),
 		stderr:   &stderrTail{max: 4096},
 		q:        newEventQueue(),
 		events:   make(chan agent.Event),
@@ -139,8 +145,10 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec, resumeFrom string
 			ClientName:       p.clientInfo.Name,
 			ClientVersion:    p.clientInfo.Version,
 			ModelRequested:   requestedModel(spec),
+			Rendering:        renderingRecord(spec),
 		},
-		model: modelRequest{model: requestedModel(spec), effort: spec.Effort},
+		model:  modelRequest{model: requestedModel(spec), effort: spec.Effort},
+		policy: newToolPolicy(spec),
 	}
 	h.sessionID.Store("")
 
@@ -171,7 +179,7 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec, resumeFrom string
 
 	hctx, cancel := context.WithTimeout(ctx, p.startTimeout)
 	defer cancel()
-	if err := h.handshake(hctx, login); err != nil {
+	if err := h.handshake(hctx, login, spec); err != nil {
 		h.shutdownProcess()
 		h.logger.Info("antigravity: session start refused", "elapsed", time.Since(started).String(), "reason", safeReason(err))
 		return nil, err
@@ -188,7 +196,7 @@ func (p *Provider) start(ctx context.Context, spec agent.Spec, resumeFrom string
 	return h, nil
 }
 
-func (h *Handle) handshake(ctx context.Context, login loginType) error {
+func (h *Handle) handshake(ctx context.Context, login loginType, spec agent.Spec) error {
 	ir, err := h.proc.Initialize(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: antigravity: initialize: %w", agent.ErrSpawnFailed, safeError(err))
@@ -216,7 +224,11 @@ func (h *Handle) handshake(ctx context.Context, login loginType) error {
 		}
 		h.launch.Authenticated = ownKeyMethod
 	}
-	sess, err := h.openSession(ctx)
+	req, err := newSessionRequest(h.cwd, spec, ir.AgentCapabilities)
+	if err != nil {
+		return fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, err)
+	}
+	sess, err := h.openSession(ctx, req)
 	if err != nil {
 		if cond := classifyRPCError(err, h.methods); cond != nil {
 			h.setCondition(cond)
@@ -409,32 +421,29 @@ func (h *Handle) onUpdate(n acp.SessionNotification) {
 	}
 }
 
-// answerPermission answers a permission request. At the bypass level the
-// program is started with its own bypass flag and should not ask; if it
-// does, the request is allowed. At every other level, until policy
-// rendering is implemented, the request is refused.
+// answerPermission answers a permission request from the session's tool
+// policy (permissions.go). Nobody attends a Headless session, so a request
+// the policy would ask a person about is refused.
 func (h *Handle) answerPermission(_ context.Context, req acp.RequestPermissionRequest) (acp.PermissionOutcome, error) {
 	if h.p.beforePermission != nil {
 		h.p.beforePermission()
 	}
-	want := []string{acp.PermissionRejectOnce, acp.PermissionRejectAlways}
-	if h.skip {
-		want = []string{acp.PermissionAllowOnce, acp.PermissionAllowAlways}
+	decision, reason := h.policy.decide(req)
+	if decision == decisionAsk {
+		reason = "nobody attends this session to ask"
 	}
-	for _, kind := range want {
-		for _, o := range req.Options {
-			if o.Kind == kind {
-				h.logger.Info("antigravity: permission answered", "toolCallId", req.ToolCall.ToolCallID, "decision", kind)
-				return acp.Selected(o.OptionID), nil
-			}
-		}
-	}
-	h.logger.Info("antigravity: permission answered", "toolCallId", req.ToolCall.ToolCallID, "decision", "cancelled")
-	return acp.Cancelled(), nil
+	outcome, chosen := answer(decision, req.Options)
+	h.logger.Info("antigravity: permission answered", "toolCallId", req.ToolCall.ToolCallID, "decision", chosen, "policy", string(decision), "reason", reason)
+	return outcome, nil
 }
 
 // readTextFile serves fs/read_text_file inside the session's working
-// directory only.
+// directory only, and only a file the session's tool policy lets it read.
+// The path is checked lexically first, so a path outside the working
+// directory is refused before the file system is touched; then its symbolic
+// links are resolved, and the resolved file must also be inside the working
+// directory and allowed. The bytes served come from the file that was
+// checked (openChecked).
 func (h *Handle) readTextFile(_ context.Context, req acp.ReadTextFileRequest) (string, error) {
 	if !filepath.IsAbs(req.Path) {
 		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: "path must be absolute"}
@@ -443,7 +452,18 @@ func (h *Handle) readTextFile(_ context.Context, req acp.ReadTextFileRequest) (s
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errOutsideWorkspace.Error()}
 	}
-	b, err := h.p.fsys.ReadFile(h.cwd, rel)
+	root, resolvedRel, err := h.resolveInWorkspace(rel)
+	if err != nil {
+		return "", err
+	}
+	// The policy sees the path as asked and the file it leads to, both as
+	// asked inside the session's working directory and as resolved.
+	resolved := filepath.Join(h.cwd, resolvedRel)
+	if decision, reason := h.policy.decideFileRead(filepath.Clean(req.Path), resolved); decision != decisionAllow {
+		h.logger.Info("antigravity: file read refused", "decision", string(decision), "reason", reason)
+		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errReadDenied.Error()}
+	}
+	b, err := h.openChecked(root, resolvedRel)
 	if err != nil {
 		return "", err
 	}
@@ -451,6 +471,65 @@ func (h *Handle) readTextFile(_ context.Context, req acp.ReadTextFileRequest) (s
 		return "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: "file is too large to return"}
 	}
 	return sliceLines(string(b), req.Line, req.Limit), nil
+}
+
+// Refusals of a file read the adapter serves.
+var (
+	errReadDenied     = errors.New("the session's tool policy does not allow reading this file")
+	errReadUnresolved = errors.New("the path cannot be resolved")
+	errReadChanged    = errors.New("the file changed while it was read")
+)
+
+// openChecked opens rel inside root once and reads that handle, after
+// proving the handle is the file that was checked: no component of the
+// resolved path is a link now, the path names a regular file, and that file
+// is the one opened. A link or file swapped in between the check and the
+// open is refused. A hard link to another file is not detected; it is the
+// same as the program copying the file.
+func (h *Handle) openChecked(root, rel string) ([]byte, error) {
+	changed := &acp.RPCError{Code: acp.CodeInvalidParams, Message: errReadChanged.Error()}
+	f, err := h.p.fsys.Open(root, rel)
+	if err != nil {
+		return nil, changed
+	}
+	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, changed
+	}
+	path := root
+	var named fs.FileInfo
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		path = filepath.Join(path, part)
+		if named, err = h.p.fsys.Lstat(path); err != nil || named.Mode()&fs.ModeSymlink != 0 {
+			return nil, changed
+		}
+	}
+	if named == nil || !named.Mode().IsRegular() || !os.SameFile(opened, named) {
+		return nil, changed
+	}
+	return io.ReadAll(io.LimitReader(f, maxReadBytes+1))
+}
+
+// resolveInWorkspace resolves every symbolic link of rel inside the session's
+// working directory and returns the result relative to the resolved working
+// directory, with the resolved working directory. A path that cannot be
+// resolved (a dangling link, a missing file) or that resolves outside the
+// working directory, or to the directory itself, is refused.
+func (h *Handle) resolveInWorkspace(rel string) (root, out string, err error) {
+	unresolved := &acp.RPCError{Code: acp.CodeInvalidParams, Message: errReadUnresolved.Error()}
+	if root, err = h.p.fsys.EvalSymlinks(h.cwd); err != nil {
+		return "", "", unresolved
+	}
+	target, err := h.p.fsys.EvalSymlinks(filepath.Join(h.cwd, rel))
+	if err != nil {
+		return "", "", unresolved
+	}
+	out, err = filepath.Rel(root, target)
+	if err != nil || out == "." || out == ".." || strings.HasPrefix(out, ".."+string(filepath.Separator)) || filepath.IsAbs(out) {
+		return "", "", &acp.RPCError{Code: acp.CodeInvalidParams, Message: errOutsideWorkspace.Error()}
+	}
+	return root, out, nil
 }
 
 func sliceLines(s string, line, limit *int) string {

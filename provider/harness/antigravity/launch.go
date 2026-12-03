@@ -3,7 +3,6 @@ package antigravity
 import (
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -39,6 +38,7 @@ const (
 	subcommandACP              = "acp"
 	flagLogFile                = "--log-file"
 	flagDangerouslySkipPermits = "--dangerously-skip-permissions"
+	flagSandbox                = "--sandbox"
 )
 
 // hostSignInStrippedEnv are removed from the child environment on host
@@ -134,7 +134,11 @@ type fileSystem interface {
 	EvalSymlinks(path string) (string, error)
 	Stat(name string) (fs.FileInfo, error)
 	MkdirAll(path string, perm fs.FileMode) error
-	ReadFile(root, rel string) ([]byte, error)
+	// Lstat describes name itself, never the target of a link.
+	Lstat(name string) (fs.FileInfo, error)
+	// Open opens rel inside root for reading, through os.Root so a link
+	// cannot lead outside root.
+	Open(root, rel string) (fs.File, error)
 }
 
 // maxReadBytes bounds one file read served to the program, so the answer
@@ -150,20 +154,15 @@ func (osFileSystem) Stat(name string) (fs.FileInfo, error) {
 }
 func (osFileSystem) MkdirAll(path string, perm fs.FileMode) error { return os.MkdirAll(path, perm) }
 
-// ReadFile reads at most maxReadBytes+1 bytes of rel inside root through
-// os.Root, so a symbolic link cannot lead outside root.
-func (osFileSystem) ReadFile(root, rel string) ([]byte, error) {
+func (osFileSystem) Lstat(name string) (fs.FileInfo, error) { return os.Lstat(name) }
+
+func (osFileSystem) Open(root, rel string) (fs.File, error) {
 	dir, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = dir.Close() }()
-	f, err := dir.Open(rel)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	return io.ReadAll(io.LimitReader(f, maxReadBytes+1))
+	return dir.Open(rel)
 }
 
 // program is the installed program, resolved once at construction.
@@ -304,20 +303,36 @@ func allowedProgramName(path string) bool {
 }
 
 // launchArgs returns the program arguments for one session. The bypass flag
-// is added only when the session's effective tool approval level is bypass;
-// nothing else in the spec can add it.
+// is added only when the session's effective tool approval level is bypass
+// and its tool policy has nothing for a permission answer to enforce; the
+// sandbox flag only when the session asks for confinement (sandboxed).
 func launchArgs(logFile string, spec agent.Spec) []string {
 	args := []string{subcommandACP, flagLogFile, logFile}
 	if skipsPermissions(spec) {
 		args = append(args, flagDangerouslySkipPermits)
 	}
+	if sandboxed(spec) {
+		args = append(args, flagSandbox)
+	}
 	return args
 }
 
-// skipsPermissions reports whether the session's resolved policy is the
-// bypass level. An absent policy is not bypass.
+// skipsPermissions reports whether the program may run without asking: the
+// session's resolved policy is the bypass level and carries no allow, deny
+// or permission entry. An absent policy is not bypass. With entries the
+// program asks and the adapter answers from them (see permissions.go), so
+// the deny baseline is never switched off by the bypass flag.
 func skipsPermissions(spec agent.Spec) bool {
-	return spec.ExecutionSecurity != nil && spec.ExecutionSecurity.Levels.ToolApproval == agent.ToolApprovalBypass
+	return spec.ExecutionSecurity != nil && spec.ExecutionSecurity.Levels.ToolApproval == agent.ToolApprovalBypass &&
+		!hasEntries(spec)
+}
+
+// sandboxed reports whether the session asks for confinement: a sandbox
+// tier other than full access. The program's own sandbox is passed, and is
+// reported approximated: what it enforces is not proven by a fixture, so it
+// meets no execution-security level above index 0.
+func sandboxed(spec agent.Spec) bool {
+	return spec.SandboxEnabled && spec.SandboxLevel != agent.SandboxFullAccess
 }
 
 // sessionLogFile is the program's log path for the session: the runner's

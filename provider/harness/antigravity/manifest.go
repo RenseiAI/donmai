@@ -4,18 +4,30 @@ import "github.com/RenseiAI/donmai/agent"
 
 var _ agent.HarnessProvider = (*Provider)(nil)
 
-// antigravityExecutionSecurity renders index 0 only. Every level above it
-// is refused before spawn until policy rendering is implemented; the bypass
-// level (index 0) is the only one that passes the program's own bypass flag.
+// antigravityExecutionSecurity renders index 0 only, and every level above
+// it is refused before spawn (execution_security_unrenderable):
+//
+//   - toolApproval: the deny and allow entries are answered on the
+//     program's permission requests (permissions.go), but only for calls the
+//     program asks about, and no fixture of the exact program version proves
+//     it asks about every call. The deny baseline is therefore best effort,
+//     the launch record reports the tool policy approximated, and deny-list
+//     and stronger need an enforced one.
+//   - fileRead, fileWrite, network, credentials and isolation: the
+//     program's --sandbox is passed when the session asks for a sandbox, but
+//     what it confines is not proven, so it is reported approximated and
+//     meets no level.
 var antigravityExecutionSecurity = agent.ExecutionSecurityRendering{}
 
 // Manifest declares only what this adapter implements and has tested
 // against a stub agent: a Headless session of one turn over the Agent
 // Client Protocol, with model and effort selection, the program's own
-// sub-agents projected as events, steering of the running turn by a second
-// session/prompt, and resume by session/resume or session/load. MCP servers,
-// tool policy and the interactive mode are declared absent. The usage read
-// and login check (usage.go) are methods of the Provider, not manifest
+// sub-agents projected as events, the tool policy answered on permission
+// requests, MCP servers and appended instructions through session/new (and
+// again through session/resume or session/load), steering of the running
+// turn by a second session/prompt, and resume by session/resume or
+// session/load. The interactive mode is declared absent. The usage read and
+// login check (usage.go) are methods of the Provider, not manifest
 // capabilities. The program's answer order for a steering prompt is unproven
 // against the real program and the first live session will capture it, so
 // the harness is marked unstable and its notice channel approximated.
@@ -35,8 +47,8 @@ func (*Provider) Manifest() agent.HarnessManifest {
 			SupportsMessageInjection: true,
 			SupportsSessionResume:    true,
 			SupportsToolPlugins:      false,
-			AcceptsMcpServerSpec:     false,
-			AcceptsAllowedToolsList:  false,
+			AcceptsMcpServerSpec:     true,
+			AcceptsAllowedToolsList:  true,
 			EmitsSubagentEvents:      true,
 			// A sub-agent's tool calls carry the delegating call's id once
 			// the program has referenced the child from that call.
@@ -64,14 +76,14 @@ func (*Provider) Manifest() agent.HarnessManifest {
 		},
 		PromptDelivery: []agent.PromptDeliveryProfile{{
 			ID: "antigravity/acp/prompt-v1", Mode: agent.PromptModeAutonomous,
-			SystemDelivery: agent.PromptDeliveryUnsupported, BaseAppendDelivery: agent.PromptDeliveryUnsupported,
+			SystemDelivery: agent.PromptDeliveryACPSystemPromptAppend, BaseAppendDelivery: agent.PromptDeliveryACPSystemPromptAppend,
 			BaseReplaceDelivery: agent.PromptDeliveryUnsupported, ContextDelivery: agent.PromptDeliveryUnsupported,
 			UserDelivery: agent.PromptDeliveryACPSessionPrompt, AmendmentDelivery: agent.PromptDeliveryACPSessionPrompt,
 		}},
 		ToolLifecycle: []agent.ToolLifecycleProfile{{
 			ID: "antigravity/acp/tool-lifecycle-v1", Mode: agent.PromptModeAutonomous,
-			ToolPluginDelivery: agent.ToolDeliveryUnsupported, MCPDelivery: agent.ToolDeliveryUnsupported,
-			NativeToolPolicyDelivery: agent.ToolDeliveryUnsupported, PermissionConfigDelivery: agent.ToolDeliveryUnsupported,
+			ToolPluginDelivery: agent.ToolDeliveryUnsupported, MCPDelivery: agent.ToolDeliveryACPSessionMCP,
+			NativeToolPolicyDelivery: agent.ToolDeliveryACPPermissionAnswers, PermissionConfigDelivery: agent.ToolDeliveryACPPermissionAnswers,
 			MCPToolPolicyDelivery: agent.ToolDeliveryUnsupported, ToolHookDelivery: agent.ToolDeliveryUnsupported,
 			LifecycleDelivery: agent.ToolDeliveryStructuredProviderEvents, LifecycleFidelity: agent.EvidenceStructured, LifecycleEvents: events,
 			ReplayDelivery: agent.ToolDeliveryStructuredEventReplay, ReplayFidelity: agent.EvidenceStructured, ReplayEvents: events,

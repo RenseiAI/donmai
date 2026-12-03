@@ -179,8 +179,8 @@ func (*Provider) Capabilities() agent.Capabilities {
 		EmitsSubagentEvents:      true,
 		SupportsReasoningEffort:  true,
 		ToolPermissionFormat:     "claude",
-		AcceptsAllowedToolsList:  false,
-		AcceptsMcpServerSpec:     false,
+		AcceptsAllowedToolsList:  true,
+		AcceptsMcpServerSpec:     true,
 		HumanLabel:               "Antigravity",
 	}
 }
