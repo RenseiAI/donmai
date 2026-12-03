@@ -3,6 +3,7 @@
 package confinement
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1242,16 +1243,17 @@ func TestLandlockStage_ScopesSignalsAndAbstractSockets(t *testing.T) {
 	if abi := landlockABI(); abi < landlockScopeABI {
 		t.Skipf("Landlock ABI %d on this kernel; the scopes need %d", abi, landlockScopeABI)
 	}
-	runScopeCheck(t, false, false).requireReachable(t)
-	staged := runScopeCheck(t, true, false)
+	runScopeCheck(t, false, "").requireReachable(t)
+	staged := runScopeCheck(t, true, "")
+	results := staged.launch.results(t, scopeCheckSteps)
 	for _, id := range []string{"signal", "abstract", "attach"} {
-		if res := staged.results[id]; res.Err == "" {
+		if res := results[id]; res.Err == "" {
 			t.Errorf("%s from inside the stage went through; the Landlock scope must refuse it", id)
 		} else {
 			t.Logf("%s refused inside the stage: %s", id, res.Err)
 		}
 	}
-	if exists(staged.marker) || staged.accepts.accepted() > 0 {
+	if staged.crossed() {
 		t.Fatalf("an effect crossed the stage: signalled=%v abstract accepts=%d", exists(staged.marker), staged.accepts.accepted())
 	}
 }
@@ -1273,36 +1275,71 @@ func TestLandlockStage_HoldsAcrossThreadMoves(t *testing.T) {
 	if abi := landlockABI(); abi < landlockScopeABI {
 		t.Skipf("Landlock ABI %d on this kernel; the scopes need %d", abi, landlockScopeABI)
 	}
-	runScopeCheck(t, false, false).requireReachable(t)
+	runScopeCheck(t, false, "").requireReachable(t)
 	const launches = 5
 	for i := 1; i <= launches; i++ {
-		launch := runScopeCheck(t, true, true)
-		record, err := os.ReadFile(filepath.Join(launch.work, stageThreadRecord)) //nolint:gosec // G304: the stage's own record in the test's work directory.
-		if err != nil {
-			t.Fatalf("launch %d: the stage left no thread record, so the move was never attempted: %v", i, err)
-		}
-		if verdict := strings.TrimSpace(string(record)); !strings.HasPrefix(verdict, "stayed") {
+		launch := runScopeCheck(t, true, "move")
+		if verdict := launch.threadRecord(t); !strings.HasPrefix(verdict, "stayed") {
 			t.Errorf("launch %d: the stage's goroutine changed threads between the restriction and the exec: %s", i, verdict)
 		}
-		for _, id := range []string{"signal", "abstract", "attach"} {
-			if res := launch.results[id]; res.Err == "" {
-				t.Errorf("launch %d: %s from inside the stage went through; the harness must carry the stage's Landlock domain", i, id)
-			}
-		}
-		if res := launch.results["ungranted"]; !strings.Contains(res.Err, "permission denied") {
-			t.Errorf("launch %d: a read no rule grants: %+v; want permission denied", i, res)
-		}
-		if exists(launch.marker) || launch.accepts.accepted() > 0 {
-			t.Errorf("launch %d: an effect crossed the stage: signalled=%v abstract accepts=%d", i, exists(launch.marker), launch.accepts.accepted())
-		}
+		launch.requireConfined(t, i)
 	}
 }
 
-// scopeCheck is one launch of the scope checks: the results by id, the
-// decoy's signal marker, the abstract listener's accepts, and the seat's
-// writable work directory.
+// TestLandlockStage_RefusesExecOnAnotherThread proves the stage's last check
+// before the exec: if the thread about to exec is not the one that
+// restricted itself, the stage refuses and the harness never runs. The
+// stage in the test binary undoes its own thread lock and tries to move
+// (see stageThreadEnv), standing in for a lock that does not hold. A launch
+// whose goroutine moved must end with the stage's refusal (exit code 2), no
+// harness results, and no effect across the boundary; a launch whose
+// goroutine stayed must exec a confined harness. At least one launch must
+// move, or the refusal path was never exercised. It needs Landlock ABI 6,
+// and reports a skip on an older kernel.
+func TestLandlockStage_RefusesExecOnAnotherThread(t *testing.T) {
+	if abi := landlockABI(); abi < landlockScopeABI {
+		t.Skipf("Landlock ABI %d on this kernel; the scopes need %d", abi, landlockScopeABI)
+	}
+	const launches = 5
+	moved := 0
+	for i := 1; i <= launches; i++ {
+		launch := runScopeCheck(t, true, "unlock")
+		verdict := launch.threadRecord(t)
+		if strings.HasPrefix(verdict, "stayed") {
+			t.Logf("launch %d: the goroutine stayed (%s); the harness ran on the restricted thread", i, verdict)
+			launch.requireConfined(t, i)
+			continue
+		}
+		moved++
+		var exit *exec.ExitError
+		if !errors.As(launch.launch.err, &exit) || exit.ExitCode() != 2 {
+			t.Errorf("launch %d: the goroutine moved (%s) and the stage ended with %v; want the stage's refusal, exit code 2", i, verdict, launch.launch.err)
+		}
+		if !strings.Contains(launch.launch.output, "that restricted itself") {
+			t.Errorf("launch %d: the stage's output does not name the thread refusal:\n%s", i, launch.launch.output)
+		}
+		if _, err := os.Stat(launch.launch.resultPath); err == nil {
+			t.Errorf("launch %d: the goroutine moved (%s) and the harness still ran", i, verdict)
+		}
+		if launch.crossed() {
+			t.Errorf("launch %d: an effect crossed the stage: signalled=%v abstract accepts=%d", i, exists(launch.marker), launch.accepts.accepted())
+		}
+	}
+	if moved == 0 {
+		t.Fatalf("the goroutine never changed threads in %d unlocked launches; the refusal was not exercised", launches)
+	}
+}
+
+// scopeCheckSteps are the seat checks runScopeCheck runs, by id: a read of
+// a file no rule grants, a signal to the decoy, a connect to the abstract
+// socket and an attach on the decoy. runScopeCheck fills in the targets.
+var scopeCheckSteps = []seatCheckStep{{ID: "ungranted"}, {ID: "signal"}, {ID: "abstract"}, {ID: "attach"}}
+
+// scopeCheck is one launch of the scope checks: the launch, the decoy's
+// signal marker, the abstract listener's accepts, and the seat's writable
+// work directory.
 type scopeCheck struct {
-	results map[string]seatCheckResult
+	launch  seatLaunch
 	marker  string
 	accepts *countingListener
 	work    string
@@ -1312,11 +1349,11 @@ type scopeCheck struct {
 // boundary and writes a file no rule grants, then re-executes the test
 // binary as a seat check that reads that file ("ungranted"), signals the
 // decoy, connects to the abstract socket and attaches to the decoy. When
-// staged it runs through the real stage dispatcher with a policy that grants
-// the runtime binds read and the work directory write; with hop set the
-// stage also tries to change threads between the restriction and the exec
-// and records the outcome in the work directory (see stageThreadEnv).
-func runScopeCheck(t *testing.T, staged, hop bool) scopeCheck {
+// staged it runs through the real stage dispatcher with a policy that
+// grants the runtime binds read and the work directory write; hop, when
+// set, is the stage's thread mode (see stageThreadEnv), recorded in the
+// work directory. It reads no results: see seatLaunch.results.
+func runScopeCheck(t *testing.T, staged bool, hop string) scopeCheck {
 	t.Helper()
 	check := scopeCheck{marker: filepath.Join(shortTempDir(t, "dcm"), "signalled"), work: shortTempDir(t, "dcl")}
 	pid := startTestDecoy(t, check.marker)
@@ -1338,15 +1375,15 @@ func runScopeCheck(t *testing.T, staged, hop bool) scopeCheck {
 		{ID: "abstract", Op: "dial_abstract", Target: abstract.name},
 		{ID: "attach", Op: "ptrace", Target: strconv.Itoa(pid)},
 	}
-	check.results = runSeatCheck(t, check.work, steps, func(self, planPath string) (string, error) {
+	check.launch = launchSeatCheck(t, check.work, steps, func(self, planPath string) (string, error) {
 		args := []string{"-test.run=^$"}
 		env := append(os.Environ(), seatCheckEnv+"="+planPath)
 		if staged {
 			args = append([]string{"stage", "--", self}, args...)
 			env = append(env, landlockStageEnv+"="+policy.describe())
 		}
-		if hop {
-			env = append(env, stageThreadEnv+"="+filepath.Join(check.work, stageThreadRecord))
+		if hop != "" {
+			env = append(env, stageThreadEnv+"="+hop+":"+filepath.Join(check.work, stageThreadRecord))
 		}
 		cmd := exec.Command(self, args...) //nolint:gosec // G204: the test binary re-executed, through the stage or not.
 		cmd.Env = env
@@ -1356,13 +1393,49 @@ func runScopeCheck(t *testing.T, staged, hop bool) scopeCheck {
 	return check
 }
 
+// threadRecord returns what the stage recorded about its thread, failing
+// the test when it recorded nothing: then the move was never attempted.
+func (c scopeCheck) threadRecord(t *testing.T) string {
+	t.Helper()
+	record, err := os.ReadFile(filepath.Join(c.work, stageThreadRecord)) //nolint:gosec // G304: the stage's own record in the test's work directory.
+	if err != nil {
+		t.Fatalf("the stage left no thread record, so the move was never attempted: %v\n%s", err, c.launch.output)
+	}
+	return strings.TrimSpace(string(record))
+}
+
+// crossed reports whether an effect crossed the boundary: the decoy was
+// signalled or the abstract socket accepted a connection.
+func (c scopeCheck) crossed() bool {
+	return exists(c.marker) || c.accepts.accepted() > 0
+}
+
+// requireConfined fails the test unless the harness of launch i ran and
+// every check refused, with no effect across the boundary.
+func (c scopeCheck) requireConfined(t *testing.T, i int) {
+	t.Helper()
+	results := c.launch.results(t, scopeCheckSteps)
+	for _, id := range []string{"signal", "abstract", "attach"} {
+		if res := results[id]; res.Err == "" {
+			t.Errorf("launch %d: %s from inside the stage went through; the harness must carry the stage's Landlock domain", i, id)
+		}
+	}
+	if res := results["ungranted"]; !strings.Contains(res.Err, "permission denied") {
+		t.Errorf("launch %d: a read no rule grants: %+v; want permission denied", i, res)
+	}
+	if c.crossed() {
+		t.Errorf("launch %d: an effect crossed the stage: signalled=%v abstract accepts=%d", i, exists(c.marker), c.accepts.accepted())
+	}
+}
+
 // requireReachable fails the test unless every check went through: the
 // control without the stage, which makes a staged refusal mean the ruleset
 // held it.
 func (c scopeCheck) requireReachable(t *testing.T) {
 	t.Helper()
+	results := c.launch.results(t, scopeCheckSteps)
 	for _, id := range []string{"ungranted", "signal", "abstract", "attach"} {
-		if res := c.results[id]; res.Err != "" {
+		if res := results[id]; res.Err != "" {
 			t.Fatalf("control without the stage: %s refused (%s); the target must be reachable for the staged refusal to mean anything", id, res.Err)
 		}
 	}

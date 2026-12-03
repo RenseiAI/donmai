@@ -260,14 +260,12 @@ func landlockApply() error {
 	// point the caller exits the process. The rule is pinned by
 	// TestLandlockStage_LocksItsThreadThroughExec.
 	runtime.LockOSThread()
+	restricted := unix.Gettid()
 	if err := takeForeground(); err != nil {
 		return err
 	}
 	if err := restrictLandlockFull(stage); err != nil {
 		return err
-	}
-	if stageBeforeExec != nil {
-		stageBeforeExec()
 	}
 	// The harness inherits the stage's environment minus the stage marker:
 	// the marker names this invocation only, and a harness that is the
@@ -279,6 +277,15 @@ func landlockApply() error {
 			continue
 		}
 		env = append(env, kv)
+	}
+	if stageBeforeExec != nil {
+		stageBeforeExec()
+	}
+	// The lock makes this hold; the check makes a broken lock refuse
+	// instead of exec: the thread about to exec must be the thread that
+	// restricted itself, or the harness would start without the domain.
+	if current := unix.Gettid(); current != restricted {
+		return refuse(ReasonBackendAbsent, "the Landlock stage is about to exec on thread %d, not on thread %d that restricted itself", current, restricted)
 	}
 	return unix.Exec(argv[0], argv, env)
 }

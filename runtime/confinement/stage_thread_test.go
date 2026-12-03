@@ -70,14 +70,55 @@ func callsIn(node ast.Node, direct bool) map[string]bool {
 	return names
 }
 
+// isGettidAssign reports whether stmt is `name := unix.Gettid()` (or `=`).
+func isGettidAssign(stmt ast.Stmt) bool {
+	assign, ok := stmt.(*ast.AssignStmt)
+	if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+		return false
+	}
+	if _, ok := assign.Lhs[0].(*ast.Ident); !ok {
+		return false
+	}
+	call, ok := assign.Rhs[0].(*ast.CallExpr)
+	return ok && calleeName(call) == "unix.Gettid"
+}
+
+// comparesThread reports whether ifStmt reads unix.Gettid() and the
+// recorded id in its condition and returns from its body without execing.
+func comparesThread(ifStmt *ast.IfStmt, recorded string) bool {
+	cond := &ast.BlockStmt{List: []ast.Stmt{&ast.ExprStmt{X: ifStmt.Cond}}}
+	if ifStmt.Init != nil {
+		cond.List = append(cond.List, ifStmt.Init)
+	}
+	reads := false
+	ast.Inspect(cond, func(n ast.Node) bool {
+		if ident, ok := n.(*ast.Ident); ok && ident.Name == recorded {
+			reads = true
+		}
+		return true
+	})
+	if !reads || !callsIn(cond, false)["unix.Gettid"] || callsIn(ifStmt.Body, false)["unix.Exec"] {
+		return false
+	}
+	returns := false
+	for _, stmt := range ifStmt.Body.List {
+		if _, ok := stmt.(*ast.ReturnStmt); ok {
+			returns = true
+		}
+	}
+	return returns
+}
+
 // TestLandlockStage_LocksItsThreadThroughExec pins the stage's thread rule
 // in the source: the one function that execs the harness locks its
 // goroutine to its thread with an unconditional runtime.LockOSThread()
 // before the first call that must share the exec's thread, execs in its own
 // body (not in a goroutine, a deferred call or a function literal), and
-// nothing in the file ever unlocks. The per-thread system calls are reached
-// only through that function, so no other path runs them on a thread the
-// exec may not use.
+// nothing in the file ever unlocks. It records its thread id right after
+// the lock and, in the statement right before the exec and after the test
+// seam, refuses if the current thread differs. The per-thread system calls
+// are reached only through that function, so no other path runs them on a
+// thread the exec may not use.
 func TestLandlockStage_LocksItsThreadThroughExec(t *testing.T) {
 	file := parseStageSource(t, stageSourceFile)
 	var execFn *ast.FuncDecl
@@ -130,6 +171,35 @@ func TestLandlockStage_LocksItsThreadThroughExec(t *testing.T) {
 	}
 	if first >= 0 && first < lock {
 		t.Fatalf("%s calls a per-thread step (statement %d) before runtime.LockOSThread() (statement %d)", execFn.Name.Name, first+1, lock+1)
+	}
+
+	// The fail-closed check: the thread id recorded right after the lock,
+	// before any per-thread step, is compared with the current one in the
+	// statement right before the exec, after the seam, and a mismatch
+	// returns instead of execing.
+	recorded, record, seam, check, exec := "", -1, -1, -1, -1
+	for i, stmt := range execFn.Body.List {
+		calls := callsIn(stmt, true)
+		switch {
+		case record < 0 && isGettidAssign(stmt):
+			record, recorded = i, stmt.(*ast.AssignStmt).Lhs[0].(*ast.Ident).Name
+		case calls["stageBeforeExec"]:
+			seam = i
+		case calls["unix.Exec"]:
+			exec = i
+		}
+		if ifStmt, ok := stmt.(*ast.IfStmt); ok && recorded != "" && comparesThread(ifStmt, recorded) {
+			check = i
+		}
+	}
+	if record < 0 || record < lock || (first >= 0 && record > first) {
+		t.Fatalf("%s does not record its thread id with unix.Gettid() between runtime.LockOSThread() (statement %d) and the first per-thread step (statement %d) (recorded at %d)", execFn.Name.Name, lock+1, first+1, record+1)
+	}
+	if check < 0 {
+		t.Fatalf("%s does not compare unix.Gettid() with %s and return before the exec: a thread that never restricted itself could exec the harness", execFn.Name.Name, recorded)
+	}
+	if seam < 0 || !(seam < check && check == exec-1) {
+		t.Fatalf("%s: want the seam (statement %d), then the thread check (statement %d), then the exec (statement %d) right after it", execFn.Name.Name, seam+1, check+1, exec+1)
 	}
 
 	// The per-thread system calls are reached only from the locked
