@@ -73,10 +73,15 @@ func acpAgentChild() {
 		switch msg.Method {
 		case "initialize":
 			reply(map[string]any{
-				"protocolVersion":   acp.ProtocolVersion,
-				"agentCapabilities": map[string]any{"loadSession": false, "promptCapabilities": map[string]any{}},
-				"authMethods":       []any{},
-				"agentInfo":         map[string]any{"name": "runner-test-agent", "version": "0.0.1"},
+				"protocolVersion": acp.ProtocolVersion,
+				// Every session the runner composes appends instructions, which
+				// reach the program only when it advertises system prompt append.
+				"agentCapabilities": map[string]any{
+					"loadSession": false, "promptCapabilities": map[string]any{},
+					"sessionCapabilities": map[string]any{"systemPrompt": map[string]any{}},
+				},
+				"authMethods": []any{},
+				"agentInfo":   map[string]any{"name": "runner-test-agent", "version": "0.0.1"},
 			})
 		case "session/new":
 			reply(map[string]any{"sessionId": "runner-test-session"})
@@ -102,10 +107,10 @@ func acpAgentChild() {
 type antigravityThroughRunner struct {
 	agent.HarnessProvider
 	adapter *antigravity.Provider
-	// clearToolPolicy drops the session's tool denials before the adapter
-	// sees them, standing in for the tool policy rendering the adapter does
-	// not have yet; without it the adapter refuses the session for them.
-	clearToolPolicy bool
+	// adjust, when set, changes the composed Spec before the adapter sees
+	// it: a session the runner would carry with a stricter level or a
+	// provider policy block.
+	adjust func(*agent.Spec)
 
 	mu       sync.Mutex
 	spec     agent.Spec
@@ -117,8 +122,8 @@ func (p *antigravityThroughRunner) Manifest() agent.HarnessManifest  { return p.
 func (p *antigravityThroughRunner) Capabilities() agent.Capabilities { return p.adapter.Capabilities() }
 
 func (p *antigravityThroughRunner) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, error) {
-	if p.clearToolPolicy {
-		spec.DisallowedTools = nil
+	if p.adjust != nil {
+		p.adjust(&spec)
 	}
 	h, err := p.adapter.Spawn(ctx, spec)
 	p.mu.Lock()
@@ -135,7 +140,7 @@ func (p *antigravityThroughRunner) Resume(ctx context.Context, id string, spec a
 // any session directory and builds the real adapter over it. The program
 // inherits this test process's environment, which is how the stand-in learns
 // its role: nothing reaches it through the session's own variables.
-func newAntigravityThroughRunner(t *testing.T, base agent.HarnessProvider, clearToolPolicy bool) (*antigravityThroughRunner, string) {
+func newAntigravityThroughRunner(t *testing.T, base agent.HarnessProvider, adjust func(*agent.Spec)) (*antigravityThroughRunner, string) {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -155,7 +160,7 @@ func newAntigravityThroughRunner(t *testing.T, base agent.HarnessProvider, clear
 	if err != nil {
 		t.Fatalf("antigravity.New: %v", err)
 	}
-	return &antigravityThroughRunner{HarnessProvider: base, adapter: adapter, clearToolPolicy: clearToolPolicy}, report
+	return &antigravityThroughRunner{HarnessProvider: base, adapter: adapter, adjust: adjust}, report
 }
 
 func readACPAgentReport(t *testing.T, path string) acpAgentReport {
@@ -190,8 +195,9 @@ func sessionLocationKeys(specEnv map[string]string) []string {
 // program: the runner's own environment composition must leave every home
 // and configuration location out of Spec.Env (the adapter refuses a session
 // that sets one), and the program must start with the home of the process it
-// inherits. The tool denials every `agent run` session carries are cleared
-// before the adapter sees them; the adapter does not render tool policy yet.
+// inherits. The session carries the runner's default Headless tool denials
+// unchanged: the adapter answers them on the program's permission requests,
+// so they do not keep the session from launching.
 func TestAntigravitySessionSpawnsThroughRunnerEnvironment(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -201,7 +207,7 @@ func TestAntigravitySessionSpawnsThroughRunnerEnvironment(t *testing.T) {
 	res, _ := runScriptedSession(t, scriptedSession{
 		workType: "qa", skipSteering: true,
 		provider: func(base agent.HarnessProvider) agent.Provider {
-			provider, report = newAntigravityThroughRunner(t, base, true)
+			provider, report = newAntigravityThroughRunner(t, base, nil)
 			return provider
 		},
 	})
@@ -210,6 +216,9 @@ func TestAntigravitySessionSpawnsThroughRunnerEnvironment(t *testing.T) {
 	provider.mu.Unlock()
 	if !spawned {
 		t.Fatalf("the runner never reached the adapter: status %q (%s: %s)", res.Status, res.FailureMode, res.Error)
+	}
+	if len(spec.DisallowedTools) == 0 {
+		t.Errorf("Spec.DisallowedTools is empty; want the runner's default Headless tool denials")
 	}
 	if keys := sessionLocationKeys(spec.Env); len(keys) != 0 {
 		t.Errorf("Spec.Env sets %v; the runner must leave home and configuration locations to the inherited environment", keys)
@@ -259,7 +268,7 @@ func TestAntigravityProgramInheritsOnlyTheFilteredEnvironment(t *testing.T) {
 	res, _ := runScriptedSession(t, scriptedSession{
 		workType: "qa", skipSteering: true,
 		provider: func(base agent.HarnessProvider) agent.Provider {
-			provider, report = newAntigravityThroughRunner(t, base, true)
+			provider, report = newAntigravityThroughRunner(t, base, nil)
 			return provider
 		},
 	})
@@ -283,39 +292,72 @@ func TestAntigravityProgramInheritsOnlyTheFilteredEnvironment(t *testing.T) {
 	}
 }
 
-// TestAntigravitySessionRefusedForToolPolicyAsMerged pins what a session
-// through `agent run` meets today: the runner composes an environment the
-// adapter accepts, and the adapter refuses the session only because it
-// cannot enforce the tool denials every session carries.
-func TestAntigravitySessionRefusedForToolPolicyAsMerged(t *testing.T) {
-	var provider *antigravityThroughRunner
-	var report string
-	res, _ := runScriptedSession(t, scriptedSession{
-		workType: "qa", skipSteering: true,
-		provider: func(base agent.HarnessProvider) agent.Provider {
-			provider, report = newAntigravityThroughRunner(t, base, false)
-			return provider
+// TestAntigravitySessionRefusalsThroughRunner pins the sessions the adapter
+// still refuses before the program starts, each with its typed error: a tool
+// approval level stricter than bypass, which permission answers cannot
+// enforce, and a provider policy block that does not allow the session's MCP
+// servers.
+func TestAntigravitySessionRefusalsThroughRunner(t *testing.T) {
+	stdio := agent.MCPServerConfig{Name: "code", Command: "/usr/bin/true"}
+	for _, tc := range []struct {
+		name   string
+		adjust func(*agent.Spec)
+		check  func(error) bool
+	}{
+		{
+			name: "stricter tool approval",
+			adjust: func(spec *agent.Spec) {
+				spec.ExecutionSecurity = &agent.ExecutionSecurity{Version: 1, Levels: agent.IndexZeroExecutionSecurityLevels()}
+				spec.ExecutionSecurity.Levels.ToolApproval = agent.ToolApprovalDenyList
+			},
+			check: func(err error) bool {
+				var typed *agent.ExecutionSecurityError
+				return errors.As(err, &typed) && typed.Code == agent.ExecutionSecurityUnrenderable &&
+					typed.Dimension == agent.ExecutionSecurityToolApproval
+			},
 		},
-	})
-	provider.mu.Lock()
-	spec, spawnErr, spawned := provider.spec, provider.spawnErr, provider.spawned
-	provider.mu.Unlock()
-	if !spawned {
-		t.Fatalf("the runner never reached the adapter: status %q (%s: %s)", res.Status, res.FailureMode, res.Error)
-	}
-	if len(spec.DisallowedTools) == 0 {
-		t.Fatal("Spec.DisallowedTools is empty; want the default tool denials")
-	}
-	var refused *antigravity.EnvironmentRefusedError
-	if spawnErr == nil || errors.As(spawnErr, &refused) {
-		t.Fatalf("adapter answer = %v; want a refusal for tool policy, not for the environment", spawnErr)
-	}
-	t.Logf("adapter refusal: %v", spawnErr)
-	if _, err := os.Stat(report); err == nil {
-		t.Errorf("the program started; a refused session must not start it")
-	}
-	if res.Status == "completed" {
-		t.Errorf("Status = completed; want the refusal to fail the session")
+		{
+			name: "provider policy block",
+			adjust: func(spec *agent.Spec) {
+				spec.MCPServers = append(spec.MCPServers, stdio)
+				spec.ProviderPolicy = &agent.ProviderPolicy{
+					ContractVersion: agent.ProviderPolicyVersion, Digest: "sha256:runner-test", Provider: "google",
+					Harness: string(agent.HarnessAntigravity), LoginType: "subscription",
+					Switches: map[agent.PolicySwitch]agent.PolicyValue{agent.SwitchHookContext: agent.PolicyOff, agent.SwitchHeadlessSessions: agent.PolicyOn},
+				}
+			},
+			check: func(err error) bool {
+				var refusal *agent.PolicyRefusal
+				return errors.As(err, &refusal) && refusal.Switch == agent.SwitchHookContext
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var provider *antigravityThroughRunner
+			var report string
+			res, _ := runScriptedSession(t, scriptedSession{
+				workType: "qa", skipSteering: true,
+				provider: func(base agent.HarnessProvider) agent.Provider {
+					provider, report = newAntigravityThroughRunner(t, base, tc.adjust)
+					return provider
+				},
+			})
+			provider.mu.Lock()
+			spawnErr, spawned := provider.spawnErr, provider.spawned
+			provider.mu.Unlock()
+			if !spawned {
+				t.Fatalf("the runner never reached the adapter: status %q (%s: %s)", res.Status, res.FailureMode, res.Error)
+			}
+			if !tc.check(spawnErr) {
+				t.Fatalf("adapter answer = %v; want the typed refusal", spawnErr)
+			}
+			if _, err := os.Stat(report); err == nil {
+				t.Errorf("the program started; a refused session must not start it")
+			}
+			if res.Status == "completed" {
+				t.Errorf("Status = completed; want the refusal to fail the session")
+			}
+		})
 	}
 }
 

@@ -303,7 +303,7 @@ func harnessMCPCases(t *testing.T) []harnessMCPCase {
 		{"pi", &piprovider.Provider{}, agent.PromptModeAutonomous, false},
 		{"ollama", &ollamaprovider.Provider{}, agent.PromptModeAutonomous, false},
 		{"shell", &shellprovider.Provider{}, agent.PromptModeHumanControlled, false},
-		{"antigravity", &antigravityprovider.Provider{}, agent.PromptModeAutonomous, false},
+		{"antigravity", &antigravityprovider.Provider{}, agent.PromptModeAutonomous, true},
 	}
 }
 

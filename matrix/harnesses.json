@@ -12,8 +12,8 @@
         "inject": false,
         "resume": false,
         "tools": false,
-        "mcp": false,
-        "allowedToolsList": false,
+        "mcp": true,
+        "allowedToolsList": true,
         "subagents": false,
         "parentToolUseId": true,
         "reasoningEffort": true,
@@ -41,8 +41,8 @@
         {
           "id": "antigravity/acp/prompt-v1",
           "mode": "autonomous",
-          "systemDelivery": "unsupported",
-          "baseAppendDelivery": "unsupported",
+          "systemDelivery": "acp_session_system_prompt_append",
+          "baseAppendDelivery": "acp_session_system_prompt_append",
           "baseReplaceDelivery": "unsupported",
           "contextDelivery": "unsupported",
           "userDelivery": "acp_session_prompt",
@@ -54,9 +54,9 @@
           "id": "antigravity/acp/tool-lifecycle-v1",
           "mode": "autonomous",
           "toolPluginDelivery": "unsupported",
-          "mcpDelivery": "unsupported",
-          "nativeToolPolicyDelivery": "unsupported",
-          "permissionConfigDelivery": "unsupported",
+          "mcpDelivery": "acp_session_new_mcp",
+          "nativeToolPolicyDelivery": "acp_permission_answers",
+          "permissionConfigDelivery": "acp_permission_answers",
           "mcpToolPolicyDelivery": "unsupported",
           "toolHookDelivery": "unsupported",
           "lifecycleDelivery": "structured_provider_events",
@@ -93,7 +93,7 @@
       "executionSecurity": [
         {
           "mode": "autonomous",
-          "toolDenyBaseline": "unavailable",
+          "toolDenyBaseline": "best_effort",
           "networkDenyBaseline": "unavailable"
         }
       ],
