@@ -84,6 +84,11 @@ const (
 	// UsageUnavailableProbeFailed marks a probe that failed this time.
 	// The last good bars stay published.
 	UsageUnavailableProbeFailed UnavailableReason = "probeFailed"
+	// UsageUnavailableUnrecognized marks a read the provider completed
+	// with output in no shape the harness recognizes. It is never read as
+	// zero or as unlimited: like a failed probe it keeps the last good
+	// bars and says nothing about the login.
+	UsageUnavailableUnrecognized UnavailableReason = "unrecognized"
 )
 
 // UsageUnavailable is the bounded, client-safe reason a probe produced
@@ -203,6 +208,10 @@ const (
 	UsageHarnessCodex  = "codex"
 	UsageHarnessClaude = "claude"
 	UsageHarnessMuse   = "muse"
+	// UsageHarnessAntigravity is the Antigravity harness. Its login
+	// check reports a verdict only when the program's usage read was
+	// recognized or answered with its sign-in error.
+	UsageHarnessAntigravity = "antigravity"
 )
 
 // UsageAuthCheck is the outcome of the daemon's most recent login check
@@ -212,7 +221,7 @@ const (
 // so a consumer can judge how fresh the verdict is.
 type UsageAuthCheck struct {
 	// Harness is the harness the check ran for (UsageHarnessCodex,
-	// UsageHarnessClaude or UsageHarnessMuse).
+	// UsageHarnessClaude, UsageHarnessMuse or UsageHarnessAntigravity).
 	Harness string `json:"harness"`
 	// OK is true when the check confirmed a valid login and false when
 	// it did not.
@@ -227,14 +236,15 @@ type UsageAuthCheck struct {
 // valid; a read the provider answered with a refusal, or that found an
 // account with no subscription windows to report, does not. at is when
 // the probe ran. It returns nil when there is no probe outcome, no probe
-// time, or the read never reached the provider (Unavailable.Answered is
-// false on a failed probe): a check that never ran is never reported,
-// so the previous verdict keeps its own checkedAt and ages out.
+// time, the read never reached the provider (Unavailable.Answered is
+// false on a failed probe), or the read was unrecognized: a check that
+// never ran is never reported, so the previous verdict keeps its own
+// checkedAt and ages out.
 func UsageAuthCheckAfterProbe(harness string, probed *UsageLimits, at time.Time) *UsageAuthCheck {
 	if probed == nil || at.IsZero() {
 		return nil
 	}
-	if u := probed.Unavailable; u != nil && u.Reason == UsageUnavailableProbeFailed && !u.Answered {
+	if u := probed.Unavailable; u != nil && (u.Reason == UsageUnavailableUnrecognized || (u.Reason == UsageUnavailableProbeFailed && !u.Answered)) {
 		return nil
 	}
 	return &UsageAuthCheck{
@@ -361,14 +371,15 @@ func ApplyUsageLimitsUpdate(previous *UsageLimits, update UsageLimitsUpdate, che
 }
 
 // ResolveUsageLimitsAfterProbe chooses what to publish after a probe
-// finishes. A probe that failed this time must not wipe bars a previous
-// probe or a turn already established, so the last good snapshot stays;
-// an unsupported reading is authoritative and replaces them.
+// finishes. A probe that failed this time, or whose output was
+// unrecognized, must not wipe bars a previous probe or a turn already
+// established, so the last good snapshot stays; an unsupported reading is
+// authoritative and replaces them.
 //
 // A successful probe replaces the published windows outright, including
 // any runtime update that landed while it was running.
 func ResolveUsageLimitsAfterProbe(published, probed *UsageLimits) *UsageLimits {
-	if probed != nil && probed.Unavailable != nil && probed.Unavailable.Reason == UsageUnavailableProbeFailed {
+	if probed != nil && probed.Unavailable != nil && (probed.Unavailable.Reason == UsageUnavailableProbeFailed || probed.Unavailable.Reason == UsageUnavailableUnrecognized) {
 		if published != nil && published.Unavailable == nil {
 			return published
 		}

@@ -335,9 +335,7 @@ func (h *Handle) terminal(resp acp.PromptResponse, err error, timedOut bool) (ag
 	if cond != nil {
 		h.setCondition(cond)
 		res := agent.ResultEvent{Success: false, ErrorSubtype: string(cond.Kind), Errors: []string{cond.Instruction}}
-		if cond.Code != "" {
-			res.Upstream = &agent.UpstreamError{ProviderCode: cond.Code}
-		}
+		res.Upstream = agent.CanonicalUpstreamError(&agent.UpstreamError{ProviderCode: cond.Code, ResetAt: cond.ResetAt})
 		return res, dropLast
 	}
 	h.turnMu.Lock()

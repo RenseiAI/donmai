@@ -60,7 +60,10 @@
 //  7. Agent sessions only. There is no single-completion path: every use
 //     of the program is a session with its tools and prompt intact. The
 //     program's own sub-agents are projected read-only: the adapter sends
-//     nothing for a child session and never starts one.
+//     nothing for a child session and never starts one. The one use
+//     outside a session is the documented usage read,
+//     `agy -p "/usage" --output-format json`, a command that reports quota
+//     and runs no model turn.
 //  8. One person per sign-in. The adapter has no notion of accounts,
 //     profiles or rotation, and a session cannot point the program at
 //     another sign-in through its environment (rule 6).
@@ -83,8 +86,11 @@
 // consumer; once it has ended, each undelivered event waits at most
 // StopGrace for a reader and is then dropped.
 //
-// Quota and suspension end the session with a typed condition and are never
-// retried. They are read from structured signals first: the code and data
+// Quota, suspension, account verification and subscription refusals end
+// the session with a typed condition and are never retried, on this
+// sign-in or another (the refusal table is in refusals.go). A quota
+// condition carries its reset time when the program's report names one.
+// They are read from structured signals first: the code and data
 // of an error answer. Message text counts only when the turn's whole
 // content is one short message that is the notice itself, starting with the
 // provider's suspension sentence, or with the provider's code followed by
@@ -124,16 +130,18 @@
 //
 // Model and effort: the program names effort inside the model name. A
 // session that asks for a model or an effort has it mapped by ChooseModel
-// to one of the values the program's model option offered at session/new,
-// set with session/set_config_option when it is not already current, and
-// recorded (SystemSubtypeModelSelection, then the applied effort). Effort
-// clamps to the nearest offered level and is never refused. A model that is
-// not offered by that option ends the session before its turn with
-// ConditionModelNotEntitled; no other model is tried and nothing is
-// retried. A program that offers no model selection through the session's
-// configuration options is not a refusal: the session runs on the
-// program's default and the record says ModelSelectionUnsupported, with
-// what was asked. A model with effort variants asked without an effort
+// to one of the values the program offered at session/new, set when it is
+// not already current, and recorded (SystemSubtypeModelSelection, then the
+// applied effort). The program may offer its models through a model
+// configuration option (session/set_config_option) or the protocol's older
+// model list (session/set_model); a readable configuration option wins
+// when both are offered. Effort clamps to the nearest offered level and is
+// never refused. A model the chosen surface does not offer ends the
+// session before its turn with ConditionModelNotEntitled; no other model is
+// tried and nothing is retried. A program that offers no model selection,
+// or only one that cannot be read, is not a refusal: the session runs on
+// the program's default and the record says ModelSelectionUnsupported,
+// with what was asked and any read failure. A model with effort variants asked without an effort
 // keeps the current variant, else takes the one nearest to medium.
 // Single-completion use stays
 // refused (rule 7), so ChooseModel has no other caller yet.
@@ -141,7 +149,12 @@
 // Sub-agents: the adapter advertises the protocol's subagents capability.
 // A tool call whose content references a child session the program
 // announced becomes a SubagentEvent, and the child's own tool calls carry
-// that call's id as their parent; see subagents. Only the root session's
+// that call's id as their parent. A child's tool-call ids are emitted
+// prefixed with the child's session id ("%" and "/" percent-escaped) and
+// "/", so a child that repeats its parent's or another child's ids cannot
+// collide with them; see subagents. The root session's ids are passed
+// through unchanged, so one root id that itself reads <child>/<id> could
+// still equal a child's; this is accepted. Only the root session's
 // own updates feed the turn's text, final message and cost. An
 // announcement counts only when made on the root or an announced
 // descendant and never names the root; updates from any other session are
@@ -155,14 +168,15 @@
 // figures were reported. This record is the adapter's evidence for the
 // cost-accuracy support axis.
 //
-// Known limitations: the protocol scopes a tool call's identifier to its
-// session, so a sub-agent's tool call can carry the same identifier as one
-// of its parent's. The event stream then holds two calls with one
-// identifier (told apart only by ParentToolUseID), and a consumer that
-// pairs calls by identifier alone can mispair them. Identifiers are passed
-// through as the program sent them until the event contract decides how
-// such calls are named.
+// Usage reading and the login check: Provider.ReadUsage runs the usage
+// read once, through the same program, environment and refusals as a
+// session launch, bounded by Options.UsageTimeout, and maps only the
+// report shapes listed at parseUsageReport to usage windows (weekly and
+// five-hour per model group); anything else is unrecognized, never zero
+// or unlimited. Provider.CheckLogin reports signed in, not signed in or
+// unknown from that same read, with only harness, verdict and time. Neither
+// retries or repeats; how often to call them is the caller's decision.
 //
 // Not implemented yet, and declared absent in the manifest: interactive
-// sessions, message injection and steering, resume and usage reading.
+// sessions, message injection and steering, and resume.
 package antigravity

@@ -24,8 +24,9 @@ var antigravityExecutionSecurity = agent.ExecutionSecurityRendering{}
 // Client Protocol, with model and effort selection, the program's own
 // sub-agents projected as events, the tool policy answered on permission
 // requests, MCP servers and appended instructions through session/new.
-// Message injection, resume, usage reading and the interactive mode are
-// declared absent.
+// Message injection, resume and the interactive mode are declared absent.
+// The usage read and login check (usage.go) are methods of the Provider,
+// not manifest capabilities.
 func (*Provider) Manifest() agent.HarnessManifest {
 	events := []agent.EventKind{
 		agent.EventInit, agent.EventSystem, agent.EventAssistantText, agent.EventReasoning,

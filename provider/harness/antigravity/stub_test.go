@@ -21,6 +21,16 @@ package antigravity
 //	models-seterror  with models: set_config_option fails
 //	append    initialize advertises sessionCapabilities.systemPrompt
 //	mcphttp   initialize advertises HTTP MCP servers
+//	modellist  session/new also lists models the older way (stubListValues,
+//	          current stubListCurrent); session/set_model sets one
+//	modellist-bad  session/new lists models the older way, unreadably
+//	models-bad  session/new offers a model option whose values are unreadable
+//	modellist-seterror  with modellist: session/set_model fails
+//	opt-<s>, list-<s>  the model option and the older model list, each
+//	          empty, bad (unreadable), a (offers gemini-4-neon-high and -low,
+//	          current -low) or other (offers gemini-4-flash); see stubGrid
+//	models-longid  a model option with a 5000-character id and unreadable values
+//	modellist-huge  a model list whose models are a 100 KB string
 //
 // Prompts are scripted by their text:
 //
@@ -52,6 +62,22 @@ package antigravity
 //	announce-root  a child announces the root session as its own child
 //	suspended-elsewhere  an unknown session announces a child that then
 //	          speaks; the root's only message is a suspension notice
+//	subagent-repeat-id  when the client advertised subagents: a child and a
+//	          grandchild whose tool calls repeat their parent's ids
+//	subagent-slash-ids  when the client advertised subagents: children "a"
+//	          and "a/b" whose call ids would read the same unescaped
+//	suspended-error     an error answer whose data carries TOS_VIOLATION
+//	validation-error    an error answer whose data carries VALIDATION_REQUIRED
+//	subscription-error  an error answer whose data carries SUBSCRIPTION_REQUIRED
+//	quota-reset-error   an error answer carrying a quota code and a reset
+//	                    instant two hours after the answer
+//	error-json <object> an error answer that is <object> as given
+//	refusal-stop        answers, then ends the turn with stop reason "refusal"
+//	abnormal-error      an error answer with no recognized code
+//
+// Started as `-p ...` instead of `acp`, the stub is the headless program
+// (see runStubHeadless in usage_test.go). When stubRunsEnv names a file,
+// every start of the stub appends one line to it.
 
 import (
 	"bufio"
@@ -62,11 +88,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
 	stubScriptEnv = "ACPSTUB_SCRIPT"
 	stubReportEnv = "ACPSTUB_REPORT"
+	stubRunsEnv   = "ACPSTUB_RUNS"
 	// stubSignInText is what the stub prints during a sign-in failure. No
 	// event, log line or error the adapter produces may carry it.
 	stubSignInText = "visit https://signin.invalid/device?code=ABCD-1234 and enter code ABCD-1234"
@@ -97,6 +125,8 @@ type stubReport struct {
 	SessionIDs []string `json:"sessionIds"`
 	// NewSession is the last session/new params as sent.
 	NewSession json.RawMessage `json:"newSession"`
+	// ModelSets lists the modelId of every session/set_model.
+	ModelSets []string `json:"modelSets"`
 }
 
 // The stub's offered model values under the models flag: four effort
@@ -159,6 +189,15 @@ type stubMsg struct {
 }
 
 func runStubAgent(script string) int {
+	if path := os.Getenv(stubRunsEnv); path != "" {
+		if f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil { //nolint:gosec // G304: the test names the file.
+			_, _ = f.WriteString("run\n")
+			_ = f.Close()
+		}
+	}
+	if len(os.Args) > 1 && os.Args[1] == "-p" {
+		return runStubHeadless(script)
+	}
 	a := &stubAgent{
 		flags:     map[string]bool{},
 		out:       os.Stdout,
@@ -366,12 +405,19 @@ func (a *stubAgent) request(m stubMsg) {
 			a.fail(m.ID, -32000, msg)
 			return
 		}
+		if res, ok := stubModelSurfaces(a.flags); ok {
+			a.result(m.ID, res)
+			return
+		}
 		if a.flags["models"] {
 			a.result(m.ID, map[string]any{"sessionId": "stub-session-1", "configOptions": stubConfigOptions(stubModelCurrent)})
 			return
 		}
 		a.result(m.ID, map[string]any{"sessionId": "stub-session-1"})
 	case "session/set_config_option":
+		if a.gridSetConfig(m) {
+			return
+		}
 		var p struct {
 			ConfigID string `json:"configId"`
 			Value    string `json:"value"`
@@ -390,6 +436,8 @@ func (a *stubAgent) request(m stubMsg) {
 		default:
 			a.result(m.ID, map[string]any{"configOptions": stubConfigOptions(p.Value)})
 		}
+	case "session/set_model":
+		a.setModel(m)
 	case "session/prompt":
 		a.prompt(m)
 	default:
@@ -517,6 +565,10 @@ func (a *stubAgent) prompt(m stubMsg) {
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 30, "size": 100, "cost": map[string]any{"amount": 0.4, "currency": "USD"}})
 		a.chunk(sid, "m1", "Done.")
 		end("end_turn")
+	case text == "subagent-repeat-id":
+		a.repeatIDs(sid, end)
+	case text == "subagent-slash-ids":
+		a.slashedIDs(sid, end)
 	case text == "cost-eur":
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 0.3, "currency": "USD"}})
 		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 2, "cost": map[string]any{"amount": 1, "currency": "EUR"}})
@@ -553,6 +605,32 @@ func (a *stubAgent) prompt(m stubMsg) {
 		a.update("c1", map[string]any{"sessionUpdate": "subagent_update", "sessionId": sid})
 		a.chunk(sid, "m1", "still here")
 		end("end_turn")
+	case text == "suspended-error":
+		a.send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{
+			"code": -32603, "message": "permission denied",
+			"data": map[string]any{"error": map[string]any{"code": 403, "status": "PERMISSION_DENIED", "details": []any{map[string]any{"reason": "TOS_VIOLATION"}}}},
+		}})
+	case text == "validation-error":
+		a.send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{
+			"code": -32603, "message": "permission denied",
+			"data": map[string]any{"error": map[string]any{"code": 403, "status": "PERMISSION_DENIED", "details": []any{map[string]any{"reason": "VALIDATION_REQUIRED"}}}},
+		}})
+	case text == "subscription-error":
+		a.send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": "SUBSCRIPTION_REQUIRED: this account has no eligible subscription"}})
+	case text == "quota-reset-error":
+		a.send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{
+			"code": -32603, "message": "quota",
+			"data": map[string]any{"error": map[string]any{"code": 429, "details": []any{
+				map[string]any{"reason": "QUOTA_EXHAUSTED", "metadata": map[string]any{"quotaResetTimeStamp": time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)}},
+			}}},
+		}})
+	case strings.HasPrefix(text, "error-json "):
+		a.send(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": json.RawMessage(strings.TrimPrefix(text, "error-json "))})
+	case text == "refusal-stop":
+		a.chunk(sid, "m1", "I can't help with that.")
+		end("refusal")
+	case text == "abnormal-error":
+		a.fail(m.ID, -32603, "internal error")
 	case text == "crash":
 		a.chunk(sid, "m1", "about to exit")
 		os.Exit(3)
