@@ -347,7 +347,7 @@ jobs:
             echo "::error::no live Linux confinement tests found"
             exit 1
           fi
-          for TEST in $LIVE TestLandlockStage_LeavesTCPOpen TestLandlockStage_ScopesSignalsAndAbstractSockets TestLandlockStage_HoldsAcrossThreadMoves TestLandlockStage_RefusesExecOnAnotherThread TestLandlockStage_RefusesExecWhenRestrictionDidNotTake TestLandlockStage_RefusesExecWithoutNoNewPrivs TestCheck_ProbesTheLauncher; do
+          for TEST in $LIVE TestLandlockStage_LeavesTCPOpen TestLandlockStage_ScopesSignalsAndAbstractSockets TestLandlockStage_HoldsAcrossThreadMoves TestLandlockStage_RefusesExecOnAnotherThread TestLandlockStage_RefusesExecWhenRestrictionDidNotTake TestLandlockStage_RefusesExecWithoutNoNewPrivs TestLandlockStage_ObservationRefusesAnUnrestrictedThread TestCheck_ProbesTheLauncher; do
             if ! grep -Eq "^--- PASS: ${TEST} " "$LOG"; then
               echo "::error::${TEST} did not report PASS"
               exit 1

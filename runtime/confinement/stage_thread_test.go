@@ -27,7 +27,7 @@ const stageSourceFile = "stage_linux.go"
 // group, a signal disposition); it is on the list so that everything from
 // the first side effect to the exec runs on one thread, and none of it
 // rests on an argument about which call is per-thread.
-var stagePerThreadCalls = []string{"takeForeground", "restrictLandlockFull", "landlockNoNewPrivs", "landlockRestrictSelf", "unix.Exec"}
+var stagePerThreadCalls = []string{"takeForeground", "restrictLandlockFull", "landlockNoNewPrivs", "landlockRestrictSelf", "observeRestriction", "unix.Exec"}
 
 func parseStageSource(t *testing.T, name string) *ast.File {
 	t.Helper()
@@ -198,16 +198,21 @@ func TestLandlockStage_LocksItsThreadThroughExec(t *testing.T) {
 	if check < 0 {
 		t.Fatalf("%s does not compare unix.Gettid() with %s and return before the exec: a thread that never restricted itself could exec the harness", execFn.Name.Name, recorded)
 	}
-	if seam < 0 || !(seam < check && check == exec-1) {
-		t.Fatalf("%s: want the seam (statement %d), then the thread check (statement %d), then the exec (statement %d) right after it", execFn.Name.Name, seam+1, check+1, exec+1)
+	// The one statement between the thread check and the exec is the
+	// observation of the restriction, pinned by
+	// TestLandlockStage_ObservesItsRestrictionBeforeExec.
+	if seam < 0 || !(seam < check && check == exec-2) {
+		t.Fatalf("%s: want the seam (statement %d), then the thread check (statement %d), then the observation of the restriction, then the exec (statement %d)", execFn.Name.Name, seam+1, check+1, exec+1)
 	}
 
 	// The per-thread system calls are reached only from the locked
 	// function, through restrictLandlockFull.
 	for callee, allowed := range map[string]string{
-		"restrictLandlockFull": execFn.Name.Name,
-		"landlockNoNewPrivs":   "restrictLandlockFull",
-		"landlockRestrictSelf": "restrictLandlockFull",
+		"restrictLandlockFull":   execFn.Name.Name,
+		"landlockNoNewPrivs":     "restrictLandlockFull",
+		"landlockRestrictSelf":   "restrictLandlockFull",
+		"openRestrictionWitness": "restrictLandlockFull",
+		"observeRestriction":     execFn.Name.Name,
 	} {
 		got := callers[callee]
 		if len(got) != 1 || got[0] != allowed {

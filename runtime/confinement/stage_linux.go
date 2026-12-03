@@ -3,6 +3,7 @@
 package confinement
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -264,7 +265,8 @@ func landlockApply() error {
 	if err := takeForeground(); err != nil {
 		return err
 	}
-	if err := restrictLandlockFull(stage); err != nil {
+	witness, err := restrictLandlockFull(stage)
+	if err != nil {
 		return err
 	}
 	// The harness inherits the stage's environment minus the stage marker:
@@ -287,7 +289,125 @@ func landlockApply() error {
 	if current := unix.Gettid(); current != restricted {
 		return refuse(ReasonBackendAbsent, "the Landlock stage is about to exec on thread %d, not on thread %d that restricted itself", current, restricted)
 	}
+	// The comparison proves this is the thread that made the restriction
+	// calls, not that the restriction took. Observe it here, on the thread
+	// about to exec: no_new_privs reads back as set, and where the ruleset
+	// scopes abstract sockets a connect to one created outside the domain
+	// refuses. Anything else refuses the exec. The observation closes the
+	// witness's descriptors, so the harness inherits none of them.
+	if err := observeRestriction(witness); err != nil {
+		return err
+	}
 	return unix.Exec(argv[0], argv, env)
+}
+
+// restrictionWitness is what the stage observes its own restriction with on
+// the thread about to exec. Below Landlock ABI 6 it holds nothing: there the
+// observation is no_new_privs alone (see observeRestriction).
+type restrictionWitness struct {
+	// listener is an abstract unix stream socket the stage created, bound
+	// and listened on before it restricted itself, so it lies outside the
+	// domain to come; -1 when the ruleset does not scope abstract sockets.
+	listener int
+	// addr is the listener's address, chosen by the kernel.
+	addr unix.Sockaddr
+}
+
+// openRestrictionWitness prepares the observation for a ruleset with the
+// given attributes. It runs before no_new_privs and the restriction, and
+// opens the abstract-socket witness exactly where the ruleset scopes
+// abstract sockets: the kernel decides a scoped connect by the domain of the
+// credentials the listening socket was created with, so a socket the stage
+// creates before landlock_restrict_self lies outside the new domain, and a
+// connect to it from the restricted thread is refused with EPERM. A connect
+// made here, before the restriction, must go through: a refusal after it is
+// then the restriction's, not some other rule's. Every socket is
+// close-on-exec, and observeRestriction closes them before the exec. Any
+// failure refuses closed.
+func openRestrictionWitness(attr unix.LandlockRulesetAttr) (*restrictionWitness, error) {
+	witness := &restrictionWitness{listener: -1}
+	if attr.Scoped&unix.LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET == 0 {
+		return witness, nil
+	}
+	listener, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, refuse(ReasonBackendAbsent, "the Landlock stage cannot create its abstract-socket witness: %v", errnoText(err))
+	}
+	witness.listener = listener
+	// An empty name autobinds: the kernel picks an unused abstract
+	// address, so no name is guessed or taken from anyone.
+	if err := unix.Bind(listener, &unix.SockaddrUnix{}); err != nil {
+		witness.close()
+		return nil, refuse(ReasonBackendAbsent, "the Landlock stage cannot bind its abstract-socket witness: %v", errnoText(err))
+	}
+	if err := unix.Listen(listener, 4); err != nil {
+		witness.close()
+		return nil, refuse(ReasonBackendAbsent, "the Landlock stage cannot listen on its abstract-socket witness: %v", errnoText(err))
+	}
+	addr, err := unix.Getsockname(listener)
+	if err != nil {
+		witness.close()
+		return nil, refuse(ReasonBackendAbsent, "the Landlock stage cannot read its abstract-socket witness's address: %v", errnoText(err))
+	}
+	if unixAddr, ok := addr.(*unix.SockaddrUnix); !ok || !strings.HasPrefix(unixAddr.Name, "@") {
+		witness.close()
+		return nil, refuse(ReasonBackendAbsent, "the Landlock stage's witness socket has no abstract address")
+	}
+	witness.addr = addr
+	if err := witness.connect(); err != nil {
+		witness.close()
+		return nil, refuse(ReasonBackendAbsent, "the Landlock stage cannot connect to its own abstract socket before restricting itself: %v", errnoText(err))
+	}
+	return witness, nil
+}
+
+// connect opens a close-on-exec, non-blocking client socket, connects it to
+// the witness's listener and closes it, returning the connect's result.
+func (w *restrictionWitness) connect() error {
+	client, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	err = unix.Connect(client, w.addr)
+	_ = unix.Close(client)
+	return err
+}
+
+// close closes the witness's listener, if any. It is safe to call twice.
+func (w *restrictionWitness) close() {
+	if w.listener >= 0 {
+		_ = unix.Close(w.listener)
+		w.listener = -1
+	}
+}
+
+// observeRestriction refuses unless the calling thread, the one about to
+// exec, carries the restriction: no_new_privs reads back as exactly 1 (every
+// kernel), and, where the witness holds an abstract socket created outside
+// the domain, a connect to it fails with exactly EPERM. A connect that goes
+// through, or fails with any other error, refuses. It closes the witness
+// before returning, so no descriptor of it reaches the harness.
+func observeRestriction(witness *restrictionWitness) error {
+	defer witness.close()
+	nnp, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+	if err != nil {
+		return refuse(ReasonBackendAbsent, "the Landlock stage cannot read no_new_privs on the thread about to exec: %v", errnoText(err))
+	}
+	if nnp != 1 {
+		return refuse(ReasonBackendAbsent, "the Landlock stage reads no_new_privs %d on the thread about to exec, not 1: its restriction is not in force there", nnp)
+	}
+	if witness.listener < 0 {
+		return nil
+	}
+	err = witness.connect()
+	if errors.Is(err, unix.EPERM) {
+		return nil
+	}
+	got := "it went through"
+	if err != nil {
+		got = "it failed with " + errnoText(err)
+	}
+	return refuse(ReasonBackendAbsent, "the Landlock stage's connect to an abstract unix socket created outside its domain was not refused with EPERM on the thread about to exec (%s): its restriction is not in force there", got)
 }
 
 // takeForeground makes the stage, and so the harness it execs, the
@@ -585,18 +705,21 @@ type landlockPathRule struct {
 // sockets, read and execute on the re-executed executables, device access
 // on the private /dev, no_new_privs, then restrict_self. The handled rights
 // come from landlockRuleset alone, which handles no network right: the
-// declared ports ride the policy text for the record only. Every error
-// refuses closed. The caller must hold its thread locked through the exec
-// that follows (see landlockApply).
-func restrictLandlockFull(stage *landlockPolicy) error {
+// declared ports ride the policy text for the record only. Before
+// no_new_privs it opens the restriction witness for the same ruleset
+// attributes, and returns it for the caller to observe the restriction with
+// on the thread about to exec (see observeRestriction). Every error refuses
+// closed. The caller must hold its thread locked through the exec that
+// follows (see landlockApply).
+func restrictLandlockFull(stage *landlockPolicy) (*restrictionWitness, error) {
 	abi := landlockABI()
 	if abi < landlockMinABI {
-		return refuse(ReasonBackendAbsent, "the Landlock stage is unavailable: Landlock ABI %d, and ABI %d is needed", abi, landlockMinABI)
+		return nil, refuse(ReasonBackendAbsent, "the Landlock stage is unavailable: Landlock ABI %d, and ABI %d is needed", abi, landlockMinABI)
 	}
 	attr := landlockRuleset(abi)
 	ruleset, err := landlockCreateRuleset(attr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = unix.Close(ruleset) }()
 	grant := func(paths []string, access uint64) error {
@@ -608,26 +731,35 @@ func restrictLandlockFull(stage *landlockPolicy) error {
 		return nil
 	}
 	if err := grant(stage.writeRoots, landlockHandledFS); err != nil {
-		return err
+		return nil, err
 	}
 	if err := grant(stage.readRoots, landlockReadAccess); err != nil {
-		return err
+		return nil, err
 	}
 	if err := grant(stage.sockets, landlockReadAccess); err != nil {
-		return err
+		return nil, err
 	}
 	if err := grant(stage.execRoots, landlockExecAccess); err != nil {
-		return err
+		return nil, err
 	}
 	if stage.dev {
 		if err := grant([]string{"/dev"}, landlockDevAccess); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if err := landlockNoNewPrivs(); err != nil {
-		return err
+	witness, err := openRestrictionWitness(attr)
+	if err != nil {
+		return nil, err
 	}
-	return landlockRestrictSelf(ruleset)
+	if err := landlockNoNewPrivs(); err != nil {
+		witness.close()
+		return nil, err
+	}
+	if err := landlockRestrictSelf(ruleset); err != nil {
+		witness.close()
+		return nil, err
+	}
+	return witness, nil
 }
 
 // landlockCreateRuleset creates a Landlock ruleset with the given handled

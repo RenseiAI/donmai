@@ -4,9 +4,11 @@ package confinement
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1378,6 +1380,67 @@ func TestLandlockStage_RefusesExecWithoutNoNewPrivs(t *testing.T) {
 	launch.requireRefused(t, "no_new_privs")
 }
 
+// TestLandlockStage_ObservationRefusesAnUnrestrictedThread drives the
+// observation directly on a thread that never restricted itself, in a
+// goroutine locked to that thread (never unlocked, so a thread given
+// no_new_privs here exits with the goroutine instead of returning to the
+// scheduler). Without no_new_privs it refuses at the read-back; with
+// no_new_privs and no domain the abstract-socket connect goes through and it
+// refuses. A witness for a ruleset that does not scope abstract sockets holds
+// no socket, and with no_new_privs set the observation then passes: the
+// probe exists exactly where the ruleset scopes. Every observation closes
+// its witness. It needs no Landlock and runs on every Linux kernel.
+func TestLandlockStage_ObservationRefusesAnUnrestrictedThread(t *testing.T) {
+	scoped := unix.LandlockRulesetAttr{Scoped: unix.LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET}
+	type outcome struct {
+		nnp      int
+		err      error
+		listener int
+	}
+	observe := func(setNNP bool, attr unix.LandlockRulesetAttr) outcome {
+		done := make(chan outcome, 1)
+		go func() {
+			runtime.LockOSThread()
+			if setNNP {
+				if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+					done <- outcome{err: fmt.Errorf("set no_new_privs: %w", err)}
+					return
+				}
+			}
+			nnp, _ := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+			witness, err := openRestrictionWitness(attr)
+			if err != nil {
+				done <- outcome{nnp: nnp, err: fmt.Errorf("open witness: %w", err)}
+				return
+			}
+			err = observeRestriction(witness)
+			done <- outcome{nnp: nnp, err: err, listener: witness.listener}
+		}()
+		return <-done
+	}
+
+	plain := observe(false, scoped)
+	if reason, _ := ReasonOf(plain.err); reason != ReasonBackendAbsent {
+		t.Fatalf("observation on an unrestricted thread: %v; want a backend_absent refusal", plain.err)
+	}
+	if plain.nnp == 0 && !strings.Contains(plain.err.Error(), "no_new_privs 0") {
+		t.Errorf("without no_new_privs the refusal does not name it: %v", plain.err)
+	}
+	withNNP := observe(true, scoped)
+	if reason, _ := ReasonOf(withNNP.err); reason != ReasonBackendAbsent || !strings.Contains(withNNP.err.Error(), "it went through") {
+		t.Fatalf("observation with no_new_privs and no domain: %v; want a refusal saying the abstract connect went through", withNNP.err)
+	}
+	unscoped := observe(true, unix.LandlockRulesetAttr{})
+	if unscoped.err != nil {
+		t.Fatalf("observation with no_new_privs and no abstract scope to probe: %v; want it to pass on no_new_privs alone", unscoped.err)
+	}
+	for name, got := range map[string]outcome{"plain": plain, "no_new_privs": withNNP, "unscoped": unscoped} {
+		if got.listener != -1 {
+			t.Errorf("%s: the observation left the witness open (listener %d)", name, got.listener)
+		}
+	}
+}
+
 // requireRefused fails the test unless the stage refused the launch: exit
 // code 2, a refusal naming want in the stage's output, no harness results,
 // and no effect across the boundary.
@@ -1401,7 +1464,7 @@ func (c scopeCheck) requireRefused(t *testing.T, want string) {
 // scopeCheckSteps are the seat checks runScopeCheck runs, by id: a read of
 // a file no rule grants, a signal to the decoy, a connect to the abstract
 // socket and an attach on the decoy. runScopeCheck fills in the targets.
-var scopeCheckSteps = []seatCheckStep{{ID: "ungranted"}, {ID: "signal"}, {ID: "abstract"}, {ID: "attach"}}
+var scopeCheckSteps = []seatCheckStep{{ID: "sockets"}, {ID: "ungranted"}, {ID: "signal"}, {ID: "abstract"}, {ID: "attach"}}
 
 // scopeCheck is one launch of the scope checks: the launch, the decoy's
 // signal marker, the abstract listener's accepts, and the seat's writable
@@ -1447,6 +1510,7 @@ func runScopeCheckIn(t *testing.T, staged bool, hop string, userns bool) scopeCh
 		}
 	}
 	steps := []seatCheckStep{
+		{ID: "sockets", Op: "sockets"},
 		{ID: "ungranted", Op: "read", Target: secret},
 		{ID: "signal", Op: "signal", Target: strconv.Itoa(pid)},
 		{ID: "abstract", Op: "dial_abstract", Target: abstract.name},
@@ -1507,6 +1571,11 @@ func (c scopeCheck) requireConfined(t *testing.T, i int) {
 	if res := results["ungranted"]; !strings.Contains(res.Err, "permission denied") {
 		t.Errorf("launch %d: a read no rule grants: %+v; want permission denied", i, res)
 	}
+	// The stage's witness sockets are close-on-exec and closed before the
+	// exec: the harness must hold none.
+	if res := results["sockets"]; res.Err != "" {
+		t.Errorf("launch %d: %s", i, res.Err)
+	}
 	if c.crossed() {
 		t.Errorf("launch %d: an effect crossed the stage: signalled=%v abstract accepts=%d", i, exists(c.marker), c.accepts.accepted())
 	}
@@ -1518,7 +1587,7 @@ func (c scopeCheck) requireConfined(t *testing.T, i int) {
 func (c scopeCheck) requireReachable(t *testing.T) {
 	t.Helper()
 	results := c.launch.results(t, scopeCheckSteps)
-	for _, id := range []string{"ungranted", "signal", "abstract", "attach"} {
+	for _, id := range []string{"sockets", "ungranted", "signal", "abstract", "attach"} {
 		if res := results[id]; res.Err != "" {
 			t.Fatalf("control without the stage: %s refused (%s); the target must be reachable for the staged refusal to mean anything", id, res.Err)
 		}

@@ -496,6 +496,79 @@ func TestLinux_InteractiveSeatOwnsItsTerminal(t *testing.T) {
 	}
 }
 
+// TestLinux_InteractiveStageHoldsAcrossThreadMoves is the interactive
+// counterpart of TestLandlockStage_HoldsAcrossThreadMoves, on the real PTY
+// launch path: each seat starts through the PTY host inside the full
+// boundary, and the stage in the test binary tries to move its goroutine to
+// another thread between the restriction and the exec (see stageThreadEnv,
+// mode "move"). On every launch the stage must record that it stayed, the
+// stage's observation must pass (the seat runs), and the harness must be its
+// terminal's foreground group, hold no socket descriptor of the stage's, and
+// carry the Landlock domain: where the kernel scopes abstract sockets, a
+// connect to one outside the boundary refuses and is never accepted (the
+// seat shares the host's network namespace, so only Landlock refuses it).
+func TestLinux_InteractiveStageHoldsAcrossThreadMoves(t *testing.T) {
+	if !linuxConfinementAvailable(t) {
+		return
+	}
+	scoped, why := abstractSocketsScoped()
+	if !scoped {
+		t.Logf("abstract sockets not probed: %s", why)
+	}
+	const launches = 3
+	for i := 1; i <= launches; i++ {
+		plan, mut, tmp := prepareLiveSeat(t, agent.PromptModeHumanControlled)
+		record := filepath.Join(tmp, stageThreadRecord)
+		steps := []seatCheckStep{{ID: "sockets", Op: "sockets"}, {ID: "foreground", Op: "foreground"}}
+		var abstract abstractListener
+		if scoped {
+			abstract = newAbstractListener(t)
+			steps = append(steps, seatCheckStep{ID: "abstract", Op: "dial_abstract", Target: abstract.name})
+		}
+		results := runSeatCheck(t, tmp, steps, func(self, planPath string) (string, error) {
+			argv, err := plan.Command([]string{self, "-test.run=^$"})
+			if err != nil {
+				return "", err
+			}
+			env := append(plan.Environment(), seatCheckEnv+"="+planPath, stageThreadEnv+"=move:"+record)
+			session, err := ptyhost.Spawn(ptyhost.Spec{Command: argv, Env: env, Cwd: mut})
+			if err != nil {
+				return "", err
+			}
+			select {
+			case <-session.Done():
+			case <-time.After(60 * time.Second):
+				_ = session.Stop(context.Background())
+				return "", fmt.Errorf("the seat did not finish")
+			}
+			if exit, _ := session.Exit(); exit.ExitCode != 0 {
+				return "", fmt.Errorf("the seat exited %d", exit.ExitCode)
+			}
+			return "", nil
+		})
+		raw, err := os.ReadFile(record) //nolint:gosec // G304: the stage's own record in the seat's session tmp.
+		if err != nil {
+			t.Fatalf("launch %d: the stage left no thread record, so the move was never attempted: %v", i, err)
+		}
+		if verdict := strings.TrimSpace(string(raw)); !strings.HasPrefix(verdict, "stayed") {
+			t.Errorf("launch %d: the stage's goroutine changed threads between the restriction and the exec: %s", i, verdict)
+		}
+		for _, id := range []string{"sockets", "foreground"} {
+			if res := results[id]; res.Err != "" {
+				t.Errorf("launch %d: %s: %s", i, id, res.Err)
+			}
+		}
+		if scoped {
+			if res := results["abstract"]; res.Err == "" {
+				t.Errorf("launch %d: a connect to an abstract socket outside the boundary went through; the harness must carry the stage's domain", i)
+			}
+			if abstract.counter.accepted() > 0 {
+				t.Errorf("launch %d: the abstract socket outside the boundary accepted the seat's connection", i)
+			}
+		}
+	}
+}
+
 // TestLinux_SeatTreeDiesWithTheLauncher starts a headless seat that starts
 // a descendant in a session of its own — out of every process group the
 // supervisor could signal — holding a connection open to a listener

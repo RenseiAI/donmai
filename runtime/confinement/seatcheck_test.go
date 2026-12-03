@@ -150,6 +150,19 @@ func runSeatCheckStep(step seatCheckStep) seatCheckResult {
 		if conn, err = net.DialTimeout("unix", "@"+step.Target, 5*time.Second); err == nil {
 			err = conn.Close()
 		}
+	case "sockets":
+		// Descriptors the seat inherited that are sockets, found with fstat
+		// alone so no path under /proc needs a grant.
+		var held []string
+		for fd := 0; fd < 1024; fd++ {
+			var st unix.Stat_t
+			if unix.Fstat(fd, &st) == nil && uint32(st.Mode)&unix.S_IFMT == unix.S_IFSOCK {
+				held = append(held, strconv.Itoa(fd))
+			}
+		}
+		if len(held) > 0 {
+			err = fmt.Errorf("the seat holds socket descriptors %v it did not open", held)
+		}
 	case "whoami":
 		result.Output = fmt.Sprintf("pid=%d ppid=%d", os.Getpid(), os.Getppid())
 	case "foreground":
