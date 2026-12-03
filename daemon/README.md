@@ -300,14 +300,20 @@ path, else `agy` on `PATH` when the daemon started) never runs it.
 What may start a read:
 
 - an observations scan: the local rescan (`POST /api/daemon/observations/scan`)
-  or a control plane's `observations.scan` host mutation. The read runs under
-  the scan's per-kind time limit on its own slot: a program that does not
-  answer is killed at that limit and its item reports `unknown` with
-  `scan_timeout`. The scan itself waits for that limit, so a hung program
-  holds the scan until then;
+  or a control plane's `observations.scan` host mutation. The scan waits for
+  the read at most its per-kind time limit (25 s) on the read's own slot, so
+  a hung program holds the scan until then; when the read has not ended by
+  that limit, the scan reports the item `unknown` with `scan_timeout`. A
+  read the scan itself started runs under that limit: a program that does
+  not answer is killed there. A scan that finds a read already running (one
+  a session start or the periodic read started) joins it and gives up at
+  its own limit, but that read is not killed then: it runs on to the
+  adapter's own usage time limit (`antigravity.DefaultUsageTimeout`, 60 s),
+  and what it records reaches later reports;
 - an Antigravity session starting (in the background);
-- the periodic read, only when `usageReadIntervalSeconds` is set. Its first
-  read is one interval after the daemon starts.
+- the periodic read, only when `usageReadIntervalSeconds` is set. It first
+  asks one interval after the daemon starts, or later if another trigger
+  started the program in between (see the settings table below).
 
 Nothing reads at daemon start, on a heartbeat, or when another harness's
 session starts. Whatever the trigger:
@@ -315,12 +321,13 @@ session starts. Whatever the trigger:
 - **one read at a time.** A trigger that finds a read running joins it.
 - **at most one read per five minutes** (the host observation contract lets
   subscription usage refresh at most every five minutes). A trigger inside
-  that window reports the last reading. Only the local rescan may read
-  sooner, and only while no refusal is in force. The daemon records each
-  program start (`<state home>/antigravity/last-start.json`, for example
-  `{"version":1,"startedAt":"2026-12-03T10:00:00.123456789Z"}`), so the
-  window holds across restarts; a file it cannot read counts as a start
-  when the daemon loads it.
+  that window starts nothing, and the item keeps the last reading. Only the
+  local rescan may read sooner, and only while no refusal is in force. The
+  daemon records each program start (`<state home>/antigravity/last-start.json`,
+  for example `{"version":1,"startedAt":"2026-12-03T10:00:00.123456789Z"}`),
+  so the window holds across restarts; a file it cannot read counts as a
+  start when the daemon loads it, and a recorded start later than that
+  load (the clock was ahead) counts as the load time.
 - **a refused account is never read again without being asked.** When the
   program reports the account suspended, verification required or
   subscription required, the daemon records the refusal
@@ -341,14 +348,18 @@ session starts. Whatever the trigger:
   `donmai host observations --rescan --retry-refused` (the CLI refuses
   `--retry-refused` without `--rescan`). The local API body is
   `{"kinds": ["subscription-login"], "retryRefused": true}`; both fields
-  are optional, and `retryRefused` defaults to false. Without the flag the
-  CLI marks the login `REFUSED` and says the program was not run again.
+  are optional, and `retryRefused` defaults to false. The CLI marks the
+  login `REFUSED`. Without the flag it says the program was not run again;
+  with it, a refusal still in force is reported as still refused; and when
+  `daemon.yaml` disables the item it says so instead, since no scan runs
+  the program then.
 - **a disabled item is never read.** See below.
 - every read ends with the daemon: stopping the daemon kills the program's
   process group and removes its usage directory, and no read starts after
-  the stop. Outside a scan a read is
-  bounded by the adapter's own usage time limit
-  (`antigravity.DefaultUsageTimeout`, 60 s).
+  the stop. A read a scan started is bounded by the scan's per-kind limit;
+  a read a session start or the periodic read started is bounded by the
+  adapter's own usage time limit (`antigravity.DefaultUsageTimeout`, 60 s),
+  even when a scan joins it.
 
 **Stopping the daemon from running the program.** Disable the item, in
 `daemon.yaml`:
@@ -370,8 +381,9 @@ Pushed policy is per tenant: one tenant's policy never stops another
 tenant's read. Pushed policy stops reads only when the daemon holds at least
 one registration (its own once registered, each one an embedder wires
 through `ApplyObservationMutations`, and each one with a pushed or
-persisted policy), every one of them has a pushed policy, and none of those
-policies enables the item. A registration that has never received a policy
+persisted policy), every one of them has a policy (pushed, or persisted
+from an earlier push), and none of those policies enables the item. A
+registration that has never received a policy
 does not stop reads, a persisted policy the daemon cannot read counts as
 governed with nothing enabled, and a standalone daemon with no registration
 reads.
@@ -379,8 +391,8 @@ reads.
 | Setting | Default | Notes |
 |---|---|---|
 | `harness.antigravity.binaryPath` in `daemon.yaml` | absent: the program found as `agy` on `PATH` when the daemon started | Must be absolute. The daemon's usage read runs it, and the daemon states it as `DONMAI_ANTIGRAVITY_PROGRAM` in every spawned worker's environment, so a session's provider runs the same program; an embedder-composed `SpawnerOptions.BaseEnv` value keeps priority, and a work item cannot set it (host-owned). The adapter still refuses a program not named `agy` or `antigravity`. Read at daemon start. |
-| `harness.antigravity.usageReadIntervalSeconds` in `daemon.yaml` | absent: no periodic read | Zero or absent means reads happen only on demand and at session start. Otherwise at least `300` (the five-minute bound) and at most `9223372036` (the longest duration the daemon holds); anything else is refused. The first periodic read is one interval after the daemon starts; later ones one interval after the latest read of any trigger. Read at daemon start. |
-| `Options.AntigravityStateDir` (embedders) | empty: the refusal is kept in memory only | `donmai daemon run` sets `<state home>/antigravity`. |
+| `harness.antigravity.usageReadIntervalSeconds` in `daemon.yaml` | absent: no periodic read | Zero or absent means reads happen only on demand and at session start. Otherwise at least `300` (the five-minute bound) and at most `9223372036` (the longest duration the daemon holds); anything else is refused. The periodic read asks one interval after the latest of: the daemon's start, its own last ask, and the last program start by any trigger. An ask counts even when it ran nothing (inside the five-minute window, under a refusal, with the item disabled, or joining a read already running). Read at daemon start. |
+| `Options.AntigravityStateDir` (embedders) | empty: the refusal and the last program start are kept in memory only | `donmai daemon run` sets `<state home>/antigravity`. |
 
 ```yaml
 harness:
@@ -389,14 +401,15 @@ harness:
     usageReadIntervalSeconds: 3600   # absent: no periodic read
 ```
 
-What the item reports, always from the latest completed read:
+What the item reports, from the latest read the daemon recorded:
 
 | The program | Item |
 |---|---|
-| answered with a usage report the adapter recognizes | readiness `ready`, that read's usage windows, billing `allowance` |
+| answered with a usage report the adapter recognizes | readiness `ready`, that read's usage windows; billing `allowance` when at least one window is under 100 % used, else `unknown` (every window used up, or no windows) |
 | answered with its sign-in-required error | readiness `unavailable`, reason `login_refused`, no windows |
 | refused the account (suspended, verification required, subscription required) | readiness `unavailable`, reason `login_refused`, no windows, until a local rescan clears it |
-| did not finish, crashed, or answered with anything else | readiness `unknown`, no windows (a scan that timed out adds `scan_timeout`) |
+| did not finish, crashed, or answered with anything else | readiness `unknown`, no windows |
+| had not ended when a scan's time limit passed | in that scan's report: readiness `unknown`, reason `scan_timeout`, with the windows and billing of the latest recorded read (a read still running has recorded nothing yet, so a joined read leaves the earlier read's) |
 | is not found | no item, as for any harness that is not installed; a full scan marks an earlier item gone |
 
 The item is host-scoped (the program reports no stable account identity)
