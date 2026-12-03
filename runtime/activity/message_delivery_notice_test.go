@@ -121,6 +121,14 @@ func TestActivityWire_NoticeCodeAndData(t *testing.T) {
 			want: `{"workerId":"w1","activity":{"type":"warning","content":"message not delivered: r","timestamp":"T","noticeCode":"message_delivery","noticeData":{"deliveryId":"d4","outcome":"not_delivered","reason":"r"}}}`,
 		},
 		{
+			name: "decoded raw keeps only listed string values",
+			ev: agent.NoticeEvent{
+				Severity: agent.NoticeWarning, Code: agent.MessageDeliveryNoticeCode, Text: "message not delivered: r",
+				Raw: map[string]any{"deliveryId": "d5", "outcome": 42, "reason": map[string]any{"nested": "x"}, "extra": "secret words"},
+			},
+			want: `{"workerId":"w1","activity":{"type":"warning","content":"message not delivered: r","timestamp":"T","noticeCode":"message_delivery","noticeData":{"deliveryId":"d5"}}}`,
+		},
+		{
 			name: "unlisted code sends neither field",
 			ev:   agent.NoticeEvent{Severity: agent.NoticeWarning, Code: "model_reroute", Text: "rerouted", Raw: map[string]string{"from": "a", "to": "b"}},
 			want: `{"workerId":"w1","activity":{"type":"warning","content":"rerouted","timestamp":"T"}}`,

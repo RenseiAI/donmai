@@ -108,3 +108,21 @@ func TestWireNotice_OnlyListedCodesAndKeys(t *testing.T) {
 		}
 	}
 }
+
+// TestWireNotice_DecodedRawKeepsOnlyStrings: a notice decoded from JSON
+// carries its raw data as map[string]any; only a string value under a
+// listed key is data. A number or an object under a listed key, and any
+// value under an unlisted key, are dropped.
+func TestWireNotice_DecodedRawKeepsOnlyStrings(t *testing.T) {
+	t.Parallel()
+	code, data := agent.WireNotice(agent.NoticeEvent{Code: agent.MessageDeliveryNoticeCode, Raw: map[string]any{
+		"deliveryId": "d5",
+		"outcome":    42,
+		"reason":     map[string]any{"nested": "x"},
+		"extra":      "unlisted",
+	}})
+	want := map[string]string{"deliveryId": "d5"}
+	if code != agent.MessageDeliveryNoticeCode || !reflect.DeepEqual(data, want) {
+		t.Fatalf("WireNotice = %q %v, want %q %v", code, data, agent.MessageDeliveryNoticeCode, want)
+	}
+}
