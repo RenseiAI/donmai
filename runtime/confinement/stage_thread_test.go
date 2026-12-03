@@ -499,6 +499,25 @@ func TestLandlockStage_ObservesItsRestrictionBeforeExec(t *testing.T) {
 	if nnp < 0 || self < 0 || opened > nnp || opened > self {
 		t.Fatalf("restrictLandlockFull opens the witness at statement %d, after no_new_privs (%d) or restrict_self (%d): it must exist before the domain does, outside it", opened+1, nnp+1, self+1)
 	}
+	// The control connect: exactly `if err := witness.control(); err != nil
+	// { return nil, err }`, after no_new_privs and right before
+	// restrict_self, so the restriction is the only change between it and
+	// the observation's connect.
+	control := -1
+	for i, stmt := range restrict.Body.List {
+		if isWitnessControl(stmt, witnessName) {
+			if control >= 0 {
+				t.Fatalf("restrictLandlockFull makes the witness's control connect twice (statements %d and %d)", control+1, i+1)
+			}
+			control = i
+		}
+	}
+	if control < 0 {
+		t.Fatalf("restrictLandlockFull does not make the witness's control connect and return its refusal: an EPERM after the restriction would not be attributable to it")
+	}
+	if control < nnp || control != self-1 {
+		t.Fatalf("restrictLandlockFull makes the control connect at statement %d; want it after no_new_privs (statement %d) and right before restrict_self (statement %d)", control+1, nnp+1, self+1)
+	}
 	last, ok := restrict.Body.List[len(restrict.Body.List)-1].(*ast.ReturnStmt)
 	if !ok || len(last.Results) != 2 || identName(last.Results[0]) != witnessName || identName(last.Results[1]) != "nil" {
 		t.Fatalf("restrictLandlockFull does not end by returning the witness %q with a nil error", witnessName)
@@ -574,6 +593,289 @@ func TestLandlockStage_ObservesItsRestrictionBeforeExec(t *testing.T) {
 	})
 	if sockets == 0 {
 		t.Errorf("%s creates no socket: the abstract-socket probe is missing", stageSourceFile)
+	}
+}
+
+// isWitnessControl reports whether stmt is exactly
+// `if err := witness.control(); err != nil { return nil, err }`.
+func isWitnessControl(stmt ast.Stmt, witness string) bool {
+	ifStmt, ok := stmt.(*ast.IfStmt)
+	if !ok || ifStmt.Init == nil || ifStmt.Else != nil || len(ifStmt.Body.List) != 1 {
+		return false
+	}
+	errName, call, ok := assignedCall(ifStmt.Init)
+	if !ok || errName == "" || calleeName(call) != witness+".control" || len(call.Args) != 0 {
+		return false
+	}
+	cond, ok := ifStmt.Cond.(*ast.BinaryExpr)
+	if !ok || cond.Op != token.NEQ || identName(cond.X) != errName || identName(cond.Y) != "nil" {
+		return false
+	}
+	ret, ok := ifStmt.Body.List[0].(*ast.ReturnStmt)
+	return ok && len(ret.Results) == 2 && identName(ret.Results[0]) == "nil" && identName(ret.Results[1]) == errName
+}
+
+// methodDecl returns the method declared in file under name, or nil.
+func methodDecl(file *ast.File, name string) *ast.FuncDecl {
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil && fn.Recv != nil && fn.Name.Name == name {
+			return fn
+		}
+	}
+	return nil
+}
+
+// recvName returns a method's receiver name.
+func recvName(fn *ast.FuncDecl) string {
+	if fn.Recv == nil || len(fn.Recv.List) != 1 || len(fn.Recv.List[0].Names) != 1 {
+		return ""
+	}
+	return fn.Recv.List[0].Names[0].Name
+}
+
+// returnsRefusal reports whether stmt is `return refuse(...)` (or
+// `return nil, refuse(...)`).
+func returnsRefusal(stmt ast.Stmt) bool {
+	ret, ok := stmt.(*ast.ReturnStmt)
+	if !ok || len(ret.Results) == 0 {
+		return false
+	}
+	call, ok := ret.Results[len(ret.Results)-1].(*ast.CallExpr)
+	return ok && calleeName(call) == "refuse"
+}
+
+// isNilGuard reports whether stmt is `if <cond> { return nil }` and returns
+// the condition.
+func isNilGuard(stmt ast.Stmt) (ast.Expr, bool) {
+	ifStmt, ok := stmt.(*ast.IfStmt)
+	if !ok || ifStmt.Init != nil || ifStmt.Else != nil || len(ifStmt.Body.List) != 1 {
+		return nil, false
+	}
+	ret, ok := ifStmt.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 || identName(ret.Results[0]) != "nil" {
+		return nil, false
+	}
+	return ifStmt.Cond, true
+}
+
+// isNoListener reports whether expr is exactly `<witness>.listener < 0`.
+func isNoListener(expr ast.Expr, witness string) bool {
+	cond, ok := expr.(*ast.BinaryExpr)
+	if !ok || cond.Op != token.LSS {
+		return false
+	}
+	sel, ok := cond.X.(*ast.SelectorExpr)
+	lit, isLit := cond.Y.(*ast.BasicLit)
+	return ok && isLit && identName(sel.X) == witness && sel.Sel.Name == "listener" && lit.Value == "0"
+}
+
+// TestLandlockStage_ObservationAcceptsOnlyEPERM pins the observation's
+// statements in order, so it passes only on the two results it must:
+//
+//  1. defer the witness's close;
+//  2. read no_new_privs with prctl(PR_GET_NO_NEW_PRIVS);
+//  3. refuse if the read failed;
+//  4. refuse unless the value is 1;
+//  5. pass with no listener (`witness.listener < 0`): after the read, so
+//     an unscoped ruleset still requires no_new_privs;
+//  6. connect into the variable the read used;
+//  7. pass exactly when `errors.Is(err, unix.EPERM)`;
+//  8. refuse.
+//
+// No other statement returns nil: an earlier pass, an accepted EACCES, or any
+// error accepted fails here.
+func TestLandlockStage_ObservationAcceptsOnlyEPERM(t *testing.T) {
+	file := parseStageSource(t, stageSourceFile)
+	observe := funcDecl(file, "observeRestriction")
+	if observe == nil || len(observe.Type.Params.List) != 1 || len(observe.Type.Params.List[0].Names) != 1 {
+		t.Fatalf("%s has no observeRestriction(witness)", stageSourceFile)
+	}
+	witness := observe.Type.Params.List[0].Names[0].Name
+	body := observe.Body.List
+	fail := func(i int, want string) {
+		t.Helper()
+		t.Fatalf("observeRestriction statement %d is not %s: the observation must pass only on no_new_privs 1 and, with a listener, exactly EPERM", i+1, want)
+	}
+	if len(body) < 8 {
+		fail(len(body), "followed by the rest of the observation (it has too few statements)")
+	}
+	if d, ok := body[0].(*ast.DeferStmt); !ok || calleeName(d.Call) != witness+".close" {
+		fail(0, "`defer "+witness+".close()`")
+	}
+	nnpName, call, ok := assignedCall(body[1])
+	errName := ""
+	if assign, isAssign := body[1].(*ast.AssignStmt); isAssign && len(assign.Lhs) == 2 {
+		errName = identName(assign.Lhs[1])
+	}
+	if !ok || calleeName(call) != "unix.PrctlRetInt" || len(call.Args) == 0 || !mentionsSelector(call.Args[0], "unix", "PR_GET_NO_NEW_PRIVS") || errName == "" {
+		fail(1, "the no_new_privs read")
+	}
+	if ifStmt, ok := body[2].(*ast.IfStmt); !ok || ifStmt.Init != nil || len(ifStmt.Body.List) != 1 || !returnsRefusal(ifStmt.Body.List[0]) {
+		fail(2, "a refusal when the read fails")
+	} else if cond, ok := ifStmt.Cond.(*ast.BinaryExpr); !ok || cond.Op != token.NEQ || identName(cond.X) != errName || identName(cond.Y) != "nil" {
+		fail(2, "a refusal when the read fails")
+	}
+	if ifStmt, ok := body[3].(*ast.IfStmt); !ok || ifStmt.Init != nil || len(ifStmt.Body.List) != 1 || !returnsRefusal(ifStmt.Body.List[0]) {
+		fail(3, "a refusal unless no_new_privs is 1")
+	} else if cond, ok := ifStmt.Cond.(*ast.BinaryExpr); !ok || cond.Op != token.NEQ || identName(cond.X) != nnpName {
+		fail(3, "a refusal unless no_new_privs is 1")
+	} else if lit, ok := cond.Y.(*ast.BasicLit); !ok || lit.Value != "1" {
+		fail(3, "a refusal unless no_new_privs is 1")
+	}
+	if cond, ok := isNilGuard(body[4]); !ok || !isNoListener(cond, witness) {
+		fail(4, "`if "+witness+".listener < 0 { return nil }`")
+	}
+	assign, ok := body[5].(*ast.AssignStmt)
+	if !ok || len(assign.Lhs) != 1 || identName(assign.Lhs[0]) != errName || len(assign.Rhs) != 1 {
+		fail(5, "the connect into "+errName)
+	} else if call, ok := assign.Rhs[0].(*ast.CallExpr); !ok || calleeName(call) != witness+".connect" {
+		fail(5, "the connect into "+errName)
+	}
+	cond, ok := isNilGuard(body[6])
+	accept, isCall := cond.(*ast.CallExpr)
+	if !ok || !isCall || calleeName(accept) != "errors.Is" || len(accept.Args) != 2 || identName(accept.Args[0]) != errName || !mentionsSelector(accept.Args[1], "unix", "EPERM") {
+		fail(6, "`if errors.Is("+errName+", unix.EPERM) { return nil }`")
+	}
+	if sel, ok := accept.Args[1].(*ast.SelectorExpr); !ok || identName(sel.X) != "unix" || sel.Sel.Name != "EPERM" {
+		fail(6, "`if errors.Is("+errName+", unix.EPERM) { return nil }`")
+	}
+	if !returnsRefusal(body[len(body)-1]) {
+		fail(len(body)-1, "the closing refusal")
+	}
+	nils := 0
+	ast.Inspect(observe.Body, func(n ast.Node) bool {
+		if ret, ok := n.(*ast.ReturnStmt); ok && len(ret.Results) == 1 && identName(ret.Results[0]) == "nil" {
+			nils++
+		}
+		return true
+	})
+	if nils != 2 {
+		t.Fatalf("observeRestriction has %d `return nil` statements; want exactly the two pinned above", nils)
+	}
+}
+
+// TestLandlockStage_WitnessControlRefusesOnFailure pins the witness's
+// control connect: with a listener it connects, and a failure closes the
+// witness and returns a refusal; the only other way out is the guard for no
+// listener and the final pass. Removing the connect, ignoring its error, or
+// passing on it fails here. TestLandlockStage_ObservesItsRestrictionBeforeExec
+// pins where restrictLandlockFull calls it.
+func TestLandlockStage_WitnessControlRefusesOnFailure(t *testing.T) {
+	file := parseStageSource(t, stageSourceFile)
+	control := methodDecl(file, "control")
+	if control == nil || recvName(control) == "" {
+		t.Fatalf("%s has no restrictionWitness.control method", stageSourceFile)
+	}
+	w := recvName(control)
+	body := control.Body.List
+	if len(body) != 3 {
+		t.Fatalf("restrictionWitness.control has %d statements; want the listener guard, the connect with its refusal, and the pass", len(body))
+	}
+	if cond, ok := isNilGuard(body[0]); !ok || !isNoListener(cond, w) {
+		t.Fatalf("restrictionWitness.control does not begin with `if %s.listener < 0 { return nil }`", w)
+	}
+	ifStmt, ok := body[1].(*ast.IfStmt)
+	if !ok || ifStmt.Init == nil || ifStmt.Else != nil {
+		t.Fatalf("restrictionWitness.control does not connect in `if err := %s.connect(); err != nil {...}`", w)
+	}
+	errName, call, ok := assignedCall(ifStmt.Init)
+	if !ok || calleeName(call) != w+".connect" {
+		t.Fatalf("restrictionWitness.control does not connect in `if err := %s.connect(); err != nil {...}`", w)
+	}
+	if cond, ok := ifStmt.Cond.(*ast.BinaryExpr); !ok || cond.Op != token.NEQ || identName(cond.X) != errName || identName(cond.Y) != "nil" {
+		t.Fatalf("restrictionWitness.control does not refuse on every connect error")
+	}
+	closes := callsIn(ifStmt.Body, false)[w+".close"]
+	if !closes || len(ifStmt.Body.List) == 0 || !returnsRefusal(ifStmt.Body.List[len(ifStmt.Body.List)-1]) {
+		t.Fatalf("restrictionWitness.control does not close the witness and return a refusal when the connect fails")
+	}
+	if ret, ok := body[2].(*ast.ReturnStmt); !ok || len(ret.Results) != 1 || identName(ret.Results[0]) != "nil" {
+		t.Fatalf("restrictionWitness.control does not end with `return nil`")
+	}
+}
+
+// stageEnvReads are the calls that read the process environment.
+var stageEnvReads = []string{"os.Getenv", "os.LookupEnv", "os.Environ", "os.ExpandEnv", "syscall.Getenv", "syscall.Environ", "unix.Getenv"}
+
+// TestLandlockStage_ObservationReadsNoEnvironment pins that nothing on the
+// path from the restriction to the exec takes input from the environment,
+// so no variable can steer the restriction or its observation: the functions
+// landlockApply calls, and everything they call in the package (the witness
+// methods included), read no environment at all, and landlockApply reads it
+// in exactly two places, both before the restriction: the stage policy
+// (`parseLandlockStage(os.Getenv(landlockStageEnv), ...)`) and the harness
+// environment built with os.Environ() from the stage's own.
+func TestLandlockStage_ObservationReadsNoEnvironment(t *testing.T) {
+	fset, sources := packageSources(t)
+	funcs := map[string]*ast.FuncDecl{}
+	for _, src := range sources {
+		for _, decl := range src.file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
+				funcs[fn.Name.Name] = fn // methods by name: the package has no clashes on this path
+			}
+		}
+	}
+	apply := funcs["landlockApply"]
+	if apply == nil {
+		t.Fatal("no landlockApply in the package")
+	}
+	// The callees reachable from landlockApply, by function or method name.
+	reached := map[string]bool{}
+	var walk func(fn *ast.FuncDecl)
+	walk = func(fn *ast.FuncDecl) {
+		for name := range callsIn(fn.Body, false) {
+			callee := name
+			if _, method, ok := strings.Cut(name, "."); ok {
+				callee = method
+			}
+			next, ok := funcs[callee]
+			if !ok || reached[callee] || callee == "landlockApply" {
+				continue
+			}
+			reached[callee] = true
+			walk(next)
+		}
+	}
+	walk(apply)
+	for _, must := range []string{"restrictLandlockFull", "openRestrictionWitness", "observeRestriction", "control", "connect", "close"} {
+		if !reached[must] {
+			t.Errorf("%s is not reached from landlockApply; update this test with the stage's path", must)
+		}
+	}
+	for name := range reached {
+		for call := range callsIn(funcs[name].Body, false) {
+			if slices.Contains(stageEnvReads, call) {
+				t.Errorf("%s reads the environment (%s) on the path from the restriction to the exec", name, call)
+			}
+		}
+	}
+	// landlockApply itself: the policy read and the harness environment.
+	getenv, environ := 0, 0
+	seam := -1
+	for i, stmt := range apply.Body.List {
+		if callsIn(stmt, true)["stageBeforeExec"] {
+			seam = i
+		}
+	}
+	for i, stmt := range apply.Body.List {
+		ast.Inspect(stmt, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || !slices.Contains(stageEnvReads, calleeName(call)) {
+				return true
+			}
+			switch {
+			case calleeName(call) == "os.Getenv" && len(call.Args) == 1 && identName(call.Args[0]) == "landlockStageEnv" && i == 0:
+				getenv++
+			case calleeName(call) == "os.Environ" && (seam < 0 || i < seam):
+				environ++
+			default:
+				t.Errorf("%s: landlockApply reads the environment (%s) outside the policy read and the harness environment", fset.Position(call.Pos()), calleeName(call))
+			}
+			return true
+		})
+	}
+	if getenv != 1 || environ != 2 {
+		t.Errorf("landlockApply reads the policy %d times and the environment %d times; want the policy once in its first statement and the environment twice where the harness environment is built", getenv, environ)
 	}
 }
 

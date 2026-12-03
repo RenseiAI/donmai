@@ -319,11 +319,11 @@ type restrictionWitness struct {
 // abstract sockets: the kernel decides a scoped connect by the domain of the
 // credentials the listening socket was created with, so a socket the stage
 // creates before landlock_restrict_self lies outside the new domain, and a
-// connect to it from the restricted thread is refused with EPERM. A connect
-// made here, before the restriction, must go through: a refusal after it is
-// then the restriction's, not some other rule's. Every socket is
-// close-on-exec, and observeRestriction closes them before the exec. Any
-// failure refuses closed.
+// connect to it from the restricted thread is refused with EPERM. It
+// creates, binds, listens and reads the address; the control connect is
+// control, made after no_new_privs. Every socket is close-on-exec, and
+// observeRestriction closes them before the exec. Any failure refuses
+// closed.
 func openRestrictionWitness(attr unix.LandlockRulesetAttr) (*restrictionWitness, error) {
 	witness := &restrictionWitness{listener: -1}
 	if attr.Scoped&unix.LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET == 0 {
@@ -354,11 +354,24 @@ func openRestrictionWitness(attr unix.LandlockRulesetAttr) (*restrictionWitness,
 		return nil, refuse(ReasonBackendAbsent, "the Landlock stage's witness socket has no abstract address")
 	}
 	witness.addr = addr
-	if err := witness.connect(); err != nil {
-		witness.close()
-		return nil, refuse(ReasonBackendAbsent, "the Landlock stage cannot connect to its own abstract socket before restricting itself: %v", errnoText(err))
-	}
 	return witness, nil
+}
+
+// control is the connect that must go through before the restriction: made
+// after no_new_privs and right before landlock_restrict_self, so the only
+// change between it and the observation's connect is the restriction, and
+// an EPERM there is the restriction's, not some other rule's (one keyed on
+// no_new_privs included). A failure closes the witness and refuses. Without
+// a listener there is nothing to connect to.
+func (w *restrictionWitness) control() error {
+	if w.listener < 0 {
+		return nil
+	}
+	if err := w.connect(); err != nil {
+		w.close()
+		return refuse(ReasonBackendAbsent, "the Landlock stage cannot connect to its own abstract socket before restricting itself: %v", errnoText(err))
+	}
+	return nil
 }
 
 // connect opens a close-on-exec, non-blocking client socket, connects it to
@@ -707,8 +720,11 @@ type landlockPathRule struct {
 // come from landlockRuleset alone, which handles no network right: the
 // declared ports ride the policy text for the record only. Before
 // no_new_privs it opens the restriction witness for the same ruleset
-// attributes, and returns it for the caller to observe the restriction with
-// on the thread about to exec (see observeRestriction). Every error refuses
+// attributes, so the witness's socket is created outside the domain to
+// come; after no_new_privs and right before restrict_self it makes the
+// witness's control connect, which must go through. It returns the witness
+// for the caller to observe the restriction with on the thread about to
+// exec (see observeRestriction). Every error refuses
 // closed. The caller must hold its thread locked through the exec that
 // follows (see landlockApply).
 func restrictLandlockFull(stage *landlockPolicy) (*restrictionWitness, error) {
@@ -753,6 +769,9 @@ func restrictLandlockFull(stage *landlockPolicy) (*restrictionWitness, error) {
 	}
 	if err := landlockNoNewPrivs(); err != nil {
 		witness.close()
+		return nil, err
+	}
+	if err := witness.control(); err != nil {
 		return nil, err
 	}
 	if err := landlockRestrictSelf(ruleset); err != nil {

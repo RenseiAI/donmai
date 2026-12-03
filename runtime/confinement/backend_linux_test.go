@@ -1409,7 +1409,10 @@ func TestLandlockStage_ObservationRefusesAnUnrestrictedThread(t *testing.T) {
 		err      error
 		listener int
 	}
-	observe := func(setNNP bool, attr unix.LandlockRulesetAttr) outcome {
+	// absent is an abstract address nothing listens on: a connect to it
+	// fails with ECONNREFUSED, standing in for "any error other than EPERM".
+	absent := &unix.SockaddrUnix{Name: "@donmai-confinement-absent-" + randomSuffix()}
+	observe := func(setNNP bool, attr unix.LandlockRulesetAttr, addr unix.Sockaddr) outcome {
 		done := make(chan outcome, 1)
 		go func() {
 			runtime.LockOSThread()
@@ -1425,28 +1428,60 @@ func TestLandlockStage_ObservationRefusesAnUnrestrictedThread(t *testing.T) {
 				done <- outcome{nnp: nnp, err: fmt.Errorf("open witness: %w", err)}
 				return
 			}
+			if addr != nil {
+				witness.addr = addr
+			}
 			err = observeRestriction(witness)
 			done <- outcome{nnp: nnp, err: err, listener: witness.listener}
 		}()
 		return <-done
 	}
 
-	plain := observe(false, scoped)
+	plain := observe(false, scoped, nil)
 	if reason, _ := ReasonOf(plain.err); reason != ReasonBackendAbsent {
 		t.Fatalf("observation on an unrestricted thread: %v; want a backend_absent refusal", plain.err)
 	}
 	if plain.nnp == 0 && !strings.Contains(plain.err.Error(), "no_new_privs 0") {
 		t.Errorf("without no_new_privs the refusal does not name it: %v", plain.err)
 	}
-	withNNP := observe(true, scoped)
+	// No listener (a ruleset without the abstract scope) and no
+	// no_new_privs: still refused, at the read-back.
+	unscopedPlain := observe(false, unix.LandlockRulesetAttr{}, nil)
+	if reason, _ := ReasonOf(unscopedPlain.err); reason != ReasonBackendAbsent {
+		t.Fatalf("observation without the abstract scope and without no_new_privs: %v; want a backend_absent refusal", unscopedPlain.err)
+	}
+	if unscopedPlain.nnp == 0 && !strings.Contains(unscopedPlain.err.Error(), "no_new_privs 0") {
+		t.Errorf("without the abstract scope the refusal does not name no_new_privs: %v", unscopedPlain.err)
+	}
+	withNNP := observe(true, scoped, nil)
 	if reason, _ := ReasonOf(withNNP.err); reason != ReasonBackendAbsent || !strings.Contains(withNNP.err.Error(), "it went through") {
 		t.Fatalf("observation with no_new_privs and no domain: %v; want a refusal saying the abstract connect went through", withNNP.err)
 	}
-	unscoped := observe(true, unix.LandlockRulesetAttr{})
+	// A connect that fails with anything but EPERM refuses.
+	refused := observe(true, scoped, absent)
+	if reason, _ := ReasonOf(refused.err); reason != ReasonBackendAbsent || !strings.Contains(refused.err.Error(), "it failed with") {
+		t.Fatalf("observation whose connect fails with another error: %v; want a refusal naming that error", refused.err)
+	}
+	// The control connect refuses, and closes the witness, when it fails;
+	// against the witness's own listener it goes through.
+	witness, err := openRestrictionWitness(scoped)
+	if err != nil {
+		t.Fatalf("open witness: %v", err)
+	}
+	if err := witness.control(); err != nil {
+		t.Fatalf("control connect to the witness's own listener: %v; want it to go through", err)
+	}
+	witness.addr = absent
+	if err := witness.control(); err == nil || witness.listener != -1 {
+		t.Fatalf("control connect that fails: err=%v listener=%d; want a refusal and the witness closed", err, witness.listener)
+	} else if reason, _ := ReasonOf(err); reason != ReasonBackendAbsent {
+		t.Fatalf("control connect that fails: %v; want a backend_absent refusal", err)
+	}
+	unscoped := observe(true, unix.LandlockRulesetAttr{}, nil)
 	if unscoped.err != nil {
 		t.Fatalf("observation with no_new_privs and no abstract scope to probe: %v; want it to pass on no_new_privs alone", unscoped.err)
 	}
-	for name, got := range map[string]outcome{"plain": plain, "no_new_privs": withNNP, "unscoped": unscoped} {
+	for name, got := range map[string]outcome{"plain": plain, "unscoped-plain": unscopedPlain, "no_new_privs": withNNP, "other-error": refused, "unscoped": unscoped} {
 		if got.listener != -1 {
 			t.Errorf("%s: the observation left the witness open (listener %d)", name, got.listener)
 		}
