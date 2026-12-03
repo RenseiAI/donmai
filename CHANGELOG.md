@@ -10,6 +10,17 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.25 — 2026-12-03
+
+### Chores
+
+- Run the smoke suite in the merge queue against the queued commit
+- Antigravity harness: refuse a resume the program ruled out without starting it again
+- Activity rows carry a message-delivery notice's code and data
+- Test RunUpdate installation through the real verifier with isolated trust
+- Setup tells a native check that did not finish apart from a missing install, and retries it once
+- Merge-queue smokes: the drift guard no longer reports a match as a miss
+
 ## v0.73.24 — 2026-12-03
 
 ### Features
