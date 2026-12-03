@@ -210,8 +210,9 @@ type Options struct {
 	ObservationPolicyDir string
 
 	// AntigravityStateDir holds the Antigravity login's persisted refusal
-	// (login-refused.json), so a restarted daemon still runs no read of a
-	// refused account until a local rescan. Empty (the default for every
+	// (login-refused.json) and last program start (last-start.json), so a
+	// restarted daemon still runs no read of a refused account until a
+	// local rescan asks to retry it, and keeps the five-minute read gap. Empty (the default for every
 	// test and embedder that does not set it) keeps the refusal in memory
 	// only. The production entry point (afcli/daemon_run.go) sets it under
 	// the state home.
@@ -864,7 +865,7 @@ func New(opts Options) *Daemon {
 		})
 	}
 	d.loadObservationPolicies()
-	d.loadAntigravityRefusal()
+	d.loadAntigravityState()
 	d.state.Store(StateStopped)
 	return d
 }

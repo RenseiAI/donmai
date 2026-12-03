@@ -934,10 +934,16 @@ func (c *DaemonClient) HostObservations() (*HostObservations, error) {
 // (POST /api/daemon/observations/scan). The daemon allows one a minute
 // and answers a refused scan with 429, which wraps ErrRateLimited.
 func (c *DaemonClient) ScanHostObservations(ctx context.Context, kinds []string) (*HostObservations, error) {
+	return c.ScanHostObservationsWith(ctx, HostObservationsScan{Kinds: kinds})
+}
+
+// ScanHostObservationsWith runs the local rescan req describes; see
+// ScanHostObservations.
+func (c *DaemonClient) ScanHostObservationsWith(ctx context.Context, req HostObservationsScan) (*HostObservations, error) {
 	scanClient := *c.httpClient
 	scanClient.Timeout = 45 * time.Second
 	var resp HostObservations
-	if err := c.postContext(ctx, &scanClient, "/api/daemon/observations/scan", map[string][]string{"kinds": kinds}, &resp); err != nil {
+	if err := c.postContext(ctx, &scanClient, "/api/daemon/observations/scan", req, &resp); err != nil {
 		return nil, fmt.Errorf("daemon observations scan: %w", err)
 	}
 	return &resp, nil

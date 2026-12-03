@@ -13,6 +13,8 @@ import (
 	"errors"
 	"go/parser"
 	"go/token"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -342,13 +344,43 @@ type antigravityTriggerCase struct {
 	fire func(t *testing.T, d *Daemon)
 }
 
-// antigravityScanNow runs a scan now: the local rescan when local is set,
-// else a control plane's.
+// antigravityLocalMarks is what a local rescan reported about the login.
+type antigravityLocalMarks struct{ refused bool }
+
+// antigravityLocalRescanNow posts body to the local control API's scan
+// handler, as `host observations --rescan` does.
+func antigravityLocalRescanNow(t *testing.T, d *Daemon, body string) antigravityLocalMarks {
+	t.Helper()
+	d.observationScan.mu.Lock()
+	d.observationScan.lastAt = time.Time{}
+	d.observationScan.mu.Unlock()
+	rec := httptest.NewRecorder()
+	(&Server{daemon: d}).handleObservationScan(rec, httptest.NewRequest(http.MethodPost, "/api/daemon/observations/scan", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("local rescan %s: %d %s", body, rec.Code, rec.Body.String())
+	}
+	var result struct {
+		Marks []struct {
+			Refused bool `json:"refused"`
+		} `json:"marks"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	var out antigravityLocalMarks
+	for _, m := range result.Marks {
+		out.refused = out.refused || m.Refused
+	}
+	return out
+}
+
+// antigravityScanNow runs a scan now: the local rescan (no retry) when
+// local is set, else a control plane's.
 func antigravityScanNow(t *testing.T, d *Daemon, local bool) *ObservationScanResult {
 	t.Helper()
 	ctx := context.Background()
 	if local {
-		ctx = withLocalRescan(ctx)
+		ctx = withLocalRescan(ctx, false)
 	}
 	d.observationScan.mu.Lock()
 	d.observationScan.lastAt = time.Time{}
@@ -365,7 +397,34 @@ var (
 		antigravityScanNow(t, d, false)
 	}}
 	antigravityLocalScan = antigravityTriggerCase{"local scan", func(t *testing.T, d *Daemon) {
-		antigravityScanNow(t, d, true)
+		antigravityLocalRescanNow(t, d, `{}`)
+	}}
+	antigravityRetryRefused = antigravityTriggerCase{"local scan with retryRefused", func(t *testing.T, d *Daemon) {
+		antigravityLocalRescanNow(t, d, `{"retryRefused":true}`)
+	}}
+	// A control plane's observations.scan whose params carry retryRefused:
+	// the field is not part of the mutation and is ignored.
+	antigravityMutationRetry = antigravityTriggerCase{"observations.scan with retryRefused", func(t *testing.T, d *Daemon) {
+		t.Helper()
+		d.observationScan.mu.Lock()
+		d.observationScan.lastAt = time.Time{}
+		d.observationScan.mu.Unlock()
+		id := "scan-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		d.ApplyObservationMutations(primaryObservationRegistration)(context.Background(), []PendingMutation{
+			{ID: id, Op: observationsScanOp, Params: json.RawMessage(`{"retryRefused":true}`)},
+		})
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			applied, failures, _ := d.DrainDeferredScanAcksFor(primaryObservationRegistration)
+			if len(failures) > 0 {
+				t.Fatalf("observations.scan failed: %+v", failures)
+			}
+			if slices.Contains(applied, id) {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal("observations.scan did not complete")
 	}}
 	antigravitySessionStart = antigravityTriggerCase{"session start", func(_ *testing.T, d *Daemon) {
 		d.readAntigravityAtSessionStart(SessionEvent{Kind: SessionEventStarted, Spec: SessionSpec{Harness: agent.UsageHarnessAntigravity}})
@@ -475,46 +534,116 @@ func TestAntigravitySlot_RefusalHoldsUntilLocalRescan(t *testing.T) {
 				}
 			}
 			wantRefused(t, d)
-			// A restarted daemon keeps the refusal.
+			// A restarted daemon keeps the refusal. Moving the restored last
+			// start past the gap leaves only the refusal to stop each read.
 			restarted := New(opts)
 			t.Cleanup(restarted.stopAntigravityReads)
-			for _, trigger := range []antigravityTriggerCase{antigravityServerScan, antigravitySessionStart, antigravityPoll} {
+			ageAntigravityReads(restarted)
+			for _, trigger := range []antigravityTriggerCase{antigravityServerScan, antigravitySessionStart, antigravityPoll, antigravityLocalScan, antigravityMutationRetry} {
 				if n := fireAntigravity(t, restarted, program, trigger); n != 0 {
 					t.Errorf("after a restart, %s ran a refused account's program %d times, want 0", trigger.name, n)
 				}
 			}
 			wantRefused(t, restarted)
-			// A local rescan whose read has no verdict leaves it in force.
+			if marks := antigravityLocalRescanNow(t, restarted, `{}`); !marks.refused {
+				t.Error("a local rescan under a refusal does not mark the login refused")
+			}
+			// A retry whose read has no verdict leaves the refusal in force;
+			// a second retry inside the gap does not run.
 			for _, answer := range []struct {
 				name string
 				hang bool
 			}{{name: "garbage"}, {name: "hang", hang: true}} {
 				setAntigravityAnswer(t, program, "not a report", 0, answer.hang)
 				restarted.observationScan.timeout = 500 * time.Millisecond
-				if n := fireAntigravity(t, restarted, program, antigravityLocalScan); n != 1 {
-					t.Fatalf("local rescan (%s) ran the program %d times, want 1", answer.name, n)
+				ageAntigravityReads(restarted)
+				if n := fireAntigravity(t, restarted, program, antigravityRetryRefused); n != 1 {
+					t.Fatalf("retry (%s) ran the program %d times, want 1", answer.name, n)
+				}
+				if n := fireAntigravity(t, restarted, program, antigravityRetryRefused); n != 0 {
+					t.Errorf("a second retry inside the gap (%s) ran the program %d times, want 0", answer.name, n)
 				}
 				if _, err := os.Stat(filepath.Join(opts.AntigravityStateDir, antigravityRefusalFile)); err != nil {
-					t.Errorf("after a local rescan with no verdict (%s) the refusal file is gone: %v", answer.name, err)
+					t.Errorf("after a retry with no verdict (%s) the refusal file is gone: %v", answer.name, err)
 				}
 				wantRefused(t, restarted)
 				ageAntigravityReads(restarted)
 				if n := fireAntigravity(t, restarted, program, antigravityServerScan); n != 0 {
-					t.Errorf("after a local rescan with no verdict (%s), server scan ran the program %d times, want 0", answer.name, n)
+					t.Errorf("after a retry with no verdict (%s), server scan ran the program %d times, want 0", answer.name, n)
 				}
 			}
-			// The local rescan runs it once; a signed-in answer clears it.
+			// A retry that reads signed in clears it.
 			setAntigravityAnswer(t, program, antigravitySignedIn, 0, false)
-			if n := fireAntigravity(t, restarted, program, antigravityLocalScan); n != 1 {
-				t.Fatalf("local rescan ran the program %d times, want 1", n)
+			ageAntigravityReads(restarted)
+			if n := fireAntigravity(t, restarted, program, antigravityRetryRefused); n != 1 {
+				t.Fatalf("retry ran the program %d times, want 1", n)
 			}
 			if state, _, windows := itemReadiness(antigravityItem(t, restarted)); state != string(observation.ReadinessReady) || windows != 2 {
-				t.Errorf("after the local rescan item = %s with %d windows, want ready with 2", state, windows)
+				t.Errorf("after the retry item = %s with %d windows, want ready with 2", state, windows)
 			}
 			if _, err := os.Stat(filepath.Join(opts.AntigravityStateDir, antigravityRefusalFile)); !os.IsNotExist(err) {
-				t.Errorf("refusal file after a clearing rescan: %v, want gone", err)
+				t.Errorf("refusal file after a clearing retry: %v, want gone", err)
 			}
 		})
+	}
+}
+
+// TestAntigravitySlot_UnreadableStateFailsClosed: a refusal file that
+// cannot be decoded holds a refusal, and a start file that cannot be
+// decoded counts as a start at load time.
+func TestAntigravitySlot_UnreadableStateFailsClosed(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", t.TempDir())
+	for _, file := range []string{antigravityRefusalFile, antigravityStartFile} {
+		t.Run(file, func(t *testing.T) {
+			program, _ := fakeAntigravity(t, antigravitySignedIn, 0, false)
+			opts := Options{
+				QuotaProbeBinaries:  map[string]string{agent.UsageHarnessAntigravity: program},
+				AntigravityStateDir: t.TempDir(),
+			}
+			if err := os.WriteFile(filepath.Join(opts.AntigravityStateDir, file), []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			d := New(opts)
+			t.Cleanup(d.stopAntigravityReads)
+			for _, trigger := range []antigravityTriggerCase{antigravityServerScan, antigravitySessionStart, antigravityPoll} {
+				if n := fireAntigravity(t, d, program, trigger); n != 0 {
+					t.Errorf("with an unreadable %s, %s ran the program %d times, want 0", file, trigger.name, n)
+				}
+			}
+			if file == antigravityRefusalFile {
+				state, reasons, _ := itemReadiness(antigravityItem(t, d))
+				if state != string(observation.ReadinessUnavailable) || !slices.Equal(reasons, []string{"login_refused"}) {
+					t.Errorf("with an unreadable refusal file item = %s %v, want unavailable [login_refused]", state, reasons)
+				}
+			}
+		})
+	}
+}
+
+// TestAntigravitySlot_ReadGapSurvivesRestart: the last program start is
+// recorded, so a daemon restarted inside the gap does not run the program.
+func TestAntigravitySlot_ReadGapSurvivesRestart(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", t.TempDir())
+	program, _ := fakeAntigravity(t, antigravitySignedIn, 0, false)
+	opts := Options{
+		QuotaProbeBinaries:  map[string]string{agent.UsageHarnessAntigravity: program},
+		AntigravityStateDir: t.TempDir(),
+	}
+	d := New(opts)
+	t.Cleanup(d.stopAntigravityReads)
+	if n := fireAntigravity(t, d, program, antigravityServerScan); n != 1 {
+		t.Fatalf("first scan ran the program %d times, want 1", n)
+	}
+	restarted := New(opts)
+	t.Cleanup(restarted.stopAntigravityReads)
+	for _, trigger := range []antigravityTriggerCase{antigravityServerScan, antigravitySessionStart, antigravityPoll} {
+		if n := fireAntigravity(t, restarted, program, trigger); n != 0 {
+			t.Errorf("restarted inside the gap, %s ran the program %d times, want 0", trigger.name, n)
+		}
 	}
 }
 
@@ -647,6 +776,13 @@ func TestAntigravitySlot_DisabledItemNeverRuns(t *testing.T) {
 		{name: "A never governed, B omits", runs: 2, setup: func(d *Daemon) {
 			registered(d)
 			tenantB(d, omits)
+		}},
+		// B is held only because an embedder wired it; it was never
+		// governed, so it passes through.
+		{name: "A omits, B wired and never governed", runs: 2, setup: func(d *Daemon) {
+			registered(d)
+			d.setObservationPolicy(primaryObservationRegistration, omits)
+			tenantB(d, nil)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

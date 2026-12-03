@@ -49,6 +49,10 @@ type ObservationMark struct {
 	observation.Ref
 	New     bool `json:"new"`
 	Enabled bool `json:"enabled"`
+	// Refused is set while the login's account is refused: the daemon
+	// runs its program again only for a local rescan that asks to retry
+	// it (retryRefused).
+	Refused bool `json:"refused,omitempty"`
 }
 
 // ObservationScanResult is the body of the observations read and scan
@@ -389,7 +393,11 @@ func (d *Daemon) markObservations(report *observation.Report) *ObservationScanRe
 	out := &ObservationScanResult{Report: report, Marks: []ObservationMark{}}
 	for _, it := range report.Items {
 		ref := it.Ref()
-		out.Marks = append(out.Marks, ObservationMark{Ref: ref, New: !d.observationScan.previous[ref], Enabled: d.observationEnabled(it)})
+		harness := observationHarness(it)
+		out.Marks = append(out.Marks, ObservationMark{
+			Ref: ref, New: !d.observationScan.previous[ref], Enabled: d.observationEnabled(it),
+			Refused: harness == agent.UsageHarnessAntigravity && d.quota != nil && d.quota.antigravityRefused(),
+		})
 	}
 	return out
 }
@@ -397,6 +405,13 @@ func (d *Daemon) markObservations(report *observation.Report) *ObservationScanRe
 // observationEnabled is the local enabled flag: false only when
 // daemon.yaml disables the item's (kind, slot, harness).
 func (d *Daemon) observationEnabled(it observation.Item) bool {
+	ref := it.Ref()
+	local, ok := d.localObservationItem(observationSlotKey{ref.Kind, ref.Slot, observationHarness(it)})
+	return !ok || !local.Disabled
+}
+
+// observationHarness is the item's harness attribute, "" when it has none.
+func observationHarness(it observation.Item) string {
 	var probe struct {
 		Attributes struct {
 			Harness string `json:"harness"`
@@ -404,11 +419,9 @@ func (d *Daemon) observationEnabled(it observation.Item) bool {
 	}
 	raw, err := json.Marshal(it)
 	if err != nil || json.Unmarshal(raw, &probe) != nil {
-		return true
+		return ""
 	}
-	ref := it.Ref()
-	local, ok := d.localObservationItem(observationSlotKey{ref.Kind, ref.Slot, probe.Attributes.Harness})
-	return !ok || !local.Disabled
+	return probe.Attributes.Harness
 }
 
 // runObservationProbes runs every probe at once and reports whether the
@@ -830,6 +843,9 @@ func (s *Server) handleObservations(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleObservationScan(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Kinds []string `json:"kinds"`
+		// RetryRefused also runs the program of a login whose account
+		// the program refused. Only this local API accepts it.
+		RetryRefused bool `json:"retryRefused"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
@@ -843,7 +859,7 @@ func (s *Server) handleObservationScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The local rescan is the one a person asks for on the host itself.
-	result, err := s.daemon.ScanObservations(withLocalRescan(r.Context()), body.Kinds)
+	result, err := s.daemon.ScanObservations(withLocalRescan(r.Context(), body.RetryRefused), body.Kinds)
 	var limited *observationScanLimitedError
 	switch {
 	case errors.As(err, &limited):

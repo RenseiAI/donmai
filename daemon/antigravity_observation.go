@@ -41,16 +41,21 @@ import (
 //     (antigravityReadsDisabled). A registration never governed does not
 //     stop reads, nor does another tenant's policy alone;
 //   - after the program refuses the account (suspended, verification
-//     required, subscription required) no read runs until a local rescan,
-//     even across a restart;
+//     required, subscription required) no read runs, even across a
+//     restart, until a person asks for a retry (below);
 //   - no read starts after the daemon's stop.
 //
-// The local rescan (POST /api/daemon/observations/scan) is the only
-// trigger that may run inside the gap or past a refusal, and the only one
-// that clears a refusal: it clears it only when its read returns a verdict
-// (signed in, or sign-in required); with none the refusal stays. Every read runs under the daemon's lifetime: the
-// daemon's stop kills the program's process group and removes its usage
-// directory.
+// The local rescan (POST /api/daemon/observations/scan) may read inside
+// the gap when no refusal is in force. Past a refusal only a local rescan
+// whose body sets "retryRefused": true reads (`host observations --rescan
+// --retry-refused`), at most once per gap while the refusal holds, and it
+// clears the refusal only when its read returns a verdict (signed in, or
+// sign-in required); with none the refusal stays. A control plane's
+// observations.scan can never ask for a retry. The last start and the
+// refusal are recorded under Options.AntigravityStateDir, so the gap and
+// the refusal hold across restarts. Every read runs under the daemon's
+// lifetime: the daemon's stop kills the program's process group and
+// removes its usage directory.
 //
 // The slot exists only when the program's path is known: the configured
 // harness.antigravity.binaryPath, else the path the embedder resolved into
@@ -76,9 +81,20 @@ const antigravityReadGap = 5 * time.Minute
 // at once; this only bounds the cleanup after it.
 const antigravityStopWait = 10 * time.Second
 
-// antigravityRefusalFile is the persisted refusal under
-// Options.AntigravityStateDir.
-const antigravityRefusalFile = "login-refused.json"
+// The Antigravity state under Options.AntigravityStateDir: the refusal in
+// force and the last program start.
+const (
+	antigravityRefusalFile = "login-refused.json"
+	antigravityStartFile   = "last-start.json"
+)
+
+// antigravityStart is the persisted last program start:
+//
+//	{"version":1,"startedAt":"2026-12-03T10:00:00.123456789Z"}
+type antigravityStart struct {
+	Version   int    `json:"version"`
+	StartedAt string `json:"startedAt"`
+}
 
 // antigravityTrigger names what asked for a read.
 type antigravityTrigger int
@@ -86,6 +102,9 @@ type antigravityTrigger int
 const (
 	antigravityScanTrigger antigravityTrigger = iota
 	antigravityLocalRescanTrigger
+	// antigravityRetryRefusedTrigger is a local rescan that asked to run
+	// the program past a refusal (retryRefused).
+	antigravityRetryRefusedTrigger
 	antigravitySessionStartTrigger
 	antigravityPollTrigger
 )
@@ -216,17 +235,31 @@ func (q *quotaState) antigravityRefused() bool {
 	return q.antigravity.refused != nil
 }
 
-// claimAntigravityStart records a read starting at now unless one started
-// inside the gap; force (the local rescan) ignores the gap and a refusal.
-func (q *quotaState) claimAntigravityStart(now time.Time, force bool) bool {
+// claimAntigravityStart records a read starting at now when trigger may
+// start one. A refusal in force stops every trigger but a retry, and a
+// retry too inside the gap. With no refusal the gap stops every trigger
+// but a local rescan.
+func (q *quotaState) claimAntigravityStart(now time.Time, trigger antigravityTrigger) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	l := &q.antigravity
-	if !force && (l.refused != nil || (!l.startedAt.IsZero() && now.Sub(l.startedAt) < antigravityReadGap)) {
+	recent := !l.startedAt.IsZero() && now.Sub(l.startedAt) < antigravityReadGap
+	local := trigger == antigravityLocalRescanTrigger || trigger == antigravityRetryRefusedTrigger
+	switch {
+	case l.refused != nil && (trigger != antigravityRetryRefusedTrigger || recent):
+		return false
+	case l.refused == nil && recent && !local:
 		return false
 	}
 	l.startedAt = now
 	return true
+}
+
+// setAntigravityStarted restores a persisted last start.
+func (q *quotaState) setAntigravityStarted(at time.Time) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.antigravity.startedAt = at
 }
 
 // noteAntigravityAsked records that the periodic poller asked at at.
@@ -359,8 +392,14 @@ func (d *Daemon) requestAntigravityRead(ctx context.Context, trigger antigravity
 	if r.running != nil {
 		return r.running
 	}
-	if !d.quota.claimAntigravityStart(now, trigger == antigravityLocalRescanTrigger) {
+	if !d.quota.claimAntigravityStart(now, trigger) {
 		return nil
+	}
+	if dir := d.opts.AntigravityStateDir; dir != "" {
+		start := antigravityStart{Version: 1, StartedAt: now.UTC().Format(time.RFC3339Nano)}
+		if err := writeAntigravityState(dir, antigravityStartFile, start); err != nil {
+			slog.Warn("daemon: antigravity program start not recorded; the read gap holds until the daemon stops", "err", err)
+		}
 	}
 	if r.stop == nil {
 		r.stop = make(chan struct{})
@@ -408,7 +447,7 @@ func (d *Daemon) runAntigravityRead(ctx context.Context, p *providerantigravity.
 		d.refuseAntigravity(&antigravityRefusal{
 			Version: 1, Condition: string(reading.Condition.Kind), RefusedAt: at.UTC().Format(time.RFC3339),
 		})
-	case trigger == antigravityLocalRescanTrigger && reading.Check.AuthCheck() != nil:
+	case trigger == antigravityRetryRefusedTrigger && reading.Check.AuthCheck() != nil:
 		// Only a verdict (signed in, or sign-in required) clears a
 		// refusal; a read that hung, crashed or answered nothing
 		// readable leaves it in force.
@@ -425,20 +464,22 @@ func (d *Daemon) refuseAntigravity(r *antigravityRefusal) {
 	if dir == "" {
 		return
 	}
-	if err := d.persistAntigravityRefusal(dir, r); err != nil {
+	if err := writeAntigravityState(dir, antigravityRefusalFile, r); err != nil {
 		slog.Warn("daemon: antigravity refusal not persisted; it holds until the daemon stops", "err", err)
 	}
 }
 
-func (d *Daemon) persistAntigravityRefusal(dir string, r *antigravityRefusal) error {
-	raw, err := json.Marshal(r)
+// writeAntigravityState atomically replaces name under dir with v: write a
+// temp file, sync, rename, then sync the directory.
+func writeAntigravityState(dir, name string, v any) error {
+	raw, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("encode: %w", err)
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("state directory: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, ".login-refused-*.tmp")
+	tmp, err := os.CreateTemp(dir, "."+name+"-*.tmp")
 	if err != nil {
 		return fmt.Errorf("temp file: %w", err)
 	}
@@ -458,10 +499,18 @@ func (d *Daemon) persistAntigravityRefusal(dir string, r *antigravityRefusal) er
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close: %w", err)
 	}
-	if err := os.Rename(tmp.Name(), filepath.Join(dir, antigravityRefusalFile)); err != nil {
+	if err := os.Rename(tmp.Name(), filepath.Join(dir, name)); err != nil {
 		return fmt.Errorf("rename: %w", err)
 	}
 	committed = true
+	parent, err := os.Open(dir) //nolint:gosec // G304: the daemon's own state directory.
+	if err != nil {
+		return fmt.Errorf("open directory: %w", err)
+	}
+	defer func() { _ = parent.Close() }()
+	if err := parent.Sync(); err != nil {
+		return fmt.Errorf("sync directory: %w", err)
+	}
 	return nil
 }
 
@@ -481,13 +530,43 @@ func (d *Daemon) clearAntigravityRefusal() {
 	d.quota.setAntigravityRefusal(nil)
 }
 
-// loadAntigravityRefusal restores a persisted refusal at boot. A file that
-// cannot be read or decoded holds a refusal of unknown condition.
-func (d *Daemon) loadAntigravityRefusal() {
+// loadAntigravityState restores the persisted last start and refusal at
+// boot. A start file that cannot be read or decoded counts as a start now;
+// a refusal file that cannot be read or decoded holds a refusal of unknown
+// condition.
+func (d *Daemon) loadAntigravityState() {
 	dir := d.opts.AntigravityStateDir
 	if dir == "" || d.quota == nil {
 		return
 	}
+	d.loadAntigravityStart(dir)
+	d.loadAntigravityRefusal(dir)
+}
+
+func (d *Daemon) loadAntigravityStart(dir string) {
+	raw, err := os.ReadFile(filepath.Join(dir, antigravityStartFile)) //nolint:gosec // G304: the daemon's own state file.
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	var start antigravityStart
+	var at time.Time
+	if err == nil {
+		err = json.Unmarshal(raw, &start)
+	}
+	if err == nil {
+		at, err = time.Parse(time.RFC3339Nano, start.StartedAt)
+		if err == nil && start.Version != 1 {
+			err = errors.New("unrecognized start record")
+		}
+	}
+	if err != nil {
+		slog.Warn("daemon: persisted antigravity start unreadable; counting a start now", "err", err)
+		at = time.Now()
+	}
+	d.quota.setAntigravityStarted(at)
+}
+
+func (d *Daemon) loadAntigravityRefusal(dir string) {
 	raw, err := os.ReadFile(filepath.Join(dir, antigravityRefusalFile)) //nolint:gosec // G304: the daemon's own state file.
 	if errors.Is(err, fs.ErrNotExist) {
 		return
@@ -534,7 +613,10 @@ func (d *Daemon) stopAntigravityReads() {
 // before ctx ended; a scan with no read to run completes at once.
 func (d *Daemon) scanAntigravity(ctx context.Context) bool {
 	trigger := antigravityScanTrigger
-	if isLocalRescan(ctx) {
+	switch local, retry := localRescanOf(ctx); {
+	case retry:
+		trigger = antigravityRetryRefusedTrigger
+	case local:
 		trigger = antigravityLocalRescanTrigger
 	}
 	done := d.requestAntigravityRead(ctx, trigger)
@@ -568,16 +650,18 @@ func (d *Daemon) readAntigravityAtSessionStart(ev SessionEvent) {
 	d.requestAntigravityRead(context.Background(), antigravitySessionStartTrigger)
 }
 
-// localRescanKey marks a scan the local control API requested.
+// localRescanKey marks a scan the local control API requested; its value
+// is whether the request asked to retry a refused account.
 type localRescanKey struct{}
 
 // withLocalRescan marks ctx as the local control API's rescan, the one
-// scan a person asks for on the host itself.
-func withLocalRescan(ctx context.Context) context.Context {
-	return context.WithValue(ctx, localRescanKey{}, true)
+// scan a person asks for on the host itself; retryRefused is its request's
+// explicit ask to run the program past a refusal.
+func withLocalRescan(ctx context.Context, retryRefused bool) context.Context {
+	return context.WithValue(ctx, localRescanKey{}, retryRefused)
 }
 
-func isLocalRescan(ctx context.Context) bool {
-	v, _ := ctx.Value(localRescanKey{}).(bool)
-	return v
+func localRescanOf(ctx context.Context) (local, retryRefused bool) {
+	retryRefused, local = ctx.Value(localRescanKey{}).(bool)
+	return local, retryRefused
 }

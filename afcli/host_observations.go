@@ -19,7 +19,7 @@ import (
 // `host observations` uses.
 type hostObservationsClient interface {
 	HostObservations() (*afclient.HostObservations, error)
-	ScanHostObservations(ctx context.Context, kinds []string) (*afclient.HostObservations, error)
+	ScanHostObservationsWith(ctx context.Context, req afclient.HostObservationsScan) (*afclient.HostObservations, error)
 }
 
 // defaultHostObservationsClient reuses the daemon factory's client.
@@ -30,19 +30,25 @@ func defaultHostObservationsClient(cfg afclient.DaemonConfig) hostObservationsCl
 
 func newHostObservationsCmd(newClient func(afclient.DaemonConfig) hostObservationsClient) *cobra.Command {
 	var (
-		kinds          []string
-		rescan, asJSON bool
-		port           int
-		host           string
+		kinds                        []string
+		rescan, retryRefused, asJSON bool
+		port                         int
+		host                         string
 	)
 	cmd := &cobra.Command{
 		Use:   "observations",
 		Short: "List this host's observed items as a checklist",
 		Long: "List what the daemon observes on this host (for example subscription logins) with each\n" +
 			"item's readiness, usage windows and local enabled flag. Items absent from the previous\n" +
-			"completed scan are marked NEW. --rescan runs a full scan first (at most one a minute).",
+			"completed scan are marked NEW. --rescan runs a full scan first (at most one a minute).\n" +
+			"A login whose account the program refused (suspended, verification or subscription\n" +
+			"required) is marked REFUSED, and no scan runs its program again until you fix the\n" +
+			"account and rescan with --retry-refused.",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if retryRefused && !rescan {
+				return errors.New("host observations: --retry-refused needs --rescan")
+			}
 			cfg := afclient.DefaultDaemonConfig()
 			if host != "" {
 				cfg.Host = host
@@ -59,7 +65,7 @@ func newHostObservationsCmd(newClient func(afclient.DaemonConfig) hostObservatio
 				err error
 			)
 			if rescan {
-				obs, err = client.ScanHostObservations(cmd.Context(), kinds)
+				obs, err = client.ScanHostObservationsWith(cmd.Context(), afclient.HostObservationsScan{Kinds: kinds, RetryRefused: retryRefused})
 			} else {
 				obs, err = client.HostObservations()
 			}
@@ -73,11 +79,13 @@ func newHostObservationsCmd(newClient func(afclient.DaemonConfig) hostObservatio
 				return enc.Encode(obs)
 			}
 			writeObservationChecklist(cmd.OutOrStdout(), obs)
+			writeRefusalNotes(cmd.OutOrStdout(), obs, cmd.CommandPath(), retryRefused)
 			return nil
 		},
 	}
 	cmd.Flags().StringSliceVar(&kinds, "kind", nil, "Only this kind (repeatable), for example subscription-login")
 	cmd.Flags().BoolVar(&rescan, "rescan", false, "Run a full scan now before listing")
+	cmd.Flags().BoolVar(&retryRefused, "retry-refused", false, "With --rescan: also run the program of a login whose account was refused; use it after the account was fixed (at most one start per five minutes)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Print the report and marks as JSON")
 	cmd.Flags().IntVar(&port, "port", 0, "Daemon HTTP port (default from daemon.yaml: 7734)")
 	cmd.Flags().StringVar(&host, "host", "", "Daemon HTTP host (default: 127.0.0.1)")
@@ -132,10 +140,36 @@ func writeObservationChecklist(w io.Writer, obs *afclient.HostObservations) {
 		} else {
 			line = append(line, "slot="+it.Slot, it.Readiness.State)
 		}
+		if mark.Refused {
+			line = append(line, "REFUSED")
+		}
 		if mark.New {
 			line = append(line, "NEW")
 		}
 		_, _ = fmt.Fprintln(w, strings.Join(line, "  "))
+	}
+}
+
+// writeRefusalNotes says, for each login whose account is refused, that
+// its program was not run again and how to retry it.
+func writeRefusalNotes(w io.Writer, obs *afclient.HostObservations, command string, retried bool) {
+	harnesses := map[string]string{}
+	for _, it := range obs.Report.Items {
+		var attrs observation.SubscriptionLogin
+		if json.Unmarshal(it.Attributes, &attrs) == nil {
+			harnesses[it.ItemKey+"/"+it.Slot] = attrs.Harness
+		}
+	}
+	for _, m := range obs.Marks {
+		if !m.Refused {
+			continue
+		}
+		harness := harnesses[m.ItemKey+"/"+m.Slot]
+		if retried {
+			_, _ = fmt.Fprintf(w, "%s: the account is still refused; a retry runs the program at most once per five minutes.\n", harness)
+			continue
+		}
+		_, _ = fmt.Fprintf(w, "%s: the account was refused, so its program was not run again. After fixing the account, run: %s --rescan --retry-refused\n", harness, command)
 	}
 }
 

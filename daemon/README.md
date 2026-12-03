@@ -316,19 +316,33 @@ session starts. Whatever the trigger:
 - **at most one read per five minutes** (the host observation contract lets
   subscription usage refresh at most every five minutes). A trigger inside
   that window reports the last reading. Only the local rescan may read
-  sooner.
-- **a refused account is never read again by itself.** When the program
-  reports the account suspended, verification required or subscription
-  required, the daemon records the refusal in its state directory
+  sooner, and only while no refusal is in force. The daemon records each
+  program start (`<state home>/antigravity/last-start.json`, for example
+  `{"version":1,"startedAt":"2026-12-03T10:00:00.123456789Z"}`), so the
+  window holds across restarts; a file it cannot read counts as a start
+  when the daemon loads it.
+- **a refused account is never read again without being asked.** When the
+  program reports the account suspended, verification required or
+  subscription required, the daemon records the refusal
   (`<state home>/antigravity/login-refused.json`, for example
   `{"version":1,"condition":"suspended","refusedAt":"2026-12-03T10:00:00Z"}`)
-  and runs no read from any trigger, across restarts too, until a person
-  runs the local rescan. That rescan runs the program once and clears the
-  refusal only when its read returns a verdict (signed in, or sign-in
-  required); a read that hangs, crashes or answers nothing readable leaves
-  the refusal in force and recorded, and the person may rescan again. A
-  control plane's scan never clears it. A file the daemon cannot read holds
-  a refusal of unknown condition.
+  and no trigger runs the program, across restarts too, a plain local
+  rescan included: the item keeps reporting the refusal and the rescan's
+  mark carries `"refused": true`. Only a local rescan whose body sets
+  `"retryRefused": true` runs it, at most once per five minutes while the
+  refusal holds, and it clears the refusal only when its read returns a
+  verdict (signed in, or sign-in required); a read that hangs, crashes or
+  answers nothing readable leaves the refusal in force and recorded. A
+  control plane's `observations.scan` can never ask for a retry: the field
+  is not part of the mutation and is ignored there. A refusal file the
+  daemon cannot read holds a refusal of unknown condition.
+
+  **Clearing a refusal:** fix the account with the provider, then run
+  `donmai host observations --rescan --retry-refused` (the CLI refuses
+  `--retry-refused` without `--rescan`). The local API body is
+  `{"kinds": ["subscription-login"], "retryRefused": true}`; both fields
+  are optional, and `retryRefused` defaults to false. Without the flag the
+  CLI marks the login `REFUSED` and says the program was not run again.
 - **a disabled item is never read.** See below.
 - every read ends with the daemon: stopping the daemon kills the program's
   process group and removes its usage directory, and no read starts after
