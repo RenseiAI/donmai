@@ -42,10 +42,28 @@ func resolveModel(spec agent.Spec) string {
 	return DefaultCodexModel
 }
 
-// resolveSandboxMode maps agent.SandboxLevel to the kebab-case codex
+// readOnlyShell reports whether the session's tool-permission lists keep
+// Codex's shell only under a read-only sandbox with no network
+// (deny_translation.go). A deny list that cannot be translated is refused
+// before any request is built, so its error is not a sandbox decision.
+func readOnlyShell(spec agent.Spec) bool {
+	deny, err := translateDenies(spec)
+	return err == nil && deny.readOnlyShell
+}
+
+// resolveSandboxMode is the codex thread/start sandbox parameter: the
+// requested mode, or read-only when the lists force a read-only shell.
+func resolveSandboxMode(spec agent.Spec) string {
+	if readOnlyShell(spec) {
+		return "read-only"
+	}
+	return requestedSandboxMode(spec)
+}
+
+// requestedSandboxMode maps agent.SandboxLevel to the kebab-case codex
 // thread/start sandbox parameter. Mirrors resolveSandboxMode in the
 // legacy TS.
-func resolveSandboxMode(spec agent.Spec) string {
+func requestedSandboxMode(spec agent.Spec) string {
 	switch spec.SandboxLevel {
 	case agent.SandboxReadOnly:
 		return "read-only"
@@ -62,8 +80,12 @@ func resolveSandboxMode(spec agent.Spec) string {
 
 // resolveSandboxPolicy maps agent.SandboxLevel to the rich codex
 // turn/start sandbox object. Mirrors resolveSandboxPolicy in the
-// legacy TS.
+// legacy TS. A forced read-only shell overrides every level, and also takes
+// the network away from a level that is already read-only.
 func resolveSandboxPolicy(spec agent.Spec) map[string]any {
+	if readOnlyShell(spec) {
+		return map[string]any{"type": "readOnly", "networkAccess": false}
+	}
 	writableRoots := []string{spec.Cwd}
 	if spec.RepositoryAuthority != nil {
 		writableRoots = append([]string(nil), spec.RepositoryAuthority.MutablePaths...)
@@ -132,11 +154,15 @@ func threadStartParams(spec agent.Spec, deny denyPlan) map[string]any {
 }
 
 // threadResumeParams builds the JSON-RPC params for `thread/resume`. A resumed
-// thread does not inherit the thread/start config, so it is sent again.
+// thread does not inherit the thread/start config, so it is sent again, and a
+// forced read-only shell resends its sandbox.
 func threadResumeParams(threadID string, deny denyPlan) map[string]any {
 	params := map[string]any{"threadId": threadID, "personality": "pragmatic"}
 	if config := deny.threadConfig(); config != nil {
 		params["config"] = config
+	}
+	if deny.readOnlyShell {
+		params["sandbox"] = "read-only"
 	}
 	return params
 }

@@ -28,8 +28,14 @@ func translateInstructions(spec agent.Spec) agent.TranslationReport {
 		}
 		add(line)
 	}
-	if mode := resolveSandboxMode(spec); mode != "" {
-		add(agent.TranslationLine{Instruction: agent.InstructionSandbox, Requested: mode, Outcome: agent.TranslationApplied, Native: "thread/start.sandbox"})
+	if requested := requestedSandboxMode(spec); readOnlyShell(spec) {
+		add(agent.TranslationLine{
+			Instruction: agent.InstructionSandbox, Requested: requested, Outcome: agent.TranslationApproximated,
+			Native: "thread/start.sandbox=read-only, turn/start.sandboxPolicy=readOnly without network",
+			Note:   "tightened: the tool-permission lists forbid running commands but admit reading, and Codex reads files only through its shell",
+		})
+	} else if requested != "" {
+		add(agent.TranslationLine{Instruction: agent.InstructionSandbox, Requested: requested, Outcome: agent.TranslationApplied, Native: "thread/start.sandbox"})
 	}
 	if len(spec.ResponseSchema) > 0 {
 		add(agent.TranslationLine{Instruction: agent.InstructionOutputSchema, Requested: "json-schema", Outcome: agent.TranslationApplied, Native: "turn/start.outputSchema"})
@@ -93,6 +99,11 @@ func codexApproval(mode agent.ApprovalMode) string {
 // default, so it is a true echo only when no effort was requested (the turn
 // then runs at that default). Otherwise the row reports the value turn/start
 // sends, with translator evidence.
+//
+// A forced read-only shell (deny_translation.go) adds two rows so the record
+// says what the session got: the shell stays on (translator evidence: no
+// response echoes features) and the network is off (the response's own
+// sandbox networkAccess).
 func effectiveSettings(spec agent.Spec, response json.RawMessage) (agent.EffectiveSettingsEvent, bool) {
 	var resp struct {
 		Model           string          `json:"model"`
@@ -104,7 +115,8 @@ func effectiveSettings(spec agent.Spec, response json.RawMessage) (agent.Effecti
 		return agent.EffectiveSettingsEvent{}, false
 	}
 	var sandbox struct {
-		Type string `json:"type"`
+		Type          string          `json:"type"`
+		NetworkAccess json.RawMessage `json:"networkAccess"`
 	}
 	_ = json.Unmarshal(resp.Sandbox, &sandbox)
 	var approval string
@@ -114,13 +126,33 @@ func effectiveSettings(spec agent.Spec, response json.RawMessage) (agent.Effecti
 	if sent, _ := turnStartParams("", spec, nil)["effort"].(string); sent != "" {
 		effort = agent.NewEffectiveSetting(agent.InstructionEffort, string(spec.Effort), sent, agent.EvidenceTranslator)
 	}
-	return agent.EffectiveSettingsEvent{Settings: []agent.EffectiveSetting{
+	settings := []agent.EffectiveSetting{
 		agent.NewEffectiveSetting(agent.InstructionModel, resolveModel(spec), resp.Model, echo),
 		effort,
 		agent.NewEffectiveSetting(agent.InstructionSandbox, resolveSandboxMode(spec), codexSandboxName(sandbox.Type), echo),
 		agent.NewEffectiveSetting(agent.InstructionApprovals, resolveApprovalPolicy(spec), approval, echo),
-	}, Raw: response}, true
+	}
+	if readOnlyShell(spec) {
+		// SandboxPolicy carries networkAccess as a boolean (default false) or,
+		// for an external sandbox, "restricted" / "enabled"; full access has
+		// no field and no network restriction.
+		network := "off"
+		if access := string(sandbox.NetworkAccess); access == "true" || access == `"enabled"` || sandbox.Type == "dangerFullAccess" {
+			network = "on"
+		}
+		settings = append(settings,
+			agent.NewEffectiveSetting(effectiveSettingShell, "on", "on", agent.EvidenceTranslator),
+			agent.NewEffectiveSetting(effectiveSettingNetwork, "off", network, echo),
+		)
+	}
+	return agent.EffectiveSettingsEvent{Settings: settings, Raw: response}, true
 }
+
+// Effective-settings rows Codex adds for a forced read-only shell.
+const (
+	effectiveSettingShell   = "shell"
+	effectiveSettingNetwork = "network"
+)
 
 // codexSandboxName maps the response's SandboxPolicy type onto the
 // thread/start sandbox mode names the translator sends.

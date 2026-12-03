@@ -19,7 +19,19 @@ import (
 // on-request Codex asks about almost nothing, so each deny is also rendered
 // into the Codex mechanism that holds whether or not Codex asks:
 //
-//   - a bare Bash deny turns Codex's shell tool off (features.shell_tool);
+//   - a bare Bash deny ("Bash", "Bash()", "Bash(*)") means "run no command",
+//     but Codex has no file-reading tool other than its shell, while the
+//     Claude grammar keeps reading in separate tools (Read, Grep, Glob). A
+//     read-only shell reads everything the host user can read, so it opens
+//     only when the lists clearly allow unrestricted reading: the deny list
+//     holds no Read entry of any form (bare, "Read()", "Read(*)", "Read(**)"
+//     or path-scoped, since a scoped read deny cannot be enforced inside a
+//     Codex shell), and the allow list is empty, names bare Read, or is "*".
+//     Then the shell stays on and the sandbox is forced to read-only with no
+//     network on thread/start, thread/resume and every turn/start, whatever
+//     Spec.SandboxLevel asks for. In every other case (a Read deny, or an
+//     allow list naming only a path-scoped Read(...), Grep or Glob) the shell
+//     tool is turned off (features.shell_tool);
 //   - a command prefix becomes an exec-policy prefix_rule with decision
 //     "forbidden" in the private CODEX_HOME's rules directory. An exact command
 //     becomes a "prompt" rule, so the bridge's exact match decides it instead
@@ -33,6 +45,15 @@ import (
 // restricted below; and the app-server validates the thread config.
 //
 // Residual risk, which no Codex setting closes:
+//   - a read-only shell (bare Bash deny with unrestricted reading allowed) can
+//     still read anything the host user can read, and can still run any
+//     program that needs no write and no network. It can print the process
+//     environment (any key injected into the session's environment) and
+//     anything it reads into the transcript. MCP tools and Codex's own web
+//     search are not covered by the sandbox's network setting. The approval
+//     bridge declines every command request (bare Bash deny); it declines a
+//     file change when the lists deny Write or Edit, as a read-only session's
+//     lists do; otherwise the bridge follows the lists;
 //   - prefix rules match tokens, so "git push*" does not block "git pushx",
 //     and nothing blocks a program reached through its own global options
 //     ("git -C dir push");
@@ -85,9 +106,22 @@ type execRule struct {
 
 type denyPlan struct {
 	disableShell bool
-	rules        []execRule
-	report       []DenyTranslation
+	// readOnlyShell keeps the shell under a forced read-only sandbox with no
+	// network: the deny list forbids commands but the lists admit reading.
+	readOnlyShell bool
+	rules         []execRule
+	report        []DenyTranslation
 }
+
+// Report lines for a bare Bash deny, chosen once the whole list is known.
+var (
+	bareBashShellOff = DenyTranslation{Status: DenyApplied, Mechanism: "features.shell_tool=false"}
+	bareBashReadOnly = DenyTranslation{
+		Status:    DenyApproximated,
+		Mechanism: "read-only sandbox without network (thread/start and thread/resume sandbox=read-only, turn/start sandboxPolicy readOnly, networkAccess=false)",
+		Note:      "Codex reads files only through its shell and the lists allow unrestricted reading, so the shell stays on: it can read any file the host user can read and run commands that need no write and no network; the approval bridge declines every command Codex asks about",
+	}
+)
 
 // translateDenies is pure and deterministic, so Spawn can refuse before any
 // side effect and NewSpawnPlan can rebuild the same params.
@@ -96,6 +130,7 @@ func translateDenies(spec agent.Spec) (denyPlan, error) {
 	if spec.PermissionConfig == nil {
 		return plan, nil
 	}
+	bareBash := false
 	for _, raw := range spec.PermissionConfig.DisallowPatterns {
 		line, err := plan.add(strings.TrimSpace(raw))
 		if err != nil {
@@ -103,6 +138,22 @@ func translateDenies(spec agent.Spec) (denyPlan, error) {
 		}
 		line.Pattern = raw
 		plan.report = append(plan.report, line)
+		bareBash = bareBash || isBareBashDeny(raw)
+	}
+	// A bare Bash deny keeps a read-only shell only when reading is admitted
+	// and nothing else in the list already turned the shell off.
+	if bareBash {
+		line := bareBashShellOff
+		if !plan.disableShell && readingAdmitted(spec.PermissionConfig) {
+			plan.readOnlyShell, line = true, bareBashReadOnly
+		} else {
+			plan.disableShell = true
+		}
+		for i := range plan.report {
+			if isBareBashDeny(plan.report[i].Pattern) {
+				plan.report[i] = DenyTranslation{Pattern: plan.report[i].Pattern, Status: line.Status, Mechanism: line.Mechanism, Note: line.Note}
+			}
+		}
 	}
 	if len(plan.rules) > 0 {
 		for _, program := range commandWrapperPrograms {
@@ -115,9 +166,9 @@ func translateDenies(spec agent.Spec) (denyPlan, error) {
 func (p *denyPlan) add(pattern string) (DenyTranslation, error) {
 	name, arg, scoped := splitToolPattern(pattern)
 	switch {
-	case name == "Bash" && (!scoped || arg == "" || arg == "*"):
-		p.disableShell = true
-		return DenyTranslation{Status: DenyApplied, Mechanism: "features.shell_tool=false"}, nil
+	case isBareBashDeny(pattern):
+		// translateDenies fills the line once the whole list is known.
+		return DenyTranslation{}, nil
 	case name == "Bash":
 		return p.addCommand(arg), nil
 	case scoped && (name == "Read" || isFileChangeTool(name)):
@@ -149,6 +200,34 @@ func (p *denyPlan) addCommand(arg string) DenyTranslation {
 }
 
 func isControl(r rune) bool { return r < 0x20 || r == 0x7f }
+
+// isBareBashDeny reports a deny of every command: "Bash", "Bash()" or "Bash(*)".
+func isBareBashDeny(pattern string) bool {
+	name, arg, scoped := splitToolPattern(strings.TrimSpace(pattern))
+	return name == "Bash" && (!scoped || arg == "" || arg == "*")
+}
+
+// readingAdmitted reports whether the lists, read in the Claude grammar,
+// clearly allow unrestricted reading, the only reading a Codex shell can
+// offer: the deny list holds no Read entry of any form (bare or scoped), and
+// the allow list is empty (no allow gate), names bare Read, or is "*". An
+// allow list naming only a path-scoped Read(...), Grep or Glob does not.
+func readingAdmitted(cfg *agent.PermissionConfig) bool {
+	for _, deny := range cfg.DisallowPatterns {
+		if name, _, _ := splitToolPattern(strings.TrimSpace(deny)); name == "Read" {
+			return false
+		}
+	}
+	if len(cfg.AllowPatterns) == 0 {
+		return true
+	}
+	for _, allow := range cfg.AllowPatterns {
+		if allow = strings.TrimSpace(allow); allow == "Read" || allow == "*" {
+			return true
+		}
+	}
+	return false
+}
 
 // threadConfig is the thread/start and thread/resume `config` override.
 func (p denyPlan) threadConfig() map[string]any {
