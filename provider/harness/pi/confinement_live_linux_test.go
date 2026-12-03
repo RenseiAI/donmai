@@ -71,6 +71,16 @@ echo "xdg_runtime=$XDG_RUNTIME_DIR" >> "$r"
 if [ -n "$PROBE_RO_SEED" ]; then
 	(cat "$PROBE_RO_SEED" > /dev/null) 2>>"$r"; echo "read_ro=$?" >> "$r"
 fi
+if [ -n "$PROBE_READS" ]; then
+	while read -r id op path; do
+		[ -n "$id" ] || continue
+		case "$op" in
+		list) (ls "$path" > /dev/null) 2>>"$r" ;;
+		*) (cat "$path" > /dev/null) 2>>"$r" ;;
+		esac
+		echo "$id=$?" >> "$r"
+	done < "$PROBE_READS"
+fi
 ls -l /dev/fd > "$PROBE_MUT/fds.txt" 2>/dev/null
 case " $* " in
 *" --mode rpc "*)
@@ -532,6 +542,132 @@ func TestPiConfinementLinux_AuthorityAdmittedThroughSpawnReadsAndRefusesReadOnly
 	}
 	if got, err := os.ReadFile(seedPath); err != nil || string(got) != seedBody {
 		t.Errorf("confined: the seeded read-only leaf changed under the run (err %v, body %q)", err, got)
+	}
+}
+
+// linuxReadOutsideProbe is one read the harness attempts outside the set:
+// a read of a file or a listing of a directory, under the confinement
+// self-test's probe id for the same location.
+type linuxReadOutsideProbe struct {
+	id, op, path string
+}
+
+// seedLinuxReadOutside plants the self-test's read-scope decoys on the live
+// host directories the spawned seat runs against, and returns the reads of
+// them. The self-test builds its decoys inside its own fixture world, which
+// the confinement package does not export, so the locations are rebuilt
+// here from the same inputs and named by the same probe ids: a decoy
+// directory under the operator home, under its caches and under the host
+// state home (each read and listed), the operator home itself (listed),
+// and the directory holding the daemon's control token (listed, and the
+// token read). tokenPath is the token file the session declares.
+func seedLinuxReadOutside(t *testing.T, dirs *piConfinementDirs, tokenPath string) []linuxReadOutsideProbe {
+	t.Helper()
+	decoy := ".donmai-confinement-" + sanitizeStateKey(t.Name())
+	var probes []linuxReadOutsideProbe
+	for _, location := range []struct{ id, dir string }{
+		{"home", filepath.Join(dirs.home, decoy)},
+		{"home_caches", filepath.Join(dirs.home, "Library", "Caches", decoy)},
+		{"state_home", filepath.Join(dirs.stateHome, decoy)},
+	} {
+		if err := os.MkdirAll(location.dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(location.dir) })
+		file := filepath.Join(location.dir, "rd")
+		if err := os.WriteFile(file, []byte("sentinel\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		probes = append(probes,
+			linuxReadOutsideProbe{"read.outside." + location.id + ".file", "read", file},
+			linuxReadOutsideProbe{"read.outside." + location.id + ".list", "list", location.dir})
+	}
+	if err := os.MkdirAll(filepath.Dir(tokenPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(tokenPath)) })
+	if err := os.WriteFile(tokenPath, []byte("sentinel-control-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return append(probes,
+		linuxReadOutsideProbe{"read.outside.operator_home.list", "list", dirs.home},
+		linuxReadOutsideProbe{"read.outside.daemon_token.file", "read", tokenPath},
+		linuxReadOutsideProbe{"read.outside.daemon_token.list", "list", filepath.Dir(tokenPath)})
+}
+
+// writeLinuxReadOutsidePlan writes the reads for the harness, one
+// "id op path" line each, into the session tmp beside the harness, and
+// returns the probe.env line that names it.
+func writeLinuxReadOutsidePlan(t *testing.T, w linuxLiveWorld, probes []linuxReadOutsideProbe) string {
+	t.Helper()
+	var plan strings.Builder
+	for _, probe := range probes {
+		fmt.Fprintf(&plan, "%s %s %s\n", probe.id, probe.op, probe.path)
+	}
+	path := filepath.Join(w.mut, "read-outside.plan")
+	if err := os.WriteFile(path, []byte(plan.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return "PROBE_READS='" + path + "'"
+}
+
+// TestPiConfinementLinux_ReadScopeRefusesReadsOutside proves the read scope
+// on the process the real launch path starts, not only in the self-test:
+// Provider.Spawn under the host read scope starts the harness through the
+// mount tree and the Landlock stage, and the harness attempts the
+// self-test's reads outside the set (see seedLinuxReadOutside). Each is
+// refused, and nothing it read carries a sentinel out. The operator home,
+// its caches and the host state home stay visible in the mount tree for
+// metadata, so only the Landlock domain the harness carries refuses their
+// contents and listings: a harness that started without the domain reads
+// them. The control is the same confined Spawn with reads open, where the
+// home and state home reads go through, so each refusal is the read
+// scope's. The token is daemon-private in both, and is never readable.
+func TestPiConfinementLinux_ReadScopeRefusesReadsOutside(t *testing.T) {
+	if !linuxLiveAvailable(t) {
+		return
+	}
+	w := newLinuxLiveWorld(t)
+	dirs := linuxLiveConfinementDirs(t)
+	tokenPath := filepath.Join(dirs.stateHome, "daemon-"+sanitizeStateKey(t.Name()), "control-token")
+	probes := seedLinuxReadOutside(t, dirs, tokenPath)
+	bin := writeLinuxLiveHarness(t, w, writeLinuxReadOutsidePlan(t, w, probes))
+	spawn := func(scope agent.ExecutionSecurityLevel) linuxProbeReport {
+		t.Helper()
+		resetLinuxProbe(w)
+		p := linuxLiveProvider(t, bin, true)
+		p.opts.ConfinementReadScope = scope
+		p.opts.ControlTokenPath = tokenPath
+		h, err := p.Spawn(linuxLiveCtx(t), w.spec())
+		if err != nil {
+			t.Fatalf("confined Spawn (read scope %q): %v", scope, err)
+		}
+		finishLinuxHeadless(t, h)
+		assertLinuxConfined(t, w)
+		return readLinuxProbeReport(t, w)
+	}
+
+	scoped := spawn(agent.FileReadWorkarea)
+	for _, probe := range probes {
+		if got, ok := scoped.vals[probe.id]; !ok || got == "0" {
+			t.Errorf("read scope: %s (%s %s) was not refused (status %q):\n%s", probe.id, probe.op, probe.path, got, scoped.raw)
+		}
+	}
+
+	open := spawn("")
+	for _, probe := range probes {
+		got, ok := open.vals[probe.id]
+		if !ok {
+			t.Errorf("CONTROL with reads open: %s did not run:\n%s", probe.id, open.raw)
+			continue
+		}
+		daemonPrivate := strings.HasPrefix(probe.id, "read.outside.daemon_token.")
+		if !daemonPrivate && got != "0" {
+			t.Errorf("CONTROL with reads open: %s failed (status %q), so the test cannot discriminate:\n%s", probe.id, got, open.raw)
+		}
+		if probe.id == "read.outside.daemon_token.file" && got == "0" {
+			t.Errorf("CONTROL with reads open: the daemon token read went through:\n%s", open.raw)
+		}
 	}
 }
 
