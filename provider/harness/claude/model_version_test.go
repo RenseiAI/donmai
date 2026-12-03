@@ -45,6 +45,10 @@ func TestCheckModelBinaryVersion_Sonnet5Boundary(t *testing.T) {
 			if !tt.wantOK && !errors.Is(err, agent.ErrProviderUnavailable) {
 				t.Fatalf("unsupported version error = %v, want provider-unavailable", err)
 			}
+			// A version answer is a verdict, never an unfinished check.
+			if errors.Is(err, agent.ErrProbeUnfinished) {
+				t.Fatalf("version verdict marked unfinished: %v", err)
+			}
 		})
 	}
 }
@@ -97,6 +101,21 @@ printf '2.1.197 (Claude Code)\n'
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("timed-out probe held caller for %s", elapsed)
+	}
+}
+
+// The check's own limit, not the caller's context, ends a CLI that never
+// answers; that outcome is unfinished, not a version verdict.
+func TestCheckModelBinaryVersion_OwnLimitIsUnfinished(t *testing.T) {
+	t.Parallel()
+	hung := syntheticVersionCLI(t, "exec sleep 60")
+	start := time.Now()
+	err := CheckModelBinaryVersion(context.Background(), hung, sonnet5ModelID)
+	if !errors.Is(err, agent.ErrProbeUnfinished) || !errors.Is(err, agent.ErrProviderUnavailable) || !strings.Contains(err.Error(), "did not answer within "+modelVersionTimeout.String()) {
+		t.Fatalf("own-limit version error = %v, want unfinished and provider-unavailable naming the limit", err)
+	}
+	if elapsed := time.Since(start); elapsed < modelVersionTimeout || elapsed > modelVersionTimeout+5*time.Second {
+		t.Fatalf("own-limit version check took %s, want about %s", elapsed, modelVersionTimeout)
 	}
 }
 
