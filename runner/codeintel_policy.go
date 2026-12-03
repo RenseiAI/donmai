@@ -26,10 +26,7 @@ func translateSpecForCodeIntelDelivery(qw QueuedWork, caps agent.Capabilities, i
 		return agent.Spec{}, fmt.Errorf("runner: project native code-intelligence policy: %w", err)
 	}
 	policy := legacySpecToolPolicy(qw, caps)
-	policy.DisallowedTools = append(policy.DisallowedTools, additionalDisallowed...)
-	if qw.isInterview() {
-		policy.DisallowedTools = append(policy.DisallowedTools, "AskUserQuestion", "Write", "Edit", "Task", "Bash")
-	}
+	policy.DisallowedTools = append(policy.DisallowedTools, postTranslationDisallows(additionalDisallowed, qw.isInterview())...)
 	var err error
 	policy.AllowedTools, err = normalizeNativePolicyList(policy.AllowedTools)
 	if err != nil {
@@ -94,18 +91,41 @@ func normalizeNativePolicyList(values []string) ([]string, error) {
 	return out, nil
 }
 
-func appendPostTranslationDisallows(spec *agent.Spec, caps agent.Capabilities, additional []string, interview bool) {
-	if len(additional) > 0 {
-		spec.DisallowedTools = append(spec.DisallowedTools, additional...)
-		if caps.NeedsPermissionConfig && !caps.AcceptsAllowedToolsList {
-			if spec.PermissionConfig == nil {
-				spec.PermissionConfig = &agent.PermissionConfig{}
-			}
-			spec.PermissionConfig.DisallowPatterns = append(spec.PermissionConfig.DisallowPatterns, additional...)
-		}
-	}
+// interviewDisallowedTools are withheld from every interview session: it asks
+// its questions by ending its turn, never through a tool, and it changes no
+// file, delegates nothing and runs no command.
+var interviewDisallowedTools = []string{"AskUserQuestion", "Write", "Edit", "Task", "Bash"}
+
+// postTranslationDisallows is the deny tail both translation paths add after
+// the runner defaults and the work's own denies: the additional denies, then
+// the interview denies for an interview session.
+func postTranslationDisallows(additional []string, interview bool) []string {
+	out := append([]string(nil), additional...)
 	if interview {
-		spec.DisallowedTools = append(spec.DisallowedTools, "AskUserQuestion", "Write", "Edit", "Task", "Bash")
+		out = append(out, interviewDisallowedTools...)
+	}
+	return out
+}
+
+// appendPostTranslationDisallows adds the deny tail (postTranslationDisallows)
+// to a Spec translateSpec already built. The tail always reaches the flat
+// DisallowedTools list. On a harness that enforces through PermissionConfig
+// instead (NeedsPermissionConfig without AcceptsAllowedToolsList), which never
+// reads the flat list, the tail is also appended to
+// PermissionConfig.DisallowPatterns, so that list ends in the same order the
+// native-policy path produces: runner defaults, the work's own denies, the
+// additional denies, then the interview denies.
+func appendPostTranslationDisallows(spec *agent.Spec, caps agent.Capabilities, additional []string, interview bool) {
+	tail := postTranslationDisallows(additional, interview)
+	if len(tail) == 0 {
+		return
+	}
+	spec.DisallowedTools = append(spec.DisallowedTools, tail...)
+	if caps.NeedsPermissionConfig && !caps.AcceptsAllowedToolsList {
+		if spec.PermissionConfig == nil {
+			spec.PermissionConfig = &agent.PermissionConfig{}
+		}
+		spec.PermissionConfig.DisallowPatterns = append(spec.PermissionConfig.DisallowPatterns, tail...)
 	}
 }
 
