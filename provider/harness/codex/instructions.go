@@ -134,9 +134,10 @@ func effectiveSettings(spec agent.Spec, response json.RawMessage) (agent.Effecti
 	}
 	if readOnlyShell(spec) {
 		// SandboxPolicy carries networkAccess as a boolean (default false) or,
-		// for an external sandbox, "restricted" / "enabled".
+		// for an external sandbox, "restricted" / "enabled"; full access has
+		// no field and no network restriction.
 		network := "off"
-		if access := string(sandbox.NetworkAccess); access == "true" || access == `"enabled"` {
+		if access := string(sandbox.NetworkAccess); access == "true" || access == `"enabled"` || sandbox.Type == "dangerFullAccess" {
 			network = "on"
 		}
 		settings = append(settings,

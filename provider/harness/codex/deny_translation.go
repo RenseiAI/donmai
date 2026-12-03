@@ -21,13 +21,17 @@ import (
 //
 //   - a bare Bash deny ("Bash", "Bash()", "Bash(*)") means "run no command",
 //     but Codex has no file-reading tool other than its shell, while the
-//     Claude grammar keeps reading in separate tools (Read, Grep, Glob). So
-//     when the two lists still admit reading (no bare Read deny, and either no
-//     allow list or one that names Read, Grep or Glob), the shell stays on and
-//     the sandbox is forced to read-only with no network on thread/start,
-//     thread/resume and every turn/start, whatever Spec.SandboxLevel asks for.
-//     When reading is not admitted either, the shell tool is turned off
-//     (features.shell_tool);
+//     Claude grammar keeps reading in separate tools (Read, Grep, Glob). A
+//     read-only shell reads everything the host user can read, so it opens
+//     only when the lists clearly allow unrestricted reading: the deny list
+//     holds no Read entry of any form (bare, "Read()", "Read(*)", "Read(**)"
+//     or path-scoped, since a scoped read deny cannot be enforced inside a
+//     Codex shell), and the allow list is empty, names bare Read, or is "*".
+//     Then the shell stays on and the sandbox is forced to read-only with no
+//     network on thread/start, thread/resume and every turn/start, whatever
+//     Spec.SandboxLevel asks for. In every other case (a Read deny, or an
+//     allow list naming only a path-scoped Read(...), Grep or Glob) the shell
+//     tool is turned off (features.shell_tool);
 //   - a command prefix becomes an exec-policy prefix_rule with decision
 //     "forbidden" in the private CODEX_HOME's rules directory. An exact command
 //     becomes a "prompt" rule, so the bridge's exact match decides it instead
@@ -41,11 +45,15 @@ import (
 // restricted below; and the app-server validates the thread config.
 //
 // Residual risk, which no Codex setting closes:
-//   - a read-only shell (bare Bash deny with reading admitted) can still read
-//     anything the host lets the user read, not only the paths a Read, Grep or
-//     Glob allow names, and can still run any program that needs no write and
-//     no network. The approval bridge declines every command and file change
-//     Codex asks about, so no request leaves the sandbox;
+//   - a read-only shell (bare Bash deny with unrestricted reading allowed) can
+//     still read anything the host user can read, and can still run any
+//     program that needs no write and no network. It can print the process
+//     environment (any key injected into the session's environment) and
+//     anything it reads into the transcript. MCP tools and Codex's own web
+//     search are not covered by the sandbox's network setting. The approval
+//     bridge declines every command request (bare Bash deny); it declines a
+//     file change when the lists deny Write or Edit, as a read-only session's
+//     lists do; otherwise the bridge follows the lists;
 //   - prefix rules match tokens, so "git push*" does not block "git pushx",
 //     and nothing blocks a program reached through its own global options
 //     ("git -C dir push");
@@ -111,7 +119,7 @@ var (
 	bareBashReadOnly = DenyTranslation{
 		Status:    DenyApproximated,
 		Mechanism: "read-only sandbox without network (thread/start and thread/resume sandbox=read-only, turn/start sandboxPolicy readOnly, networkAccess=false)",
-		Note:      "Codex reads files only through its shell, so the shell stays on; commands that need no write and no network still run, and the approval bridge declines every command Codex asks about",
+		Note:      "Codex reads files only through its shell and the lists allow unrestricted reading, so the shell stays on: it can read any file the host user can read and run commands that need no write and no network; the approval bridge declines every command Codex asks about",
 	}
 )
 
@@ -199,12 +207,14 @@ func isBareBashDeny(pattern string) bool {
 	return name == "Bash" && (!scoped || arg == "" || arg == "*")
 }
 
-// readingAdmitted reports whether the lists, read in the Claude grammar, still
-// let the session read files: no bare Read deny, and either no allow list (no
-// allow gate) or one that names Read, Grep or Glob, bare or path-scoped.
+// readingAdmitted reports whether the lists, read in the Claude grammar,
+// clearly allow unrestricted reading, the only reading a Codex shell can
+// offer: the deny list holds no Read entry of any form (bare or scoped), and
+// the allow list is empty (no allow gate), names bare Read, or is "*". An
+// allow list naming only a path-scoped Read(...), Grep or Glob does not.
 func readingAdmitted(cfg *agent.PermissionConfig) bool {
 	for _, deny := range cfg.DisallowPatterns {
-		if strings.TrimSpace(deny) == "Read" {
+		if name, _, _ := splitToolPattern(strings.TrimSpace(deny)); name == "Read" {
 			return false
 		}
 	}
@@ -212,8 +222,7 @@ func readingAdmitted(cfg *agent.PermissionConfig) bool {
 		return true
 	}
 	for _, allow := range cfg.AllowPatterns {
-		switch name, _, _ := splitToolPattern(strings.TrimSpace(allow)); name {
-		case "Read", "Grep", "Glob":
+		if allow = strings.TrimSpace(allow); allow == "Read" || allow == "*" {
 			return true
 		}
 	}

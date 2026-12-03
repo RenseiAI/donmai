@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/codeintelcontract"
@@ -290,11 +291,109 @@ func TestCodexReadOnlyResearchSession_RecordStatesTheApproximation(t *testing.T)
 	}) {
 		t.Errorf("open network not flagged: %+v", ev.Settings)
 	}
+	// A full-access response carries no networkAccess field and no network
+	// restriction: the row reads on, a mismatch.
+	resp["sandbox"] = map[string]any{"type": "dangerFullAccess"}
+	raw, _ = json.Marshal(resp)
+	if ev, _ := effectiveSettings(spec, raw); !slices.ContainsFunc(ev.Settings, func(s agent.EffectiveSetting) bool {
+		return s.Setting == effectiveSettingNetwork && s.Applied == "on" && s.Mismatch
+	}) {
+		t.Errorf("full-access response not flagged as network on: %+v", ev.Settings)
+	}
 	// Sessions without a read-only shell keep the four rows they always had.
 	plain := spec
 	plain.PermissionConfig = nil
 	if ev, _ := effectiveSettings(plain, raw); len(ev.Settings) != 4 {
 		t.Errorf("plain session settings = %+v; want 4 rows", ev.Settings)
+	}
+}
+
+// TestCodexReadOnlyShellOpensOnlyForUnrestrictedReading: a read-only shell
+// reads everything the host user can read, so a bare Bash deny keeps it only
+// when the lists clearly allow unrestricted reading: no Read deny of any form,
+// and no allow list, a bare Read allow or "*". Every other case keeps the
+// shell off. The allow and deny entries are matched by tool name.
+func TestCodexReadOnlyShellOpensOnlyForUnrestrictedReading(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		allow     []string
+		deny      []string
+		readShell bool
+	}{
+		{name: "no allow list", readShell: true},
+		{name: "allow bare Read", allow: []string{"Edit", "Read"}, readShell: true},
+		{name: "allow *", allow: []string{"*"}, readShell: true},
+		{name: "allow Grep beside bare Read", allow: []string{"Grep", "Read"}, readShell: true},
+		{name: "deny bare Read", allow: []string{"Read"}, deny: []string{"Read"}},
+		{name: "deny Read()", allow: []string{"Read"}, deny: []string{"Read()"}},
+		{name: "deny Read(*)", allow: []string{"Read"}, deny: []string{"Read(*)"}},
+		{name: "deny Read(**)", deny: []string{"Read(**)"}},
+		{name: "deny a scoped Read", allow: []string{"Read"}, deny: []string{"Read(~/.ssh/**)"}},
+		{name: "allow only Grep", allow: []string{"Grep"}},
+		{name: "allow only Glob", allow: []string{"Glob"}},
+		{name: "allow only a scoped Read", allow: []string{"Read(docs/**)"}},
+		{name: "allow a Read-prefixed tool name", allow: []string{"ReadMcpResource"}},
+		{name: "allow no read tool", allow: []string{"Edit", "WebFetch"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spec := withAllow(denySpec(agent.SandboxWorkspaceWrite, append([]string{"Bash"}, tc.deny...)...), tc.allow...)
+			plan := NewSpawnPlan(spec)
+			if plan.DenyErr != nil {
+				t.Fatalf("DenyErr = %v", plan.DenyErr)
+			}
+			_, shellOff := plan.ThreadStart["config"]
+			sandbox := plan.ThreadStart["sandbox"]
+			if tc.readShell && (shellOff || sandbox != "read-only") {
+				t.Errorf("config %v, sandbox %v; want the shell on under read-only", plan.ThreadStart["config"], sandbox)
+			}
+			if !tc.readShell && (!shellOff || sandbox != "workspace-write") {
+				t.Errorf("config %v, sandbox %v; want the shell off and the requested sandbox", plan.ThreadStart["config"], sandbox)
+			}
+		})
+	}
+}
+
+// TestCodexReadOnlyResearchSession_WireStartAndResumeStayReadOnly drives
+// Spawn and Resume against the fake app-server and reads the requests as they
+// arrived: thread/start and thread/resume carry sandbox read-only and no shell
+// switch, and every turn/start carries the read-only policy without network.
+func TestCodexReadOnlyResearchSession_WireStartAndResumeStayReadOnly(t *testing.T) {
+	t.Parallel()
+	p, fs := newSkillProvider(t, nil)
+	spec := agent.Spec{Prompt: "go", Cwd: t.TempDir(), Model: "gpt-5.6-sol", SandboxLevel: agent.SandboxFullAccess, Autonomous: true, PermissionConfig: readOnlySessionPermissions()}
+	h, err := p.Spawn(t.Context(), spec)
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	_ = drainEvents(t, h.Events(), 5*time.Second)
+	r, err := p.Resume(t.Context(), "thread-S", spec)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	_ = drainEvents(t, r.Events(), 5*time.Second)
+
+	for _, method := range []string{"thread/start", "thread/resume"} {
+		sent := recordedParams(fs, method)
+		if len(sent) != 1 {
+			t.Fatalf("%s sent %d times, want 1", method, len(sent))
+		}
+		if got := sent[0]["sandbox"]; got != "read-only" {
+			t.Errorf("%s sandbox = %v, want read-only: %v", method, got, sent[0])
+		}
+		if config, ok := sent[0]["config"]; ok {
+			t.Errorf("%s config = %v; the shell tool must stay on", method, config)
+		}
+	}
+	turns := recordedParams(fs, "turn/start")
+	if len(turns) != 2 {
+		t.Fatalf("turn/start count = %d, want 2 (spawn + resume)", len(turns))
+	}
+	for i, params := range turns {
+		if got := params["sandboxPolicy"]; !reflect.DeepEqual(got, map[string]any{"type": "readOnly", "networkAccess": false}) {
+			t.Errorf("turn/start #%d sandboxPolicy = %v, want readOnly without network", i+1, got)
+		}
 	}
 }
 
