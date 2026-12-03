@@ -954,6 +954,20 @@ type HostObservationMark struct {
 	Slot    string `json:"slot"`
 	New     bool   `json:"new"`
 	Enabled bool   `json:"enabled"`
+	// Refused is set while the login's account is refused: the daemon
+	// runs its program again only for a rescan that asks to retry it.
+	Refused bool `json:"refused,omitempty"`
+}
+
+// HostObservationsScan is the body of a local rescan
+// (POST /api/daemon/observations/scan).
+type HostObservationsScan struct {
+	// Kinds limits the scan; empty scans every kind.
+	Kinds []string `json:"kinds"`
+	// RetryRefused also runs the program of a login whose account the
+	// program refused, for use after the account was fixed. Only the
+	// local control API accepts it.
+	RetryRefused bool `json:"retryRefused,omitempty"`
 }
 
 // SessionChatReadinessVersion is the only chat-readiness wire version the

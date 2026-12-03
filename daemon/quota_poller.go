@@ -46,6 +46,12 @@ func (d *Daemon) quotaProbes() map[string]quotaProbeFunc {
 	if bin := d.opts.QuotaProbeBinaries[agent.UsageHarnessMuse]; bin != "" {
 		probes[agent.UsageHarnessMuse] = museQuotaProbe(bin)
 	}
+	// Antigravity has no periodic read unless the operator sets
+	// harness.antigravity.usageReadIntervalSeconds; scans and session
+	// starts read it regardless (antigravity_observation.go).
+	if d.antigravityProgram() != "" && d.antigravityReadInterval() > 0 {
+		probes[agent.UsageHarnessAntigravity] = d.antigravityQuotaProbe()
+	}
 	return probes
 }
 
@@ -438,6 +444,11 @@ func museQuotaProbe(binary string) quotaProbeFunc {
 type quotaPoller struct {
 	quota  *quotaState
 	probes map[string]quotaProbeFunc
+	// antigravityInterval is the configured Antigravity read interval. The
+	// Antigravity probe is never due while it is zero; its first read is
+	// one interval after Start (antigravityFrom).
+	antigravityInterval time.Duration
+	antigravityFrom     time.Time
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -468,6 +479,7 @@ func (p *quotaPoller) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
 	p.running = true
+	p.antigravityFrom = time.Now()
 	p.mu.Unlock()
 
 	go p.loop(ctx)
@@ -519,7 +531,17 @@ func (p *quotaPoller) loop(ctx context.Context) {
 func (p *quotaPoller) untilNextDue(now time.Time) time.Duration {
 	earliest := time.Time{}
 	for harness := range p.probes {
-		if due := p.quota.quotaProbeDueAt(harness, now); due.IsZero() {
+		var due time.Time
+		if harness == agent.UsageHarnessAntigravity {
+			at, scheduled := p.quota.antigravityDueAt(now, p.antigravityFrom, p.antigravityInterval)
+			if !scheduled {
+				continue
+			}
+			due = at
+		} else {
+			due = p.quota.quotaProbeDueAt(harness, now)
+		}
+		if due.IsZero() {
 			return 0
 		} else if earliest.IsZero() || due.Before(earliest) {
 			earliest = due
@@ -536,7 +558,9 @@ func (p *quotaPoller) untilNextDue(now time.Time) time.Duration {
 }
 
 // probeDue runs one attempt per due harness. Claude and codex get a fresh
-// per-slot timeout from the scan context; others share one per-attempt timeout.
+// per-slot timeout from the scan context; Antigravity's probe only starts
+// its read, which the adapter's own usage time limit bounds; others share
+// one per-attempt timeout.
 func (p *quotaPoller) probeDue(ctx context.Context) {
 	now := time.Now()
 	for harness, probe := range p.probes {
@@ -551,6 +575,9 @@ func (p *quotaPoller) probeDue(ctx context.Context) {
 			due = p.quota.claudeProbeDue(now)
 		case agent.UsageHarnessMuse:
 			due = p.quota.museProbeDue(now)
+		case agent.UsageHarnessAntigravity:
+			at, scheduled := p.quota.antigravityDueAt(now, p.antigravityFrom, p.antigravityInterval)
+			due = scheduled && at.IsZero()
 		default:
 			continue
 		}
@@ -560,7 +587,7 @@ func (p *quotaPoller) probeDue(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if harness == agent.UsageHarnessClaude || harness == agent.UsageHarnessCodex {
+		if harness == agent.UsageHarnessClaude || harness == agent.UsageHarnessCodex || harness == agent.UsageHarnessAntigravity {
 			probe(ctx, p.quota)
 		} else {
 			attemptCtx, cancel := context.WithTimeout(ctx, quotaProbeTimeout)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -141,6 +142,9 @@ type Config struct {
 	// Config (not on KitConfig) because the trust mode applies across
 	// all plugin families per 015-plugin-spec.md § "Auth + trust".
 	Trust TrustConfig `yaml:"trust,omitempty"        json:"trust,omitempty"`
+	// Harness holds per-harness host settings (see HarnessConfig and
+	// daemon/README.md). Optional; the zero value changes nothing.
+	Harness HarnessConfig `yaml:"harness,omitempty" json:"harness,omitempty"`
 	// unknownFields holds top-level daemon.yaml keys the Config struct
 	// does not declare, captured verbatim at load time and merged back
 	// at write time so embedding binaries can share the file without
@@ -672,6 +676,39 @@ type KitConfig struct {
 // DefaultConfigPath returns the path to daemon.yaml under ~/.donmai/.
 func DefaultConfigPath() string {
 	return statepath.Resolve("daemon.yaml", "/tmp/.donmai/daemon.yaml")
+}
+
+// Bounds of harness.antigravity.usageReadIntervalSeconds: no more often
+// than antigravityReadGap, and no longer than a time.Duration holds.
+const (
+	antigravityMinReadIntervalSeconds = int64(antigravityReadGap / time.Second)
+	antigravityMaxReadIntervalSeconds = int64(math.MaxInt64 / int64(time.Second))
+)
+
+// HarnessConfig holds per-harness host settings.
+type HarnessConfig struct {
+	// Antigravity configures the host's Antigravity program.
+	Antigravity AntigravityHarnessConfig `yaml:"antigravity,omitempty" json:"antigravity,omitempty"`
+}
+
+// AntigravityHarnessConfig configures where the host's Antigravity program
+// is and how often the daemon reads its login and usage. The zero value
+// finds the program as `agy` on PATH and reads only on demand (an
+// observations scan) and when an Antigravity session starts.
+type AntigravityHarnessConfig struct {
+	// BinaryPath is the absolute path of the installed program. Empty
+	// means `agy` on PATH. The daemon's usage read uses it, and the daemon
+	// states it to every worker it spawns (DONMAI_ANTIGRAVITY_PROGRAM), so
+	// a session's provider runs the same program. Read at daemon start.
+	BinaryPath string `yaml:"binaryPath,omitempty" json:"binaryPath,omitempty"`
+	// UsageReadIntervalSeconds turns on a periodic login and usage read
+	// every this many seconds, the first one interval after the daemon
+	// starts. Absent or zero means no periodic read: the program is read
+	// only on demand and when a session starts. There is no default
+	// interval. A value is refused below 300 (the contract's five-minute
+	// refresh bound) or above the largest duration the daemon can hold.
+	// Read at daemon start.
+	UsageReadIntervalSeconds int64 `yaml:"usageReadIntervalSeconds,omitempty" json:"usageReadIntervalSeconds,omitempty"`
 }
 
 // RepoKeeperConfig configures the per-host repository keeper. The zero value
@@ -1354,6 +1391,12 @@ func validateConfig(c *Config) error {
 	case "", TrustModePermissive, TrustModeSignedByAllowlist, TrustModeAttested:
 	default:
 		return fmt.Errorf("trust.mode invalid: %q (want permissive | signed-by-allowlist | attested)", c.Trust.Mode)
+	}
+	if p := c.Harness.Antigravity.BinaryPath; p != "" && !filepath.IsAbs(p) {
+		return errors.New("harness.antigravity.binaryPath must be an absolute path")
+	}
+	if s := c.Harness.Antigravity.UsageReadIntervalSeconds; s != 0 && (s < antigravityMinReadIntervalSeconds || s > antigravityMaxReadIntervalSeconds) {
+		return fmt.Errorf("harness.antigravity.usageReadIntervalSeconds must be 0 (no periodic read) or between %d and %d", antigravityMinReadIntervalSeconds, antigravityMaxReadIntervalSeconds)
 	}
 	for harness, homes := range c.QuotaProbeHomes {
 		if harness != "claude" && harness != "codex" {

@@ -49,6 +49,10 @@ type ObservationMark struct {
 	observation.Ref
 	New     bool `json:"new"`
 	Enabled bool `json:"enabled"`
+	// Refused is set while the login's account is refused: the daemon
+	// runs its program again only for a local rescan that asks to retry
+	// it (retryRefused).
+	Refused bool `json:"refused,omitempty"`
 }
 
 // ObservationScanResult is the body of the observations read and scan
@@ -169,7 +173,10 @@ func (s *observationScanner) interval() time.Duration {
 
 // ScanObservations runs a full scan of kinds (all kinds when empty) now:
 // it probes the declared Codex homes plus the default home of every other
-// quota harness, then reports what the probes found. Claude stays
+// quota harness, asks for the Antigravity login's read when its program
+// is known (the slot decides whether the program runs; only the local
+// rescan may run it past its gap or a refusal), then reports what the
+// probes found. Claude stays
 // default-only; its extras are never published. Each Codex slot is tracked
 // separately, so a blocked extra marks only itself timed out and never
 // downgrades an already-verified default.
@@ -200,8 +207,13 @@ func (d *Daemon) ScanObservations(ctx context.Context, kinds []string) (*Observa
 	if probes == nil {
 		report, err = d.scanObservationsProduction(ctx, timeout)
 	} else {
+		agyCtx, agyCancel := context.WithTimeout(ctx, timeout)
+		agyDone := make(chan bool, 1)
+		go func() { agyDone <- d.scanAntigravity(agyCtx) }()
 		timedOut := runObservationProbes(ctx, d.quota, probes, timeout)
-		report, err = d.observationReport(time.Now(), timedOut)
+		agyCompleted := <-agyDone
+		agyCancel()
+		report, err = d.observationReportTimedOut(time.Now(), timedOut, !agyCompleted)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -231,10 +243,17 @@ func (d *Daemon) ObservationsNow() (*ObservationScanResult, error) {
 // not nil, when no slot holds quota state. timedOut applies to every slot;
 // production scans use scanObservationsProduction for per-slot timeouts.
 func (d *Daemon) observationReport(now time.Time, timedOut bool) (*observation.Report, error) {
+	return d.observationReportTimedOut(now, timedOut, timedOut)
+}
+
+// observationReportTimedOut is observationReport with the Antigravity
+// slot's timeout apart from the others'.
+func (d *Daemon) observationReportTimedOut(now time.Time, timedOut, antigravityTimedOut bool) (*observation.Report, error) {
 	slots := d.observationSlots()
-	if timedOut {
-		for i := range slots {
-			slots[i].timedOut = true
+	for i := range slots {
+		slots[i].timedOut = timedOut
+		if slots[i].antigravity {
+			slots[i].timedOut = antigravityTimedOut
 		}
 	}
 	report, err := subscriptionLoginReport(slots, now)
@@ -249,6 +268,9 @@ func (d *Daemon) observationReport(now time.Time, timedOut bool) (*observation.R
 
 // scanCodexSlotKey identifies one Codex slot's scan probe.
 func scanCodexSlotKey(homeKey string) string { return "codex-slot\x00" + homeKey }
+
+// scanAntigravityKey identifies the Antigravity read of a scan.
+const scanAntigravityKey = "antigravity-slot"
 
 // scanObservationsProduction probes the declared Codex homes per slot plus
 // the default home of every other harness, under the scan deadline. Each
@@ -302,6 +324,18 @@ func (d *Daemon) scanObservationsProduction(ctx context.Context, timeout time.Du
 			}
 		}(slot)
 	}
+	// The Antigravity login joins every scan under the same deadline and
+	// times out on its own slot. Whether the scan runs the program is the
+	// slot's own rule (antigravity_observation.go).
+	if d.antigravityProgram() != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if d.scanAntigravity(scanCtx) {
+				mark(scanAntigravityKey)
+			}
+		}()
+	}
 	for harness, probe := range generic {
 		wg.Add(1)
 		go func(h string, p quotaProbeFunc) {
@@ -335,6 +369,10 @@ func (d *Daemon) scanObservationsProduction(ctx context.Context, timeout time.Du
 		slots[0].timedOut = defTimedOut
 	}
 	for i := 1; i < len(slots); i++ {
+		if slots[i].antigravity {
+			slots[i].timedOut = !completed[scanAntigravityKey]
+			continue
+		}
 		if !completed[scanCodexSlotKey(slots[i].configHome)] {
 			slots[i].timedOut = true
 		}
@@ -355,7 +393,11 @@ func (d *Daemon) markObservations(report *observation.Report) *ObservationScanRe
 	out := &ObservationScanResult{Report: report, Marks: []ObservationMark{}}
 	for _, it := range report.Items {
 		ref := it.Ref()
-		out.Marks = append(out.Marks, ObservationMark{Ref: ref, New: !d.observationScan.previous[ref], Enabled: d.observationEnabled(it)})
+		harness := observationHarness(it)
+		out.Marks = append(out.Marks, ObservationMark{
+			Ref: ref, New: !d.observationScan.previous[ref], Enabled: d.observationEnabled(it),
+			Refused: harness == agent.UsageHarnessAntigravity && d.quota != nil && d.quota.antigravityRefused(),
+		})
 	}
 	return out
 }
@@ -363,6 +405,13 @@ func (d *Daemon) markObservations(report *observation.Report) *ObservationScanRe
 // observationEnabled is the local enabled flag: false only when
 // daemon.yaml disables the item's (kind, slot, harness).
 func (d *Daemon) observationEnabled(it observation.Item) bool {
+	ref := it.Ref()
+	local, ok := d.localObservationItem(observationSlotKey{ref.Kind, ref.Slot, observationHarness(it)})
+	return !ok || !local.Disabled
+}
+
+// observationHarness is the item's harness attribute, "" when it has none.
+func observationHarness(it observation.Item) string {
 	var probe struct {
 		Attributes struct {
 			Harness string `json:"harness"`
@@ -370,11 +419,9 @@ func (d *Daemon) observationEnabled(it observation.Item) bool {
 	}
 	raw, err := json.Marshal(it)
 	if err != nil || json.Unmarshal(raw, &probe) != nil {
-		return true
+		return ""
 	}
-	ref := it.Ref()
-	local, ok := d.localObservationItem(observationSlotKey{ref.Kind, ref.Slot, probe.Attributes.Harness})
-	return !ok || !local.Disabled
+	return probe.Attributes.Harness
 }
 
 // runObservationProbes runs every probe at once and reports whether the
@@ -796,6 +843,9 @@ func (s *Server) handleObservations(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleObservationScan(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Kinds []string `json:"kinds"`
+		// RetryRefused also runs the program of a login whose account
+		// the program refused. Only this local API accepts it.
+		RetryRefused bool `json:"retryRefused"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
@@ -808,7 +858,8 @@ func (s *Server) handleObservationScan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid scan request: trailing data after the JSON object"})
 		return
 	}
-	result, err := s.daemon.ScanObservations(r.Context(), body.Kinds)
+	// The local rescan is the one a person asks for on the host itself.
+	result, err := s.daemon.ScanObservations(withLocalRescan(r.Context(), body.RetryRefused), body.Kinds)
 	var limited *observationScanLimitedError
 	switch {
 	case errors.As(err, &limited):

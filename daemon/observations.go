@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -20,6 +21,10 @@ type quotaSlot struct {
 	accounts       []agent.UsageAccount
 	accessPrograms []observation.AccessProgram
 	timedOut       bool
+	// antigravity marks the Antigravity login's own slot. It is the
+	// default config home too, but a scan times it out on its own, so a
+	// hung program never downgrades the other harnesses' items.
+	antigravity bool
 }
 
 // subscriptionProviders maps a quota harness onto the subscription
@@ -28,12 +33,16 @@ var subscriptionProviders = map[string]string{
 	agent.UsageHarnessCodex:  observation.ProviderOpenAIChatGPT,
 	agent.UsageHarnessClaude: observation.ProviderAnthropicClaude,
 	agent.UsageHarnessMuse:   observation.ProviderMuse,
+	// Antigravity: the program's usage read reports no plan, so the item
+	// carries the provider without a plan or definition.
+	agent.UsageHarnessAntigravity: observation.ProviderGoogleAntigravity,
 }
 
 // observationSlots snapshots every quota slot exactly once under the quota
 // mutex: the default accounts plus the default Codex evidence stored with
-// that default projection (its public config home is empty), and each
-// declared extra joined by canonical home. Groups ride alongside quota so a
+// that default projection (its public config home is empty), each
+// declared extra joined by canonical home, and last the Antigravity login's
+// own slot when a read found the program. Groups ride alongside quota so a
 // scan, a cached read and the heartbeat never observe a torn pairing.
 func (d *Daemon) observationSlots() []quotaSlot {
 	if d == nil || d.quota == nil {
@@ -47,6 +56,10 @@ func (d *Daemon) observationSlots() []quotaSlot {
 	q := d.quota
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	var antigravity []quotaSlot
+	if account, ok := q.antigravity.account(); ok {
+		antigravity = []quotaSlot{{accounts: []agent.UsageAccount{account}, antigravity: true}}
+	}
 	var accounts []agent.UsageAccount
 	if q.codex != nil && q.codex.Unavailable == nil {
 		accounts = append(accounts, agent.UsageAccount{
@@ -73,7 +86,7 @@ func (d *Daemon) observationSlots() []quotaSlot {
 	defPrograms := copyAccessPrograms(q.codexPrograms)
 	slots := []quotaSlot{{accounts: accounts, accessPrograms: defPrograms}}
 	if len(plan) <= 1 {
-		return slots
+		return append(slots, antigravity...)
 	}
 	for _, slot := range plan[1:] {
 		if att, ok := q.codexAttempts[slot.key]; ok {
@@ -92,7 +105,7 @@ func (d *Daemon) observationSlots() []quotaSlot {
 			accounts:   []agent.UsageAccount{{Provider: agent.UsageHarnessCodex}},
 		})
 	}
-	return slots
+	return append(slots, antigravity...)
 }
 
 // ObservationReport composes the heartbeat observations field: a full
@@ -125,6 +138,14 @@ func subscriptionLoginReport(slots []quotaSlot, now time.Time) (*observation.Rep
 				programs = slot.accessPrograms
 			}
 			item, err := subscriptionLoginItem(slot.configHome, account, programs, now, slot.timedOut)
+			if errors.Is(err, observation.ErrWindowID) && account.Provider == agent.UsageHarnessAntigravity {
+				// The program names its own usage buckets. A bucket name
+				// the encoder refuses as a window id drops the windows,
+				// never the item or the rest of the report; any other
+				// encoding error stays an error.
+				account.Limits.Windows = nil
+				item, err = subscriptionLoginItem(slot.configHome, account, programs, now, slot.timedOut)
+			}
 			if err != nil {
 				return nil, err
 			}

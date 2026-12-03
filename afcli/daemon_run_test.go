@@ -777,12 +777,18 @@ func TestStartTerminalReplayLoopsDrainsBothKinds(t *testing.T) {
 }
 
 // TestResolveQuotaProbeBinaries_CodexClaudePathLookup pins the PATH
-// half of the production wiring: with fake codex and claude binaries
-// on PATH the resolver reports both paths, and with PATH pointing at
-// an empty dir it reports neither (no key, not an empty string).
+// half of the production wiring: with fake codex, claude and agy files
+// on PATH the resolver reports their paths, and with PATH pointing at
+// an empty dir it reports none (no key, not an empty string). The
+// resolver only looks the files up; nothing runs them. The Antigravity
+// lookup is replaced for the whole package (TestMain); this test alone
+// restores the real one, over its own PATH.
 func TestResolveQuotaProbeBinaries_CodexClaudePathLookup(t *testing.T) {
+	testLookup := lookAntigravityProgram
+	lookAntigravityProgram = realLookAntigravityProgram
+	t.Cleanup(func() { lookAntigravityProgram = testLookup })
 	dir := t.TempDir()
-	for _, name := range []string{"codex", "claude"} {
+	for _, name := range []string{"codex", "claude", "agy"} {
 		path := filepath.Join(dir, name)
 		if err := testexec.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // test fixture script
 			t.Fatalf("write fake %s CLI: %v", name, err)
@@ -798,6 +804,9 @@ func TestResolveQuotaProbeBinaries_CodexClaudePathLookup(t *testing.T) {
 	if got["claude"] != filepath.Join(dir, "claude") {
 		t.Errorf("claude probe binary = %q, want the PATH file", got["claude"])
 	}
+	if got["antigravity"] != filepath.Join(dir, "agy") {
+		t.Errorf("antigravity program = %q, want the PATH file", got["antigravity"])
+	}
 	t.Setenv("PATH", t.TempDir())
 	got = ResolveQuotaProbeBinaries()
 	if _, ok := got["codex"]; ok {
@@ -805,6 +814,9 @@ func TestResolveQuotaProbeBinaries_CodexClaudePathLookup(t *testing.T) {
 	}
 	if _, ok := got["claude"]; ok {
 		t.Errorf("claude probe binary = %q, want no key without a binary on PATH", got["claude"])
+	}
+	if _, ok := got["antigravity"]; ok {
+		t.Errorf("antigravity program = %q, want no key without the program on PATH", got["antigravity"])
 	}
 }
 

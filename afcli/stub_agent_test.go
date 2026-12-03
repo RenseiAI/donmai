@@ -2,6 +2,7 @@ package afcli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -28,6 +29,10 @@ import (
 // harness actually spawns.
 const stubAgentChildEnv = "DONMAI_TEST_STUB_AGENT_CHILD"
 
+// realLookAntigravityProgram is the production lookup, kept for the one
+// test that checks it over its own PATH.
+var realLookAntigravityProgram func() (string, error)
+
 func TestMain(m *testing.M) {
 	if os.Getenv(stubAgentChildEnv) == "1" {
 		os.Exit(runStubAgentChild())
@@ -37,6 +42,11 @@ func TestMain(m *testing.M) {
 	// machine: every registry the tests build finds it absent.
 	newAntigravityProvider = func(providerantigravity.Options) (*providerantigravity.Provider, error) {
 		return nil, fmt.Errorf("%w: the Antigravity program is never resolved in tests", agent.ErrProviderUnavailable)
+	}
+	// Nor does any `daemon run` a test starts find it on PATH.
+	realLookAntigravityProgram = lookAntigravityProgram
+	lookAntigravityProgram = func() (string, error) {
+		return "", errors.New("the Antigravity program is never looked up in tests")
 	}
 	code := m.Run()
 	cleanup()

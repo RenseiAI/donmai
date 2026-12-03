@@ -43,6 +43,10 @@ type quotaState struct {
 	// cannot mix the previous default identity and quota with the extra's
 	// groups.
 	codexPrograms []observation.AccessProgram
+
+	// antigravity is the Antigravity login's latest reading. Its reads
+	// and their schedule live in antigravity_observation.go.
+	antigravity antigravityLogin
 }
 
 type codexSlotAttempt struct {
@@ -111,6 +115,9 @@ func (q *quotaState) snapshot() []agent.UsageAccount {
 			Limits:    copyUsageLimits(q.muse),
 			AuthCheck: copyAuthCheck(q.museAuth),
 		})
+	}
+	if account, ok := q.antigravity.quotaAccount(); ok {
+		out = append(out, account)
 	}
 	return out
 }

@@ -209,6 +209,15 @@ type Options struct {
 	// (afcli/daemon_run.go) sets it under the state home.
 	ObservationPolicyDir string
 
+	// AntigravityStateDir holds the Antigravity login's persisted refusal
+	// (login-refused.json) and last program start (last-start.json), so a
+	// restarted daemon still runs no read of a refused account until a
+	// local rescan asks to retry it, and keeps the five-minute read gap. Empty (the default for every
+	// test and embedder that does not set it) keeps the refusal in memory
+	// only. The production entry point (afcli/daemon_run.go) sets it under
+	// the state home.
+	AntigravityStateDir string
+
 	// EnableSubscriptionWindowExhaustionRefusal arms the subscription-window
 	// exhaustion claim admission: the host-wide pre-claim gate consulted by
 	// claimSuspended and the per-item typed refusal in handlePollWorkItem.
@@ -602,6 +611,10 @@ type Daemon struct {
 	// policy (observations.policy), applied at claim time.
 	observationPolicies observationPolicies
 
+	// antigravityRuns is the Antigravity login's one read in flight and
+	// the daemon lifetime it runs under (antigravity_observation.go).
+	antigravityRuns antigravityRunner
+
 	// credentials is the single refresher every lane draws its worker identity
 	// from, constructed in Start once registration has produced one. A durable-
 	// session composition that lands after startup re-declares this daemon's
@@ -852,6 +865,7 @@ func New(opts Options) *Daemon {
 		})
 	}
 	d.loadObservationPolicies()
+	d.loadAntigravityState()
 	d.state.Store(StateStopped)
 	return d
 }
@@ -1878,6 +1892,14 @@ func (d *Daemon) Start(ctx context.Context) error {
 			spawnerOpts.BaseEnv[runtimeenv.MaxToolOutputBytesEnv] = strconv.Itoa(cfg.MaxToolOutputBytes)
 		}
 	}
+	// Carry the configured Antigravity program the same way, so a
+	// session's provider runs the program the daemon's usage read runs.
+	// Unset, the provider finds the program on PATH.
+	if program := cfg.Harness.Antigravity.BinaryPath; program != "" {
+		if _, ok := spawnerOpts.BaseEnv[runtimeenv.AntigravityProgramEnv]; !ok {
+			spawnerOpts.BaseEnv[runtimeenv.AntigravityProgramEnv] = program
+		}
+	}
 	// Tell every worker this daemon spawns where this daemon actually lives.
 	// Resolved per spawn rather than snapshotted here: the control listener may
 	// still be binding an ephemeral port at this point, and ControlURL is the
@@ -2069,6 +2091,8 @@ func (d *Daemon) Start(ctx context.Context) error {
 	// degenerate by construction; the recording exists primarily so
 	// the operator surface is honest end-to-end. (Wave 11 / S6a;
 	// ADR-2026-05-07-daemon-http-control-api.md §D4.)
+	// Read the Antigravity login when an Antigravity session starts.
+	d.spawner.On(d.readAntigravityAtSessionStart)
 	d.spawner.On(func(ev SessionEvent) {
 		if ev.Kind != SessionEventStarted || d.routingTraces == nil {
 			return
@@ -2284,6 +2308,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		// from live sessions fold in through the usage route while
 		// the probes are the authoritative refresh.
 		d.quotaPoller = newQuotaPoller(d.quota, d.quotaProbes())
+		d.quotaPoller.antigravityInterval = d.antigravityReadInterval()
 		d.quotaPoller.Start()
 
 		// Hourly orphan-sweep loop — the startup pass in sweepCodexOrphans
@@ -2920,6 +2945,9 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	// slot wait observe the scanner's context, pending requests fail closed,
 	// and the worker exits.
 	d.cancelObservationScans()
+	// An Antigravity read ends with the daemon: its program's process
+	// group is killed and its usage directory removed.
+	d.stopAntigravityReads()
 	d.mu.RLock()
 	reloadCancel := d.registrationReloadCancel
 	credentials := d.credentials

@@ -146,18 +146,22 @@ func TestBuildAgentRunRegistry_ForcedSuccessResolvesAllCanonical(t *testing.T) {
 // TestAntigravityCtorSendsTheEmbeddersIdentity pins the client identity the
 // Antigravity adapter announces: the embedding binary's own name and
 // version, else this binary's default name and the daemon version. It is
-// never another product's, and the session cannot choose it.
+// never another product's, and the session cannot choose it. The program
+// is the host's configured one (the daemon's harness.antigravity.binaryPath,
+// stated to the worker), else the one found on PATH.
 func TestAntigravityCtorSendsTheEmbeddersIdentity(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		hints agentRunCtorHints
-		want  acp.Implementation
+		hints   agentRunCtorHints
+		want    acp.Implementation
+		program string
 	}{
-		{agentRunCtorHints{ClientName: "embedder", ClientVersion: "1.2.3"}, acp.Implementation{Name: "embedder", Version: "1.2.3"}},
-		{agentRunCtorHints{}, acp.Implementation{Name: "donmai", Version: daemon.Version}},
+		{agentRunCtorHints{ClientName: "embedder", ClientVersion: "1.2.3"}, acp.Implementation{Name: "embedder", Version: "1.2.3"}, ""},
+		{agentRunCtorHints{}, acp.Implementation{Name: "donmai", Version: daemon.Version}, ""},
+		{agentRunCtorHints{AntigravityBinaryPath: "/opt/tools/agy"}, acp.Implementation{Name: "donmai", Version: daemon.Version}, "/opt/tools/agy"},
 	} {
-		if got := antigravityCtorOptions(tc.hints); got.ClientInfo != tc.want || got.BinaryPath != "" {
-			t.Errorf("antigravityCtorOptions(%+v) = %+v; want client %+v and the program found on PATH", tc.hints, got, tc.want)
+		if got := antigravityCtorOptions(tc.hints); got.ClientInfo != tc.want || got.BinaryPath != tc.program {
+			t.Errorf("antigravityCtorOptions(%+v) = %+v; want client %+v and program %q", tc.hints, got, tc.want, tc.program)
 		}
 	}
 }

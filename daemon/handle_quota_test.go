@@ -333,16 +333,23 @@ func TestDaemon_QuotaProbesDefaultDisabled(t *testing.T) {
 		t.Errorf("default quota probes = %d, want none without configured binaries", len(probes))
 	}
 	dOpts := New(Options{QuotaProbeBinaries: map[string]string{
-		agent.UsageHarnessCodex:  "/bin/false",
-		agent.UsageHarnessClaude: "/bin/false",
+		agent.UsageHarnessCodex:       "/bin/false",
+		agent.UsageHarnessClaude:      "/bin/false",
+		agent.UsageHarnessAntigravity: "/bin/false",
 	}})
 	probes := dOpts.quotaProbes()
-	if len(probes) != 2 {
-		t.Fatalf("configured quota probes = %d, want codex and claude", len(probes))
+	// Antigravity has no periodic read without a configured interval:
+	// there is no default one.
+	if len(probes) != 2 || probes[agent.UsageHarnessAntigravity] != nil {
+		t.Fatalf("configured quota probes = %d, want codex and claude and no periodic Antigravity read", len(probes))
 	}
 	for _, harness := range []string{agent.UsageHarnessCodex, agent.UsageHarnessClaude} {
 		if probes[harness] == nil {
 			t.Errorf("no probe for %s", harness)
 		}
+	}
+	dOpts.config = &Config{Harness: HarnessConfig{Antigravity: AntigravityHarnessConfig{UsageReadIntervalSeconds: 3600}}}
+	if probes := dOpts.quotaProbes(); probes[agent.UsageHarnessAntigravity] == nil {
+		t.Error("no periodic Antigravity read with harness.antigravity.usageReadIntervalSeconds set")
 	}
 }

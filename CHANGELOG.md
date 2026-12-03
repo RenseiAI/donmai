@@ -15,6 +15,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 - Setup no longer waits forever on `git remote get-url origin`, the command it uses to suggest a repository. The command now has a 10-second limit, runs with input closed and terminal prompts turned off, and is stopped together with any process it started when the limit passes. Setup then prints one line that says whether the command did not finish in time, git is not available, or there is no `origin` remote, suggests no repository, and goes on to the next question. A suggestion that is found is shown as before.
 - On Linux, the confinement stage now checks, on the thread about to exec the harness, that its restriction is in force, instead of trusting the return value of the restriction call. It reads no_new_privs back and requires it set; on kernels with Landlock ABI 6 or later it also connects to an abstract unix socket it created before restricting itself and requires the kernel to refuse with EPERM. Any other result refuses the seat (`backend_absent`, exit code 2) and the harness does not start. The socket is close-on-exec and is closed before the exec, so the harness does not inherit it.
 
+### Features
+
+- The daemon observes the host's Antigravity sign-in like the other harness logins: a `subscription-login` item (harness `antigravity`, provider `google-antigravity`) read through the adapter's documented usage command in observations scans and when an Antigravity session starts, and periodically only when `harness.antigravity.usageReadIntervalSeconds` is set (no default interval; at least 300). One read runs at a time and at most one per five minutes; an account the program refuses is not read again, across restarts, until a person fixes it and runs `host observations --rescan --retry-refused` (the local scan request's new optional `retryRefused` field); a disabled item is never read. `harness.antigravity.binaryPath` names the program for the daemon's read and, through `DONMAI_ANTIGRAVITY_PROGRAM`, for every session's provider.
+
 ## v0.73.25 — 2026-12-03
 
 ### Chores
