@@ -137,8 +137,9 @@
 // *agent.PromptAdaptationError on the instructions' prompt channel,
 // *agent.ToolAdaptationError on the MCP server channel) naming the
 // capability, wrapped with agent.ErrSpawnFailed. The program is stopped
-// and reaped first; no session is opened and nothing is dropped
-// (unsupported.go).
+// and reaped first; no session is opened and nothing is dropped. The prompt
+// or tool receipt the session's adaptation recorded is recorded again as
+// denied for the refused channel (unsupported.go).
 //
 // Steering and waking: the manifest declares agent.NoticeDeliveryACP, carried
 // by Handle.Inject. A message injected while the turn runs is sent as a

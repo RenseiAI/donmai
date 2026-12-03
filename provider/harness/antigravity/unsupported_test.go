@@ -208,3 +208,78 @@ func TestUnsupported_SignInRefusalComesFirst(t *testing.T) {
 		t.Fatalf("err = %v, want the sign-in method refusal first", err)
 	}
 }
+
+// TestUnsupported_ReceiptSaysNoMoreThanHappened: adaptation records the
+// refused channel as delivered (instructions) or admitted (MCP servers)
+// before the program starts; after the refusal at initialize the last
+// receipt each callback saw is denied, with the refused channel's entries
+// denied as delivery_unsupported and the other entries as they were.
+func TestUnsupported_ReceiptSaysNoMoreThanHappened(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		script string
+		mutate func(*agent.Spec)
+		prompt bool // the refused channel is the prompt's; else the MCP server's
+	}{
+		{"appended instructions", "mcphttp", func(s *agent.Spec) { s.SystemPromptAppend = "Follow the house rules." }, true},
+		{"HTTP MCP server", "append", func(s *agent.Spec) { s.MCPServers = []agent.MCPServerConfig{httpMCPServer} }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, nil)
+			spec := f.spec(tc.script, "hello")
+			tc.mutate(&spec)
+			var prompts []agent.PromptDeliveryReceipt
+			var tools []agent.ToolLifecycleReceipt
+			spec.OnPromptAdapted = func(r agent.PromptDeliveryReceipt) error { prompts = append(prompts, r); return nil }
+			spec.OnToolLifecycleAdapted = func(r agent.ToolLifecycleReceipt) error { tools = append(tools, r); return nil }
+			if h, err := f.provider.Spawn(context.Background(), spec); err == nil {
+				_ = h.Stop(context.Background())
+				t.Fatal("spawned")
+			}
+			if tc.prompt {
+				if len(prompts) != 2 || prompts[0].Decision != "ready" || len(tools) != 1 || tools[0].Decision != "ready" {
+					t.Fatalf("prompt receipts %+v, tool receipts %+v; want ready then denied, and one ready tool receipt", prompts, tools)
+				}
+				last := prompts[1]
+				var refused int
+				for _, e := range last.Entries {
+					switch e.Channel {
+					case agent.PromptChannelHarnessProtocol:
+						refused++
+						if e.Outcome != agent.PromptOutcomeDenied || e.DenialCode != agent.PromptDenialDeliveryUnsupported || e.Delivery != "" || e.ContentDigest == "" {
+							t.Fatalf("instructions entry %+v, want denied delivery_unsupported", e)
+						}
+					case agent.PromptChannelUserPrompt:
+						if e.Outcome != agent.PromptOutcomeDelivered {
+							t.Fatalf("user prompt entry %+v changed", e)
+						}
+					}
+				}
+				if last.Decision != "denied" || refused != 1 {
+					t.Fatalf("receipt %+v, want decision denied with the instructions entry denied", last)
+				}
+				return
+			}
+			if len(tools) != 2 || tools[0].Decision != "ready" || len(prompts) != 1 {
+				t.Fatalf("tool receipts %+v, prompt receipts %d; want ready then denied", tools, len(prompts))
+			}
+			last := tools[1]
+			var refused int
+			for _, e := range last.Entries {
+				if e.Channel == agent.ToolChannelMCPServer {
+					refused++
+					if e.Outcome != agent.ToolOutcomeDenied || e.DenialCode != agent.ToolDenialDeliveryUnsupported || e.Delivery != "" {
+						t.Fatalf("MCP server entry %+v, want denied delivery_unsupported", e)
+					}
+				} else if e.Outcome == agent.ToolOutcomeDenied {
+					t.Fatalf("entry %+v denied, want only the MCP server's", e)
+				}
+			}
+			if last.Decision != "denied" || refused == 0 {
+				t.Fatalf("receipt %+v, want decision denied with the MCP server entry denied", last)
+			}
+		})
+	}
+}

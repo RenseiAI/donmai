@@ -226,7 +226,7 @@ func (h *Handle) handshake(ctx context.Context, login loginType, spec agent.Spec
 	}
 	req, err := newSessionRequest(h.cwd, spec, ir.AgentCapabilities)
 	if err != nil {
-		return fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, err)
+		return fmt.Errorf("%w: antigravity: %w", agent.ErrSpawnFailed, recordRefusal(spec, err))
 	}
 	sess, err := h.openSession(ctx, req)
 	if err != nil {
