@@ -116,8 +116,11 @@ func TestCodexRequestParamDrift(t *testing.T) {
 	}
 	plan := NewSpawnPlan(spec)
 	denied := spec
-	denied.PermissionConfig = &agent.PermissionConfig{DisallowPatterns: []string{"Bash"}}
+	denied.PermissionConfig = &agent.PermissionConfig{DisallowPatterns: []string{"Bash", "Read"}}
 	deniedPlan := NewSpawnPlan(denied)
+	readOnly := spec
+	readOnly.PermissionConfig = &agent.PermissionConfig{DisallowPatterns: []string{"Bash"}}
+	readOnlyPlan := NewSpawnPlan(readOnly)
 	for _, request := range []struct {
 		method string
 		params map[string]any
@@ -127,6 +130,9 @@ func TestCodexRequestParamDrift(t *testing.T) {
 		{method: "turn/start", params: turnStartParams("thread-1", spec, plan.PromptInput), must: []string{"effort", "sandboxPolicy", "outputSchema"}},
 		{method: "thread/start", params: deniedPlan.ThreadStart, must: []string{"config"}},
 		{method: "thread/resume", params: deniedPlan.ThreadResume, must: []string{"threadId", "config"}},
+		{method: "thread/start", params: readOnlyPlan.ThreadStart, must: []string{"sandbox"}},
+		{method: "thread/resume", params: readOnlyPlan.ThreadResume, must: []string{"threadId", "sandbox"}},
+		{method: "turn/start", params: readOnlyPlan.TurnStart, must: []string{"sandboxPolicy"}},
 	} {
 		known := inventory.RequestParams[request.method]
 		if len(known) == 0 {

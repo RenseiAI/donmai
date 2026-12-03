@@ -8,7 +8,9 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
-No unreleased changes.
+### Fixes
+
+- Read-only research sessions on Codex can read again. Since v0.73.18 a session whose tool lists deny `Bash` but still allow reading (`Read`, `Grep`, `Glob`, or no allow list) had its Codex shell turned off, and Codex reads files only through its shell, so it could read nothing. Such a session now keeps the shell in a read-only sandbox with no network, whatever sandbox level it asked for: it reads the local repository only (no `gh`, no fetch) and cannot write. Codex's requests to run a command outside the sandbox or to apply a patch are declined. The `tool_permission_translation` event lists the `Bash` deny as approximated, and the effective settings show shell on, sandbox read-only, network off. A session that denies reading as well still gets no shell.
 
 ## v0.73.26 — 2026-12-03
 

@@ -19,7 +19,15 @@ import (
 // on-request Codex asks about almost nothing, so each deny is also rendered
 // into the Codex mechanism that holds whether or not Codex asks:
 //
-//   - a bare Bash deny turns Codex's shell tool off (features.shell_tool);
+//   - a bare Bash deny ("Bash", "Bash()", "Bash(*)") means "run no command",
+//     but Codex has no file-reading tool other than its shell, while the
+//     Claude grammar keeps reading in separate tools (Read, Grep, Glob). So
+//     when the two lists still admit reading (no bare Read deny, and either no
+//     allow list or one that names Read, Grep or Glob), the shell stays on and
+//     the sandbox is forced to read-only with no network on thread/start,
+//     thread/resume and every turn/start, whatever Spec.SandboxLevel asks for.
+//     When reading is not admitted either, the shell tool is turned off
+//     (features.shell_tool);
 //   - a command prefix becomes an exec-policy prefix_rule with decision
 //     "forbidden" in the private CODEX_HOME's rules directory. An exact command
 //     becomes a "prompt" rule, so the bridge's exact match decides it instead
@@ -33,6 +41,11 @@ import (
 // restricted below; and the app-server validates the thread config.
 //
 // Residual risk, which no Codex setting closes:
+//   - a read-only shell (bare Bash deny with reading admitted) can still read
+//     anything the host lets the user read, not only the paths a Read, Grep or
+//     Glob allow names, and can still run any program that needs no write and
+//     no network. The approval bridge declines every command and file change
+//     Codex asks about, so no request leaves the sandbox;
 //   - prefix rules match tokens, so "git push*" does not block "git pushx",
 //     and nothing blocks a program reached through its own global options
 //     ("git -C dir push");
@@ -85,9 +98,22 @@ type execRule struct {
 
 type denyPlan struct {
 	disableShell bool
-	rules        []execRule
-	report       []DenyTranslation
+	// readOnlyShell keeps the shell under a forced read-only sandbox with no
+	// network: the deny list forbids commands but the lists admit reading.
+	readOnlyShell bool
+	rules         []execRule
+	report        []DenyTranslation
 }
+
+// Report lines for a bare Bash deny, chosen once the whole list is known.
+var (
+	bareBashShellOff = DenyTranslation{Status: DenyApplied, Mechanism: "features.shell_tool=false"}
+	bareBashReadOnly = DenyTranslation{
+		Status:    DenyApproximated,
+		Mechanism: "read-only sandbox without network (thread/start and thread/resume sandbox=read-only, turn/start sandboxPolicy readOnly, networkAccess=false)",
+		Note:      "Codex reads files only through its shell, so the shell stays on; commands that need no write and no network still run, and the approval bridge declines every command Codex asks about",
+	}
+)
 
 // translateDenies is pure and deterministic, so Spawn can refuse before any
 // side effect and NewSpawnPlan can rebuild the same params.
@@ -96,6 +122,7 @@ func translateDenies(spec agent.Spec) (denyPlan, error) {
 	if spec.PermissionConfig == nil {
 		return plan, nil
 	}
+	bareBash := false
 	for _, raw := range spec.PermissionConfig.DisallowPatterns {
 		line, err := plan.add(strings.TrimSpace(raw))
 		if err != nil {
@@ -103,6 +130,22 @@ func translateDenies(spec agent.Spec) (denyPlan, error) {
 		}
 		line.Pattern = raw
 		plan.report = append(plan.report, line)
+		bareBash = bareBash || isBareBashDeny(raw)
+	}
+	// A bare Bash deny keeps a read-only shell only when reading is admitted
+	// and nothing else in the list already turned the shell off.
+	if bareBash {
+		line := bareBashShellOff
+		if !plan.disableShell && readingAdmitted(spec.PermissionConfig) {
+			plan.readOnlyShell, line = true, bareBashReadOnly
+		} else {
+			plan.disableShell = true
+		}
+		for i := range plan.report {
+			if isBareBashDeny(plan.report[i].Pattern) {
+				plan.report[i] = DenyTranslation{Pattern: plan.report[i].Pattern, Status: line.Status, Mechanism: line.Mechanism, Note: line.Note}
+			}
+		}
 	}
 	if len(plan.rules) > 0 {
 		for _, program := range commandWrapperPrograms {
@@ -115,9 +158,9 @@ func translateDenies(spec agent.Spec) (denyPlan, error) {
 func (p *denyPlan) add(pattern string) (DenyTranslation, error) {
 	name, arg, scoped := splitToolPattern(pattern)
 	switch {
-	case name == "Bash" && (!scoped || arg == "" || arg == "*"):
-		p.disableShell = true
-		return DenyTranslation{Status: DenyApplied, Mechanism: "features.shell_tool=false"}, nil
+	case isBareBashDeny(pattern):
+		// translateDenies fills the line once the whole list is known.
+		return DenyTranslation{}, nil
 	case name == "Bash":
 		return p.addCommand(arg), nil
 	case scoped && (name == "Read" || isFileChangeTool(name)):
@@ -149,6 +192,33 @@ func (p *denyPlan) addCommand(arg string) DenyTranslation {
 }
 
 func isControl(r rune) bool { return r < 0x20 || r == 0x7f }
+
+// isBareBashDeny reports a deny of every command: "Bash", "Bash()" or "Bash(*)".
+func isBareBashDeny(pattern string) bool {
+	name, arg, scoped := splitToolPattern(strings.TrimSpace(pattern))
+	return name == "Bash" && (!scoped || arg == "" || arg == "*")
+}
+
+// readingAdmitted reports whether the lists, read in the Claude grammar, still
+// let the session read files: no bare Read deny, and either no allow list (no
+// allow gate) or one that names Read, Grep or Glob, bare or path-scoped.
+func readingAdmitted(cfg *agent.PermissionConfig) bool {
+	for _, deny := range cfg.DisallowPatterns {
+		if strings.TrimSpace(deny) == "Read" {
+			return false
+		}
+	}
+	if len(cfg.AllowPatterns) == 0 {
+		return true
+	}
+	for _, allow := range cfg.AllowPatterns {
+		switch name, _, _ := splitToolPattern(strings.TrimSpace(allow)); name {
+		case "Read", "Grep", "Glob":
+			return true
+		}
+	}
+	return false
+}
 
 // threadConfig is the thread/start and thread/resume `config` override.
 func (p denyPlan) threadConfig() map[string]any {

@@ -82,7 +82,7 @@ func TestCodexRequestsSatisfyVendoredSchemas(t *testing.T) {
 	// both must still satisfy the pinned schemas.
 	denied := agent.Spec{
 		Cwd: "/tmp/w", Model: "gpt-5.6-sol", Prompt: "go",
-		PermissionConfig: &agent.PermissionConfig{DisallowPatterns: []string{"Bash"}},
+		PermissionConfig: &agent.PermissionConfig{DisallowPatterns: []string{"Bash", "Read"}},
 	}
 	deniedPlan := NewSpawnPlan(denied)
 	deny, err := translateDenies(denied)
@@ -94,6 +94,20 @@ func TestCodexRequestsSatisfyVendoredSchemas(t *testing.T) {
 	}
 	validateParams(t, threadStart, "thread/start denied", deniedPlan.ThreadStart)
 	validateParams(t, threadResume, "thread/resume denied", threadResumeParams("thread-1", deny))
+	// A read-only shell forces the sandbox on all three requests, at every
+	// requested level.
+	for _, sandbox := range sandboxes {
+		readOnly := agent.Spec{Cwd: "/tmp/w", Model: "gpt-5.6-sol", Prompt: "go", SandboxLevel: sandbox, Autonomous: true, PermissionConfig: readOnlySessionPermissions()}
+		plan := NewSpawnPlan(readOnly)
+		deny, err := translateDenies(readOnly)
+		if err != nil || !deny.readOnlyShell {
+			t.Fatalf("read-only plan: %v, read-only shell %v", err, deny.readOnlyShell)
+		}
+		label := "read-only shell/" + string(sandbox)
+		validateParams(t, threadStart, "thread/start "+label, plan.ThreadStart)
+		validateParams(t, threadResume, "thread/resume "+label, threadResumeParams("thread-1", deny))
+		validateParams(t, turnStart, "turn/start "+label, turnStartParams("thread-1", readOnly, plan.PromptInput))
+	}
 }
 
 // TestVendoredSchemasMatchInventory pins the vendored schemas and the

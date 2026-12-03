@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/codeintelcontract"
+	"github.com/RenseiAI/donmai/internal/interview"
 	"github.com/RenseiAI/donmai/prompt"
 	codexbridge "github.com/RenseiAI/donmai/provider/harness/codex"
 	piprovider "github.com/RenseiAI/donmai/provider/harness/pi"
@@ -824,5 +827,82 @@ func TestApplyPreparedSourceAuthorityCopiesStartInBypass(t *testing.T) {
 				t.Fatalf("StartInBypass = %v, want the source's %v", got.StartInBypass, tc.source)
 			}
 		})
+	}
+}
+
+// TestCodexReadOnlyResearchSession_RunnerListsKeepAReadOnlyShell builds the
+// lists a read-only research session (and an interview session) reaches the
+// runner with, through the runner's own translation on both code-intelligence
+// routes, into the Codex spawn plan: the shell tool stays on, so cat, rg,
+// git log and git diff are possible; the sandbox is read-only without
+// network on thread/start, thread/resume and every turn/start, whatever
+// sandbox level the work asked for; and the approval bridge declines any
+// command or file change the session asks about.
+func TestCodexReadOnlyResearchSession_RunnerListsKeepAReadOnlyShell(t *testing.T) {
+	t.Parallel()
+	caps := (&codexbridge.Provider{}).Capabilities()
+	allow := append([]string{"Bash(*)", "Edit", "Write", "Read", "Grep", "Glob", "Task"}, codeintelcontract.Names()...)
+	researchDeny := []string{"Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "Task", "Agent"}
+	native := codeIntelDeliverySelection{Route: codeIntelDeliveryNative, Tools: []string{codeintelcontract.ToolGetRepoMap, codeintelcontract.ToolSearchSymbols}}
+	legacy := codeIntelDeliverySelection{Route: codeIntelDeliveryLegacy}
+	readOnlyNoNetwork := map[string]any{"type": "readOnly", "networkAccess": false}
+	for _, tc := range []struct {
+		name      string
+		qw        prompt.QueuedWork
+		selection codeIntelDeliverySelection
+		wantDeny  []string
+	}{
+		{"research, legacy route", prompt.QueuedWork{WorkType: "research", AllowedTools: allow, DisallowedTools: researchDeny}, legacy, append(defaultDisallowedTools(), researchDeny...)},
+		{"research, native route", prompt.QueuedWork{WorkType: "research", AllowedTools: allow, DisallowedTools: researchDeny}, native, append(defaultDisallowedTools(), researchDeny...)},
+		{"interview, native route", prompt.QueuedWork{Mode: interview.InterviewRunMode}, native, append(defaultDisallowedTools(), "AskUserQuestion", "Write", "Edit", "Task", "Bash")},
+	} {
+		for _, profile := range []struct {
+			profile PermissionProfile
+			level   agent.SandboxLevel
+		}{{PermissionProfileWorkspaceWrite, agent.SandboxWorkspaceWrite}, {PermissionProfileAutonomous, agent.SandboxFullAccess}} {
+			t.Run(tc.name+", "+string(profile.level), func(t *testing.T) {
+				t.Parallel()
+				qw := QueuedWork{QueuedWork: tc.qw, PermissionProfile: profile.profile}
+				spec, err := translateSpecForCodeIntelDelivery(qw, caps, SpecInputs{Cwd: "/tmp/wt", Prompt: "do", Autonomous: true}, tc.selection, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if spec.SandboxLevel != profile.level || spec.PermissionConfig == nil {
+					t.Fatalf("spec sandbox %q, permissions %+v", spec.SandboxLevel, spec.PermissionConfig)
+				}
+				if got := spec.PermissionConfig.DisallowPatterns; !slices.Equal(got, tc.wantDeny) {
+					t.Fatalf("deny list = %v, want %v", got, tc.wantDeny)
+				}
+				plan := codexbridge.NewSpawnPlan(spec)
+				if plan.DenyErr != nil {
+					t.Fatal(plan.DenyErr)
+				}
+				for method, params := range map[string]map[string]any{"thread/start": plan.ThreadStart, "thread/resume": plan.ThreadResume} {
+					if config, ok := params["config"]; ok {
+						t.Errorf("%s config = %#v; the shell tool must stay on", method, config)
+					}
+					if got := params["sandbox"]; got != "read-only" {
+						t.Errorf("%s sandbox = %v, want read-only", method, got)
+					}
+				}
+				if got := plan.TurnStart["sandboxPolicy"]; !reflect.DeepEqual(got, readOnlyNoNetwork) {
+					t.Errorf("turn/start sandboxPolicy = %#v, want %#v", got, readOnlyNoNetwork)
+				}
+				if i := slices.IndexFunc(plan.DenyReport, func(l codexbridge.DenyTranslation) bool { return l.Pattern == "Bash" }); i < 0 || plan.DenyReport[i].Status != codexbridge.DenyApproximated {
+					t.Errorf("deny report = %+v; want Bash approximated", plan.DenyReport)
+				}
+				bridge := codexbridge.NewApprovalBridge(spec.PermissionConfig)
+				for _, req := range []codexbridge.ApprovalRequest{
+					{Kind: codexbridge.ApprovalKindCommand, Command: "cat README.md", Cwd: "/tmp/wt"},
+					{Kind: codexbridge.ApprovalKindCommand, Command: "git push origin main", Cwd: "/tmp/wt"},
+					{Kind: codexbridge.ApprovalKindFileChange, Path: "/tmp/wt/notes.md", Cwd: "/tmp/wt"},
+					{Kind: codexbridge.ApprovalKindUnknown, Cwd: "/tmp/wt"},
+				} {
+					if got := bridge.Evaluate(req); got.Action != codexbridge.ActionDecline {
+						t.Errorf("bridge %+v = %s, want decline", req, got.Action)
+					}
+				}
+			})
+		}
 	}
 }
