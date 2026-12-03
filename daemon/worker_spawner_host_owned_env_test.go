@@ -22,10 +22,14 @@ import (
 //
 // RED: pass spec.Env to composeEnv unfiltered and the first two cases see
 // "off".
+//
+// The Antigravity program path is host-owned the same way: a work item
+// cannot point a session's provider at a program of its choosing.
 func TestSessionEnv_WorkItemCannotOverrideHostConfinement(t *testing.T) {
-	key := runtimeenv.PiConfinementEnv
+	key, agy := runtimeenv.PiConfinementEnv, runtimeenv.AntigravityProgramEnv
 	for _, tc := range []struct {
 		name     string
+		key      string // "" = runtimeenv.PiConfinementEnv
 		daemon   string // the daemon process's own environment; "" = unset
 		baseEnv  map[string]string
 		workItem string
@@ -41,8 +45,15 @@ func TestSessionEnv_WorkItemCannotOverrideHostConfinement(t *testing.T) {
 		// failing every by-name comparison.
 		{name: "daemon requires, key smuggles =off", daemon: "required", smuggled: map[string]string{key + "=off": ""}, want: "required"},
 		{name: "daemon requires, key ends in =", daemon: "required", smuggled: map[string]string{key + "=": "off"}, want: "required"},
+		{name: "base env names the program, work item names another", key: agy, baseEnv: map[string]string{agy: "/opt/host/agy"}, workItem: "/tmp/work-item/agy", want: "/opt/host/agy"},
+		{name: "host names no program, work item names one", key: agy, workItem: "/tmp/work-item/agy", want: ""},
+		{name: "base env names the program, key smuggles =", key: agy, baseEnv: map[string]string{agy: "/opt/host/agy"}, smuggled: map[string]string{agy + "=/tmp/work-item/agy": ""}, want: "/opt/host/agy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			key := key
+			if tc.key != "" {
+				key = tc.key
+			}
 			t.Setenv(key, tc.daemon)
 			if tc.daemon == "" {
 				if err := os.Unsetenv(key); err != nil {

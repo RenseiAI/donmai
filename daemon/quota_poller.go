@@ -445,8 +445,10 @@ type quotaPoller struct {
 	quota  *quotaState
 	probes map[string]quotaProbeFunc
 	// antigravityInterval is the configured Antigravity read interval. The
-	// Antigravity probe is never due while it is zero.
+	// Antigravity probe is never due while it is zero; its first read is
+	// one interval after Start (antigravityFrom).
 	antigravityInterval time.Duration
+	antigravityFrom     time.Time
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -477,6 +479,7 @@ func (p *quotaPoller) Start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
 	p.running = true
+	p.antigravityFrom = time.Now()
 	p.mu.Unlock()
 
 	go p.loop(ctx)
@@ -530,7 +533,7 @@ func (p *quotaPoller) untilNextDue(now time.Time) time.Duration {
 	for harness := range p.probes {
 		var due time.Time
 		if harness == agent.UsageHarnessAntigravity {
-			at, scheduled := p.quota.antigravityDueAt(now, p.antigravityInterval)
+			at, scheduled := p.quota.antigravityDueAt(now, p.antigravityFrom, p.antigravityInterval)
 			if !scheduled {
 				continue
 			}
@@ -555,8 +558,9 @@ func (p *quotaPoller) untilNextDue(now time.Time) time.Duration {
 }
 
 // probeDue runs one attempt per due harness. Claude and codex get a fresh
-// per-slot timeout from the scan context; Antigravity's read is bounded by
-// the adapter's own usage time limit; others share one per-attempt timeout.
+// per-slot timeout from the scan context; Antigravity's probe only starts
+// its read, which the adapter's own usage time limit bounds; others share
+// one per-attempt timeout.
 func (p *quotaPoller) probeDue(ctx context.Context) {
 	now := time.Now()
 	for harness, probe := range p.probes {
@@ -572,7 +576,7 @@ func (p *quotaPoller) probeDue(ctx context.Context) {
 		case agent.UsageHarnessMuse:
 			due = p.quota.museProbeDue(now)
 		case agent.UsageHarnessAntigravity:
-			at, scheduled := p.quota.antigravityDueAt(now, p.antigravityInterval)
+			at, scheduled := p.quota.antigravityDueAt(now, p.antigravityFrom, p.antigravityInterval)
 			due = scheduled && at.IsZero()
 		default:
 			continue

@@ -10,13 +10,16 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -87,30 +90,70 @@ func antigravityHome(t *testing.T) (home, secret string) {
 	return home, secret
 }
 
-// fakeAntigravity writes a program named agy that records its arguments and
-// working directory, then prints answer and exits with code; with hang set
-// it never answers.
+// fakeAntigravity writes a program named agy that appends its process id
+// to a runs file, records its arguments and working directory, then prints
+// answer and exits with code; with hang set it never answers. The answer,
+// the code and the hang switch are files beside it, so a test can change
+// them between reads (setAntigravityAnswer).
 func fakeAntigravity(t *testing.T, answer string, code int, hang bool) (program, record string) {
 	t.Helper()
 	dir := t.TempDir()
 	program = filepath.Join(dir, "bin", "agy")
 	record = filepath.Join(dir, "record")
-	answerFile := filepath.Join(dir, "answer")
 	if err := os.MkdirAll(filepath.Dir(program), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(answerFile, []byte(answer), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	script := "#!/bin/sh\n{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } > '" + record + "'\n"
-	if hang {
-		script += "exec /bin/sleep 600\n"
-	}
-	script += "cat '" + answerFile + "'\nexit " + strconv.Itoa(code) + "\n"
+	setAntigravityAnswer(t, program, answer, code, hang)
+	script := "#!/bin/sh\nd='" + dir + "'\n" +
+		"echo $$ >> \"$d/runs\"\n" +
+		"{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } > \"$d/record\"\n" +
+		"if [ -e \"$d/hang\" ]; then exec /bin/sleep 600; fi\n" +
+		"cat \"$d/answer\"\nexit \"$(cat \"$d/code\")\"\n"
 	if err := os.WriteFile(program, []byte(script), 0o700); err != nil { //nolint:gosec // G306: an executable fixture in t.TempDir().
 		t.Fatal(err)
 	}
 	return program, record
+}
+
+// setAntigravityAnswer changes what the fake program answers next.
+func setAntigravityAnswer(t *testing.T, program, answer string, code int, hang bool) {
+	t.Helper()
+	dir := filepath.Dir(filepath.Dir(program))
+	if err := os.WriteFile(filepath.Join(dir, "answer"), []byte(answer), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "code"), []byte(strconv.Itoa(code)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hangFile := filepath.Join(dir, "hang")
+	if hang {
+		if err := os.WriteFile(hangFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := os.Remove(hangFile); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+}
+
+// antigravityRunPIDs lists the process id of every run of the fake program.
+func antigravityRunPIDs(t *testing.T, program string) []int {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(filepath.Dir(program)), "runs"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pids []int
+	for _, field := range strings.Fields(string(raw)) {
+		pid, err := strconv.Atoi(field)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pids = append(pids, pid)
+	}
+	return pids
 }
 
 func antigravityDaemon(program string) *Daemon {
@@ -175,6 +218,7 @@ func TestAntigravitySlot_ScanWithFakeProgram(t *testing.T) {
 			usageRoot := t.TempDir()
 			t.Setenv("TMPDIR", usageRoot)
 			d := antigravityDaemon(program)
+			t.Cleanup(d.stopAntigravityReads)
 			d.observationScan.timeout = 2 * time.Second
 			start := time.Now()
 			result, err := d.ScanObservations(context.Background(), nil)
@@ -193,6 +237,9 @@ func TestAntigravitySlot_ScanWithFakeProgram(t *testing.T) {
 				}
 				if _, err := os.Stat(record); err == nil {
 					t.Fatal("a program ran on a host without one")
+				}
+				if runs := antigravityRunPIDs(t, program); len(runs) != 0 {
+					t.Fatalf("runs = %v on a host without the program", runs)
 				}
 				return
 			}
@@ -220,8 +267,11 @@ func TestAntigravitySlot_ScanWithFakeProgram(t *testing.T) {
 				t.Errorf("windows = %d, want %d", windows, tc.windows)
 			}
 
-			// The program ran exactly as the documented usage read, in a
-			// directory the daemon owns, outside the home.
+			// The scan ran the program once, exactly as the documented
+			// usage read, in a directory the daemon owns, outside the home.
+			if runs := antigravityRunPIDs(t, program); len(runs) != 1 {
+				t.Errorf("runs = %v, want one run per scan", runs)
+			}
 			got, err := os.ReadFile(record)
 			if err != nil {
 				t.Fatalf("the program did not run: %v", err)
@@ -278,5 +328,495 @@ func TestAntigravitySlot_ProgramRemovedMarksGone(t *testing.T) {
 	}
 	if snapshot := d.QuotaSnapshot(); len(snapshot) != 0 {
 		t.Fatalf("quota snapshot = %+v, want no Antigravity account", snapshot)
+	}
+}
+
+const (
+	antigravitySignedIn  = `{"quota":{"gemini-weekly":{"remaining_fraction":0.6,"reset_in_seconds":86400},"gemini-five-hour":{"remaining_fraction":0.25,"reset_in_seconds":3600}}}`
+	antigravityExhausted = `{"quota":{"gemini-five-hour":{"remaining_fraction":0,"reset_in_seconds":3600}}}`
+)
+
+// antigravityTrigger is one way the daemon may be asked to read the login.
+type antigravityTriggerCase struct {
+	name string
+	fire func(t *testing.T, d *Daemon)
+}
+
+// antigravityScanNow runs a scan now: the local rescan when local is set,
+// else a control plane's.
+func antigravityScanNow(t *testing.T, d *Daemon, local bool) *ObservationScanResult {
+	t.Helper()
+	ctx := context.Background()
+	if local {
+		ctx = withLocalRescan(ctx)
+	}
+	d.observationScan.mu.Lock()
+	d.observationScan.lastAt = time.Time{}
+	d.observationScan.mu.Unlock()
+	result, err := d.ScanObservations(ctx, nil)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	return result
+}
+
+var (
+	antigravityServerScan = antigravityTriggerCase{"server scan", func(t *testing.T, d *Daemon) {
+		antigravityScanNow(t, d, false)
+	}}
+	antigravityLocalScan = antigravityTriggerCase{"local scan", func(t *testing.T, d *Daemon) {
+		antigravityScanNow(t, d, true)
+	}}
+	antigravitySessionStart = antigravityTriggerCase{"session start", func(_ *testing.T, d *Daemon) {
+		d.readAntigravityAtSessionStart(SessionEvent{Kind: SessionEventStarted, Spec: SessionSpec{Harness: agent.UsageHarnessAntigravity}})
+	}}
+	antigravityPoll = antigravityTriggerCase{"poll", func(_ *testing.T, d *Daemon) {
+		d.antigravityQuotaProbe()(context.Background(), d.quota)
+	}}
+)
+
+// fireAntigravity fires a trigger, waits for any read it started, and
+// returns how many times the program ran.
+func fireAntigravity(t *testing.T, d *Daemon, program string, trigger antigravityTriggerCase) int {
+	t.Helper()
+	before := len(antigravityRunPIDs(t, program))
+	trigger.fire(t, d)
+	d.antigravityRuns.wg.Wait()
+	return len(antigravityRunPIDs(t, program)) - before
+}
+
+// ageAntigravityReads moves the last read past the read gap.
+func ageAntigravityReads(d *Daemon) {
+	d.quota.mu.Lock()
+	d.quota.antigravity.startedAt = time.Now().Add(-2 * antigravityReadGap)
+	d.quota.mu.Unlock()
+}
+
+// antigravityItem returns the daemon's one Antigravity item now.
+func antigravityItem(t *testing.T, d *Daemon) map[string]any {
+	t.Helper()
+	result, err := d.ObservationsNow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := antigravityItems(t, result)
+	if len(items) != 1 {
+		t.Fatalf("antigravity items = %v, want one", items)
+	}
+	return items[0]
+}
+
+// itemReadiness returns an item's readiness state, reasons and window count.
+func itemReadiness(it map[string]any) (state string, reasons []string, windows int) {
+	readiness, _ := it["readiness"].(map[string]any)
+	state, _ = readiness["state"].(string)
+	for _, r := range readiness["reasons"].([]any) {
+		reasons = append(reasons, r.(string))
+	}
+	attrs, _ := it["attributes"].(map[string]any)
+	for _, a := range attrs["allowances"].([]any) {
+		windows += len(a.(map[string]any)["windows"].([]any))
+	}
+	return state, reasons, windows
+}
+
+func readAdapterFixture(t *testing.T, name string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "provider", "harness", "antigravity", "testdata", "usage", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// TestAntigravitySlot_RefusalHoldsUntilLocalRescan: after the program
+// refuses the account (each of the three refusals), no trigger runs it
+// again, across a restart too, and the item reports the refusal; only a
+// local rescan runs it, once, and clears the refusal.
+func TestAntigravitySlot_RefusalHoldsUntilLocalRescan(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", t.TempDir())
+	for _, tc := range []struct {
+		name, fixture, condition string
+	}{
+		{"suspended", "suspended-error.json", "suspended"},
+		{"verification required", "validation-error.json", "verification_required"},
+		{"subscription required", "subscription-error.json", "subscription_required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			program, _ := fakeAntigravity(t, readAdapterFixture(t, tc.fixture), 1, false)
+			opts := Options{
+				QuotaProbeBinaries:  map[string]string{agent.UsageHarnessAntigravity: program},
+				AntigravityStateDir: t.TempDir(),
+			}
+			d := New(opts)
+			t.Cleanup(d.stopAntigravityReads)
+			if n := fireAntigravity(t, d, program, antigravityServerScan); n != 1 {
+				t.Fatalf("first scan ran the program %d times, want 1", n)
+			}
+			wantRefused := func(t *testing.T, d *Daemon) {
+				t.Helper()
+				state, reasons, windows := itemReadiness(antigravityItem(t, d))
+				if state != string(observation.ReadinessUnavailable) || !slices.Equal(reasons, []string{"login_refused"}) || windows != 0 {
+					t.Errorf("item = %s %v with %d windows, want unavailable [login_refused] with none", state, reasons, windows)
+				}
+			}
+			wantRefused(t, d)
+			raw, err := os.ReadFile(filepath.Join(opts.AntigravityStateDir, antigravityRefusalFile))
+			if err != nil || !strings.Contains(string(raw), `"condition":"`+tc.condition+`"`) {
+				t.Fatalf("persisted refusal = %s (%v), want condition %s", raw, err, tc.condition)
+			}
+			// Each trigger, past the read gap, runs nothing.
+			for _, trigger := range []antigravityTriggerCase{antigravityServerScan, antigravitySessionStart, antigravityPoll} {
+				ageAntigravityReads(d)
+				if n := fireAntigravity(t, d, program, trigger); n != 0 {
+					t.Errorf("%s ran a refused account's program %d times, want 0", trigger.name, n)
+				}
+			}
+			wantRefused(t, d)
+			// A restarted daemon keeps the refusal.
+			restarted := New(opts)
+			t.Cleanup(restarted.stopAntigravityReads)
+			for _, trigger := range []antigravityTriggerCase{antigravityServerScan, antigravitySessionStart, antigravityPoll} {
+				if n := fireAntigravity(t, restarted, program, trigger); n != 0 {
+					t.Errorf("after a restart, %s ran a refused account's program %d times, want 0", trigger.name, n)
+				}
+			}
+			wantRefused(t, restarted)
+			// The local rescan runs it once; a signed-in answer clears it.
+			setAntigravityAnswer(t, program, antigravitySignedIn, 0, false)
+			if n := fireAntigravity(t, restarted, program, antigravityLocalScan); n != 1 {
+				t.Fatalf("local rescan ran the program %d times, want 1", n)
+			}
+			if state, _, windows := itemReadiness(antigravityItem(t, restarted)); state != string(observation.ReadinessReady) || windows != 2 {
+				t.Errorf("after the local rescan item = %s with %d windows, want ready with 2", state, windows)
+			}
+			if _, err := os.Stat(filepath.Join(opts.AntigravityStateDir, antigravityRefusalFile)); !os.IsNotExist(err) {
+				t.Errorf("refusal file after a clearing rescan: %v, want gone", err)
+			}
+		})
+	}
+}
+
+// TestAntigravitySlot_LatestReadWins: a read with no verdict after a
+// signed-in read reports unknown with no windows, never the earlier ready.
+func TestAntigravitySlot_LatestReadWins(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", t.TempDir())
+	program, _ := fakeAntigravity(t, antigravitySignedIn, 0, false)
+	d := antigravityDaemon(program)
+	t.Cleanup(d.stopAntigravityReads)
+	fireAntigravity(t, d, program, antigravityServerScan)
+	if state, _, windows := itemReadiness(antigravityItem(t, d)); state != string(observation.ReadinessReady) || windows != 2 {
+		t.Fatalf("first read = %s with %d windows, want ready with 2", state, windows)
+	}
+	setAntigravityAnswer(t, program, "not a report", 0, false)
+	ageAntigravityReads(d)
+	if n := fireAntigravity(t, d, program, antigravityServerScan); n != 1 {
+		t.Fatalf("second scan ran the program %d times, want 1", n)
+	}
+	state, reasons, windows := itemReadiness(antigravityItem(t, d))
+	if state != string(observation.ReadinessUnknown) || len(reasons) != 0 || windows != 0 {
+		t.Errorf("after a read with no verdict item = %s %v with %d windows, want unknown with none", state, reasons, windows)
+	}
+	if snapshot := d.QuotaSnapshot(); len(snapshot) != 0 {
+		t.Errorf("quota snapshot = %+v, want no windows from an earlier read", snapshot)
+	}
+}
+
+// TestAntigravitySlot_ReadGapAndTriggers: one run per scan; inside the read
+// gap no trigger but the local rescan runs the program, and nothing runs
+// on a heartbeat or for another harness's session start.
+func TestAntigravitySlot_ReadGapAndTriggers(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", t.TempDir())
+	program, _ := fakeAntigravity(t, antigravitySignedIn, 0, false)
+	d := antigravityDaemon(program)
+	t.Cleanup(d.stopAntigravityReads)
+	other := antigravityTriggerCase{"another harness's session start", func(_ *testing.T, d *Daemon) {
+		d.readAntigravityAtSessionStart(SessionEvent{Kind: SessionEventStarted, Spec: SessionSpec{Harness: agent.UsageHarnessClaude}})
+	}}
+	heartbeat := antigravityTriggerCase{"heartbeat", func(_ *testing.T, d *Daemon) {
+		_ = d.ObservationReport()
+		_ = d.QuotaSnapshot()
+	}}
+	for _, step := range []struct {
+		trigger antigravityTriggerCase
+		want    int
+	}{
+		{heartbeat, 0},
+		{other, 0},
+		{antigravityServerScan, 1},
+		{antigravityServerScan, 0},
+		{antigravitySessionStart, 0},
+		{antigravityPoll, 0},
+		{heartbeat, 0},
+		{antigravityLocalScan, 1},
+	} {
+		if n := fireAntigravity(t, d, program, step.trigger); n != step.want {
+			t.Errorf("%s ran the program %d times, want %d", step.trigger.name, n, step.want)
+		}
+	}
+	ageAntigravityReads(d)
+	if n := fireAntigravity(t, d, program, antigravitySessionStart); n != 1 {
+		t.Errorf("session start past the gap ran the program %d times, want 1", n)
+	}
+}
+
+// TestAntigravitySlot_DisabledItemNeverRuns: while the item is disabled by
+// daemon.yaml or by pushed policy, no trigger runs the program, the local
+// rescan included, and the item is still reported.
+func TestAntigravitySlot_DisabledItemNeverRuns(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", t.TempDir())
+	key := observationSlotKey{observation.KindSubscriptionLogin, observation.DefaultSlot, agent.UsageHarnessAntigravity}
+	for _, tc := range []struct {
+		name  string
+		setup func(d *Daemon)
+		runs  int
+	}{
+		{name: "daemon.yaml disables it", setup: func(d *Daemon) {
+			d.config.Observations = &ObservationsConfig{Items: []LocalObservationItem{{Kind: key.kind, Slot: key.slot, Harness: key.harness, Disabled: true}}}
+		}},
+		{name: "pushed policy omits it", setup: func(d *Daemon) {
+			d.setObservationPolicy(primaryObservationRegistration, map[observationSlotKey]observationPolicyItem{})
+		}},
+		{name: "pushed policy disables it", setup: func(d *Daemon) {
+			d.setObservationPolicy(primaryObservationRegistration, map[observationSlotKey]observationPolicyItem{key: {Kind: key.kind, Slot: key.slot, Harness: key.harness}})
+		}},
+		// Enabled, the server scan reads once, session start and poll fall
+		// inside the read gap, and the local rescan reads again.
+		{name: "pushed policy enables it", runs: 2, setup: func(d *Daemon) {
+			d.setObservationPolicy(primaryObservationRegistration, map[observationSlotKey]observationPolicyItem{key: {Kind: key.kind, Slot: key.slot, Harness: key.harness, Enabled: true}})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			program, _ := fakeAntigravity(t, antigravitySignedIn, 0, false)
+			d := antigravityDaemon(program)
+			t.Cleanup(d.stopAntigravityReads)
+			tc.setup(d)
+			total := 0
+			for _, trigger := range []antigravityTriggerCase{antigravityServerScan, antigravitySessionStart, antigravityPoll, antigravityLocalScan} {
+				total += fireAntigravity(t, d, program, trigger)
+			}
+			if total != tc.runs {
+				t.Errorf("the program ran %d times, want %d", total, tc.runs)
+			}
+			if tc.runs == 0 {
+				if state, _, _ := itemReadiness(antigravityItem(t, d)); state != string(observation.ReadinessUnknown) {
+					t.Errorf("disabled item = %s, want unknown from what is known", state)
+				}
+			}
+		})
+	}
+}
+
+// TestAntigravitySlot_PeriodicReadWaitsOneInterval: the poller reads
+// nothing when it starts; its first read is one interval later.
+func TestAntigravitySlot_PeriodicReadWaitsOneInterval(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", t.TempDir())
+	program, _ := fakeAntigravity(t, antigravitySignedIn, 0, false)
+	d := antigravityDaemon(program)
+	t.Cleanup(d.stopAntigravityReads)
+	d.config.Harness.Antigravity.UsageReadIntervalSeconds = 3
+	poller := newQuotaPoller(d.quota, d.quotaProbes())
+	poller.antigravityInterval = d.antigravityReadInterval()
+	poller.Start()
+	t.Cleanup(poller.Stop)
+	time.Sleep(1500 * time.Millisecond)
+	if runs := antigravityRunPIDs(t, program); len(runs) != 0 {
+		t.Fatalf("runs %v at start, want none before one interval", runs)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for len(antigravityRunPIDs(t, program)) == 0 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if runs := antigravityRunPIDs(t, program); len(runs) != 1 {
+		t.Fatalf("runs %v, want the first periodic read one interval after start", runs)
+	}
+}
+
+// processGone waits until pid no longer runs.
+func processGone(pid int) bool {
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false
+}
+
+// TestAntigravitySlot_HungProgramHoldsOnlyItsSlot: a hung program times
+// out only the Antigravity item, the Claude, Codex and Muse items are
+// unchanged, and the scan deadline kills the program and removes its
+// usage directory.
+func TestAntigravitySlot_HungProgramHoldsOnlyItsSlot(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	usageRoot := t.TempDir()
+	t.Setenv("TMPDIR", usageRoot)
+	program, _ := fakeAntigravity(t, "", 0, true)
+	d := antigravityDaemon(program)
+	t.Cleanup(d.stopAntigravityReads)
+	checked := time.Now().UTC().Format(time.RFC3339)
+	window := []agent.UsageWindow{{ID: "primary", Kind: agent.UsageWindowSession, UsedPercent: 5}}
+	d.quota.noteCodexProbe("acct-codex", "pro", agent.MakeUsageLimits(checked, window), time.Now())
+	d.quota.noteClaudeProbe("acct-claude", agent.MakeUsageLimits(checked, window), time.Now())
+	d.quota.noteMuseProbe("muse", agent.MakeUsageLimits(checked, window), time.Now())
+	noop := func(context.Context, *quotaState) {}
+	d.observationScan.probes = map[string]quotaProbeFunc{
+		agent.UsageHarnessCodex: noop, agent.UsageHarnessClaude: noop, agent.UsageHarnessMuse: noop,
+	}
+	d.observationScan.timeout = time.Second
+	others := func(r *ObservationScanResult) map[string]string {
+		raw, _ := json.Marshal(r.Report)
+		var report struct {
+			Items []json.RawMessage `json:"items"`
+		}
+		_ = json.Unmarshal(raw, &report)
+		out := map[string]string{}
+		for _, it := range report.Items {
+			var probe struct {
+				Attributes struct {
+					Harness string `json:"harness"`
+				} `json:"attributes"`
+			}
+			_ = json.Unmarshal(it, &probe)
+			if probe.Attributes.Harness != agent.UsageHarnessAntigravity {
+				out[probe.Attributes.Harness] = string(it)
+			}
+		}
+		return out
+	}
+	before, err := d.ObservationsNow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	result := antigravityScanNow(t, d, false)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("scan took %s past its one-second limit", elapsed)
+	}
+	if got, want := others(result), others(before); len(want) != 3 || !reflect.DeepEqual(got, want) {
+		t.Errorf("other harnesses' items after the scan = %v, want unchanged %v", got, want)
+	}
+	items := antigravityItems(t, result)
+	if len(items) != 1 {
+		t.Fatalf("antigravity items = %v, want one", items)
+	}
+	if state, reasons, _ := itemReadiness(items[0]); state != string(observation.ReadinessUnknown) || !slices.Equal(reasons, []string{"scan_timeout"}) {
+		t.Errorf("hung item = %s %v, want unknown [scan_timeout]", state, reasons)
+	}
+	pids := antigravityRunPIDs(t, program)
+	if len(pids) != 1 {
+		t.Fatalf("runs = %v, want one", pids)
+	}
+	if !processGone(pids[0]) {
+		t.Errorf("the hung program (pid %d) still runs after the scan deadline", pids[0])
+	}
+	d.antigravityRuns.wg.Wait()
+	if left, _ := filepath.Glob(filepath.Join(usageRoot, tempown.PrefixAntigravityUsage+"*")); len(left) != 0 {
+		t.Errorf("usage directories %v outlived the read", left)
+	}
+}
+
+// TestAntigravitySlot_SessionStartReadEndsWithTheDaemon: a session-start
+// read of a hung program is the one read: scans join it. It ends when the
+// daemon stops: the program is killed and its usage directory removed.
+func TestAntigravitySlot_SessionStartReadEndsWithTheDaemon(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	usageRoot := t.TempDir()
+	t.Setenv("TMPDIR", usageRoot)
+	program, _ := fakeAntigravity(t, "", 0, true)
+	d := antigravityDaemon(program)
+	antigravitySessionStart.fire(t, d)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(antigravityRunPIDs(t, program)) == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	pids := antigravityRunPIDs(t, program)
+	if len(pids) != 1 {
+		t.Fatalf("runs = %v, want the session-start read", pids)
+	}
+	// A scan, the local rescan included, joins the read in flight: one
+	// program at a time.
+	d.observationScan.timeout = 500 * time.Millisecond
+	antigravityScanNow(t, d, false)
+	antigravityScanNow(t, d, true)
+	if runs := antigravityRunPIDs(t, program); len(runs) != 1 {
+		t.Errorf("runs = %v while a read was in flight, want the one read", runs)
+	}
+	d.stopAntigravityReads()
+	if !processGone(pids[0]) {
+		t.Errorf("the program (pid %d) outlived the daemon's stop", pids[0])
+	}
+	if left, _ := filepath.Glob(filepath.Join(usageRoot, tempown.PrefixAntigravityUsage+"*")); len(left) != 0 {
+		t.Errorf("usage directories %v outlived the daemon's stop", left)
+	}
+}
+
+// TestAntigravitySlot_QuotaSnapshotAndClaimLanes: a signed-in reading puts
+// the login in the quota snapshot and the served claim lanes, and an
+// exhausted window refuses Antigravity host-session work at claim.
+func TestAntigravitySlot_QuotaSnapshotAndClaimLanes(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", t.TempDir())
+	program, _ := fakeAntigravity(t, antigravityExhausted, 0, false)
+	d := antigravityDaemon(program)
+	t.Cleanup(d.stopAntigravityReads)
+	fireAntigravity(t, d, program, antigravityServerScan)
+	snapshot := d.QuotaSnapshot()
+	if len(snapshot) != 1 || snapshot[0].Provider != agent.UsageHarnessAntigravity || snapshot[0].ID != "" {
+		t.Fatalf("quota snapshot = %+v, want the host-scoped Antigravity account", snapshot)
+	}
+	if lanes := quotaServedClaimLanesForSnapshot(snapshot, nil, nil); !slices.Contains(lanes.harnesses, agent.UsageHarnessAntigravity) {
+		t.Errorf("served claim lanes = %v, want antigravity", lanes.harnesses)
+	}
+	if err := decideQuotaClaimAdmission(snapshot, string(agent.AuthHostSession), agent.UsageHarnessAntigravity, time.Now()); err == nil {
+		t.Error("an exhausted Antigravity window admitted host-session work")
+	}
+}
+
+// TestSubscriptionLoginReport_AntigravityWindowFallback: only a window id
+// the encoder refuses drops the Antigravity windows; any other encoding
+// error stays an error.
+func TestSubscriptionLoginReport_AntigravityWindowFallback(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		window  agent.UsageWindow
+		wantErr bool
+	}{
+		{name: "bucket name not a slug", window: agent.UsageWindow{ID: "Gemini Weekly", Kind: agent.UsageWindowWeekly, UsedPercent: 5}},
+		{name: "window kind refused", window: agent.UsageWindow{ID: "gemini-weekly", Kind: "fortnightly", UsedPercent: 5}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			account := agent.UsageAccount{
+				Provider:  agent.UsageHarnessAntigravity,
+				Limits:    agent.MakeUsageLimits(observationNow.UTC().Format(time.RFC3339), []agent.UsageWindow{tc.window}),
+				AuthCheck: &agent.UsageAuthCheck{OK: true, CheckedAt: observationNow.UTC().Format(time.RFC3339)},
+			}
+			report, err := subscriptionLoginReport([]quotaSlot{{accounts: []agent.UsageAccount{account}, antigravity: true}}, observationNow)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("report = %+v, want the encoding error", report)
+				}
+				return
+			}
+			if err != nil || report == nil || len(report.Items) != 1 {
+				t.Fatalf("report = %+v, %v; want the item without windows", report, err)
+			}
+		})
 	}
 }

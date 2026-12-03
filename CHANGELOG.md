@@ -14,7 +14,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ### Features
 
-- The daemon observes the host's Antigravity sign-in like the other harness logins: a `subscription-login` item (harness `antigravity`, provider `google-antigravity`) read through the adapter's documented usage command in every observations scan and when an Antigravity session starts, and periodically only when `harness.antigravity.usageReadIntervalSeconds` is set (no default interval). `harness.antigravity.binaryPath` names the program for the daemon's read and, through `DONMAI_ANTIGRAVITY_PROGRAM`, for every session's provider.
+- The daemon observes the host's Antigravity sign-in like the other harness logins: a `subscription-login` item (harness `antigravity`, provider `google-antigravity`) read through the adapter's documented usage command in observations scans and when an Antigravity session starts, and periodically only when `harness.antigravity.usageReadIntervalSeconds` is set (no default interval; at least 300). One read runs at a time and at most one per five minutes; an account the program refuses is not read again until a local rescan, across restarts; a disabled item is never read. `harness.antigravity.binaryPath` names the program for the daemon's read and, through `DONMAI_ANTIGRAVITY_PROGRAM`, for every session's provider.
 
 ## v0.73.25 — 2026-12-03
 

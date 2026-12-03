@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -137,10 +138,11 @@ func subscriptionLoginReport(slots []quotaSlot, now time.Time) (*observation.Rep
 				programs = slot.accessPrograms
 			}
 			item, err := subscriptionLoginItem(slot.configHome, account, programs, now, slot.timedOut)
-			if err != nil && account.Provider == agent.UsageHarnessAntigravity {
-				// The program names its own usage buckets. One the
-				// encoder refuses drops the windows, never the item or
-				// the rest of the report.
+			if errors.Is(err, observation.ErrWindowID) && account.Provider == agent.UsageHarnessAntigravity {
+				// The program names its own usage buckets. A bucket name
+				// the encoder refuses as a window id drops the windows,
+				// never the item or the rest of the report; any other
+				// encoding error stays an error.
 				account.Limits.Windows = nil
 				item, err = subscriptionLoginItem(slot.configHome, account, programs, now, slot.timedOut)
 			}

@@ -780,8 +780,13 @@ func TestStartTerminalReplayLoopsDrainsBothKinds(t *testing.T) {
 // half of the production wiring: with fake codex, claude and agy files
 // on PATH the resolver reports their paths, and with PATH pointing at
 // an empty dir it reports none (no key, not an empty string). The
-// resolver only looks the files up; nothing runs them.
+// resolver only looks the files up; nothing runs them. The Antigravity
+// lookup is replaced for the whole package (TestMain); this test alone
+// restores the real one, over its own PATH.
 func TestResolveQuotaProbeBinaries_CodexClaudePathLookup(t *testing.T) {
+	testLookup := lookAntigravityProgram
+	lookAntigravityProgram = realLookAntigravityProgram
+	t.Cleanup(func() { lookAntigravityProgram = testLookup })
 	dir := t.TempDir()
 	for _, name := range []string{"codex", "claude", "agy"} {
 		path := filepath.Join(dir, name)

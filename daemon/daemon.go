@@ -209,6 +209,14 @@ type Options struct {
 	// (afcli/daemon_run.go) sets it under the state home.
 	ObservationPolicyDir string
 
+	// AntigravityStateDir holds the Antigravity login's persisted refusal
+	// (login-refused.json), so a restarted daemon still runs no read of a
+	// refused account until a local rescan. Empty (the default for every
+	// test and embedder that does not set it) keeps the refusal in memory
+	// only. The production entry point (afcli/daemon_run.go) sets it under
+	// the state home.
+	AntigravityStateDir string
+
 	// EnableSubscriptionWindowExhaustionRefusal arms the subscription-window
 	// exhaustion claim admission: the host-wide pre-claim gate consulted by
 	// claimSuspended and the per-item typed refusal in handlePollWorkItem.
@@ -602,6 +610,10 @@ type Daemon struct {
 	// policy (observations.policy), applied at claim time.
 	observationPolicies observationPolicies
 
+	// antigravityRuns is the Antigravity login's one read in flight and
+	// the daemon lifetime it runs under (antigravity_observation.go).
+	antigravityRuns antigravityRunner
+
 	// credentials is the single refresher every lane draws its worker identity
 	// from, constructed in Start once registration has produced one. A durable-
 	// session composition that lands after startup re-declares this daemon's
@@ -852,6 +864,7 @@ func New(opts Options) *Daemon {
 		})
 	}
 	d.loadObservationPolicies()
+	d.loadAntigravityRefusal()
 	d.state.Store(StateStopped)
 	return d
 }
@@ -2931,6 +2944,9 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	// slot wait observe the scanner's context, pending requests fail closed,
 	// and the worker exits.
 	d.cancelObservationScans()
+	// An Antigravity read ends with the daemon: its program's process
+	// group is killed and its usage directory removed.
+	d.stopAntigravityReads()
 	d.mu.RLock()
 	reloadCancel := d.registrationReloadCancel
 	credentials := d.credentials

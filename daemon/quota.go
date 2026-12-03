@@ -116,7 +116,7 @@ func (q *quotaState) snapshot() []agent.UsageAccount {
 			AuthCheck: copyAuthCheck(q.museAuth),
 		})
 	}
-	if account, ok := q.antigravity.account(); ok && q.antigravity.limits != nil {
+	if account, ok := q.antigravity.quotaAccount(); ok {
 		out = append(out, account)
 	}
 	return out

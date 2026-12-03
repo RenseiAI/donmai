@@ -192,6 +192,13 @@ func rotateDaemonLogs(errOut io.Writer) {
 // BuildDecoratedAgentRunRegistry's real ctor list probes every one of them.
 var daemonRegistryBuilder = BuildDecoratedAgentRunRegistry
 
+// lookAntigravityProgram finds the Antigravity program on PATH. It never
+// runs it. The package's tests replace it for the whole package, so no
+// test resolves a program installed on the machine running it.
+var lookAntigravityProgram = func() (string, error) {
+	return exec.LookPath(providerantigravity.DefaultProgram)
+}
+
 // ResolveQuotaProbeBinaries resolves the harness CLIs the daemon's live
 // quota probes shell out to, keyed by harness. A harness with no binary
 // on PATH is absent from the map, which leaves its probe disabled: the
@@ -214,7 +221,7 @@ func ResolveQuotaProbeBinaries() map[string]string {
 	// The daemon's Antigravity slot reads this program only on demand and
 	// at session start unless the operator sets a periodic interval; a
 	// configured harness.antigravity.binaryPath takes precedence over it.
-	if path, err := exec.LookPath(providerantigravity.DefaultProgram); err == nil && path != "" {
+	if path, err := lookAntigravityProgram(); err == nil && path != "" {
 		out["antigravity"] = path
 	}
 	return out
@@ -464,6 +471,7 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 				QuotaProbeBinaries: ResolveQuotaProbeBinaries(),
 				// Pushed observation policy survives a restart here.
 				ObservationPolicyDir: statehome.StateDir("observation-policy"),
+				AntigravityStateDir:  statehome.StateDir("antigravity"),
 			}
 			applyDaemonControlAuth(&daemonOpts, controlTokenPath(), errOut)
 			d = daemon.New(daemonOpts)

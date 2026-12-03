@@ -177,10 +177,13 @@ func (s SubscriptionLogin) normalize() (Attributes, error) {
 	return out, nil
 }
 
+// ErrWindowID refuses a window whose id is not a lowercase slug.
+var ErrWindowID = errors.New("window id is not a lowercase slug")
+
 func (w Window) validate(unit string) error {
 	switch {
 	case !slugPattern.MatchString(w.ID):
-		return errors.New("window id is not a lowercase slug")
+		return ErrWindowID
 	case !oneOf(w.Kind, windowKinds...):
 		return fmt.Errorf("window kind %q is not allowed", w.Kind)
 	case !finiteNonNegative(w.Used) || (unit == UnitPercent && w.Used > 100):

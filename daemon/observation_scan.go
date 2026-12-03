@@ -169,8 +169,10 @@ func (s *observationScanner) interval() time.Duration {
 
 // ScanObservations runs a full scan of kinds (all kinds when empty) now:
 // it probes the declared Codex homes plus the default home of every other
-// quota harness, reads the Antigravity login when its program is known,
-// then reports what the probes found. Claude stays
+// quota harness, asks for the Antigravity login's read when its program
+// is known (the slot decides whether the program runs; only the local
+// rescan may run it past its gap or a refusal), then reports what the
+// probes found. Claude stays
 // default-only; its extras are never published. Each Codex slot is tracked
 // separately, so a blocked extra marks only itself timed out and never
 // downgrades an already-verified default.
@@ -201,8 +203,13 @@ func (d *Daemon) ScanObservations(ctx context.Context, kinds []string) (*Observa
 	if probes == nil {
 		report, err = d.scanObservationsProduction(ctx, timeout)
 	} else {
+		agyCtx, agyCancel := context.WithTimeout(ctx, timeout)
+		agyDone := make(chan bool, 1)
+		go func() { agyDone <- d.scanAntigravity(agyCtx) }()
 		timedOut := runObservationProbes(ctx, d.quota, probes, timeout)
-		report, err = d.observationReport(time.Now(), timedOut)
+		agyCompleted := <-agyDone
+		agyCancel()
+		report, err = d.observationReportTimedOut(time.Now(), timedOut, !agyCompleted)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -232,10 +239,17 @@ func (d *Daemon) ObservationsNow() (*ObservationScanResult, error) {
 // not nil, when no slot holds quota state. timedOut applies to every slot;
 // production scans use scanObservationsProduction for per-slot timeouts.
 func (d *Daemon) observationReport(now time.Time, timedOut bool) (*observation.Report, error) {
+	return d.observationReportTimedOut(now, timedOut, timedOut)
+}
+
+// observationReportTimedOut is observationReport with the Antigravity
+// slot's timeout apart from the others'.
+func (d *Daemon) observationReportTimedOut(now time.Time, timedOut, antigravityTimedOut bool) (*observation.Report, error) {
 	slots := d.observationSlots()
-	if timedOut {
-		for i := range slots {
-			slots[i].timedOut = true
+	for i := range slots {
+		slots[i].timedOut = timedOut
+		if slots[i].antigravity {
+			slots[i].timedOut = antigravityTimedOut
 		}
 	}
 	report, err := subscriptionLoginReport(slots, now)
@@ -306,14 +320,14 @@ func (d *Daemon) scanObservationsProduction(ctx context.Context, timeout time.Du
 			}
 		}(slot)
 	}
-	// The Antigravity login is read in every scan, under the same deadline,
-	// and timed out on its own slot.
+	// The Antigravity login joins every scan under the same deadline and
+	// times out on its own slot. Whether the scan runs the program is the
+	// slot's own rule (antigravity_observation.go).
 	if d.antigravityProgram() != "" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d.readAntigravity(scanCtx, false)
-			if scanCtx.Err() == nil {
+			if d.scanAntigravity(scanCtx) {
 				mark(scanAntigravityKey)
 			}
 		}()
@@ -828,7 +842,8 @@ func (s *Server) handleObservationScan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid scan request: trailing data after the JSON object"})
 		return
 	}
-	result, err := s.daemon.ScanObservations(r.Context(), body.Kinds)
+	// The local rescan is the one a person asks for on the host itself.
+	result, err := s.daemon.ScanObservations(withLocalRescan(r.Context()), body.Kinds)
 	var limited *observationScanLimitedError
 	switch {
 	case errors.As(err, &limited):
