@@ -110,11 +110,12 @@ func postTranslationDisallows(additional []string, interview bool) []string {
 // appendPostTranslationDisallows adds the deny tail (postTranslationDisallows)
 // to a Spec translateSpec already built. The tail always reaches the flat
 // DisallowedTools list. On a harness that enforces through PermissionConfig
-// instead (NeedsPermissionConfig without AcceptsAllowedToolsList), which never
-// reads the flat list, the tail is also appended to
-// PermissionConfig.DisallowPatterns, so that list ends in the same order the
-// native-policy path produces: runner defaults, the work's own denies, the
-// additional denies, then the interview denies.
+// instead (NeedsPermissionConfig without AcceptsAllowedToolsList), the tail is
+// also appended to PermissionConfig.DisallowPatterns, so that list ends in the
+// same order the native-policy path produces: runner defaults, the work's own
+// denies, the additional denies, then the interview denies. On such a harness
+// the flat copy is not delivered, and admission refuses the spawn unless the
+// tool surface is optional.
 func appendPostTranslationDisallows(spec *agent.Spec, caps agent.Capabilities, additional []string, interview bool) {
 	tail := postTranslationDisallows(additional, interview)
 	if len(tail) == 0 {
