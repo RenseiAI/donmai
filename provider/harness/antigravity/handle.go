@@ -277,6 +277,7 @@ func (h *Handle) run(prompt string) {
 	h.turnMu.Lock()
 	h.prompting = false
 	h.turnMu.Unlock()
+	h.cancelUnansweredSteers(sid)
 
 	events := h.mapper.finish()
 	terminal, dropLast := h.terminal(resp, err, timedOut)

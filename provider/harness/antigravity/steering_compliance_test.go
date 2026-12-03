@@ -1,11 +1,13 @@
 package antigravity
 
 import (
+	"errors"
 	"os"
 	"slices"
 	"testing"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/provider/acp"
 )
 
 // Invariants for steering and resume, in compliance_test.go's style. Each
@@ -85,25 +87,33 @@ func TestRule8_ResumeNeverStartsAnotherSession(t *testing.T) {
 	}
 }
 
-// TestRule7_SteeringGoesOnlyToTheRootSession: a steering message is sent to
-// the session's own root session id and nowhere else; the adapter sends
-// nothing for any other session.
+// TestRule7_SteeringGoesOnlyToTheRootSession: a steering message reaches
+// the program only under the session's own root session id. A steer aimed
+// at any other session id (a sub-agent's, or one the program never named)
+// is refused before anything is written, even while the root turn runs, and
+// Inject uses the root. The wire is checked before any error, so a steer
+// that leaks to another session fails here for that reason.
 func TestRule7_SteeringGoesOnlyToTheRootSession(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, nil)
 	h := f.spawn(f.spec("", "hold first"))
 	waitFor(t, func() bool { return f.readReport().Prompts == 1 })
-	if err := h.Inject(injectCtx(t), "second"); err != nil {
-		t.Fatalf("Inject: %v", err)
-	}
+	strayErr := h.proc.Steer(injectCtx(t), acp.PromptRequest{
+		SessionID: "child-session-of-the-program",
+		Prompt:    []acp.ContentBlock{acp.TextBlock("stray")},
+	})
+	injectErr := h.Inject(injectCtx(t), "second")
 	drain(t, h)
 	r := f.readReport()
-	if r.Steers != 1 {
-		t.Fatalf("steers = %d", r.Steers)
-	}
 	for _, sid := range r.SessionIDs {
 		if sid != h.SessionID() {
 			t.Fatalf("a message carried session %q, not the root %q", sid, h.SessionID())
 		}
+	}
+	if !errors.Is(strayErr, acp.ErrNotSent) {
+		t.Fatalf("steer to another session = %v, want it refused before sending", strayErr)
+	}
+	if injectErr != nil || r.Steers != 1 {
+		t.Fatalf("Inject = %v, steers = %d; want the message steered into the root turn", injectErr, r.Steers)
 	}
 }

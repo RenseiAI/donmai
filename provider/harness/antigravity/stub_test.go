@@ -24,10 +24,16 @@ package antigravity
 //	          which session/resume and session/load read back
 //	load      advertise session/load, which replays the history as
 //	          updates before it answers
+//	          (with auth, session/resume and session/load fail with -32000
+//	          until authenticated, as session/new does)
 //	steer-refuse  a steering prompt is answered with an error
 //	steer-late    the turn is answered before its steering prompt
 //	steer-hang    a steering prompt is never answered; the turn waits for
 //	          session/cancel
+//	steer-fold-late  the steering prompt is run inside the turn, but the
+//	          turn is answered before it
+//	steer-queue   the turn is answered, then the steering prompt is run as
+//	          the next turn
 //
 // Prompts are scripted by their text:
 //
@@ -122,6 +128,9 @@ type stubReport struct {
 	SessionIDs []string `json:"sessionIds"`
 	// Steers counts steering prompts taken into a held turn.
 	Steers int `json:"steers"`
+	// Ran lists every prompt text the stub ran, as a turn or folded into
+	// one.
+	Ran []string `json:"ran"`
 }
 
 // stubHold is how long a "hold" turn waits for a steering prompt.
@@ -478,6 +487,7 @@ func (a *stubAgent) prompt(m stubMsg) {
 	}
 	sid := p.SessionID
 	a.remember(sid, text)
+	a.record(func(r *stubReport) { r.Ran = append(r.Ran, text) })
 	end := func(reason string) { a.result(m.ID, map[string]any{"stopReason": reason}) }
 	switch {
 	case strings.HasPrefix(text, "hold "):
@@ -685,6 +695,13 @@ func (a *stubAgent) reopen(m stubMsg) {
 		a.fail(m.ID, -32601, "method not found")
 		return
 	}
+	a.mu.Lock()
+	authed := a.authed
+	a.mu.Unlock()
+	if a.flags["auth"] && !authed {
+		a.fail(m.ID, -32000, "Authentication required")
+		return
+	}
 	var p struct {
 		SessionID string `json:"sessionId"`
 	}
@@ -783,7 +800,18 @@ func (a *stubAgent) hold(m stubMsg, sid, x string) {
 		case a.flags["steer-hang"]:
 			<-a.cancelled
 			end("cancelled")
+		case a.flags["steer-fold-late"]:
+			a.record(func(r *stubReport) { r.Ran = append(r.Ran, st.text) })
+			a.chunk(sid, "m2", "steered: "+st.text)
+			end("end_turn")
+			a.result(st.id, map[string]any{"stopReason": "end_turn"})
+		case a.flags["steer-queue"]:
+			end("end_turn")
+			a.record(func(r *stubReport) { r.Ran = append(r.Ran, st.text) })
+			a.chunk(sid, "m3", "queued: "+st.text)
+			a.result(st.id, map[string]any{"stopReason": "end_turn"})
 		default:
+			a.record(func(r *stubReport) { r.Ran = append(r.Ran, st.text) })
 			a.chunk(sid, "m2", "steered: "+st.text)
 			a.result(st.id, map[string]any{"stopReason": "end_turn"})
 			end("end_turn")

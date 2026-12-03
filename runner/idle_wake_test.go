@@ -12,44 +12,50 @@ import (
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 )
 
-// idleHandle is a handle whose one turn has ended: every Inject reports no
-// running turn, as a protocol harness's handle does.
+// idleHandle is a handle whose one turn has ended. Inject answers err (by
+// default ErrNoTurnRunning, as a protocol harness's handle does once its
+// turn is over).
 type idleHandle struct {
 	mu      sync.Mutex
+	sid     string
+	err     error
 	injects int
-	stops   int
 	events  chan agent.Event
 }
 
 func newIdleHandle() *idleHandle {
 	ch := make(chan agent.Event)
 	close(ch)
-	return &idleHandle{events: ch}
+	return &idleHandle{
+		sid:    "program-session-1",
+		err:    fmt.Errorf("fake: %w: %w", agent.ErrNoTurnRunning, agent.ErrUnsupported),
+		events: ch,
+	}
 }
 
-func (h *idleHandle) SessionID() string          { return "program-session-1" }
+func (h *idleHandle) SessionID() string          { return h.sid }
 func (h *idleHandle) Events() <-chan agent.Event { return h.events }
 func (h *idleHandle) Inject(context.Context, string) error {
 	h.mu.Lock()
 	h.injects++
 	h.mu.Unlock()
-	return fmt.Errorf("fake: %w: %w", agent.ErrNoTurnRunning, agent.ErrUnsupported)
+	return h.err
 }
+func (h *idleHandle) Stop(context.Context) error { return nil }
 
-func (h *idleHandle) Stop(context.Context) error {
+func (h *idleHandle) injectCount() int {
 	h.mu.Lock()
-	h.stops++
-	h.mu.Unlock()
-	return nil
+	defer h.mu.Unlock()
+	return h.injects
 }
 
 // wakeProvider records each Resume; a resumed session answers its prompt
-// and ends. refuse makes Resume unsupported.
+// and ends. resumeErr, when set, is what Resume returns instead.
 type wakeProvider struct {
-	mu      sync.Mutex
-	refuse  bool
-	resumed []string
-	ids     []string
+	mu        sync.Mutex
+	resumeErr error
+	resumed   []string
+	ids       []string
 }
 
 func (*wakeProvider) Name() agent.ProviderName { return "fake-protocol" }
@@ -66,8 +72,8 @@ func (p *wakeProvider) Resume(_ context.Context, id string, spec agent.Spec) (ag
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.ids = append(p.ids, id)
-	if p.refuse {
-		return nil, fmt.Errorf("fake: %w", agent.ErrUnsupported)
+	if p.resumeErr != nil {
+		return nil, p.resumeErr
 	}
 	p.resumed = append(p.resumed, spec.Prompt)
 	ch := make(chan agent.Event, 3)
@@ -84,7 +90,7 @@ func (p *wakeProvider) calls() ([]string, []string) {
 	return append([]string(nil), p.ids...), append([]string(nil), p.resumed...)
 }
 
-func drainWithWaker(t *testing.T, r *Runner, qw QueuedWork, p *wakeProvider, handle *agent.Handle, msgs ...string) streamObservation {
+func drainWithWaker(t *testing.T, r *Runner, qw QueuedWork, p *wakeProvider, handle *agent.Handle, sink *recordingSink, msgs ...string) streamObservation {
 	t.Helper()
 	ch := make(chan heartbeat.InjectPayload, len(msgs))
 	for i, m := range msgs {
@@ -94,20 +100,35 @@ func drainWithWaker(t *testing.T, r *Runner, qw QueuedWork, p *wakeProvider, han
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return r.drainMemoryInjects(ctx, *handle, t.TempDir(), qw, res, NewBudgetEnforcer(nil, time.Now()),
-		&recordingSink{}, nil, ch, nil, r.newIdleWaker(p, handle, agent.Spec{Prompt: "first"}, qw))
+		sink, nil, ch, nil, r.newIdleWaker(p, handle, agent.Spec{Prompt: "first"}, qw))
 }
 
-// TestIdleWake_ChatMessageWakesAnIdleSession: a message for a session whose
-// handle has no running turn is delivered by resuming the same program
-// session with the message as the resumed turn's prompt, and the caller's
-// handle becomes the resumed one.
+// deliveryNotices returns the message-delivery notices sent to sink.
+func deliveryNotices(sink *recordingSink) []map[string]string {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	var out []map[string]string
+	for _, ev := range sink.events {
+		if n, ok := ev.(agent.NoticeEvent); ok && n.Code == agent.MessageDeliveryNoticeCode {
+			raw, _ := n.Raw.(map[string]string)
+			out = append(out, raw)
+		}
+	}
+	return out
+}
+
+// TestIdleWake_ChatMessageWakesAnIdleSession: a message that an idle
+// session's handle never sent is delivered by resuming the same program
+// session with the message as the resumed turn's prompt, the caller's handle
+// becomes the resumed one, and no notice is sent.
 func TestIdleWake_ChatMessageWakesAnIdleSession(t *testing.T) {
 	t.Parallel()
 	r := minimalRunner(t)
 	p := &wakeProvider{}
 	idle := newIdleHandle()
 	var handle agent.Handle = idle
-	obs := drainWithWaker(t, r, QueuedWork{QueuedWork: queuedWorkBase("WAKE")}, p, &handle, "hello from chat")
+	sink := &recordingSink{}
+	obs := drainWithWaker(t, r, QueuedWork{QueuedWork: queuedWorkBase("WAKE")}, p, &handle, sink, "hello from chat")
 	ids, prompts := p.calls()
 	if len(prompts) != 1 || prompts[0] != "hello from chat" || ids[0] != "program-session-1" {
 		t.Fatalf("resumes = %v %v, want the same session with the message", ids, prompts)
@@ -117,6 +138,9 @@ func TestIdleWake_ChatMessageWakesAnIdleSession(t *testing.T) {
 	}
 	if handle == agent.Handle(idle) {
 		t.Fatal("the caller still holds the idle handle")
+	}
+	if n := deliveryNotices(sink); len(n) != 0 {
+		t.Fatalf("a delivered message sent notices %v", n)
 	}
 }
 
@@ -131,30 +155,118 @@ func TestIdleWake_WakeInjectOffNeverWakes(t *testing.T) {
 	p := &wakeProvider{}
 	idle := newIdleHandle()
 	var handle agent.Handle = idle
-	drainWithWaker(t, r, qw, p, &handle, "hello from chat")
-	if ids, _ := p.calls(); len(ids) != 0 || idle.injects != 0 {
-		t.Fatalf("resumes=%v injects=%d with wake_inject off", ids, idle.injects)
+	drainWithWaker(t, r, qw, p, &handle, sink, "hello from chat")
+	if ids, _ := p.calls(); len(ids) != 0 || idle.injectCount() != 0 {
+		t.Fatalf("resumes=%v injects=%d with wake_inject off", ids, idle.injectCount())
 	}
 	wantRefusalNotice(t, sink, "wake_inject")
 }
 
-// TestIdleWake_UndeliveredIsReported: a message an idle session cannot take
-// and cannot be woken for is reported (errNotWoken), never treated as
-// delivered, and the drain goes on to the next message.
-func TestIdleWake_UndeliveredIsReported(t *testing.T) {
+// TestIdleWake_UndeliveredIsReportedToTheSender: a message the sender holds
+// an acknowledgement for, and that was not delivered or whose delivery is
+// unknown, reaches the sender as a typed notice naming the outcome, not
+// only a host log line. A message whose delivery is unknown is never
+// delivered again: no wake and no second inject.
+func TestIdleWake_UndeliveredIsReportedToTheSender(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		handle      func() *idleHandle
+		provider    *wakeProvider
+		wantOutcome agent.MessageDeliveryOutcome
+		wantReason  string
+		wantResumes int
+	}{
+		{
+			name:        "the program advertises no resume method",
+			handle:      newIdleHandle,
+			provider:    &wakeProvider{resumeErr: fmt.Errorf("fake: %w", agent.ErrUnsupported)},
+			wantOutcome: agent.MessageNotDelivered, wantReason: wakeResumeNotStarted, wantResumes: 1,
+		},
+		{
+			name:        "resume fails",
+			handle:      newIdleHandle,
+			provider:    &wakeProvider{resumeErr: errors.New("fake: the program exited")},
+			wantOutcome: agent.MessageNotDelivered, wantReason: wakeResumeFailed, wantResumes: 1,
+		},
+		{
+			name: "no session id was captured",
+			handle: func() *idleHandle {
+				h := newIdleHandle()
+				h.sid = ""
+				return h
+			},
+			provider:    &wakeProvider{},
+			wantOutcome: agent.MessageNotDelivered, wantReason: wakeNoSessionID,
+		},
+		{
+			name: "sent but not confirmed",
+			handle: func() *idleHandle {
+				h := newIdleHandle()
+				h.err = fmt.Errorf("fake: %w", agent.ErrDeliveryUnknown)
+				return h
+			},
+			provider:    &wakeProvider{},
+			wantOutcome: agent.MessageDeliveryUnknown, wantReason: deliveryUnconfirmed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := minimalRunner(t)
+			sink := &recordingSink{}
+			h := tc.handle()
+			var handle agent.Handle = h
+			obs := drainWithWaker(t, r, QueuedWork{QueuedWork: queuedWorkBase("NOWAKE")}, tc.provider, &handle, sink, "one")
+			if obs.terminalEvent != nil {
+				t.Fatalf("an undelivered message produced a turn: %+v", obs)
+			}
+			notices := deliveryNotices(sink)
+			if len(notices) != 1 {
+				t.Fatalf("delivery notices = %v; want exactly one", notices)
+			}
+			if n := notices[0]; n["outcome"] != string(tc.wantOutcome) || n["reason"] != tc.wantReason || n["deliveryId"] != "d0" {
+				t.Fatalf("notice = %v; want outcome %s, reason %s, delivery d0", n, tc.wantOutcome, tc.wantReason)
+			}
+			if ids, _ := tc.provider.calls(); len(ids) != tc.wantResumes {
+				t.Fatalf("resume attempts = %d, want %d", len(ids), tc.wantResumes)
+			}
+			if h.injectCount() != 1 {
+				t.Fatalf("injects = %d; a message is tried once", h.injectCount())
+			}
+		})
+	}
+	t.Run("no wake path", func(t *testing.T) {
+		t.Parallel()
+		r := minimalRunner(t)
+		_, err := r.injectOrWake(context.Background(), QueuedWork{QueuedWork: queuedWorkBase("NOPATH")}, newIdleHandle(), "m", nil)
+		n, ok := undeliveredNotice(err, "d9")
+		raw, _ := n.Raw.(map[string]string)
+		if !errors.Is(err, errNotWoken) || !ok || raw["reason"] != wakeNoPath {
+			t.Fatalf("injectOrWake without a waker = %v, notice %v", err, raw)
+		}
+	})
+}
+
+// TestIdleWake_DeliveredMessageSendsNoNotice pins every other harness's
+// drain: a handle that takes the message gets no wake and no delivery
+// notice.
+func TestIdleWake_DeliveredMessageSendsNoNotice(t *testing.T) {
 	t.Parallel()
 	r := minimalRunner(t)
-	qw := QueuedWork{QueuedWork: queuedWorkBase("NOWAKE")}
-	if _, err := r.injectOrWake(context.Background(), qw, newIdleHandle(), "m", nil); !errors.Is(err, errNotWoken) {
-		t.Fatalf("no wake rail: %v, want errNotWoken", err)
+	ch := make(chan agent.Event)
+	close(ch)
+	taker := &recordInjectHandle{events: ch}
+	var handle agent.Handle = taker
+	sink := &recordingSink{}
+	p := &wakeProvider{}
+	drainWithWaker(t, r, QueuedWork{QueuedWork: queuedWorkBase("TAKES")}, p, &handle, sink, "one", "two")
+	if taker.injectCount() != 2 {
+		t.Fatalf("injects = %d, want 2", taker.injectCount())
 	}
-	p := &wakeProvider{refuse: true}
-	var handle agent.Handle = newIdleHandle()
-	obs := drainWithWaker(t, r, qw, p, &handle, "one", "two")
-	if obs.terminalEvent != nil {
-		t.Fatalf("an undelivered message produced a turn: %+v", obs)
+	if ids, _ := p.calls(); len(ids) != 0 {
+		t.Fatalf("a delivered message woke the session: %v", ids)
 	}
-	if ids, _ := p.calls(); len(ids) != 2 {
-		t.Fatalf("resume attempts = %d, want one per message", len(ids))
+	if n := deliveryNotices(sink); len(n) != 0 {
+		t.Fatalf("a delivered message sent notices %v", n)
 	}
 }

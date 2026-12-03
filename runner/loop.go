@@ -2987,14 +2987,19 @@ func (r *Runner) drainMemoryInjects(
 					// no turn follows; keep draining the rest.
 					continue
 				}
-				if errors.Is(err, errNotWoken) {
-					// An idle session took nothing and could not be
-					// woken: report this block and keep draining.
-					r.logger.Warn("memory inject: not delivered",
+				if notice, ok := undeliveredNotice(err, p.DeliveryID); ok {
+					// Not delivered (an idle session that could not be
+					// woken) or delivered unconfirmed (final, never sent
+					// again): the sender holds an acknowledgement, so the
+					// outcome goes to it as a notice. Keep draining.
+					r.logger.Warn("memory inject: not confirmed as delivered",
 						"sessionId", qw.SessionID,
 						"deliveryId", p.DeliveryID,
 						"err", err,
 					)
+					if sink != nil {
+						sink.Send(ctx, notice)
+					}
 					continue
 				}
 				// Non-benign inject failure — log and stop draining; the

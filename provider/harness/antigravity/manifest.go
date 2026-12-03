@@ -16,7 +16,9 @@ var antigravityExecutionSecurity = agent.ExecutionSecurityRendering{}
 // session/prompt, and resume by session/resume or session/load. MCP servers,
 // tool policy and the interactive mode are declared absent. The usage read
 // and login check (usage.go) are methods of the Provider, not manifest
-// capabilities.
+// capabilities. The program's answer order for a steering prompt is unproven
+// against the real program and the first live session will capture it, so
+// the harness is marked unstable and its notice channel approximated.
 func (*Provider) Manifest() agent.HarnessManifest {
 	events := []agent.EventKind{
 		agent.EventInit, agent.EventSystem, agent.EventAssistantText, agent.EventReasoning,
@@ -28,6 +30,7 @@ func (*Provider) Manifest() agent.HarnessManifest {
 		Family:            agent.FamilyHarness,
 		ContractABI:       "harness/v2",
 		ExecutionSecurity: antigravityExecutionSecurity,
+		Stability:         agent.StabilityUnstable,
 		Caps: agent.HarnessCaps{
 			SupportsMessageInjection: true,
 			SupportsSessionResume:    true,
@@ -49,6 +52,9 @@ func (*Provider) Manifest() agent.HarnessManifest {
 			// terminal is not one of its permitted interfaces.
 			SupportsInteractivePTY: false,
 			NoticeDelivery:         agent.NoticeDeliveryACP,
+			// Proven only against the stub agent: the program's answer
+			// order for a steering prompt is unproven (see doc.go).
+			NoticeDeliveryEvidence: agent.NoticeDeliveryApproximated,
 			// The adapter speaks only ACP to the program; which model
 			// protocol and host the program uses is the program's own, so
 			// the adapter claims none.

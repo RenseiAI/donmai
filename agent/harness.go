@@ -122,6 +122,12 @@ type HarnessCaps struct {
 	// It is a DECLARATION, never an assumption: see the NoticeDelivery type
 	// for the whole contract and for why the zero value is not "none".
 	NoticeDelivery NoticeDelivery `json:"noticeDelivery"`
+	// NoticeDeliveryEvidence records how far the declared NoticeDelivery
+	// channel is proven: NoticeDeliveryApproximated when only a stand-in
+	// for the harness's program has exercised it, and
+	// NoticeDeliveryAdaptationVerified once the real program has. Empty
+	// claims neither.
+	NoticeDeliveryEvidence NoticeDeliveryEvidence `json:"noticeDeliveryEvidence,omitempty"`
 
 	// ContextUsageSource names the harness-native source a context notice
 	// was read from (statusline sidecar, rollout token_count, RPC usage).

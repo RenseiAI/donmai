@@ -19,13 +19,23 @@ var (
 	ErrInstructionUnsupported = errors.New("agent: required instruction unsupported by harness")
 
 	// ErrNoTurnRunning is returned by Handle.Inject when the handle has no
-	// running turn that took the message: the session is idle or has
-	// ended. Nothing was delivered. On a harness whose handle ends with
-	// its turn, waking an idle session is a Provider.Resume, which a
-	// caller does only where the session's policy allows a wake; a caller
-	// that cannot wake it reports the message as undelivered and never
-	// drops it silently.
+	// running turn to take the message (the session is idle, has ended, or
+	// its turn has been answered) and the message was never sent to the
+	// agent: nothing was delivered, so it may be delivered another way. On
+	// a harness whose handle ends with its turn, waking an idle session is
+	// a Provider.Resume, which a caller does only where the session's
+	// policy allows a wake; a caller that cannot wake it reports the
+	// message as not delivered and never drops it silently.
 	ErrNoTurnRunning = errors.New("agent: no running turn took the message")
+
+	// ErrDeliveryUnknown is returned by Handle.Inject when the message was
+	// sent to the agent but the agent did not confirm it inside the running
+	// turn: the turn ended first, or the wait for the confirmation ended.
+	// The agent may have run it, inside the turn or as a turn of its own.
+	// The outcome is final: never deliver the message again automatically
+	// (no wake, no retry with the same text); report it to its sender as
+	// delivery unknown.
+	ErrDeliveryUnknown = errors.New("agent: the message was sent but its delivery is unknown; the agent may have run it")
 
 	// ErrNoProvider is returned when the runner cannot resolve a
 	// Provider for a requested ProviderName (e.g. an org's profile

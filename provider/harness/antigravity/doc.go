@@ -104,19 +104,33 @@
 // second session/prompt, which the program documents as steering that turn
 // rather than starting a new one; a message injected before the turn starts
 // waits for it. It is not queued for a later turn and the turn is not
-// cancelled for it. Inject returns nil only when the program answered the
-// steering prompt without an error before it answered the turn. A handle
-// runs one turn, so once the turn has ended (or its answer arrived before
-// the steering prompt's) Inject sends nothing and returns an error wrapping
-// agent.ErrNoTurnRunning and agent.ErrUnsupported: waking an idle session
-// is Resume, which the runner does only where the session's policy allows
-// a wake (wake_inject). When the turn's answer came first, session/cancel is
-// sent too, so a program that read the message after its turn ended does
-// not run it as a turn of its own. A refusal, an exit or a cancelled context
-// is an error as well; no message is dropped silently. Unverified against
-// the program itself: in which order it answers a steering prompt and the
-// turn. If it answers the turn first, every steering message is reported
-// undelivered (and then delivered by a wake), never lost.
+// cancelled for it. Inject has three outcomes, judged by the order in which
+// the answers are read off the wire:
+//
+//   - delivered (nil): the program answered the steering prompt without an
+//     error before it answered the turn;
+//   - not delivered (agent.ErrNoTurnRunning, with agent.ErrUnsupported): the
+//     message was never written, because no turn could take it (the session
+//     is idle, stopping or ended, or the turn's own answer had already been
+//     read) or the write failed. A handle runs one turn, so waking an idle
+//     session is Resume, which the runner does only where the session's
+//     policy allows a wake (wake_inject). This is the only outcome after
+//     which the message may be sent again;
+//   - delivery unknown (agent.ErrDeliveryUnknown): the message was written
+//     and the program did not answer it before the turn's answer, or the
+//     caller stopped waiting. The program may have folded it into the turn
+//     or run it as a turn of its own. The outcome is final: the message is
+//     never sent again automatically.
+//
+// A program that refuses the steering prompt with an error is reported with
+// that error. When a steering prompt is left unanswered by the end of its
+// turn, the session sends session/cancel before it shuts the program down;
+// that is best effort, and stops a turn the program started for the
+// message only if the program reads the cancel in time. The program's
+// answer order for a steering prompt is unproven against the real program
+// and the first live session will capture it: the manifest therefore marks
+// the harness unstable and its notice channel approximated, and the tests
+// that rely on the stub's order are named TestSteeringStubOrder_.
 //
 // Resume: Resume reopens the program session the InitEvent named in a new
 // program process, launched exactly as Spawn launches one (the same program,

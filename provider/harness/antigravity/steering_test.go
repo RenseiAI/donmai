@@ -3,6 +3,7 @@ package antigravity
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -11,6 +12,10 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/agent/conformance"
 )
+
+// Tests named TestSteeringStubOrder_ rely on the order in which the stub
+// agent answers a steering prompt and its turn. That order is unproven
+// against the real program; the first live session will capture it.
 
 // hasText reports whether an assistant message in evs contains s.
 func hasText(evs []agent.Event, s string) bool {
@@ -29,10 +34,10 @@ func injectCtx(t *testing.T) context.Context {
 	return ctx
 }
 
-// TestSteering_MessageSteersTheRunningTurn: a message injected while the
+// TestSteeringStubOrder_MessageSteersTheRunningTurn: a message injected while the
 // turn runs is sent as a second session/prompt, joins that turn, and the
 // session still ends with one terminal event.
-func TestSteering_MessageSteersTheRunningTurn(t *testing.T) {
+func TestSteeringStubOrder_MessageSteersTheRunningTurn(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, nil)
 	h := f.spawn(f.spec("", "hold first"))
@@ -56,9 +61,9 @@ func TestSteering_MessageSteersTheRunningTurn(t *testing.T) {
 	}
 }
 
-// TestSteering_MessageBeforeTheTurnWaitsForIt: a message injected before
+// TestSteeringStubOrder_MessageBeforeTheTurnWaitsForIt: a message injected before
 // the turn has started waits for it and steers it.
-func TestSteering_MessageBeforeTheTurnWaitsForIt(t *testing.T) {
+func TestSteeringStubOrder_MessageBeforeTheTurnWaitsForIt(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, nil)
 	h := f.spawn(f.spec("", "hold first"))
@@ -70,16 +75,18 @@ func TestSteering_MessageBeforeTheTurnWaitsForIt(t *testing.T) {
 	}
 }
 
-// TestSteering_UndeliveredIsReported: every way a message can fail to join
-// the turn is an error, never a silent nil.
-func TestSteering_UndeliveredIsReported(t *testing.T) {
+// TestSteeringStubOrder_UndeliveredIsReported: every way a message can fail to join
+// the turn is an error, never a silent nil. A refused message is the
+// program's error; a message sent but answered after the turn is
+// ErrDeliveryUnknown, never ErrNoTurnRunning, since it reached the program.
+func TestSteeringStubOrder_UndeliveredIsReported(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		script     string
-		wantNoTurn bool
+		script      string
+		wantUnknown bool
 	}{
-		{script: "steer-refuse", wantNoTurn: false},
-		{script: "steer-late", wantNoTurn: true},
+		{script: "steer-refuse", wantUnknown: false},
+		{script: "steer-late", wantUnknown: true},
 	} {
 		t.Run(tc.script, func(t *testing.T) {
 			t.Parallel()
@@ -90,8 +97,11 @@ func TestSteering_UndeliveredIsReported(t *testing.T) {
 			if err == nil {
 				t.Fatal("Inject returned nil for a message the turn did not take")
 			}
-			if got := errors.Is(err, agent.ErrNoTurnRunning); got != tc.wantNoTurn {
-				t.Fatalf("Inject error %v: ErrNoTurnRunning=%v, want %v", err, got, tc.wantNoTurn)
+			if errors.Is(err, agent.ErrNoTurnRunning) {
+				t.Fatalf("Inject error %v: a message the program received is reported as never sent", err)
+			}
+			if got := errors.Is(err, agent.ErrDeliveryUnknown); got != tc.wantUnknown {
+				t.Fatalf("Inject error %v: ErrDeliveryUnknown=%v, want %v", err, got, tc.wantUnknown)
 			}
 			evs := drain(t, h)
 			if hasText(evs, "steered:") {
@@ -121,9 +131,9 @@ func TestSteering_IdleSessionTakesNoMessage(t *testing.T) {
 	}
 }
 
-// TestSteering_StopDuringSteer: Stop while a steering prompt is unanswered
+// TestSteeringStubOrder_StopDuringSteer: Stop while a steering prompt is unanswered
 // still cancels, waits for the turn to end, and the message is reported.
-func TestSteering_StopDuringSteer(t *testing.T) {
+func TestSteeringStubOrder_StopDuringSteer(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, nil)
 	h := f.spawn(f.spec("steer-hang", "hold first"))
@@ -140,8 +150,8 @@ func TestSteering_StopDuringSteer(t *testing.T) {
 	default:
 		t.Fatal("Stop returned before the session ended")
 	}
-	if err := <-injected; !errors.Is(err, agent.ErrNoTurnRunning) {
-		t.Fatalf("Inject during Stop = %v, want ErrNoTurnRunning", err)
+	if err := <-injected; !errors.Is(err, agent.ErrDeliveryUnknown) {
+		t.Fatalf("Inject during Stop = %v, want ErrDeliveryUnknown: the message was sent", err)
 	}
 	evs := drain(t, h)
 	if term := terminalOf(t, evs); term.Success {
@@ -155,11 +165,12 @@ func TestSteering_StopDuringSteer(t *testing.T) {
 	}
 }
 
-// TestSteering_MessageArrivingAsTheTurnEnds races a message against the
-// end of a turn. Whichever wins, the message either joined the turn (nil
-// and its text in the turn) or is reported (ErrNoTurnRunning); the session
-// still ends with exactly one terminal event.
-func TestSteering_MessageArrivingAsTheTurnEnds(t *testing.T) {
+// TestSteeringStubOrder_MessageArrivingAsTheTurnEnds races a message against the
+// end of a turn. Whichever wins, the message joined the turn (nil, and the
+// program ran it once), was never sent (ErrNoTurnRunning, and the program
+// never ran it), or was sent without confirmation (ErrDeliveryUnknown); the
+// session still ends with exactly one terminal event.
+func TestSteeringStubOrder_MessageArrivingAsTheTurnEnds(t *testing.T) {
 	t.Parallel()
 	for i := 0; i < 4; i++ {
 		f := newFixture(t, nil)
@@ -174,11 +185,14 @@ func TestSteering_MessageArrivingAsTheTurnEnds(t *testing.T) {
 		}()
 		evs := drain(t, h)
 		wg.Wait()
+		ran := countOf(f.readReport().Ran, "racer")
 		switch {
-		case err == nil && !hasText(evs, "racer"):
-			t.Fatal("Inject returned nil but the message is not in the turn")
-		case err != nil && !errors.Is(err, agent.ErrNoTurnRunning):
-			t.Fatalf("Inject = %v, want nil or ErrNoTurnRunning", err)
+		case err == nil && ran != 1:
+			t.Fatalf("Inject returned nil but the program ran the message %d times", ran)
+		case errors.Is(err, agent.ErrNoTurnRunning) && ran != 0:
+			t.Fatalf("Inject reported the message never sent, but the program ran it %d times", ran)
+		case err != nil && !errors.Is(err, agent.ErrNoTurnRunning) && !errors.Is(err, agent.ErrDeliveryUnknown):
+			t.Fatalf("Inject = %v, want nil, ErrNoTurnRunning or ErrDeliveryUnknown", err)
 		}
 		if cerr := conformance.CheckEventContract(evs); cerr != nil {
 			t.Fatal(cerr)
@@ -312,9 +326,9 @@ func TestResume_RacesTheOldSession(t *testing.T) {
 	}
 }
 
-// TestSteering_ConformanceTiers: the shared suite certifies live delivery
+// TestSteeringStubOrder_ConformanceTiers: the shared suite certifies live delivery
 // over the declared channel and resume on a fresh adapter instance.
-func TestSteering_ConformanceTiers(t *testing.T) {
+func TestSteeringStubOrder_ConformanceTiers(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, nil)
 	report, err := conformance.Run(context.Background(), conformance.Subject{
@@ -336,5 +350,167 @@ func TestSteering_ConformanceTiers(t *testing.T) {
 				t.Errorf("%s tier not earned: %s", tr.Tier, tr.Reason)
 			}
 		}
+	}
+}
+
+func countOf(list []string, s string) int {
+	n := 0
+	for _, v := range list {
+		if v == s {
+			n++
+		}
+	}
+	return n
+}
+
+// TestSteeringStubOrder_ExactlyOnceUnderEveryProgramBehaviour: a caller that follows
+// Inject's contract (wake the session by Resume with the same text only
+// after ErrNoTurnRunning, never after ErrDeliveryUnknown) gets the message
+// run exactly once, whichever way the program treats a second
+// session/prompt.
+func TestSteeringStubOrder_ExactlyOnceUnderEveryProgramBehaviour(t *testing.T) {
+	t.Parallel()
+	const msg = "payload-once"
+	for _, tc := range []struct {
+		name, script, prompt string
+		idle, rejected       bool
+		want                 error
+	}{
+		{name: "folded and confirmed in the turn", script: "resume", prompt: "hold first"},
+		{name: "folded but the turn answered first", script: "resume,steer-fold-late", prompt: "hold first", want: agent.ErrDeliveryUnknown},
+		{name: "queued as the next turn", script: "resume,steer-queue", prompt: "hold first", want: agent.ErrDeliveryUnknown},
+		{name: "idle session", script: "resume", prompt: "say done", idle: true, want: agent.ErrNoTurnRunning},
+		{name: "rejected", script: "resume,steer-refuse", prompt: "hold first", rejected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, nil)
+			h := f.spawn(f.spec(tc.script, tc.prompt))
+			if tc.idle {
+				drain(t, h)
+			} else {
+				waitFor(t, func() bool { return f.readReport().Prompts == 1 })
+			}
+			err := h.Inject(injectCtx(t), msg)
+			drain(t, h)
+			if tc.rejected {
+				// The program refused it: reported, never run, never sent
+				// again (not ErrNoTurnRunning).
+				if err == nil || errors.Is(err, agent.ErrNoTurnRunning) || errors.Is(err, agent.ErrDeliveryUnknown) {
+					t.Fatalf("Inject = %v, want the program's refusal", err)
+				}
+				if ran := countOf(f.readReport().Ran, msg); ran != 0 {
+					t.Fatalf("a refused message ran %d times", ran)
+				}
+				return
+			}
+			ran := countOf(f.readReport().Ran, msg)
+			if errors.Is(err, agent.ErrNoTurnRunning) {
+				// The documented fallback: wake the session with the text.
+				rh, rerr := resume(t, f, h.SessionID(), f.spec(tc.script, msg))
+				if rerr != nil {
+					t.Fatalf("Resume: %v", rerr)
+				}
+				drain(t, rh)
+				ran += countOf(f.readReport().Ran, msg)
+			}
+			if ran != 1 {
+				t.Fatalf("the program ran the message %d times, want exactly once (Inject = %v)", ran, err)
+			}
+			if (tc.want == nil && err != nil) || (tc.want != nil && !errors.Is(err, tc.want)) {
+				t.Fatalf("Inject = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestSteeringStubOrder_UnconfirmedMessageIsCancelled: when the turn ends before the
+// program answers a steering prompt, session/cancel is sent before the
+// program is shut down.
+func TestSteeringStubOrder_UnconfirmedMessageIsCancelled(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, nil)
+	h := f.spawn(f.spec("steer-queue", "hold first"))
+	waitFor(t, func() bool { return f.readReport().Prompts == 1 })
+	if err := h.Inject(injectCtx(t), "second"); !errors.Is(err, agent.ErrDeliveryUnknown) {
+		t.Fatalf("Inject = %v, want ErrDeliveryUnknown", err)
+	}
+	drain(t, h)
+	if f.readReport().Cancels == 0 {
+		t.Fatal("no session/cancel was sent for the unconfirmed message")
+	}
+}
+
+// TestSteeringStubOrder_ContextEndsAfterTheMessageWasSent: a caller that stops
+// waiting after the message reached the program gets ErrDeliveryUnknown,
+// not a bare context error.
+func TestSteeringStubOrder_ContextEndsAfterTheMessageWasSent(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, nil)
+	h := f.spawn(f.spec("steer-hang", "hold first"))
+	waitFor(t, func() bool { return f.readReport().Prompts == 1 })
+	ctx, cancel := context.WithCancel(context.Background())
+	injected := make(chan error, 1)
+	go func() { injected <- h.Inject(ctx, "second") }()
+	waitFor(t, func() bool { return f.readReport().Steers == 1 })
+	cancel()
+	err := <-injected
+	if !errors.Is(err, agent.ErrDeliveryUnknown) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Inject = %v, want ErrDeliveryUnknown wrapping the context's error", err)
+	}
+	_ = h.Stop(injectCtx(t))
+	drain(t, h)
+}
+
+// TestResume_BlankSessionID: Resume with no session id fails without
+// launching the program, so it can never start a new session in its place.
+func TestResume_BlankSessionID(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, nil)
+	_, err := resume(t, f, "", f.spec("resume", "recall"))
+	if !errors.Is(err, agent.ErrSessionNotFound) {
+		t.Fatalf("Resume(\"\") = %v, want ErrSessionNotFound", err)
+	}
+	if _, serr := os.Stat(f.report); serr == nil {
+		if r := f.readReport(); len(r.Methods) > 0 {
+			t.Fatalf("a blank resume reached the program: methods %v", r.Methods)
+		}
+	}
+}
+
+// TestResume_SignInRequired: a program that needs a sign-in to reopen the
+// session reports the sign-in condition; the adapter neither authenticates
+// nor starts another session.
+func TestResume_SignInRequired(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, nil)
+	spec := f.spec("resume,auth", "recall")
+	spec.AuthMode = agent.AuthHostSession
+	_, err := resume(t, f, "stored-session", spec)
+	if !errors.Is(err, agent.ErrNotAuthenticated) || !IsCondition(err, ConditionSignInRequired) {
+		t.Fatalf("Resume = %v, want the sign-in condition", err)
+	}
+	r := f.readReport()
+	if len(r.Authenticate) != 0 || r.Prompts != 0 || slices.Contains(r.Methods, "session/new") {
+		t.Fatalf("authenticate %v prompts %d methods %v", r.Authenticate, r.Prompts, r.Methods)
+	}
+}
+
+// TestSteering_ChannelDeclaredUnstableAndApproximated: the steering channel
+// is declared only as far as it is proven. The program's answer order is
+// unproven against the real program, so the harness is marked unstable and
+// the notice channel approximated, never adaptation-verified.
+func TestSteering_ChannelDeclaredUnstableAndApproximated(t *testing.T) {
+	t.Parallel()
+	m := (&Provider{}).Manifest()
+	if m.Caps.NoticeDelivery != agent.NoticeDeliveryACP || !m.Caps.SupportsMessageInjection {
+		t.Fatalf("notice delivery = %q injection = %v", m.Caps.NoticeDelivery, m.Caps.SupportsMessageInjection)
+	}
+	if m.Caps.NoticeDeliveryEvidence != agent.NoticeDeliveryApproximated {
+		t.Fatalf("notice delivery evidence = %q, want %q until a fixture of the real program exists",
+			m.Caps.NoticeDeliveryEvidence, agent.NoticeDeliveryApproximated)
+	}
+	if m.Stability != agent.StabilityUnstable || m.Base().Stability != agent.StabilityUnstable {
+		t.Fatalf("stability = %q (base %q), want %q", m.Stability, m.Base().Stability, agent.StabilityUnstable)
 	}
 }

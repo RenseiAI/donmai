@@ -144,6 +144,12 @@ type Client struct {
 	// testAfterAbandon, set only by tests, runs in call between abandoning
 	// a request and the after hook.
 	testAfterAbandon func()
+	// testAfterTurnAnswer, set only by tests, runs in Prompt after the
+	// turn's answer has been read and before the turn is released.
+	testAfterTurnAnswer func()
+	// unansweredSteers counts, per session, steering prompts settled
+	// without an answer because their turn ended first; guarded by mu.
+	unansweredSteers map[string]int
 	initialized      *InitializeResponse
 	initStarted      bool
 
@@ -641,6 +647,9 @@ func (c *Client) Prompt(ctx context.Context, req PromptRequest) (PromptResponse,
 		after: func(int64) { _ = c.Cancel(sid) },
 		sent:  func(id int64) { c.turnSent(sid, t, id) },
 	})
+	if c.testAfterTurnAnswer != nil {
+		c.testAfterTurnAnswer()
+	}
 	if err != nil {
 		return PromptResponse{}, err
 	}
@@ -704,6 +713,8 @@ type turn struct {
 	sent      chan struct{}
 	promptID  int64   // the turn's request id once written; guarded by Client.mu
 	steers    []int64 // steering requests still unanswered; guarded by Client.mu
+	answered  bool    // the turn's own answer has been read; guarded by Client.mu
+	session   string
 }
 
 // startTurn claims the session's single turn slot for a new Prompt,
@@ -717,7 +728,7 @@ func (c *Client) startTurn(ctx context.Context, sessionID string) (*turn, error)
 		}
 		t := c.turns[sessionID]
 		if t == nil {
-			t = &turn{done: make(chan struct{}), sent: make(chan struct{})}
+			t = &turn{done: make(chan struct{}), sent: make(chan struct{}), session: sessionID}
 			c.turns[sessionID] = t
 			c.mu.Unlock()
 			return t, nil
