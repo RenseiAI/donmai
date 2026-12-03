@@ -100,6 +100,30 @@ func managedUpdateTrustOptedIn(cfg *Config) bool {
 	return strings.TrimSpace(cfg.Orchestrator.URL) != ""
 }
 
+// applyManagedUpdateTrustHeartbeatOpts enables the new state-envelope
+// transport for an explicitly opted-in host bound to its configured
+// coordinator. It wires the observation callback that applies through the
+// same atomic persist+apply as the legacy consumer, so the updater gate
+// releases only on success. Opted-out hosts keep the exact legacy wire.
+// An existing positive budget is preserved; otherwise a bounded default is
+// supplied. Enrollment still refuses without an explicit caller-owned client
+// with a deadline (see managedUpdateTrustBudget).
+func applyManagedUpdateTrustHeartbeatOpts(cfg *Config, opts *HeartbeatOptions, observe func(ManagedUpdateTrustObservation) error) {
+	if !managedUpdateTrustOptedIn(cfg) {
+		return
+	}
+	if opts == nil {
+		return
+	}
+	opts.ManagedUpdateTrustEnabled = true
+	if opts.ManagedUpdateTrustResponseBudgetBytes <= 0 {
+		opts.ManagedUpdateTrustResponseBudgetBytes = 1 << 20
+	}
+	if observe != nil {
+		opts.OnManagedUpdateTrustObservation = observe
+	}
+}
+
 // managedUpdateTrustPath returns the daemon-selected persistence path for
 // the managed policy. Empty when no config path is configured.
 func managedUpdateTrustPath(configPath string) string {
@@ -336,6 +360,64 @@ func (d *Daemon) applyManagedUpdateTrustProjection(proj *ManagedUpdateTrustProje
 	d.managedTrustActive = &cp
 	d.managedTrustBlocked = false
 	d.managedTrustBlockedReason = ""
+}
+
+// handleManagedUpdateTrustObservation is the production consumer for the
+// new state-envelope transport (managedUpdateTrust:{state,policyJson,digest}).
+// PolicyJSON carries the JSON encoding of a ManagedUpdateTrustProjection;
+// the transport already proved outer digest agreement, origin binding and
+// envelope shape before delivery. This method applies the inner projection
+// through the same atomic persist+apply as the legacy typed consumer, so
+// the updater gate (managedUpdateVerifier) releases only on success.
+//
+// Opted-out hosts ignore every observation. Unconfigured preserves existing
+// policy and readiness. Refused (including unavailable, wrong-origin and
+// transport faults) blocks managed updates while preserving the persisted
+// pair and heartbeat liveness. A malformed inner document also blocks
+// without rewriting storage. Duplicate digests are a no-op via the shared
+// apply path, and a later valid projection recovers. Never acknowledges
+// application before validation and durable persistence succeed: the
+// heartbeat ACK is independent and this callback returns nil to keep the
+// beat live in every case.
+func (d *Daemon) handleManagedUpdateTrustObservation(obs ManagedUpdateTrustObservation) error {
+	cfg := d.Config()
+	if !managedUpdateTrustOptedIn(cfg) {
+		return nil
+	}
+	switch obs.Kind {
+	case ManagedUpdateTrustUnconfigured:
+		return nil
+	case ManagedUpdateTrustRefused:
+		d.ensureManagedTrustLoaded()
+		d.managedTrustMu.Lock()
+		defer d.managedTrustMu.Unlock()
+		reason := strings.TrimSpace(obs.Reason)
+		if reason == "" {
+			reason = "managed update trust unavailable"
+		}
+		d.managedTrustBlocked = true
+		d.managedTrustBlockedReason = reason
+		return nil
+	case ManagedUpdateTrustConfigured:
+		var proj ManagedUpdateTrustProjection
+		if err := json.Unmarshal(obs.PolicyJSON, &proj); err != nil {
+			d.ensureManagedTrustLoaded()
+			d.managedTrustMu.Lock()
+			defer d.managedTrustMu.Unlock()
+			d.managedTrustBlocked = true
+			d.managedTrustBlockedReason = fmt.Sprintf("managed update trust: malformed policy: %v", err)
+			return nil
+		}
+		d.applyManagedUpdateTrustProjection(&proj)
+		return nil
+	default:
+		d.ensureManagedTrustLoaded()
+		d.managedTrustMu.Lock()
+		defer d.managedTrustMu.Unlock()
+		d.managedTrustBlocked = true
+		d.managedTrustBlockedReason = "managed update trust: unknown observation"
+		return nil
+	}
 }
 
 // managedUpdateVerifier returns the BinaryVerifier for the effective trust:

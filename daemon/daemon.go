@@ -2206,6 +2206,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 			// in-flight seat plus the axis-count fold.
 			GetSeatStates: d.seatStates,
 		}
+		applyManagedUpdateTrustHeartbeatOpts(cfg, &heartbeatOpts, d.handleManagedUpdateTrustObservation)
 		if d.sessionShimEnabled() {
 			primaryScope := d.sessionShimConfig().orgID()
 			heartbeatOpts.GetSessionShim = func() (SessionShimHeartbeatProjection, error) {

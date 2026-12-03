@@ -1907,7 +1907,7 @@ func TestHeartbeatManagedUpdateTrust_LegacyFenceKeepsNewEnvelope(t *testing.T) {
 		body       string
 		wantObs    ManagedUpdateTrustObservationKind
 		wantReason string
-		wantLegacy int
+		wantLegacy int32
 	}{
 		{"new envelope", configured, ManagedUpdateTrustConfigured, "", 0},
 		{"old shape", legacyShape, ManagedUpdateTrustRefused, "missing-state", 1},
@@ -1935,7 +1935,7 @@ func TestHeartbeatManagedUpdateTrust_LegacyFenceKeepsNewEnvelope(t *testing.T) {
 			if obs.Kind != tt.wantObs || obs.Reason != tt.wantReason {
 				t.Fatalf("observation = (%q, %q), want (%q, %q)", obs.Kind, obs.Reason, tt.wantObs, tt.wantReason)
 			}
-			if got := legacyCalls.Load(); got != int32(tt.wantLegacy) {
+			if got := legacyCalls.Load(); got != tt.wantLegacy {
 				t.Fatalf("legacy calls = %d, want %d", got, tt.wantLegacy)
 			}
 		})
@@ -2031,5 +2031,49 @@ func TestHeartbeatManagedUpdateTrust_StubRefusesWithoutConfigured(t *testing.T) 
 	}
 	if len(obs.PolicyJSON) != 0 || obs.Digest != "" {
 		t.Fatalf("stub refusal carries policy bytes/digest")
+	}
+}
+
+// A caller-owned client with a custom redirect policy still binds configured
+// data to the final request URL: a cross-origin redirect refuses without
+// failing the beat.
+func TestHeartbeatManagedUpdateTrust_CustomRedirectCrossOriginRefused(t *testing.T) {
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	valid := managedTrustConfigured()
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":` + valid + `}`))
+	}))
+	t.Cleanup(target.Close)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/api/workers/trust-worker/heartbeat", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(srv.Close)
+	mc := &managedTrustCapture{}
+	opts := managedTrustTestOptions(srv.URL, mc)
+	opts.HTTPClient = &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return nil
+		},
+	}
+	// Rebuild explicit-client state: NewHeartbeatService captures the
+	// caller-owned client at construction.
+	svc := NewHeartbeatService(opts)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := svc.sendOneResult(ctx); err != nil {
+		t.Fatalf("custom-redirect beat failed: %v", err)
+	}
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if len(mc.observations) != 1 {
+		t.Fatalf("observations = %d, want 1", len(mc.observations))
+	}
+	obs := mc.observations[0]
+	if obs.Kind != ManagedUpdateTrustRefused || obs.Reason != "wrong-origin" {
+		t.Fatalf("observation = (%q, %q), want (refused, wrong-origin)", obs.Kind, obs.Reason)
+	}
+	if len(obs.PolicyJSON) != 0 || obs.Digest != "" {
+		t.Fatalf("cross-origin refusal carries policy bytes/digest")
 	}
 }

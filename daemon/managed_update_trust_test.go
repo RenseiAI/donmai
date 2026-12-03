@@ -492,3 +492,337 @@ func TestManagedUpdateTrust_PersistenceFailureBlocksAndRecovers(t *testing.T) {
 		t.Fatalf("valid retry after repair must recover: blocked=%v active=%+v", stillBlocked, active)
 	}
 }
+
+// managedObservationEnvelope wraps a legacy projection as the new
+// state-envelope PolicyJSON: the inner document is the JSON encoding of the
+// projection, the outer digest is the lowercase SHA-256 of those exact bytes.
+func managedObservationEnvelope(t *testing.T, proj *ManagedUpdateTrustProjection) string {
+	t.Helper()
+	inner, err := json.Marshal(proj)
+	if err != nil {
+		t.Fatalf("marshal inner projection: %v", err)
+	}
+	outer := hexSHA256(inner)
+	quoted, err := json.Marshal(string(inner))
+	if err != nil {
+		t.Fatalf("quote inner: %v", err)
+	}
+	return `{"state":"configured","policyJson":` + string(quoted) + `,"digest":"` + outer + `"}`
+}
+
+func driveObservationThroughHeartbeat(t *testing.T, d *Daemon, envelope string) {
+	t.Helper()
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":` + envelope + `}`))
+	}))
+	t.Cleanup(srv.Close)
+	opts := HeartbeatOptions{
+		WorkerID: "managed-obs-worker", Hostname: "managed-obs-host",
+		OrchestratorURL: srv.URL, RuntimeJWT: "managed-obs-jwt",
+		HTTPClient:                            &http.Client{Timeout: 5 * time.Second},
+		GetActiveCount:                        func() int { return 0 },
+		GetMaxCount:                           func() int { return 1 },
+		GetStatus:                             func() RegistrationStatus { return RegistrationIdle },
+		ManagedUpdateTrustEnabled:             true,
+		ManagedUpdateTrustResponseBudgetBytes: 1 << 20,
+		OnManagedUpdateTrustObservation:       d.handleManagedUpdateTrustObservation,
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := NewHeartbeatService(opts).sendOneResult(ctx); err != nil {
+		t.Fatalf("observation beat: %v", err)
+	}
+}
+
+// AC-1 via the real heartbeat transport: a valid configured envelope carrying
+// the customer pair persists, survives restart, and the real updater verifier
+// passes customer while failing vendor-only and tampered artifacts.
+func TestManagedUpdateTrustObservation_EndToEndViaHeartbeat(t *testing.T) {
+	customerVS, err := ca.NewVirtualSigstore()
+	if err != nil {
+		t.Fatalf("customer VS: %v", err)
+	}
+	vendorVS, err := ca.NewVirtualSigstore()
+	if err != nil {
+		t.Fatalf("vendor VS: %v", err)
+	}
+	proj := managedTestProjection(t, customerVS, managedTestCustomerSAN, managedTestCustomerIssuer)
+	envelope := managedObservationEnvelope(t, proj)
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "daemon.yaml")
+	localVendor := []UpdateSigner{{SAN: managedTestVendorSAN, Issuer: managedTestVendorIssuer}}
+	vendorRootPath := filepath.Join(dir, "vendor-root.json")
+	if err := os.WriteFile(vendorRootPath, virtualSigstoreRootJSON(t, vendorVS), 0o600); err != nil {
+		t.Fatalf("write vendor root: %v", err)
+	}
+	d := newManagedTestDaemon(t, configPath, true, localVendor)
+	d.config.AutoUpdate.TrustRootPath = vendorRootPath
+	driveObservationThroughHeartbeat(t, d, envelope)
+
+	d.managedTrustMu.RLock()
+	active := d.managedTrustActive
+	blocked := d.managedTrustBlocked
+	d.managedTrustMu.RUnlock()
+	if blocked {
+		t.Fatalf("observation blocked after valid envelope: %q", d.managedTrustBlockedReason)
+	}
+	if active == nil || !strings.EqualFold(active.Digest, proj.Digest) {
+		t.Fatalf("observation not active after heartbeat: active=%+v", active)
+	}
+	if _, err := os.Stat(managedUpdateTrustPath(configPath)); err != nil {
+		t.Fatalf("observation not persisted: %v", err)
+	}
+
+	second := newManagedTestDaemon(t, configPath, true, localVendor)
+	second.config.AutoUpdate.TrustRootPath = vendorRootPath
+	second.ensureManagedTrustLoaded()
+	second.managedTrustMu.RLock()
+	restarted := second.managedTrustActive
+	restartBlocked := second.managedTrustBlocked
+	second.managedTrustMu.RUnlock()
+	if restartBlocked || restarted == nil || !strings.EqualFold(restarted.Digest, proj.Digest) {
+		t.Fatalf("restart did not reload observed pair: active=%+v blocked=%v", restarted, restartBlocked)
+	}
+	verifier := second.managedUpdateVerifier(second.Config().AutoUpdate)
+	sv, ok := verifier.(*sigstoreBinaryVerifier)
+	if !ok {
+		t.Fatalf("observed verifier type = %T, want *sigstoreBinaryVerifier", verifier)
+	}
+	if sv.rootSource != "managed" {
+		t.Fatalf("observed verifier rootSource = %q, want managed", sv.rootSource)
+	}
+	binary := []byte("managed-observation-binary-v1")
+	customerEntity, err := customerVS.Sign(managedTestCustomerSAN, managedTestCustomerIssuer, binary)
+	if err != nil {
+		t.Fatalf("customer sign: %v", err)
+	}
+	if ok, reason := sv.verifyEntity(customerEntity, hexSHA256(binary)); !ok {
+		t.Fatalf("customer-signed via observation: want valid, got invalid (%s)", reason)
+	}
+	vendorEntity, err := vendorVS.Sign(managedTestVendorSAN, managedTestVendorIssuer, binary)
+	if err != nil {
+		t.Fatalf("vendor sign: %v", err)
+	}
+	if ok, _ := sv.verifyEntity(vendorEntity, hexSHA256(binary)); ok {
+		t.Fatal("vendor-only via observation: want invalid, got valid")
+	}
+	if ok, _ := sv.verifyEntity(customerEntity, hexSHA256([]byte("tampered-binary"))); ok {
+		t.Fatal("tampered via observation: want invalid, got valid")
+	}
+}
+
+// AC-2/AC-3 via the observation path: refused envelopes block while
+// preserving the persisted pair, unconfigured preserves, and a valid retry
+// plus duplicate digest recover without rewrite.
+func TestManagedUpdateTrustObservation_RefusalsPreservePriorAndRecover(t *testing.T) {
+	customerVS, err := ca.NewVirtualSigstore()
+	if err != nil {
+		t.Fatalf("customer VS: %v", err)
+	}
+	valid := managedTestProjection(t, customerVS, managedTestCustomerSAN, managedTestCustomerIssuer)
+	validEnvelope := managedObservationEnvelope(t, valid)
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "daemon.yaml")
+	d := newManagedTestDaemon(t, configPath, true, []UpdateSigner{{SAN: managedTestCustomerSAN, Issuer: managedTestCustomerIssuer}})
+	driveObservationThroughHeartbeat(t, d, validEnvelope)
+	before, err := os.ReadFile(managedUpdateTrustPath(configPath))
+	if err != nil {
+		t.Fatalf("seed valid: %v", err)
+	}
+
+	inner, _ := json.Marshal(valid)
+	quotedInner, _ := json.Marshal(string(inner))
+	badOuter := `{"state":"configured","policyJson":` + string(quotedInner) + `,"digest":"` + strings.Repeat("0", 64) + `"}`
+	unavailable := `{"state":"unavailable"}`
+	missing := ``
+	cases := []struct {
+		name     string
+		envelope string
+		omitBody bool
+	}{
+		{"outer digest mismatch", badOuter, false},
+		{"unavailable", unavailable, false},
+		{"missing member", missing, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.omitBody {
+				t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte(`{"acknowledged":true}`))
+				}))
+				t.Cleanup(srv.Close)
+				opts := HeartbeatOptions{
+					WorkerID: "managed-obs-worker", Hostname: "managed-obs-host",
+					OrchestratorURL: srv.URL, RuntimeJWT: "managed-obs-jwt",
+					HTTPClient:                            &http.Client{Timeout: 5 * time.Second},
+					GetActiveCount:                        func() int { return 0 },
+					GetMaxCount:                           func() int { return 1 },
+					GetStatus:                             func() RegistrationStatus { return RegistrationIdle },
+					ManagedUpdateTrustEnabled:             true,
+					ManagedUpdateTrustResponseBudgetBytes: 1 << 20,
+					OnManagedUpdateTrustObservation:       d.handleManagedUpdateTrustObservation,
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				if err := NewHeartbeatService(opts).sendOneResult(ctx); err != nil {
+					t.Fatalf("beat: %v", err)
+				}
+			} else {
+				driveObservationThroughHeartbeat(t, d, tc.envelope)
+			}
+			d.managedTrustMu.RLock()
+			blocked := d.managedTrustBlocked
+			d.managedTrustMu.RUnlock()
+			if !blocked {
+				t.Fatalf("%s must block updates", tc.name)
+			}
+			after, err := os.ReadFile(managedUpdateTrustPath(configPath))
+			if err != nil {
+				t.Fatalf("read after %s: %v", tc.name, err)
+			}
+			if string(before) != string(after) {
+				t.Fatalf("%s partially replaced persisted pair", tc.name)
+			}
+			verifier := d.managedUpdateVerifier(d.Config().AutoUpdate)
+			if _, ok := verifier.(failClosedVerifier); !ok {
+				t.Fatalf("%s verifier = %T, want failClosedVerifier", tc.name, verifier)
+			}
+		})
+	}
+
+	// Wrong inner digest via a correctly wrapped outer envelope: transport
+	// delivers configured, the daemon refuses the inner mismatch.
+	badInner := *valid
+	badInner.Digest = strings.Repeat("0", 64)
+	badInnerEnvelope := managedObservationEnvelope(t, &badInner)
+	driveObservationThroughHeartbeat(t, d, badInnerEnvelope)
+	d.managedTrustMu.RLock()
+	innerBlocked := d.managedTrustBlocked
+	d.managedTrustMu.RUnlock()
+	if !innerBlocked {
+		t.Fatal("inner digest mismatch must block updates")
+	}
+
+	// Unconfigured preserves without blocking.
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	unconfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":{"state":"unconfigured"}}`))
+	}))
+	t.Cleanup(unconfSrv.Close)
+	// Clear the block first with a valid retry, then prove unconfigured
+	// preserves the active pair without blocking.
+	driveObservationThroughHeartbeat(t, d, validEnvelope)
+	d.managedTrustMu.RLock()
+	recoveredBlocked := d.managedTrustBlocked
+	recovered := d.managedTrustActive
+	d.managedTrustMu.RUnlock()
+	if recoveredBlocked || recovered == nil {
+		t.Fatalf("valid retry must recover: blocked=%v active=%+v", recoveredBlocked, recovered)
+	}
+	unconfOpts := HeartbeatOptions{
+		WorkerID: "managed-obs-worker", Hostname: "managed-obs-host",
+		OrchestratorURL: unconfSrv.URL, RuntimeJWT: "managed-obs-jwt",
+		HTTPClient:                            &http.Client{Timeout: 5 * time.Second},
+		GetActiveCount:                        func() int { return 0 },
+		GetMaxCount:                           func() int { return 1 },
+		GetStatus:                             func() RegistrationStatus { return RegistrationIdle },
+		ManagedUpdateTrustEnabled:             true,
+		ManagedUpdateTrustResponseBudgetBytes: 1 << 20,
+		OnManagedUpdateTrustObservation:       d.handleManagedUpdateTrustObservation,
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := NewHeartbeatService(unconfOpts).sendOneResult(ctx); err != nil {
+		t.Fatalf("unconfigured beat: %v", err)
+	}
+	d.managedTrustMu.RLock()
+	unconfBlocked := d.managedTrustBlocked
+	unconfActive := d.managedTrustActive
+	d.managedTrustMu.RUnlock()
+	if unconfBlocked || unconfActive == nil || !strings.EqualFold(unconfActive.Digest, valid.Digest) {
+		t.Fatalf("unconfigured must preserve: blocked=%v active=%+v", unconfBlocked, unconfActive)
+	}
+
+	// Duplicate valid digest is a no-op without rewrite.
+	infoBefore, err := os.Stat(managedUpdateTrustPath(configPath))
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	driveObservationThroughHeartbeat(t, d, validEnvelope)
+	infoAfter, err := os.Stat(managedUpdateTrustPath(configPath))
+	if err != nil {
+		t.Fatalf("stat after duplicate: %v", err)
+	}
+	if !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
+		t.Fatal("duplicate digest rewrote persisted pair")
+	}
+}
+
+// Opted-out hosts ignore configured envelopes via the observation path.
+func TestManagedUpdateTrustObservation_OptedOutIgnoresConfigured(t *testing.T) {
+	customerVS, err := ca.NewVirtualSigstore()
+	if err != nil {
+		t.Fatalf("customer VS: %v", err)
+	}
+	proj := managedTestProjection(t, customerVS, managedTestCustomerSAN, managedTestCustomerIssuer)
+	envelope := managedObservationEnvelope(t, proj)
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "daemon.yaml")
+	d := newManagedTestDaemon(t, configPath, false, []UpdateSigner{{SAN: "local@example.com", Issuer: "https://issuer.example"}})
+	driveObservationThroughHeartbeat(t, d, envelope)
+	d.managedTrustMu.RLock()
+	active := d.managedTrustActive
+	blocked := d.managedTrustBlocked
+	d.managedTrustMu.RUnlock()
+	if active != nil || blocked {
+		t.Fatalf("opted-out must ignore: active=%+v blocked=%v", active, blocked)
+	}
+	if _, err := os.Stat(managedUpdateTrustPath(configPath)); !os.IsNotExist(err) {
+		t.Fatalf("opted-out must not persist")
+	}
+}
+
+// Production wiring: opted-in hosts enable the new transport with a bounded
+// budget and the daemon observation consumer; opted-out hosts keep the
+// exact legacy wire.
+func TestManagedUpdateTrustHeartbeatOpts_Wiring(t *testing.T) {
+	optedIn := &Config{
+		Orchestrator: OrchestratorConfig{URL: "https://coordinator.example"},
+		AutoUpdate:   AutoUpdateConfig{ManagedTrust: ManagedUpdateTrustConfig{Enabled: true}},
+	}
+	var opts HeartbeatOptions
+	applyManagedUpdateTrustHeartbeatOpts(optedIn, &opts, func(ManagedUpdateTrustObservation) error { return nil })
+	if !opts.ManagedUpdateTrustEnabled {
+		t.Fatal("opted-in must enable transport")
+	}
+	if opts.ManagedUpdateTrustResponseBudgetBytes <= 0 {
+		t.Fatal("opted-in must supply a positive budget")
+	}
+	if opts.OnManagedUpdateTrustObservation == nil {
+		t.Fatal("opted-in must wire observation consumer")
+	}
+
+	optedOut := &Config{
+		Orchestrator: OrchestratorConfig{URL: "https://coordinator.example"},
+		AutoUpdate:   AutoUpdateConfig{ManagedTrust: ManagedUpdateTrustConfig{Enabled: false}},
+	}
+	var off HeartbeatOptions
+	applyManagedUpdateTrustHeartbeatOpts(optedOut, &off, func(ManagedUpdateTrustObservation) error { return nil })
+	if off.ManagedUpdateTrustEnabled || off.OnManagedUpdateTrustObservation != nil {
+		t.Fatal("opted-out must keep legacy wire")
+	}
+
+	unbound := &Config{
+		AutoUpdate: AutoUpdateConfig{ManagedTrust: ManagedUpdateTrustConfig{Enabled: true}},
+	}
+	var unb HeartbeatOptions
+	applyManagedUpdateTrustHeartbeatOpts(unbound, &unb, func(ManagedUpdateTrustObservation) error { return nil })
+	if unb.ManagedUpdateTrustEnabled {
+		t.Fatal("unbound coordinator must not enable transport")
+	}
+}
