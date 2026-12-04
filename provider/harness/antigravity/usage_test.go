@@ -3,6 +3,7 @@ package antigravity
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -261,6 +262,236 @@ func TestReadUsage_Windows(t *testing.T) {
 	}
 	if !groups["gemini"] || !groups["orchestrator"] || len(groups) != 2 {
 		t.Errorf("model groups = %v, want gemini and orchestrator as scoped buckets", groups)
+	}
+}
+
+// commandDataReadTime is the clock used to evaluate the command.data.groups
+// golden fixtures, matching the relative refresh times in the fixture.
+var commandDataReadTime = time.Date(2026, 12, 4, 14, 40, 0, 0, time.UTC)
+
+// TestReadUsage_CommandDataGroups pins parsing of the command.data.groups
+// usage envelope, including two separate quota pools, epoch reset_time
+// omission, and leading non-JSON preamble tolerance.
+func TestReadUsage_CommandDataGroups(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		out  string
+	}{
+		{name: "clean json", out: "command-data-groups.json"},
+		{name: "leading deprecation warning", out: "command-data-groups-leading-warning.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			u := newUsageFixture(t, "", tc.out, 0, func(o *Options) {
+				o.now = func() time.Time { return commandDataReadTime }
+			})
+			got := u.read()
+			if got.Check.Verdict != LoginSignedIn {
+				t.Fatalf("verdict = %s, want %s (limits = %+v)", got.Check.Verdict, LoginSignedIn, got.Limits)
+			}
+			auth := got.Check.AuthCheck()
+			if auth == nil || !auth.OK {
+				t.Fatalf("AuthCheck = %+v, want OK=true", auth)
+			}
+			if got.Limits.Unavailable != nil || got.Skipped != 0 || got.Condition != nil {
+				t.Fatalf("reading = %+v, want recognized with 0 skipped and no condition", got)
+			}
+			if len(got.Limits.Windows) != 4 {
+				t.Fatalf("windows = %+v, want 4 distinct windows across 2 pools", got.Limits.Windows)
+			}
+
+			byID := map[string]agent.UsageWindow{}
+			for _, w := range got.Limits.Windows {
+				byID[w.ID] = w
+			}
+
+			assertClose := func(field string, gotVal, wantVal float64) {
+				t.Helper()
+				if math.Abs(gotVal-wantVal) > 1e-6 {
+					t.Errorf("%s = %.8f, want %.8f", field, gotVal, wantVal)
+				}
+			}
+
+			gw, ok := byID["gemini-weekly"]
+			if !ok {
+				t.Fatalf("missing gemini-weekly in %+v", got.Limits.Windows)
+			}
+			assertClose("gemini-weekly UsedPercent", gw.UsedPercent, (1-0.5986483693122864)*100)
+			if gw.Kind != agent.UsageWindowWeekly || gw.ResetsAt != "2026-12-09T19:03:43Z" ||
+				gw.WindowDurationMins == nil || *gw.WindowDurationMins != 7*24*60 || gw.Label != "Weekly · Gemini Models" {
+				t.Errorf("gemini-weekly = %+v", gw)
+			}
+
+			g5, ok := byID["gemini-5h"]
+			if !ok {
+				t.Fatalf("missing gemini-5h in %+v", got.Limits.Windows)
+			}
+			assertClose("gemini-5h UsedPercent", g5.UsedPercent, (1-0.8090718984603882)*100)
+			if g5.Kind != agent.UsageWindowSession || g5.ResetsAt != "2026-12-04T15:32:52Z" ||
+				g5.WindowDurationMins == nil || *g5.WindowDurationMins != 300 || g5.Label != "Five-hour · Gemini Models" {
+				t.Errorf("gemini-5h = %+v", g5)
+			}
+
+			pw, ok := byID["3p-weekly"]
+			if !ok {
+				t.Fatalf("missing 3p-weekly in %+v", got.Limits.Windows)
+			}
+			if pw.Kind != agent.UsageWindowWeekly || pw.UsedPercent != 0 || pw.ResetsAt != "" ||
+				pw.WindowDurationMins == nil || *pw.WindowDurationMins != 7*24*60 || pw.Label != "Weekly · Claude and GPT models" {
+				t.Errorf("3p-weekly = %+v, want 0%% used with no reset time", pw)
+			}
+
+			p5, ok := byID["3p-5h"]
+			if !ok {
+				t.Fatalf("missing 3p-5h in %+v", got.Limits.Windows)
+			}
+			if p5.Kind != agent.UsageWindowSession || p5.UsedPercent != 0 || p5.ResetsAt != "" ||
+				p5.WindowDurationMins == nil || *p5.WindowDurationMins != 300 || p5.Label != "Five-hour · Claude and GPT models" {
+				t.Errorf("3p-5h = %+v, want 0%% used with no reset time", p5)
+			}
+
+			rawLimits, err := json.Marshal(got.Limits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(rawLimits), "1970") {
+				t.Errorf("serialized limits leaked epoch reset time: %s", rawLimits)
+			}
+
+			// Pools remain distinct in Evidence (not summed or collapsed).
+			poolWindows := map[string][]string{}
+			for _, e := range got.Limits.Evidence {
+				if e.Provider != agent.UsageHarnessAntigravity || e.Unit != agent.UsageUnitPercent || e.Billing != agent.UsageBillingUnknown {
+					t.Errorf("evidence = %+v", e)
+				}
+				if e.Allowance == "3p" && e.ResetsAt != nil {
+					t.Errorf("3p evidence %q has ResetsAt = %q, want nil for epoch reset_time", e.Window, *e.ResetsAt)
+				}
+				if e.Allowance == "gemini" && e.ResetsAt == nil {
+					t.Errorf("gemini evidence %q missing ResetsAt", e.Window)
+				}
+				poolWindows[e.Allowance] = append(poolWindows[e.Allowance], e.Window)
+			}
+			for k := range poolWindows {
+				sort.Strings(poolWindows[k])
+			}
+			wantPools := map[string][]string{
+				"gemini": {"gemini-5h", "gemini-weekly"},
+				"3p":     {"3p-5h", "3p-weekly"},
+			}
+			if !reflect.DeepEqual(poolWindows, wantPools) {
+				t.Errorf("evidence pools = %v, want %v", poolWindows, wantPools)
+			}
+
+			if a, b := got.Check.AuthCheck(), agent.UsageAuthCheckAfterProbe(agent.UsageHarnessAntigravity, &got.Limits, commandDataReadTime); (a == nil) != (b == nil) || (a != nil && a.OK != b.OK) {
+				t.Errorf("AuthCheck %+v disagrees with UsageAuthCheckAfterProbe %+v", a, b)
+			}
+			if n := runCount(t, u.runs); n != 1 {
+				t.Errorf("the program ran %d times, want once", n)
+			}
+		})
+	}
+}
+
+// TestParseUsageReport_CommandDataEdgeCases verifies fail-closed guards and
+// edge cases on the command.data.groups usage shape.
+func TestParseUsageReport_CommandDataEdgeCases(t *testing.T) {
+	t.Parallel()
+	valid := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.6,"reset_time":"2026-12-09T19:03:43Z"}]}]}}}`
+	for _, tc := range []struct {
+		name       string
+		out        string
+		exitedZero bool
+		verdict    LoginVerdict
+		reason     agent.UnavailableReason
+		windows    int
+		skipped    int
+		condition  ConditionKind
+	}{
+		{
+			name: "status not SUCCESS fails closed", exitedZero: true,
+			out:     `{"status":"ERROR","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.6}]}]}}}`,
+			verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized,
+		},
+		{
+			name: "missing status fails closed", exitedZero: true,
+			out:     `{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.6}]}]}}}`,
+			verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized,
+		},
+		{
+			name: "command name not usage fails closed", exitedZero: true,
+			out:     `{"status":"SUCCESS","command":{"name":"other","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.6}]}]}}}`,
+			verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized,
+		},
+		{
+			name: "empty groups fails closed", exitedZero: true,
+			out:     `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}`,
+			verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized,
+		},
+		{
+			name: "zero valid buckets fails closed with skipped count", exitedZero: true,
+			out:     `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-daily","window":"daily","remaining_fraction":0.5},{"id":"gemini-weekly","window":"weekly","remaining_fraction":1.5}]}]}}}`,
+			verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized, skipped: 2,
+		},
+		{
+			name: "non-zero exit with valid command payload fails closed", exitedZero: false,
+			out:     valid,
+			verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized,
+		},
+		{
+			name: "five-hour window spelling accepted", exitedZero: true,
+			out:     `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-five-hour","window":"five-hour","remaining_fraction":0.75,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`,
+			verdict: LoginSignedIn, windows: 1,
+		},
+		{
+			name: "leading warning containing braces mid-line parses cleanly", exitedZero: true,
+			out:     "Notice: fallback {default} active\n" + valid,
+			verdict: LoginSignedIn, windows: 1,
+		},
+		{
+			name: "leading warning followed by two JSON objects fails closed", exitedZero: true,
+			out:     "Notice: deprecation warning\n" + valid + "\n" + valid,
+			verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized,
+		},
+		{
+			name: "leading warning followed by auth error reports not signed in", exitedZero: false,
+			out:     "Notice: deprecation warning\n{\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}",
+			verdict: LoginNotSignedIn, reason: agent.UsageUnavailableProbeFailed, condition: ConditionSignInRequired,
+		},
+		{
+			name: "past non-epoch reset time skipped", exitedZero: true,
+			out:     `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2001-01-01T00:00:00Z"}]}]}}}`,
+			verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized, skipped: 1,
+		},
+		{
+			name: "beyond-window reset time skipped", exitedZero: true,
+			out:     `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.5,"reset_time":"2026-12-06T00:00:00Z"}]}]}}}`,
+			verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized, skipped: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := parseUsageReport([]byte(tc.out), tc.exitedZero, commandDataReadTime)
+			if got.Check.Verdict != tc.verdict {
+				t.Errorf("verdict = %s, want %s", got.Check.Verdict, tc.verdict)
+			}
+			if len(got.Limits.Windows) != tc.windows {
+				t.Errorf("windows = %d (%+v), want %d", len(got.Limits.Windows), got.Limits.Windows, tc.windows)
+			}
+			if got.Skipped != tc.skipped {
+				t.Errorf("skipped = %d, want %d", got.Skipped, tc.skipped)
+			}
+			switch {
+			case tc.reason == "" && got.Limits.Unavailable != nil:
+				t.Errorf("unavailable = %+v, want nil", got.Limits.Unavailable)
+			case tc.reason != "" && (got.Limits.Unavailable == nil || got.Limits.Unavailable.Reason != tc.reason):
+				t.Errorf("unavailable = %+v, want %s", got.Limits.Unavailable, tc.reason)
+			}
+			if (got.Condition == nil) != (tc.condition == "") || (got.Condition != nil && got.Condition.Kind != tc.condition) {
+				t.Errorf("condition = %+v, want %q", got.Condition, tc.condition)
+			}
+		})
 	}
 }
 

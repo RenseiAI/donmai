@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -235,28 +236,33 @@ func usageCondition(at time.Time, c *ConditionError) UsageReading {
 // parseUsageReport reads the program's usage report. It accepts exactly
 // these shapes and returns unrecognized for anything else:
 //
-//  1. Usage: one JSON object, from a run that exited 0, with a "quota"
-//     object mapping bucket ids to bucket objects. These are the field
-//     names the program documents for its quota status:
-//     "remaining_fraction" (0 to 1), "reset_time" (an RFC 3339 instant),
-//     "reset_in_seconds" and "disabled". A bucket id is
-//     "<model group>-weekly" or "<model group>-five-hour", the two
-//     windows the program documents per model group. Each mapped bucket
-//     is one window whose id is the bucket id: weekly windows are
-//     agent.UsageWindowWeekly, five-hour windows agent.UsageWindowSession.
-//     A bucket without a remaining fraction in range, with an unknown
-//     window name, with a reset that is unreadable, in the past (less
-//     resetSkew) or further ahead than the window's own length, or marked
-//     disabled is skipped and counted, never read as zero or as unlimited. At least
-//     one bucket must map, else the report is unrecognized.
-//  2. An error: one JSON object, from any exit status, with an "error"
+//  1. Command usage: one JSON object (optionally preceded by non-JSON
+//     preamble lines such as startup notices), from a run that exited 0,
+//     with "status": "SUCCESS" and "command": {"name": "usage", "data":
+//     {"groups": [...]}}. Each group carries model-pool buckets with "id",
+//     "window" ("weekly", "5h", or "five-hour"), "remaining_fraction" (0
+//     to 1), optional "reset_time" (RFC 3339 instant; Unix timestamp <= 0
+//     such as 1970-01-01T00:00:00Z means no active reset), optional
+//     "reset_in_seconds", and optional "disabled". Each group stays its own
+//     quota pool in Limits.Evidence.
+//  2. Quota map: one JSON object, from a run that exited 0, with a "quota"
+//     object mapping bucket ids ("<model group>-weekly" or
+//     "<model group>-five-hour") to bucket objects.
+//     In either usage shape, weekly windows are agent.UsageWindowWeekly,
+//     five-hour windows agent.UsageWindowSession. A bucket without a
+//     remaining fraction in range, with an unknown window name, with a
+//     reset that is unreadable, in the past (less resetSkew) or further
+//     ahead than the window's own length, or marked disabled is skipped and
+//     counted, never read as zero or as unlimited. At least one bucket must
+//     map, else the report is unrecognized.
+//  3. An error: one JSON object, from any exit status, with an "error"
 //     object. The refusal table is applied to its structured fields and to
 //     every "message" inside it, where a code or the suspension sentence
 //     counts only when it opens the message or follows a short status
 //     label; an account refusal there outranks a
 //     numeric "code" of -32000 (the program's authentication-required
 //     error), which is otherwise sign-in required.
-//  3. A provider notice as the whole text output, under the same narrow
+//  4. A provider notice as the whole text output, under the same narrow
 //     rule as a session's only message (classifyNotice). Text never
 //     decides sign-in.
 func parseUsageReport(out []byte, exitedZero bool, at time.Time) UsageReading {
@@ -265,7 +271,7 @@ func parseUsageReport(out []byte, exitedZero bool, at time.Time) UsageReading {
 		return usageUnrecognized(at)
 	}
 	var top map[string]json.RawMessage
-	if !strings.HasPrefix(text, "{") || !decodeOne(text, &top) {
+	if !decodeUsageEnvelope(text, &top) {
 		if c := classifyNotice(text); c != nil {
 			return usageCondition(at, c)
 		}
@@ -277,8 +283,26 @@ func parseUsageReport(out []byte, exitedZero bool, at time.Time) UsageReading {
 		}
 		return usageUnrecognized(at)
 	}
+	if !exitedZero {
+		return usageUnrecognized(at)
+	}
+	if raw, ok := top["command"]; ok {
+		var status string
+		if rawStatus, hasStatus := top["status"]; !hasStatus || json.Unmarshal(rawStatus, &status) != nil || status != "SUCCESS" {
+			return usageUnrecognized(at)
+		}
+		windows, evidence, skipped, recognized := commandGroupWindows(raw, at)
+		if !recognized || len(windows) == 0 {
+			r := usageUnrecognized(at)
+			r.Skipped = skipped
+			return r
+		}
+		limits := agent.MakeUsageLimits(agent.ISOTime(at), windows)
+		limits.Evidence = evidence
+		return UsageReading{Limits: limits, Check: check(at, LoginSignedIn), Skipped: skipped}
+	}
 	raw, ok := top["quota"]
-	if !ok || !exitedZero {
+	if !ok {
 		return usageUnrecognized(at)
 	}
 	windows, evidence, skipped := quotaWindows(raw, at)
@@ -290,6 +314,35 @@ func parseUsageReport(out []byte, exitedZero bool, at time.Time) UsageReading {
 	limits := agent.MakeUsageLimits(agent.ISOTime(at), windows)
 	limits.Evidence = evidence
 	return UsageReading{Limits: limits, Check: check(at, LoginSignedIn), Skipped: skipped}
+}
+
+// decodeUsageEnvelope decodes one JSON object from text, tolerating
+// leading non-JSON lines (such as a startup deprecation notice) before the
+// JSON object. It stops at the first line beginning with '{' so multiple
+// JSON objects or trailing non-JSON lines still fail closed.
+func decodeUsageEnvelope(text string, v any) bool {
+	if strings.HasPrefix(text, "{") {
+		return decodeOne(text, v)
+	}
+	for offset := 0; offset < len(text); {
+		nl := strings.IndexByte(text[offset:], '\n')
+		var line string
+		var next int
+		if nl < 0 {
+			line = text[offset:]
+			next = len(text)
+		} else {
+			line = text[offset : offset+nl]
+			next = offset + nl + 1
+		}
+		trimmed := strings.TrimLeft(line, " \t\r")
+		if strings.HasPrefix(trimmed, "{") {
+			start := offset + (len(line) - len(trimmed))
+			return decodeOne(text[start:], v)
+		}
+		offset = next
+	}
+	return false
 }
 
 // decodeOne decodes text as exactly one JSON value.
@@ -318,8 +371,15 @@ func classifyUsageError(raw json.RawMessage) *ConditionError {
 	return c
 }
 
-// quotaBucketID splits a bucket id into its model group and window.
+// quotaBucketID splits a legacy quota-map bucket id into its model group and window.
 var quotaBucketID = regexp.MustCompile(`^([a-z0-9][a-z0-9._-]*)-(weekly|five-hour)$`)
+
+// usageSlugPattern validates a bucket or pool slug.
+var usageSlugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
+
+// commandBucketPoolPrefix extracts the pool slug prefix from bucket ids
+// such as "gemini-weekly", "gemini-5h", "3p-weekly", or "3p-5h".
+var commandBucketPoolPrefix = regexp.MustCompile(`^([a-z0-9][a-z0-9._-]*)-(?:weekly|5h|five-hour)$`)
 
 type quotaWindow struct {
 	kind  agent.UsageWindowKind
@@ -330,6 +390,154 @@ type quotaWindow struct {
 var quotaWindowNames = map[string]quotaWindow{
 	"weekly":    {agent.UsageWindowWeekly, "Weekly", 7 * 24 * 60},
 	"five-hour": {agent.UsageWindowSession, "Five-hour", 5 * 60},
+}
+
+var commandWindowNames = map[string]quotaWindow{
+	"weekly":    {agent.UsageWindowWeekly, "Weekly", 7 * 24 * 60},
+	"5h":        {agent.UsageWindowSession, "Five-hour", 5 * 60},
+	"five-hour": {agent.UsageWindowSession, "Five-hour", 5 * 60},
+}
+
+type usageCommand struct {
+	Name string            `json:"name"`
+	Data *usageCommandData `json:"data"`
+}
+
+type usageCommandData struct {
+	Groups []usageCommandGroup `json:"groups"`
+}
+
+type usageCommandGroup struct {
+	Name    string               `json:"name"`
+	Buckets []usageCommandBucket `json:"buckets"`
+}
+
+type usageCommandBucket struct {
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	Window            string   `json:"window"`
+	RemainingFraction *float64 `json:"remaining_fraction"`
+	ResetTime         *string  `json:"reset_time"`
+	ResetInSeconds    *float64 `json:"reset_in_seconds"`
+	Disabled          *bool    `json:"disabled"`
+}
+
+func commandGroupWindows(raw json.RawMessage, at time.Time) ([]agent.UsageWindow, []agent.UsageMeterEvidence, int, bool) {
+	var cmd usageCommand
+	if json.Unmarshal(raw, &cmd) != nil || cmd.Name != "usage" || cmd.Data == nil {
+		return nil, nil, 0, false
+	}
+	var windows []agent.UsageWindow
+	var evidence []agent.UsageMeterEvidence
+	seen := map[string]bool{}
+	skipped := 0
+	for _, g := range cmd.Data.Groups {
+		for _, b := range g.Buckets {
+			w, pool, ok := commandBucketWindow(g.Name, b, at)
+			if !ok || seen[w.ID] {
+				skipped++
+				continue
+			}
+			seen[w.ID] = true
+			windows = append(windows, w)
+			var resets *string
+			if w.ResetsAt != "" {
+				r := w.ResetsAt
+				resets = &r
+			}
+			evidence = append(evidence, agent.UsageMeterEvidence{
+				Provider: agent.UsageHarnessAntigravity, Allowance: pool, Window: w.ID,
+				Unit: agent.UsageUnitPercent, Used: w.UsedPercent, ResetsAt: resets,
+				DurationMins: w.WindowDurationMins, Billing: agent.UsageBillingUnknown,
+			})
+		}
+	}
+	return windows, evidence, skipped, true
+}
+
+func commandBucketWindow(groupName string, b usageCommandBucket, at time.Time) (agent.UsageWindow, string, bool) {
+	id := strings.TrimSpace(b.ID)
+	if !usageSlugPattern.MatchString(id) {
+		return agent.UsageWindow{}, "", false
+	}
+	name, ok := commandWindowNames[strings.ToLower(strings.TrimSpace(b.Window))]
+	if !ok || b.RemainingFraction == nil {
+		return agent.UsageWindow{}, "", false
+	}
+	f := *b.RemainingFraction
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 1 || (b.Disabled != nil && *b.Disabled) {
+		return agent.UsageWindow{}, "", false
+	}
+	pool := commandBucketPool(id, groupName)
+	displayGroup := strings.TrimSpace(groupName)
+	if displayGroup == "" {
+		displayGroup = pool
+	}
+	mins := name.mins
+	w := agent.UsageWindow{
+		ID: id, Kind: name.kind, Label: fmt.Sprintf("%s · %s", name.label, displayGroup),
+		UsedPercent: agent.ClampPercent((1 - f) * 100), WindowDurationMins: &mins,
+	}
+	switch {
+	case b.ResetTime != nil:
+		s := strings.TrimSpace(*b.ResetTime)
+		if s != "" {
+			t, err := time.Parse(time.RFC3339, s)
+			if err != nil {
+				return agent.UsageWindow{}, "", false
+			}
+			// An epoch or pre-epoch timestamp (such as 1970-01-01T00:00:00Z
+			// for an unused bucket) means the window has no active reset.
+			if t.Unix() > 0 {
+				if resetInstant(t, at, time.Duration(mins)*time.Minute) == "" {
+					return agent.UsageWindow{}, "", false
+				}
+				w.ResetsAt = agent.ISOTime(t)
+			}
+		}
+	case b.ResetInSeconds != nil:
+		s := *b.ResetInSeconds
+		if math.IsNaN(s) || math.IsInf(s, 0) || s <= 0 || s > float64(mins*60) {
+			return agent.UsageWindow{}, "", false
+		}
+		w.ResetsAt = agent.ISOTime(at.Add(time.Duration(s * float64(time.Second))))
+	}
+	return w, pool, true
+}
+
+func commandBucketPool(id, groupName string) string {
+	if m := commandBucketPoolPrefix.FindStringSubmatch(id); m != nil {
+		return m[1]
+	}
+	if slug := slugifyPool(groupName); slug != "" {
+		return slug
+	}
+	return id
+}
+
+func slugifyPool(name string) string {
+	var b strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_':
+			if dash && b.Len() > 0 {
+				b.WriteByte('-')
+			}
+			dash = false
+			b.WriteRune(r)
+		default:
+			dash = true
+		}
+	}
+	s := strings.Trim(b.String(), "._-")
+	if len(s) > 128 {
+		s = s[:128]
+	}
+	if !usageSlugPattern.MatchString(s) {
+		return ""
+	}
+	return s
 }
 
 type quotaBucket struct {
@@ -344,10 +552,16 @@ func quotaWindows(raw json.RawMessage, at time.Time) ([]agent.UsageWindow, []age
 	if json.Unmarshal(raw, &buckets) != nil {
 		return nil, nil, 0
 	}
+	ids := make([]string, 0, len(buckets))
+	for id := range buckets {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
 	var windows []agent.UsageWindow
 	var evidence []agent.UsageMeterEvidence
 	skipped := 0
-	for id, body := range buckets {
+	for _, id := range ids {
+		body := buckets[id]
 		w, group, ok := quotaWindowFor(id, body, at)
 		if !ok {
 			skipped++
