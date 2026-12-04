@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/codeintelcontract"
+	"github.com/RenseiAI/donmai/internal/toolpolicy"
 )
 
 func denySpec(level agent.SandboxLevel, denies ...string) agent.Spec {
@@ -360,10 +363,11 @@ func TestCodexReadOnlyShellOpensOnlyForUnrestrictedReading(t *testing.T) {
 			if plan.ThreadStart["permissions"] == codexReadShellProfileID {
 				sandbox = "read-only" // the profile extends :read-only
 			}
-			if tc.readShell && (shellOff || sandbox != "read-only") {
+			readShell := wantReadShell(tc.readShell, tc.deny)
+			if readShell && (shellOff || sandbox != "read-only") {
 				t.Errorf("config %v, sandbox %v; want the shell on under read-only", plan.ThreadStart["config"], sandbox)
 			}
-			if !tc.readShell && (!shellOff || sandbox != "workspace-write") {
+			if !readShell && (!shellOff || sandbox != "workspace-write") {
 				t.Errorf("config %v, sandbox %v; want the shell off and the requested sandbox", plan.ThreadStart["config"], sandbox)
 			}
 		})
@@ -470,8 +474,23 @@ func TestSpawnStagesAndPinsExecPolicyRules(t *testing.T) {
 var credentialReadDenies = []string{
 	"Read(/srv/**/.env*)", "Read(/home/**/.env*)", "Read(~/.aws/**)", "Read(~/.ssh/**)",
 	"Read(~/.config/gh/**)", "Read(~/.netrc)", "Read(~/.npmrc)", "Read(~/.docker/config.json)",
-	"Read(~/.kube/**)", "Read(~/.gnupg/**)",
+	"Read(~/.kube/**)", "Read(~/.gnupg/**)", "Read(.env*)",
 }
+
+// profileEnforced reports whether this host's OS relies on the permission
+// profile for denied read paths (ReadDenyProfileEnforced); elsewhere such a
+// session keeps the shell off.
+var profileEnforced = ReadDenyProfileEnforced(runtime.GOOS)
+
+// wantReadShell is the expected read-only shell for a case that opens it on a
+// host that enforces the profile: a case whose denies include a Read path
+// deny opens it only there.
+func wantReadShell(readShell bool, denies []string) bool {
+	return readShell && (profileEnforced || !slices.ContainsFunc(denies, func(d string) bool { return strings.HasPrefix(strings.TrimSpace(d), "Read(") }))
+}
+
+// shellOffConfig is the thread config that turns the shell tool off.
+var shellOffConfig = map[string]any{"features": map[string]any{"shell_tool": false}}
 
 var credentialCommandDenies = []string{"Bash(env)", "Bash(printenv*)", "Bash(gh secret*)", "WebFetch(domain:example.com)"}
 
@@ -497,8 +516,9 @@ func researchCardLists() *agent.PermissionConfig {
 func wantCredentialProfile(cwd string) map[string]any {
 	filesystem := map[string]any{}
 	for _, path := range []string{
-		"/srv/**/.env*", cwd + "/srv/**/.env*", "/home/**/.env*", cwd + "/home/**/.env*",
-		"~/.aws/**", "~/.ssh/**", "~/.config/gh/**", "~/.netrc", "~/.npmrc", "~/.docker/config.json", "~/.kube/**", "~/.gnupg/**",
+		"/srv/**/.env*", "/srv/**/.env*/**", "/home/**/.env*", "/home/**/.env*/**",
+		cwd + "/**/.env*", cwd + "/**/.env*/**",
+		"~/.aws", "~/.ssh", "~/.config/gh", "~/.netrc", "~/.npmrc", "~/.docker/config.json", "~/.kube", "~/.gnupg",
 	} {
 		filesystem[path] = "none"
 	}
@@ -534,6 +554,20 @@ func TestCodexResearchCardExactLists_WireKeepsAReadOnlyShell(t *testing.T) {
 			}
 			_ = drainEvents(t, r.Events(), 5*time.Second)
 
+			if !profileEnforced {
+				// Fail closed: the shell stays off and nothing selects a profile.
+				for _, method := range []string{"thread/start", "thread/resume", "turn/start"} {
+					for i, params := range recordedParams(fs, method) {
+						if got, ok := params["permissions"]; ok {
+							t.Errorf("%s #%d permissions = %v; want none on %s", method, i+1, got, runtime.GOOS)
+						}
+						if method != "turn/start" && !reflect.DeepEqual(params["config"], shellOffConfig) {
+							t.Errorf("%s #%d config = %#v; want the shell tool off on %s", method, i+1, params["config"], runtime.GOOS)
+						}
+					}
+				}
+				return
+			}
 			want := map[string]any{"permissions": wantCredentialProfile(cwd)}
 			for _, method := range []string{"thread/start", "thread/resume"} {
 				sent := recordedParams(fs, method)
@@ -573,6 +607,13 @@ func TestCodexResearchCard_ReportStatesTheProfile(t *testing.T) {
 	plan := NewSpawnPlan(agent.Spec{Cwd: "/w", Prompt: "p", SandboxLevel: agent.SandboxWorkspaceWrite, Autonomous: true, PermissionConfig: researchCardLists()})
 	if plan.DenyErr != nil {
 		t.Fatal(plan.DenyErr)
+	}
+	if !profileEnforced {
+		i := slices.IndexFunc(plan.DenyReport, func(l DenyTranslation) bool { return l.Pattern == "Bash" })
+		if i < 0 || plan.DenyReport[i].Mechanism != "features.shell_tool=false" || !strings.Contains(plan.DenyReport[i].Note, "not yet verified") {
+			t.Errorf("deny report = %+v; want the shell off with the reason", plan.DenyReport)
+		}
+		return
 	}
 	for _, line := range plan.DenyReport {
 		switch {
@@ -671,25 +712,40 @@ func TestReadDenyPaths(t *testing.T) {
 		deny, cwd string
 		want      []string
 	}{
-		{deny: "Read(~/.ssh/**)", cwd: "/w", want: []string{"~/.ssh/**"}},
-		{deny: " Read( ~/.aws/../.aws/** ) ", cwd: "/w", want: []string{"~/.aws/**"}},
+		{deny: "Read(~/.ssh/**)", cwd: "/w", want: []string{"~/.ssh"}},
+		{deny: " Read( ~/.aws/../.aws/** ) ", cwd: "/w", want: []string{"~/.aws"}},
+		{deny: "Read(~/.netrc)", cwd: "/w", want: []string{"~/.netrc"}},
 		{deny: "Read(//etc/shadow)", cwd: "/w", want: []string{"/etc/shadow"}},
-		{deny: "Read(/srv/**/.env*)", cwd: "/w", want: []string{"/srv/**/.env*", "/w/srv/**/.env*"}},
-		{deny: "Read(/srv/./x/../key[0-9])", cwd: "", want: []string{"/srv/key[0-9]"}},
-		{deny: "Read(secrets/*.pem)", cwd: "/w", want: []string{"/w/secrets/*.pem"}},
+		{deny: "Read(/srv/**/.env*)", cwd: "/w", want: []string{"/srv/**/.env*", "/srv/**/.env*/**"}},
+		{deny: "Read(/srv/./x/../key?)", cwd: "", want: []string{"/srv/key?", "/srv/key?/**"}},
+		// A relative deny without "/" applies at any depth under cwd (B1),
+		// and a glob deny covers what is beneath a matching directory (B2).
+		{deny: "Read(.env)", cwd: "/w", want: []string{"/w/**/.env", "/w/**/.env/**"}},
+		{deny: "Read(.env*)", cwd: "/w", want: []string{"/w/**/.env*", "/w/**/.env*/**"}},
+		{deny: "Read(*.pem)", cwd: "/w", want: []string{"/w/**/*.pem", "/w/**/*.pem/**"}},
+		{deny: "Read(secrets/*.pem)", cwd: "/w", want: []string{"/w/secrets/*.pem", "/w/secrets/*.pem/**"}},
+		{deny: "Read(docs/private)", cwd: "/w", want: []string{"/w/docs/private"}},
 		{deny: "Read(secrets/*.pem)", cwd: ""},
 		{deny: "Read(secrets/*.pem)", cwd: "rel"},
 		{deny: "Read", cwd: "/w"},
 		{deny: "Read()", cwd: "/w"},
 		{deny: "Read(*)", cwd: "/w"},
 		{deny: "Read(**)", cwd: "/w"},
+		{deny: "Read(/)", cwd: "/w"},
+		{deny: "Read(/**)", cwd: "/w"},
+		{deny: "Read(~/)", cwd: "/w"},
+		{deny: "Read(~/**)", cwd: "/w"},
+		{deny: "Read(~/../etc)", cwd: "/w"},
 		{deny: "Read (x)", cwd: "/w"},
 		{deny: "Read(x", cwd: "/w"},
 		{deny: "Read*", cwd: "/w"},
 		{deny: "read(~/.ssh/**)", cwd: "/w"},
 		{deny: "Read(~/.{ssh,aws}/**)", cwd: "/w"},
-		{deny: "Read(/s/[ab.key)", cwd: "/w"},
+		{deny: "Read(/s/[ab].key)", cwd: "/w"},
+		{deny: "Read(][)", cwd: "/w"},
+		{deny: "Read(/s/\\*)", cwd: "/w"},
 		{deny: "Read(/s/(x))", cwd: "/w"},
+		{deny: "Read(/s/a**b)", cwd: "/w"},
 		{deny: "Read(~other/.ssh)", cwd: "/w"},
 		{deny: "Read(:root)", cwd: "/w"},
 	} {
@@ -702,6 +758,122 @@ func TestReadDenyPaths(t *testing.T) {
 		}
 		if err != nil || !slices.Equal(got, tc.want) {
 			t.Errorf("readDenyPaths(%q, %q) = %v, %v; want %v", tc.deny, tc.cwd, got, err, tc.want)
+		}
+	}
+}
+
+// codexKeyMatches models how Codex applies one filesystem key, as checked
+// with `codex sandbox -P` (codex-cli 0.172.0, macOS): "~/" expands to home; a
+// "**/" segment spans zero or more directories; "*" and "?" stay within one
+// segment; a key ending "/**" covers everything beneath it; a literal key
+// covers the path and its subtree; any other glob key covers only the paths
+// it names.
+func codexKeyMatches(key, path, home string) bool {
+	if rest, ok := strings.CutPrefix(key, "~/"); ok {
+		key = home + "/" + rest
+	}
+	if !strings.ContainsAny(key, "*?") {
+		return path == key || strings.HasPrefix(path, key+"/")
+	}
+	var b strings.Builder
+	b.WriteString(`^`)
+	for i := 0; i < len(key); {
+		switch rest := key[i:]; {
+		case strings.HasPrefix(rest, "/**/"):
+			b.WriteString(`/(?:.*/)?`)
+			i += 4
+		case rest == "/**":
+			b.WriteString(`/.*`)
+			i += 3
+		case rest[0] == '*':
+			b.WriteString(`[^/]*`)
+			i++
+		case rest[0] == '?':
+			b.WriteString(`[^/]`)
+			i++
+		default:
+			b.WriteString(regexp.QuoteMeta(rest[:1]))
+			i++
+		}
+	}
+	b.WriteString(`$`)
+	return regexp.MustCompile(b.String()).MatchString(path)
+}
+
+// TestReadDenyPathsMatchTheRepositoryPathRules runs the same pattern and path
+// pairs through the repository's path rules (internal/toolpolicy, deny side)
+// and through the rendered Codex keys under the checked Codex key semantics
+// (codexKeyMatches). Every pattern that renders must deny exactly the paths
+// the repository's rules deny; a pattern that does not render keeps the shell
+// off, which is checked elsewhere.
+func TestReadDenyPathsMatchTheRepositoryPathRules(t *testing.T) {
+	t.Parallel()
+	const cwd, home = "/w", "/home/u"
+	paths := []string{
+		"/w/.env", "/w/sub/.env", "/w/sub/deep/.env", "/w/.env.local", "/w/a/.env.prod", "/w/.env.d/inner", "/w/.envy",
+		"/w/x.env", "/w/key.pem", "/w/a/b/key.pem", "/w/key.pem.d/x", "/w/key.pemx",
+		"/w/secrets/a.pem", "/w/secrets/sub/a.pem", "/w/other/secrets/a.pem", "/w/secrets/a.pem/inner",
+		"/w/docs/private", "/w/docs/private/x", "/w/docs/privatex",
+		"/home/u/.ssh", "/home/u/.ssh/id", "/home/u/.ssh/sub/id", "/home/u/.sshx", "/home/u/.netrc", "/home/u/.netrc/x",
+		"/home/u/.aws/credentials", "/home/u/.config/gh/hosts.yml", "/home/u/.config/ghx",
+		"/srv/.env", "/srv/app/.env.prod", "/srv/app/.env.d/inner", "/srv/app/readme", "/srv/key1", "/srv/key12", "/srv/key1/x",
+		"/etc/shadow", "/etc/shadowx", "/etc/shadow/x", "/w/readme", "/w/sub/readme",
+	}
+	for _, deny := range []string{
+		"Read(.env)", "Read(.env*)", "Read(*.pem)", "Read(secrets/*.pem)", "Read(docs/private)",
+		"Read(~/.ssh/**)", "Read(~/.ssh)", "Read(~/.netrc)", "Read(~/.aws/**)", "Read(~/.config/gh/**)",
+		"Read(/srv/**/.env*)", "Read(/srv/key?)", "Read(//etc/shadow)", "Read(/etc/shadow)",
+	} {
+		keys, err := readDenyPaths(deny, cwd)
+		if err != nil {
+			t.Fatalf("readDenyPaths(%q) = %v", deny, err)
+		}
+		rules, errs := toolpolicy.CompilePaths([]string{deny}, isReadTool, toolpolicy.Deny, cwd, home)
+		if len(errs) > 0 {
+			t.Fatalf("toolpolicy %q: %v", deny, errs)
+		}
+		for _, path := range paths {
+			want := rules.Match(path, cwd)
+			got := slices.ContainsFunc(keys, func(key string) bool { return codexKeyMatches(key, path, home) })
+			if got != want {
+				t.Errorf("%s on %s: rendered keys %v deny = %v, repository rules deny = %v", deny, path, keys, got, want)
+			}
+		}
+	}
+}
+
+// TestReadDenyProfileGate: on a host OS where the profile's enforcement is
+// unverified, a session whose lists deny reading some paths keeps the shell
+// off and says why; on macOS it gets the profile. Lists without Read path
+// denies get the read-only shell on either.
+func TestReadDenyProfileGate(t *testing.T) {
+	t.Parallel()
+	if ReadDenyProfileEnforced("linux") || ReadDenyProfileEnforced("windows") || !ReadDenyProfileEnforced("darwin") {
+		t.Fatal("only darwin is verified")
+	}
+	withPaths := agent.Spec{Cwd: "/w", PermissionConfig: &agent.PermissionConfig{AllowPatterns: []string{"Read"}, DisallowPatterns: []string{"Bash", "Read(~/.ssh/**)"}}}
+	withoutPaths := agent.Spec{Cwd: "/w", PermissionConfig: &agent.PermissionConfig{AllowPatterns: []string{"Read"}, DisallowPatterns: []string{"Bash"}}}
+	for _, tc := range []struct {
+		goos                  string
+		spec                  agent.Spec
+		readShell, profile    bool
+		noteContains, mechans string
+	}{
+		{goos: "linux", spec: withPaths, noteContains: "not yet verified", mechans: "features.shell_tool=false"},
+		{goos: "windows", spec: withPaths, noteContains: "not yet verified", mechans: "features.shell_tool=false"},
+		{goos: "darwin", spec: withPaths, readShell: true, profile: true, mechans: "read-only permission profile"},
+		{goos: "linux", spec: withoutPaths, readShell: true, mechans: "read-only sandbox"},
+	} {
+		plan, err := translateDeniesOn(tc.spec, tc.goos)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.readOnlyShell != tc.readShell || plan.disableShell == tc.readShell || plan.usesProfile() != tc.profile {
+			t.Errorf("%s: readOnlyShell %v, disableShell %v, profile %v", tc.goos, plan.readOnlyShell, plan.disableShell, plan.usesProfile())
+		}
+		i := slices.IndexFunc(plan.report, func(l DenyTranslation) bool { return l.Pattern == "Bash" })
+		if i < 0 || !strings.HasPrefix(plan.report[i].Mechanism, tc.mechans) || !strings.Contains(plan.report[i].Note, tc.noteContains) {
+			t.Errorf("%s: Bash line = %+v", tc.goos, plan.report)
 		}
 	}
 }
@@ -772,7 +944,7 @@ func TestCodexBareBashDeny_ShellDependsOnHowTheListsAdmitReading(t *testing.T) {
 			config, _ := plan.ThreadStart["config"].(map[string]any)
 			_, shellOff := config["features"]
 			policy := plan.TurnStart["sandboxPolicy"]
-			if tc.readShell {
+			if wantReadShell(tc.readShell, tc.deny) {
 				legacy := plan.ThreadStart["sandbox"] == "read-only" && reflect.DeepEqual(policy, map[string]any{"type": "readOnly", "networkAccess": false})
 				profiles, _ := config["permissions"].(map[string]any)
 				profile, _ := profiles[codexReadShellProfileID].(map[string]any)

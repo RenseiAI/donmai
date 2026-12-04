@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/toolpolicy"
 )
 
 // Tool-permission denies on Codex.
@@ -39,6 +41,9 @@ import (
 //     off and maps each denied path to "none", selected by `permissions` on
 //     all three requests in place of sandbox and sandboxPolicy (Codex refuses
 //     both together, and a per-turn sandboxPolicy would replace the profile).
+//     The profile is used only where its enforcement has been checked
+//     (ReadDenyProfileEnforced: macOS); elsewhere such lists keep the shell
+//     off.
 //     In every other case (a deny of every read, a Read deny that does not
 //     render, or an allow list naming only a path-scoped Read(...), Grep or
 //     Glob) the shell tool is turned off (features.shell_tool);
@@ -156,6 +161,18 @@ var (
 // translateDenies is pure and deterministic, so Spawn can refuse before any
 // side effect and NewSpawnPlan can rebuild the same params.
 func translateDenies(spec agent.Spec) (denyPlan, error) {
+	return translateDeniesOn(spec, runtime.GOOS)
+}
+
+// ReadDenyProfileEnforced reports whether the read-only shell may rely on a
+// Codex permission profile to keep denied read paths unreadable on the host
+// OS goos. Only macOS has been checked (`codex sandbox -P` refuses the
+// profile's "none" entries, globs included). Elsewhere a session whose lists
+// deny reading some paths keeps the shell off until that is verified there.
+func ReadDenyProfileEnforced(goos string) bool { return goos == "darwin" }
+
+// translateDeniesOn is translateDenies for host OS goos.
+func translateDeniesOn(spec agent.Spec, goos string) (denyPlan, error) {
 	var plan denyPlan
 	if spec.PermissionConfig == nil {
 		return plan, nil
@@ -186,7 +203,7 @@ func translateDenies(spec agent.Spec) (denyPlan, error) {
 	if bareBash {
 		line := bareBashShellOff
 		switch {
-		case !plan.disableShell && readBlocked == "" && allowAdmitsReading(spec.PermissionConfig):
+		case !plan.disableShell && readBlocked == "" && allowAdmitsReading(spec.PermissionConfig) && (len(readPaths) == 0 || ReadDenyProfileEnforced(goos)):
 			plan.readOnlyShell, line = true, bareBashReadOnly
 			if len(readPaths) > 0 {
 				slices.Sort(readPaths)
@@ -200,6 +217,9 @@ func translateDenies(spec agent.Spec) (denyPlan, error) {
 		case !plan.disableShell && readBlocked != "":
 			plan.disableShell = true
 			line.Note = readBlocked + ", so the shell tool is off"
+		case !plan.disableShell && len(readPaths) > 0 && !ReadDenyProfileEnforced(goos) && allowAdmitsReading(spec.PermissionConfig):
+			plan.disableShell = true
+			line.Note = "denied read paths are not yet verified to be enforced by a Codex permission profile on " + goos + ", so the shell tool is off"
 		default:
 			plan.disableShell = true
 		}
@@ -287,16 +307,24 @@ func allowAdmitsReading(cfg *agent.PermissionConfig) bool {
 }
 
 // readDenyPaths renders a Read deny as the Codex filesystem keys the
-// read-only shell's permission profile maps to "none". Only Read(<path>)
-// renders, where <path> is a glob Codex reads as one: "~/..." is kept,
-// "//..." is absolute, any other absolute path is denied both as written and
-// joined to cwd (the Claude grammar reads a single leading slash as relative
-// to the project, so both readings are made unreadable), and a relative path
-// is joined to cwd. A deny of every read ("Read", "Read()", "Read(*)",
-// "Read(**)"), a malformed spelling, a brace set, an unbalanced character
-// class, parentheses, control characters, "~user" and ":special" paths do not
-// render: Codex would read them as literal text or as a profile special and
-// protect nothing.
+// read-only shell's permission profile maps to "none", with the meaning the
+// repository's path rules give it (internal/toolpolicy CompilePaths, deny
+// side), which the profile must reproduce exactly:
+//
+//   - "~/..." is kept for Codex to expand, "//..." and "/..." are absolute,
+//     a relative path containing "/" is joined to cwd, and a relative path
+//     without "/" matches at any depth under cwd ("<cwd>/**/<glob>"; Codex's
+//     "**/" also matches no directory);
+//   - a deny covers everything beneath a matching path. A literal key does so
+//     in Codex; a glob key does not, so each glob key gets "<key>/**" beside
+//     it.
+//
+// Only Read(<path>) renders. A deny of every read ("Read", "Read()",
+// "Read(*)", "Read(**)", "/", "~", "~/"), a malformed spelling, a pattern the
+// repository's rules cannot compile (which there denies every path, such as
+// "Read(][)"), and every glob form not checked against Codex (brace sets,
+// character classes, escapes, parentheses, a "**" that is not a whole path
+// segment, "~user", ":special") do not render, and the shell stays off.
 func readDenyPaths(deny, cwd string) ([]string, error) {
 	name, glob, scoped := splitToolPattern(strings.TrimSpace(deny))
 	switch {
@@ -304,26 +332,75 @@ func readDenyPaths(deny, cwd string) ([]string, error) {
 		return nil, errors.New("not a path-scoped Read(<path>)")
 	case glob == "" || glob == "*" || glob == "**":
 		return nil, errors.New("it denies every read")
-	case strings.ContainsAny(glob, "{}()") || strings.ContainsFunc(glob, isControl):
-		return nil, errors.New("brace sets, parentheses and control characters have no Codex glob form")
-	case strings.Count(glob, "[") != strings.Count(glob, "]"):
-		return nil, errors.New("unbalanced character class")
-	case strings.HasPrefix(glob, "~/"):
-		return []string{"~/" + strings.TrimPrefix(filepath.Clean(glob[2:]), "/")}, nil
-	case strings.HasPrefix(glob, "~") || strings.HasPrefix(glob, ":"):
+	case strings.ContainsAny(glob, `{}()[]\`) || strings.ContainsFunc(glob, isControl):
+		return nil, errors.New("brace sets, character classes, escapes, parentheses and control characters are not rendered for Codex")
+	case strings.HasPrefix(glob, "~") && !strings.HasPrefix(glob, "~/"), strings.HasPrefix(glob, ":"):
 		return nil, errors.New("only ~/ home paths are supported")
-	case strings.HasPrefix(glob, "//"):
-		return []string{filepath.Clean(glob[1:])}, nil
-	case cwd == "" || !filepath.IsAbs(cwd):
-		if filepath.IsAbs(glob) {
-			return []string{filepath.Clean(glob)}, nil
-		}
-		return nil, errors.New("relative path without an absolute working directory")
-	case filepath.IsAbs(glob):
-		return []string{filepath.Clean(glob), filepath.Join(cwd, glob)}, nil
+	case !wholeSegmentDoubleStars(glob):
+		return nil, errors.New(`"**" is rendered only as a whole path segment`)
 	}
-	return []string{filepath.Join(cwd, glob)}, nil
+	// The repository's rules are the reference: a pattern they cannot
+	// compile denies every path there.
+	root := cwd
+	if !filepath.IsAbs(root) {
+		root = ""
+	}
+	if _, errs := toolpolicy.CompilePaths([]string{deny}, isReadTool, toolpolicy.Deny, root, "/home"); len(errs) > 0 {
+		return nil, fmt.Errorf("the repository's path rules reject it: %w", errs[0])
+	}
+	var key string
+	switch {
+	case strings.HasPrefix(glob, "~/"):
+		rest := filepath.Clean(glob[2:])
+		if rest == "." || rest == ".." || strings.HasPrefix(rest, "../") {
+			return nil, errors.New("it denies every read under home or leaves home")
+		}
+		key = "~/" + strings.TrimPrefix(rest, "/")
+	case strings.HasPrefix(glob, "//"):
+		key = filepath.Clean(glob[1:])
+	case strings.HasPrefix(glob, "/"):
+		key = filepath.Clean(glob)
+	case root == "":
+		return nil, errors.New("relative path without an absolute working directory")
+	case !strings.Contains(glob, "/"):
+		key = filepath.Join(root, "**", glob)
+	default:
+		key = filepath.Join(root, glob)
+	}
+	if key == "/" {
+		return nil, errors.New("it denies every read")
+	}
+	// "<path>/**" also denies <path> itself in the repository's rules.
+	if base, ok := strings.CutSuffix(key, "/**"); ok {
+		if base == "" || base == "~" {
+			return nil, errors.New("it denies every read")
+		}
+		return readDenyKeys(base), nil
+	}
+	return readDenyKeys(key), nil
 }
+
+// readDenyKeys is key plus, for a glob key, "<key>/**": a literal key covers
+// its subtree in Codex, a glob key only the paths it names.
+func readDenyKeys(key string) []string {
+	if !strings.ContainsAny(key, "*?") {
+		return []string{key}
+	}
+	return []string{key, key + "/**"}
+}
+
+// wholeSegmentDoubleStars reports whether every "**" in glob is a whole path
+// segment, the only form whose Codex meaning has been checked.
+func wholeSegmentDoubleStars(glob string) bool {
+	for _, segment := range strings.Split(glob, "/") {
+		if strings.Contains(segment, "**") && segment != "**" {
+			return false
+		}
+	}
+	return true
+}
+
+func isReadTool(name string) bool { return name == "Read" }
 
 // isReadDeny reports a deny entry that counts as a Read deny (see
 // allowAdmitsReading).

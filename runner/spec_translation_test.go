@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"maps"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -848,12 +849,12 @@ func TestCodexReadOnlyResearchSession_RunnerListsKeepAReadOnlyShell(t *testing.T
 	allow := append([]string{"Bash(*)", "Edit", "Write", "Read", "Grep", "Glob", "Task"}, codeintelcontract.Names()...)
 	credentialBaseline := []string{
 		"Read(/home/**/.env*)", "Read(~/.aws/**)", "Read(~/.ssh/**)", "Read(~/.config/gh/**)", "Read(~/.netrc)",
-		"Read(~/.npmrc)", "Read(~/.docker/config.json)", "Read(~/.kube/**)", "Read(~/.gnupg/**)",
+		"Read(~/.npmrc)", "Read(~/.docker/config.json)", "Read(~/.kube/**)", "Read(~/.gnupg/**)", "Read(.env*)",
 		"Bash(env)", "Bash(printenv*)", "Bash(gh secret*)", "WebFetch(domain:example.com)",
 	}
 	deniedPaths := []string{
-		"/home/**/.env*", "/tmp/wt/home/**/.env*", "~/.aws/**", "~/.ssh/**", "~/.config/gh/**", "~/.netrc",
-		"~/.npmrc", "~/.docker/config.json", "~/.kube/**", "~/.gnupg/**",
+		"/home/**/.env*", "/home/**/.env*/**", "/tmp/wt/**/.env*", "/tmp/wt/**/.env*/**",
+		"~/.aws", "~/.ssh", "~/.config/gh", "~/.netrc", "~/.npmrc", "~/.docker/config.json", "~/.kube", "~/.gnupg",
 	}
 	researchSet := []string{"Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "Task", "Agent"}
 	researchDeny := append(slices.Clone(researchSet), credentialBaseline...)
@@ -903,6 +904,14 @@ func TestCodexReadOnlyResearchSession_RunnerListsKeepAReadOnlyShell(t *testing.T
 				plan := codexbridge.NewSpawnPlan(spec)
 				if plan.DenyErr != nil {
 					t.Fatal(plan.DenyErr)
+				}
+				if !codexbridge.ReadDenyProfileEnforced(runtime.GOOS) {
+					// Fail closed where the profile is unverified: no shell.
+					shellOff := map[string]any{"features": map[string]any{"shell_tool": false}}
+					if got := plan.ThreadStart["config"]; !reflect.DeepEqual(got, shellOff) {
+						t.Errorf("thread/start config = %#v; want the shell tool off on %s", got, runtime.GOOS)
+					}
+					return
 				}
 				// The profile id is the wire value the Codex harness selects.
 				const profileID = "donmai-read-shell"
