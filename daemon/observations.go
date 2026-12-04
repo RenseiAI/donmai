@@ -209,7 +209,7 @@ func subscriptionLoginItem(configHome string, account agent.UsageAccount, progra
 	}
 	if account.ID != "" && harness != agent.UsageHarnessMuse {
 		header.Identity = observation.IdentityAccount
-		header.ItemKey = observation.SubscriptionLoginItemKey(provider, account.ID, "")
+		header.ItemKey = observation.StableSubscriptionLoginItemKey(provider, account.ID, "")
 	}
 	if check := account.AuthCheck; check != nil {
 		header.Readiness = observation.Readiness{State: observation.ReadinessReady, CheckedAt: check.CheckedAt}

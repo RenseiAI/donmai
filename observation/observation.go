@@ -31,8 +31,9 @@ type ReadinessState string
 // Wire constants: the report version, the default slot, disclosure
 // classes, item identities and readiness states.
 const (
-	ReportVersion = 1
-	DefaultSlot   = "default"
+	ReportVersion       = 1
+	DefaultSlot         = "default"
+	StableItemKeyPrefix = "v2:"
 
 	DisclosurePublic   Disclosure = "public"
 	DisclosureIdentity Disclosure = "identity"
@@ -80,12 +81,13 @@ type Header struct {
 }
 
 var (
-	hex64Pattern      = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	hex16Pattern      = regexp.MustCompile(`^[0-9a-f]{16}$`)
-	slugPattern       = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
-	reasonPattern     = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
-	scopePattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,127}$`)
-	definitionPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}:[a-z0-9][a-z0-9._-]{0,63}$`)
+	hex64Pattern         = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	stableItemKeyPattern = regexp.MustCompile(`^v2:[0-9a-f]{64}$`)
+	hex16Pattern         = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	slugPattern          = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
+	reasonPattern        = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+	scopePattern         = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,127}$`)
+	definitionPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}:[a-z0-9][a-z0-9._-]{0,63}$`)
 )
 
 func validTime(s string) bool {
@@ -113,8 +115,8 @@ func allMatch(re *regexp.Regexp, values []string) bool {
 
 func (h Header) normalize() (Header, error) {
 	switch {
-	case !hex64Pattern.MatchString(h.ItemKey):
-		return h, errors.New("itemKey is not 64 lowercase hex")
+	case !hex64Pattern.MatchString(h.ItemKey) && !stableItemKeyPattern.MatchString(h.ItemKey):
+		return h, errors.New("itemKey is neither 64 lowercase hex nor v2:<64 lowercase hex>")
 	case h.Slot != DefaultSlot && !hex16Pattern.MatchString(h.Slot):
 		return h, errors.New(`slot is neither "default" nor 16 lowercase hex`)
 	case !oneOf(h.Identity, IdentityAccount, IdentityHostScoped):
@@ -229,9 +231,27 @@ func hashHex(parts ...string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// SubscriptionLoginItemKey derives a subscription login's host-independent
-// itemKey from the provider's stable account id, plus the user id while
-// the provider meters per seat.
+// IsStableItemKey reports whether key carries the explicit StableItemKeyPrefix
+// ("v2:") format marker so consumers can distinguish stable keys from legacy
+// unprefixed keys without guessing.
+func IsStableItemKey(key string) bool {
+	return strings.HasPrefix(key, StableItemKeyPrefix)
+}
+
+// StableSubscriptionLoginItemKey derives a version-prefixed ("v2:")
+// host-independent itemKey for a subscription login backed by a stable
+// account identity, plus userID while the provider meters per seat.
+func StableSubscriptionLoginItemKey(provider, accountID, userID string) string {
+	parts := []string{"donmai-subscription-login-v2", provider, accountID}
+	if userID != "" {
+		parts = append(parts, userID)
+	}
+	return StableItemKeyPrefix + hashHex(parts...)
+}
+
+// SubscriptionLoginItemKey derives a subscription login's legacy unprefixed
+// host-independent itemKey from the provider's stable account id, plus the
+// user id while the provider meters per seat.
 func SubscriptionLoginItemKey(provider, accountID, userID string) string {
 	parts := []string{"donmai-subscription-login-v1", provider, accountID}
 	if userID != "" {

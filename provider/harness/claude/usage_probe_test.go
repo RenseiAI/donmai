@@ -864,7 +864,10 @@ func TestLoginStatusAccountID_StabilityAndDistinctness(t *testing.T) {
 	if !strings.HasPrefix(baseID, "claude-") || len(baseID) != len("claude-")+64 {
 		t.Fatalf("baseline id = %q, want claude-<64-hex>", baseID)
 	}
-	baseItemKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, baseID, "")
+	baseItemKey := observation.StableSubscriptionLoginItemKey(observation.ProviderAnthropicClaude, baseID, "")
+	if !observation.IsStableItemKey(baseItemKey) {
+		t.Fatalf("baseItemKey = %q, want %s prefix", baseItemKey, observation.StableItemKeyPrefix)
+	}
 	for _, leak := range []string{"alice", "example", "org-stable-1"} {
 		if strings.Contains(strings.ToLower(baseID), leak) {
 			t.Fatalf("baseline id %q leaked %q", baseID, leak)
@@ -907,7 +910,7 @@ func TestLoginStatusAccountID_StabilityAndDistinctness(t *testing.T) {
 			if got != baseID {
 				t.Errorf("loginStatusAccountID = %q, want baseline %q", got, baseID)
 			}
-			if gotKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, got, ""); gotKey != baseItemKey {
+			if gotKey := observation.StableSubscriptionLoginItemKey(observation.ProviderAnthropicClaude, got, ""); gotKey != baseItemKey {
 				t.Errorf("itemKey = %q, want baseline %q", gotKey, baseItemKey)
 			}
 		})
@@ -1023,7 +1026,10 @@ func TestProbeUsage_StableAccountIDAcrossPlanWindowAndRefresh(t *testing.T) {
 	idWith, _, _ := ProbeUsage(t.Context(), makeCLI(t, statusBase, usageWithAccountID))
 	idNull, _, _ := ProbeUsage(t.Context(), makeCLI(t, statusBase, usageNullAccountID))
 	idEmpty, _, _ := ProbeUsage(t.Context(), makeCLI(t, statusBase, usageEmptyAccountID))
-	wantKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, id1, "")
+	wantKey := observation.StableSubscriptionLoginItemKey(observation.ProviderAnthropicClaude, id1, "")
+	if !observation.IsStableItemKey(wantKey) {
+		t.Fatalf("wantKey = %q, want %s prefix", wantKey, observation.StableItemKeyPrefix)
+	}
 	for name, got := range map[string]string{
 		"get_usage with account_id":  idWith,
 		"get_usage null account_id":  idNull,
@@ -1032,7 +1038,7 @@ func TestProbeUsage_StableAccountIDAcrossPlanWindowAndRefresh(t *testing.T) {
 		if got != id1 {
 			t.Errorf("%s: accountID = %q, want %q (single formula must not flip)", name, got, id1)
 		}
-		if gotKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, got, ""); gotKey != wantKey {
+		if gotKey := observation.StableSubscriptionLoginItemKey(observation.ProviderAnthropicClaude, got, ""); gotKey != wantKey {
 			t.Errorf("%s: itemKey = %q, want %q", name, gotKey, wantKey)
 		}
 	}

@@ -271,7 +271,7 @@ func TestScanObservations_DefaultHomeRotationDoesNotMixAccounts(t *testing.T) {
 		if defItem == nil {
 			t.Fatalf("default slot missing after rotation: %s", raw)
 		}
-		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "fixture-codex-a", "")
+		wantKey := observation.StableSubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "fixture-codex-a", "")
 		if defItem["itemKey"] != wantKey {
 			t.Fatalf("default itemKey = %v, want A's login %v after rotation: %s", defItem["itemKey"], wantKey, raw)
 		}

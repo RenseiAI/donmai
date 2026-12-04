@@ -66,7 +66,7 @@ func TestSubscriptionLoginItems(t *testing.T) {
 	}{
 		{
 			name: "codex with an account id", account: quotaAccount("codex", "acct-raw-1", &yes, 40, 100),
-			wantIdentity: "account", wantKey: observation.SubscriptionLoginItemKey("openai-chatgpt", "acct-raw-1", ""),
+			wantIdentity: "account", wantKey: observation.StableSubscriptionLoginItemKey("openai-chatgpt", "acct-raw-1", ""),
 			wantReadiness: "ready", wantBilling: "allowance", wantAllowances: 1,
 		},
 		{
@@ -94,6 +94,10 @@ func TestSubscriptionLoginItems(t *testing.T) {
 			reasons, _ := readiness["reasons"].([]any)
 			if item["identity"] != tt.wantIdentity || item["itemKey"] != tt.wantKey || item["slot"] != "default" {
 				t.Errorf("identity/itemKey/slot = %v/%v/%v, want %s/%s/default", item["identity"], item["itemKey"], item["slot"], tt.wantIdentity, tt.wantKey)
+			}
+			wantStable := tt.wantIdentity == "account"
+			if gotKey, _ := item["itemKey"].(string); observation.IsStableItemKey(gotKey) != wantStable {
+				t.Errorf("IsStableItemKey(%q) = %v, want %v", gotKey, observation.IsStableItemKey(gotKey), wantStable)
 			}
 			if readiness["state"] != tt.wantReadiness || len(reasons) != tt.wantReasons {
 				t.Errorf("readiness = %v, want %s with %d reasons", readiness, tt.wantReadiness, tt.wantReasons)
@@ -263,6 +267,9 @@ func TestSubscriptionLoginItemKey_StableAcrossLifecycleTransitions(t *testing.T)
 			t.Fatalf("baseline = %+v, want one account-keyed item", baseItems)
 		}
 		baseKey := baseItems[0]["itemKey"].(string)
+		if !observation.IsStableItemKey(baseKey) {
+			t.Fatalf("account key = %q, want %s prefix", baseKey, observation.StableItemKeyPrefix)
+		}
 
 		// Plan upgrade (pro -> max) + window reset (40 -> 0, new resetsAt)
 		t1 := t0.Add(5 * time.Minute)
@@ -303,6 +310,9 @@ func TestSubscriptionLoginItemKey_StableAcrossLifecycleTransitions(t *testing.T)
 			t.Fatalf("baseline = %+v, want one account-keyed item", baseItems)
 		}
 		baseKey := baseItems[0]["itemKey"].(string)
+		if !observation.IsStableItemKey(baseKey) {
+			t.Fatalf("account key = %q, want %s prefix", baseKey, observation.StableItemKeyPrefix)
+		}
 
 		// Window reset + quota change
 		t1 := t0.Add(5 * time.Minute)
@@ -353,7 +363,7 @@ func TestSubscriptionLoginItemKey_TransientIdentityFailurePreservesAccount(t *te
 		d := &Daemon{quota: q}
 
 		q.recordClaudeSlotAttempt("/default", "claude-stable-hash", live(t0, 20), t0, true)
-		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-stable-hash", "")
+		wantKey := observation.StableSubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-stable-hash", "")
 
 		// Transient loginAccountID timeout: usage succeeded, accountID == "".
 		t1 := t0.Add(5 * time.Minute)
@@ -396,7 +406,7 @@ func TestSubscriptionLoginItemKey_TransientIdentityFailurePreservesAccount(t *te
 		d := &Daemon{quota: q}
 
 		q.noteClaudeProbe("claude-stable-hash", live(t0, 10), t0)
-		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-stable-hash", "")
+		wantKey := observation.StableSubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-stable-hash", "")
 		t1 := t0.Add(5 * time.Minute)
 		q.noteClaudeProbe("", live(t1, 15), t1)
 		items := decodeObservationReportItems(t, d.ObservationReport())
@@ -411,7 +421,7 @@ func TestSubscriptionLoginItemKey_TransientIdentityFailurePreservesAccount(t *te
 		d := &Daemon{quota: q}
 
 		q.recordCodexSlotAttempt("/default", "codex-stable-1", "pro", live(t0, 20), nil, t0, true)
-		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "codex-stable-1", "")
+		wantKey := observation.StableSubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "codex-stable-1", "")
 
 		// Transient empty ID on live read
 		t1 := t0.Add(5 * time.Minute)
@@ -534,9 +544,9 @@ func TestSubscriptionLoginItemKey_PreProbeTurnUpdateDoesNotMintHostScoped(t *tes
 			t2 := t1.Add(time.Minute)
 			tc.probe(q, t2)
 			items := decodeObservationReportItems(t, d.ObservationReport())
-			wantKey := observation.SubscriptionLoginItemKey(tc.provider, tc.account, "")
-			if len(items) != 1 || items[0]["identity"] != "account" || items[0]["itemKey"] != wantKey {
-				t.Fatalf("ObservationReport after probe = %+v, want single account item %s", items, wantKey)
+			wantKey := observation.StableSubscriptionLoginItemKey(tc.provider, tc.account, "")
+			if len(items) != 1 || items[0]["identity"] != "account" || items[0]["itemKey"] != wantKey || !observation.IsStableItemKey(wantKey) {
+				t.Fatalf("ObservationReport after probe = %+v, want single stable account item %s", items, wantKey)
 			}
 		})
 	}
@@ -556,7 +566,7 @@ func TestSubscriptionLoginItemKey_PreProbeTurnUpdateDoesNotMintHostScoped(t *tes
 		t1 := t0.Add(5 * time.Minute)
 		q.recordClaudeSlotAttempt("/default", "claude-recovered", live(t1, 30), t1, true)
 		items := decodeObservationReportItems(t, d.ObservationReport())
-		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-recovered", "")
+		wantKey := observation.StableSubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-recovered", "")
 		if len(items) != 1 || items[0]["identity"] != "account" || items[0]["itemKey"] != wantKey {
 			t.Fatalf("after identity recovers = %+v, want single account item %s", items, wantKey)
 		}
@@ -598,7 +608,7 @@ func TestSubscriptionLoginItemKey_OlderProbeDoesNotOverwriteNewer(t *testing.T) 
 		// Late completion on the same home with an older timestamp also ignored.
 		q.recordClaudeSlotAttempt("/claude-home-new", "claude-older-same", refused(olderAt), olderAt, true)
 
-		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-newer-acct", "")
+		wantKey := observation.StableSubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-newer-acct", "")
 		items := decodeObservationReportItems(t, d.ObservationReport())
 		if len(items) != 1 || items[0]["identity"] != "account" || items[0]["itemKey"] != wantKey {
 			t.Fatalf("observation after older claude probe = %+v, want newer key %s", items, wantKey)
@@ -620,7 +630,7 @@ func TestSubscriptionLoginItemKey_OlderProbeDoesNotOverwriteNewer(t *testing.T) 
 		q.recordCodexSlotAttempt("/codex-home-new", "codex-newer-acct", "max", live(newerAt, 33), nil, newerAt, true)
 		q.recordCodexSlotAttempt("/codex-home-old", "codex-older-acct", "pro", live(olderAt, 88), nil, olderAt, true)
 
-		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "codex-newer-acct", "")
+		wantKey := observation.StableSubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "codex-newer-acct", "")
 		items := decodeObservationReportItems(t, d.ObservationReport())
 		if len(items) != 1 || items[0]["identity"] != "account" || items[0]["itemKey"] != wantKey {
 			t.Fatalf("observation after older codex probe = %+v, want newer key %s", items, wantKey)
@@ -684,7 +694,10 @@ func TestSubscriptionLoginItemKey_ClaudePartialIdentitySkippedNeverHostScoped(t 
 		// Once full identity (orgId + email) arrives, emit the stable account key.
 		t1 := t0.Add(5 * time.Minute)
 		qNote.noteClaudeProbe("claude-full-identity", live(t1, 30), t1)
-		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-full-identity", "")
+		wantKey := observation.StableSubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-full-identity", "")
+		if !observation.IsStableItemKey(wantKey) {
+			t.Fatalf("wantKey = %q, want %s prefix", wantKey, observation.StableItemKeyPrefix)
+		}
 		items1 := decodeObservationReportItems(t, dNote.ObservationReport())
 		if len(items1) != 1 || items1[0]["identity"] != "account" || items1[0]["itemKey"] != wantKey {
 			t.Fatalf("after full identity probe = %+v, want single account item %s", items1, wantKey)

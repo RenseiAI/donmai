@@ -90,6 +90,13 @@ func TestEncodeRefusesBadShapes(t *testing.T) {
 	}{
 		{name: "underscore ids", attrs: testKind{Name: "seven_day_opus"}, ok: true},
 		{name: "underscore definition", mutate: func(h *Header) { h.Definition = "anthropic-claude:max_20x" }, ok: true},
+		{name: "v2 stable itemKey", mutate: func(h *Header) { h.ItemKey = StableSubscriptionLoginItemKey("openai-chatgpt", "acct-1", "") }, ok: true},
+		{name: "v1 prefixed itemKey rejected", mutate: func(h *Header) { h.ItemKey = "v1:" + strings.Repeat("a", 64) }},
+		{name: "v3 prefixed itemKey rejected", mutate: func(h *Header) { h.ItemKey = "v3:" + strings.Repeat("a", 64) }},
+		{name: "v2 short itemKey rejected", mutate: func(h *Header) { h.ItemKey = "v2:abc" }},
+		{name: "v2 uppercase itemKey rejected", mutate: func(h *Header) { h.ItemKey = "v2:" + strings.Repeat("A", 64) }},
+		{name: "v2 empty digest rejected", mutate: func(h *Header) { h.ItemKey = "v2:" }},
+		{name: "empty itemKey rejected", mutate: func(h *Header) { h.ItemKey = "" }},
 		{name: "uppercase itemKey", mutate: func(h *Header) { h.ItemKey = strings.ToUpper(h.ItemKey) }},
 		{name: "short itemKey", mutate: func(h *Header) { h.ItemKey = "abc" }},
 		{name: "raw path slot", mutate: func(h *Header) { h.Slot = "/home/u/.codex" }},
@@ -152,5 +159,30 @@ func TestEveryAttributeDeclaresDisclosure(t *testing.T) {
 				t.Errorf("%s.%s has no valid disclosure class", kind, f.Name)
 			}
 		}
+	}
+}
+
+func TestStableSubscriptionLoginItemKeyFormat(t *testing.T) {
+	stable := StableSubscriptionLoginItemKey("openai-chatgpt", "acct-1", "")
+	stableSeat := StableSubscriptionLoginItemKey("openai-chatgpt", "acct-1", "user-1")
+	legacy := SubscriptionLoginItemKey("openai-chatgpt", "acct-1", "")
+	hostScoped := HostScopedItemKey(KindSubscriptionLogin, "muse", DefaultSlot)
+
+	if !strings.HasPrefix(stable, StableItemKeyPrefix) || len(stable) != len(StableItemKeyPrefix)+64 {
+		t.Fatalf("stable key = %q, want %s<64 lowercase hex>", stable, StableItemKeyPrefix)
+	}
+	if !IsStableItemKey(stable) || !IsStableItemKey(stableSeat) {
+		t.Errorf("IsStableItemKey = false for v2 keys %q / %q", stable, stableSeat)
+	}
+	if IsStableItemKey(legacy) || IsStableItemKey(hostScoped) {
+		t.Errorf("IsStableItemKey = true for legacy/host-scoped keys %q / %q", legacy, hostScoped)
+	}
+	if stable == legacy || stable == stableSeat {
+		t.Errorf("stable key %q collided with legacy %q or seat %q", stable, legacy, stableSeat)
+	}
+	h := sampleHeader()
+	h.ItemKey = stable
+	if _, err := Encode(h, testKind{Name: "codex"}); err != nil {
+		t.Fatalf("Encode rejected v2 stable key %q: %v", stable, err)
 	}
 }
