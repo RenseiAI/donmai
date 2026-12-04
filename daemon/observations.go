@@ -61,13 +61,18 @@ func (d *Daemon) observationSlots() []quotaSlot {
 		antigravity = []quotaSlot{{accounts: []agent.UsageAccount{account}, antigravity: true}}
 	}
 	var accounts []agent.UsageAccount
-	if q.codex != nil && q.codex.Unavailable == nil {
+	// Account-scoped harnesses (codex, claude) wait for a probe to establish
+	// identity or a probe verdict before emitting a subscription-login item:
+	// turn-driven quota updates arriving before the first probe carry no
+	// account ID, and emitting a temporary host-scoped item would flip to an
+	// account item once probed and leave a spurious gone row.
+	if q.codex != nil && q.codex.Unavailable == nil && (q.codexID != "" || q.codexAuth != nil) {
 		accounts = append(accounts, agent.UsageAccount{
 			ID: q.codexID, Provider: agent.UsageHarnessCodex, Plan: q.codexPlan,
 			LimitID: providercodex.CodexMainLimitID, Limits: copyUsageLimits(q.codex), AuthCheck: copyAuthCheck(q.codexAuth),
 		})
 	}
-	if q.claude != nil && q.claude.Unavailable == nil {
+	if q.claude != nil && q.claude.Unavailable == nil && (q.claudeID != "" || q.claudeAuth != nil) {
 		accounts = append(accounts, agent.UsageAccount{
 			ID: q.claudeID, Provider: agent.UsageHarnessClaude,
 			Limits: copyUsageLimits(q.claude), AuthCheck: copyAuthCheck(q.claudeAuth),
@@ -133,6 +138,9 @@ func subscriptionLoginReport(slots []quotaSlot, now time.Time) (*observation.Rep
 	var items []observation.Item
 	for _, slot := range slots {
 		for _, account := range slot.accounts {
+			if unprobedAccountScoped(slot, account) {
+				continue
+			}
 			var programs []observation.AccessProgram
 			if account.Provider == agent.UsageHarnessCodex && !slot.timedOut {
 				programs = slot.accessPrograms
@@ -160,6 +168,21 @@ func subscriptionLoginReport(slots []quotaSlot, now time.Time) (*observation.Rep
 		return nil, fmt.Errorf("subscription-login report: %w", err)
 	}
 	return report, nil
+}
+
+// unprobedAccountScoped reports whether an account-scoped harness's default
+// slot has neither an established account ID nor a probe verdict (such as a
+// turn-driven quota update that arrived before the first probe ran).
+func unprobedAccountScoped(slot quotaSlot, account agent.UsageAccount) bool {
+	if slot.configHome != "" || slot.timedOut {
+		return false
+	}
+	switch account.Provider {
+	case agent.UsageHarnessClaude, agent.UsageHarnessCodex:
+		return account.ID == "" && account.AuthCheck == nil
+	default:
+		return false
+	}
 }
 
 // subscriptionLoginItem maps one quota account onto a subscription-login

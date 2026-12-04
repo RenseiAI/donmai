@@ -134,6 +134,12 @@ func probeUsage(ctx context.Context, binary, configDir string, useDefault bool) 
 		return "", out, ScopedLimitNames{}
 	}
 	limits, scoped := UsageResponseToLimits(raw, checkedAt)
+	if limits.Unavailable != nil {
+		return "", limits, scoped
+	}
+	if id := usageResponseAccountID(raw); id != "" {
+		return id, limits, scoped
+	}
 	return loginAccountID(probeCtx, binary, baseEnv), limits, scoped
 }
 
@@ -282,9 +288,13 @@ func loginRefused(ctx context.Context, binary string, baseEnv []string) bool {
 	return refused && checkCtx.Err() == nil
 }
 
-// loginAccountID names the probed account opaquely: a stable hash of the
-// one owned login response. Only the hash leaves this function. A refused
-// status names no account, so logged-out hosts never merge into one entry.
+// loginAccountID names the probed account opaquely: a stable hash of only
+// the canonical identity fields from the owned `auth status --json`
+// response. Volatile metadata (plan, org display name, expiry timestamps,
+// paths, formatting, and unknown fields) is ignored so refreshes and plan
+// changes keep the exact same account ID. Only the hash leaves this
+// function. A refused status, logged-out document, or document carrying no
+// recognized identity fields returns "".
 func loginAccountID(ctx context.Context, binary string, baseEnv []string) string {
 	if strings.TrimSpace(binary) == "" {
 		return ""
@@ -298,6 +308,86 @@ func loginAccountID(ctx context.Context, binary string, baseEnv []string) string
 	if err != nil {
 		return ""
 	}
-	sum := sha256.Sum256(raw)
+	return loginStatusAccountID(raw)
+}
+
+// usageResponseAccountID derives a stable opaque account ID from the
+// canonical identity fields of a `get_usage` response (account_id, plus
+// user_id when scope is "seat"). It returns "" when the response carries
+// no account_id or is unavailable, so callers fall back to `auth status`.
+func usageResponseAccountID(raw []byte) string {
+	var resp UsageResponse
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &resp); err != nil || resp.Available == nil || !*resp.Available {
+		return ""
+	}
+	if resp.AccountID == nil {
+		return ""
+	}
+	accountID := strings.ToLower(strings.TrimSpace(*resp.AccountID))
+	if accountID == "" {
+		return ""
+	}
+	seatUser := strings.ToLower(strings.TrimSpace(claudeSeatUser(resp.Scope, resp.UserID)))
+	canonical := strings.Join([]string{
+		"claude-usage-v1",
+		"account:" + accountID,
+		"user:" + seatUser,
+	}, "\x00")
+	sum := sha256.Sum256([]byte(canonical))
+	return "claude-" + hex.EncodeToString(sum[:])
+}
+
+// loginStatusAccountID extracts and hashes only the normalized stable
+// account identity fields from a `claude auth status --json` document.
+// Volatile fields (subscriptionType, plan, planTier, orgName, authMethod,
+// apiProvider, loginExpiresAt, token fields, directory paths, whitespace,
+// key order, and unknown fields) are excluded. A logged-out document or
+// one with zero recognized identity fields returns "".
+func loginStatusAccountID(raw []byte) string {
+	var doc struct {
+		LoggedIn                    *bool  `json:"loggedIn"`
+		OrgID                       string `json:"orgId"`
+		OrganizationID              string `json:"organizationId"`
+		OrgIDSnake                  string `json:"org_id"`
+		OrganizationIDSnake         string `json:"organization_id"`
+		StoredLoginOrganizationUUID string `json:"storedLoginOrganizationUuid"`
+		AccountID                   string `json:"accountId"`
+		AccountIDSnake              string `json:"account_id"`
+		AccountUUID                 string `json:"accountUuid"`
+		UserID                      string `json:"userId"`
+		UserIDSnake                 string `json:"user_id"`
+		UserUUID                    string `json:"userUuid"`
+		Email                       string `json:"email"`
+		EmailAddress                string `json:"emailAddress"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &doc); err != nil {
+		return ""
+	}
+	if doc.LoggedIn == nil || !*doc.LoggedIn {
+		return ""
+	}
+	firstNorm := func(values ...string) string {
+		for _, v := range values {
+			if s := strings.ToLower(strings.TrimSpace(v)); s != "" {
+				return s
+			}
+		}
+		return ""
+	}
+	orgID := firstNorm(doc.OrgID, doc.OrganizationID, doc.OrgIDSnake, doc.OrganizationIDSnake, doc.StoredLoginOrganizationUUID)
+	accountID := firstNorm(doc.AccountID, doc.AccountIDSnake, doc.AccountUUID)
+	userID := firstNorm(doc.UserID, doc.UserIDSnake, doc.UserUUID)
+	email := firstNorm(doc.Email, doc.EmailAddress)
+	if orgID == "" && accountID == "" && userID == "" && email == "" {
+		return ""
+	}
+	canonical := strings.Join([]string{
+		"claude-login-v1",
+		"org:" + orgID,
+		"account:" + accountID,
+		"user:" + userID,
+		"email:" + email,
+	}, "\x00")
+	sum := sha256.Sum256([]byte(canonical))
 	return "claude-" + hex.EncodeToString(sum[:])
 }

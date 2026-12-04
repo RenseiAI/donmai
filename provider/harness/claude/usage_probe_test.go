@@ -2,8 +2,6 @@ package claude
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -59,7 +57,7 @@ func writeFakeUsageCLI(t *testing.T, variant string) string {
 	// so $1 is empty and the subcommand rides in $*.
 	authBranch := "case \" $* \" in *\" auth status --json \"*)\n" +
 		"  case \"$USER\" in \"\") echo 'status child has no USER' >&2; exit 27;; esac\n" +
-		`  printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}\n'` + "\n" +
+		`  printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","orgId":"org-fake-1","email":"operator@example.test","subscriptionType":"max"}\n'` + "\n" +
 		"  exit 0;;\n" +
 		"esac\n"
 	var script string
@@ -344,8 +342,7 @@ func scopedHome(t *testing.T, parent, name string) string {
 
 // scopedDigest is the opaque identity the probe must report for status bytes.
 func scopedDigest(status string) string {
-	sum := sha256.Sum256([]byte(status))
-	return "claude-" + hex.EncodeToString(sum[:])
+	return loginStatusAccountID([]byte(status))
 }
 
 // TestProbeUsageForConfigDir_SelectsOneLoginAcrossCalls drives the selected
@@ -357,9 +354,9 @@ func TestProbeUsageForConfigDir_SelectsOneLoginAcrossCalls(t *testing.T) {
 		t.Skip("fake CLI uses /bin/sh; skip on windows")
 	}
 	status := map[string]string{
-		"home-a": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"home\":\"a\"}\n",
-		"home-b": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"home\":\"b\"}\n",
-		"home-c": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"home\":\"c\"}\n",
+		"home-a": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org-a\",\"email\":\"a@example.test\"}\n",
+		"home-b": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org-b\",\"email\":\"b@example.test\"}\n",
+		"home-c": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org-c\",\"email\":\"c@example.test\"}\n",
 	}
 	dir := t.TempDir()
 	writeScopedFiles(t, dir, map[string]string{
@@ -849,5 +846,186 @@ func TestProbeUsageForConfigDir_MalformedStatusIsUnanswered(t *testing.T) {
 		if accountID != "" {
 			t.Errorf("%s: account id = %q, want empty without a validated login", tc.name, accountID)
 		}
+	}
+}
+
+// TestLoginStatusAccountID_StabilityAndDistinctness proves that Claude's
+// opaque login account ID hashes only normalized stable account identity
+// fields and is invariant to plan changes, org display renames, token
+// refreshes, host paths, formatting, and unknown fields, while producing
+// distinct IDs for distinct accounts and "" when signed out or unnamed.
+func TestLoginStatusAccountID_StabilityAndDistinctness(t *testing.T) {
+	t.Parallel()
+
+	baseline := `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","orgId":"org-stable-1","email":"alice@example.test","orgName":"Original Org","subscriptionType":"pro","planTier":"pro_1x","loginExpiresAt":"2026-12-01T00:00:00Z","configDirectory":"/var/lib/host-a/.claude","projectsDirectory":"/var/lib/host-a/.claude/projects"}`
+	baseID := loginStatusAccountID([]byte(baseline))
+	if !strings.HasPrefix(baseID, "claude-") || len(baseID) != len("claude-")+64 {
+		t.Fatalf("baseline id = %q, want claude-<64-hex>", baseID)
+	}
+	for _, leak := range []string{"alice", "example", "org-stable-1"} {
+		if strings.Contains(strings.ToLower(baseID), leak) {
+			t.Fatalf("baseline id %q leaked %q", baseID, leak)
+		}
+	}
+
+	sameAccountCases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "plan upgrade pro to max and planTier change",
+			raw:  `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","orgId":"org-stable-1","email":"alice@example.test","orgName":"Original Org","subscriptionType":"max","planTier":"max_20x","loginExpiresAt":"2026-12-01T00:00:00Z"}`,
+		},
+		{
+			name: "token refresh and loginExpiresAt rotation",
+			raw:  `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","orgId":"org-stable-1","email":"alice@example.test","subscriptionType":"pro","loginExpiresAt":"2027-01-15T12:34:56.789Z","accessToken":"tok-rotated","refreshToken":"ref-rotated"}`,
+		},
+		{
+			name: "orgName rename and different host directories",
+			raw:  `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","orgId":"org-stable-1","email":"alice@example.test","orgName":"Renamed Workspace LLC","configDirectory":"/var/lib/host-b/.claude","projectsDirectory":"/var/lib/host-b/.claude/projects"}`,
+		},
+		{
+			name: "whitespace key reordering and extra unknown fields",
+			raw:  "{\n  \"extraField\": {\"nested\": 42},\n  \"email\": \"alice@example.test\",\n  \"subscriptionType\": \"enterprise\",\n  \"orgId\": \"org-stable-1\",\n  \"loggedIn\": true\n}\n",
+		},
+		{
+			name: "re-login same account with casing and surrounding spaces and alias field",
+			raw:  `{"loggedIn":true,"authMethod":"oauth","apiProvider":"custom","organizationId":"  ORG-STABLE-1 ","emailAddress":" Alice@Example.TEST  ","storedLoginOrganizationUuid":"org-stable-1","loginExpiresAt":"2027-03-01T00:00:00Z"}`,
+		},
+	}
+	for _, tc := range sameAccountCases {
+		t.Run("same/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := loginStatusAccountID([]byte(tc.raw))
+			if got != baseID {
+				t.Errorf("loginStatusAccountID = %q, want baseline %q", got, baseID)
+			}
+		})
+	}
+
+	distinctAccountCases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "different email same org",
+			raw:  `{"loggedIn":true,"orgId":"org-stable-1","email":"bob@example.test"}`,
+		},
+		{
+			name: "different org same email",
+			raw:  `{"loggedIn":true,"orgId":"org-stable-2","email":"alice@example.test"}`,
+		},
+		{
+			name: "different accountId",
+			raw:  `{"loggedIn":true,"orgId":"org-stable-1","email":"alice@example.test","accountId":"acct-2"}`,
+		},
+		{
+			name: "different userId",
+			raw:  `{"loggedIn":true,"orgId":"org-stable-1","email":"alice@example.test","userId":"user-2"}`,
+		},
+	}
+	seen := map[string]string{baseID: "baseline"}
+	for _, tc := range distinctAccountCases {
+		t.Run("distinct/"+tc.name, func(t *testing.T) {
+			got := loginStatusAccountID([]byte(tc.raw))
+			if got == "" {
+				t.Fatalf("got empty id for valid distinct account")
+			}
+			if prev, dup := seen[got]; dup {
+				t.Errorf("account id %q collided with %s", got, prev)
+			}
+			seen[got] = tc.name
+		})
+	}
+
+	emptyCases := []struct {
+		name string
+		raw  string
+	}{
+		{"loggedIn false with identity", `{"loggedIn":false,"orgId":"org-stable-1","email":"alice@example.test"}`},
+		{"missing loggedIn", `{"orgId":"org-stable-1","email":"alice@example.test"}`},
+		{"no recognized identity fields", `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max","orgName":"Org","loginExpiresAt":"2026-12-19T00:00:00Z","unknown":"val"}`},
+		{"blank identity fields", `{"loggedIn":true,"orgId":"   ","email":""}`},
+		{"invalid json", `not json`},
+	}
+	for _, tc := range emptyCases {
+		t.Run("empty/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := loginStatusAccountID([]byte(tc.raw)); got != "" {
+				t.Errorf("loginStatusAccountID = %q, want empty", got)
+			}
+		})
+	}
+}
+
+// TestProbeUsage_StableAccountIDAcrossPlanWindowAndRefresh drives the
+// production ProbeUsage entry point across plan changes, window resets,
+// token refreshes, and re-logins to prove the returned account ID stays
+// identical, and changes for a distinct account or seat.
+func TestProbeUsage_StableAccountIDAcrossPlanWindowAndRefresh(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake CLI uses /bin/sh; skip on windows")
+	}
+	t.Setenv("USER", "probe-operator")
+
+	makeCLI := func(t *testing.T, statusJSON, usageJSON string) string {
+		t.Helper()
+		dir := t.TempDir()
+		path := filepath.Join(dir, "fake-claude.sh")
+		script := "#!/bin/sh\n" +
+			"case \" $* \" in *\" auth status --json \"*)\n" +
+			"  printf '%s\\n' '" + statusJSON + "'\n" +
+			"  exit 0;;\n" +
+			"esac\n" +
+			"printf '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"response\":%s}}\\n' '" + usageJSON + "'\n" +
+			"exit 0\n"
+		if err := writeFakeCLIFile(path+".fixture", script); err != nil {
+			t.Fatalf("write fixture: %v", err)
+		}
+		if err := os.Link(fakeCLIDispatcher, path); err != nil {
+			t.Fatalf("link dispatcher: %v", err)
+		}
+		return path
+	}
+
+	usagePro := `{"subscription_type":"pro","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":20,"resets_at":"2026-12-04T15:00:00Z"}}}`
+	usageMaxReset := `{"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":0,"resets_at":"2026-12-04T20:00:00Z"},"seven_day":{"utilization":75,"resets_at":"2026-12-11T00:00:00Z"}}}`
+
+	id1, _, _ := ProbeUsage(t.Context(), makeCLI(t,
+		`{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","orgId":"org-1","email":"alice@example.test","orgName":"Org One","subscriptionType":"pro","loginExpiresAt":"2026-12-10T00:00:00Z"}`,
+		usagePro,
+	))
+	id2, _, _ := ProbeUsage(t.Context(), makeCLI(t,
+		`{"subscriptionType":"max","loginExpiresAt":"2026-12-30T00:00:00Z","orgName":"Org Renamed","email":"ALICE@EXAMPLE.TEST","orgId":"ORG-1","apiProvider":"firstParty","authMethod":"claude.ai","loggedIn":true,"extra":"ignored"}`,
+		usageMaxReset,
+	))
+	idOther, _, _ := ProbeUsage(t.Context(), makeCLI(t,
+		`{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","orgId":"org-2","email":"bob@example.test","subscriptionType":"max"}`,
+		usageMaxReset,
+	))
+	if id1 == "" || id1 != id2 {
+		t.Fatalf("same account across plan/window/refresh: id1=%q id2=%q, want identical non-empty", id1, id2)
+	}
+	if idOther == "" || idOther == id1 {
+		t.Fatalf("distinct account: idOther=%q id1=%q, want distinct non-empty", idOther, id1)
+	}
+
+	// When get_usage carries account_id directly, ProbeUsage derives the
+	// canonical identity from it and stays invariant across plan/window changes,
+	// while distinguishing seats under scope=seat.
+	usageAcctPro := `{"subscription_type":"pro","account_id":"ws-42","scope":"account","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":10}}}`
+	usageAcctMax := `{"subscription_type":"max","account_id":"WS-42","scope":"account","user_id":"ignored-in-account-scope","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":90}}}`
+	usageSeatA := `{"subscription_type":"max","account_id":"ws-42","scope":"seat","user_id":"user-a","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":10}}}`
+	usageSeatB := `{"subscription_type":"max","account_id":"ws-42","scope":"seat","user_id":"user-b","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":10}}}`
+	noStatus := `{"loggedIn":false}`
+	u1, _, _ := ProbeUsage(t.Context(), makeCLI(t, noStatus, usageAcctPro))
+	u2, _, _ := ProbeUsage(t.Context(), makeCLI(t, noStatus, usageAcctMax))
+	sA, _, _ := ProbeUsage(t.Context(), makeCLI(t, noStatus, usageSeatA))
+	sB, _, _ := ProbeUsage(t.Context(), makeCLI(t, noStatus, usageSeatB))
+	if u1 == "" || u1 != u2 {
+		t.Fatalf("get_usage account_id across plan/window change: u1=%q u2=%q, want identical non-empty", u1, u2)
+	}
+	if sA == "" || sB == "" || sA == sB {
+		t.Fatalf("get_usage seat-scoped ids: sA=%q sB=%q, want distinct non-empty", sA, sB)
 	}
 }

@@ -217,3 +217,348 @@ func TestHeartbeatRequestBody_CarriesObservationsBesideQuota(t *testing.T) {
 		})
 	}
 }
+
+// decodeObservationReportItems decodes a daemon ObservationReport into generic
+// item maps for itemKey / identity assertions.
+func decodeObservationReportItems(t *testing.T, report *observation.Report) []map[string]any {
+	t.Helper()
+	if report == nil {
+		return nil
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+	var decoded struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal report: %v", err)
+	}
+	return decoded.Items
+}
+
+// TestSubscriptionLoginItemKey_StableAcrossLifecycleTransitions proves that
+// itemKey stays identical for a single subscription login across plan changes,
+// window resets, quota utilization changes, and re-logins, while producing a
+// distinct itemKey for a different account.
+func TestSubscriptionLoginItemKey_StableAcrossLifecycleTransitions(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	windows := func(at time.Time, used float64, resetsAt string) agent.UsageLimits {
+		return agent.MakeUsageLimits(agent.ISOTime(at), []agent.UsageWindow{
+			{ID: "five_hour", Kind: agent.UsageWindowSession, UsedPercent: used, ResetsAt: resetsAt},
+		})
+	}
+
+	t.Run("codex plan change window reset and re-login keep itemKey; different account differs", func(t *testing.T) {
+		t.Parallel()
+		q := &quotaState{}
+		d := &Daemon{quota: q}
+
+		q.recordCodexSlotAttempt("/default", "codex-acct-1", "pro", windows(t0, 40, "2026-12-04T15:00:00Z"), nil, t0, true)
+		baseItems := decodeObservationReportItems(t, d.ObservationReport())
+		if len(baseItems) != 1 || baseItems[0]["identity"] != "account" {
+			t.Fatalf("baseline = %+v, want one account-keyed item", baseItems)
+		}
+		baseKey := baseItems[0]["itemKey"].(string)
+
+		// Plan upgrade (pro -> max) + window reset (40 -> 0, new resetsAt)
+		t1 := t0.Add(5 * time.Minute)
+		q.recordCodexSlotAttempt("/default", "codex-acct-1", "max", windows(t1, 0, "2026-12-04T20:00:00Z"), nil, t1, true)
+		items1 := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items1) != 1 || items1[0]["identity"] != "account" || items1[0]["itemKey"] != baseKey {
+			t.Fatalf("after plan+window change = %+v, want same account key %s", items1, baseKey)
+		}
+		if items1[0]["definition"] != "openai-chatgpt:max" {
+			t.Errorf("definition = %v, want openai-chatgpt:max", items1[0]["definition"])
+		}
+
+		// Re-login on the same account with updated utilization
+		t2 := t1.Add(5 * time.Minute)
+		q.recordCodexSlotAttempt("/default", "codex-acct-1", "max", windows(t2, 85, "2026-12-04T20:00:00Z"), nil, t2, true)
+		items2 := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items2) != 1 || items2[0]["itemKey"] != baseKey {
+			t.Fatalf("after re-login same account = %+v, want same key %s", items2, baseKey)
+		}
+
+		// Different account must produce a distinct itemKey
+		t3 := t2.Add(5 * time.Minute)
+		q.recordCodexSlotAttempt("/default", "codex-acct-2", "max", windows(t3, 10, "2026-12-04T20:00:00Z"), nil, t3, true)
+		items3 := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items3) != 1 || items3[0]["identity"] != "account" || items3[0]["itemKey"] == baseKey {
+			t.Fatalf("different account = %+v, want distinct account key from %s", items3, baseKey)
+		}
+	})
+
+	t.Run("claude window reset and re-login keep itemKey; different account differs", func(t *testing.T) {
+		t.Parallel()
+		q := &quotaState{}
+		d := &Daemon{quota: q}
+
+		q.recordClaudeSlotAttempt("/default", "claude-acct-1", windows(t0, 54, "2026-12-04T15:00:00Z"), t0, true)
+		baseItems := decodeObservationReportItems(t, d.ObservationReport())
+		if len(baseItems) != 1 || baseItems[0]["identity"] != "account" {
+			t.Fatalf("baseline = %+v, want one account-keyed item", baseItems)
+		}
+		baseKey := baseItems[0]["itemKey"].(string)
+
+		// Window reset + quota change
+		t1 := t0.Add(5 * time.Minute)
+		q.recordClaudeSlotAttempt("/default", "claude-acct-1", windows(t1, 0, "2026-12-04T20:00:00Z"), t1, true)
+		items1 := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items1) != 1 || items1[0]["identity"] != "account" || items1[0]["itemKey"] != baseKey {
+			t.Fatalf("after window reset = %+v, want same key %s", items1, baseKey)
+		}
+
+		// Different account
+		t2 := t1.Add(5 * time.Minute)
+		q.recordClaudeSlotAttempt("/default", "claude-acct-2", windows(t2, 12, "2026-12-04T20:00:00Z"), t2, true)
+		items2 := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items2) != 1 || items2[0]["identity"] != "account" || items2[0]["itemKey"] == baseKey {
+			t.Fatalf("different account = %+v, want distinct key from %s", items2, baseKey)
+		}
+	})
+}
+
+// TestSubscriptionLoginItemKey_TransientIdentityFailurePreservesAccount proves
+// that a transient loginAccountID timeout/failure or unreachable probe never
+// overwrites an established account ID with "" or flips the item from account
+// to host-scoped.
+func TestSubscriptionLoginItemKey_TransientIdentityFailurePreservesAccount(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	live := func(at time.Time, used float64) agent.UsageLimits {
+		return agent.MakeUsageLimits(agent.ISOTime(at), []agent.UsageWindow{
+			{ID: "five_hour", Kind: agent.UsageWindowSession, UsedPercent: used},
+		})
+	}
+	unreached := func(at time.Time) agent.UsageLimits {
+		return agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "timed out")
+	}
+	refused := func(at time.Time) agent.UsageLimits {
+		u := agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "not logged in")
+		u.Unavailable.Answered = true
+		return u
+	}
+	unsupported := func(at time.Time) agent.UsageLimits {
+		return agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableUnsupported, "")
+	}
+
+	t.Run("claude recordClaudeSlotAttempt preserves account ID across transient empty ID and probe failures", func(t *testing.T) {
+		t.Parallel()
+		q := &quotaState{}
+		d := &Daemon{quota: q}
+
+		q.recordClaudeSlotAttempt("/default", "claude-stable-hash", live(t0, 20), t0, true)
+		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-stable-hash", "")
+
+		// Transient loginAccountID timeout: usage succeeded, accountID == "".
+		t1 := t0.Add(5 * time.Minute)
+		q.recordClaudeSlotAttempt("/default", "", live(t1, 35), t1, true)
+		items1 := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items1) != 1 || items1[0]["identity"] != "account" || items1[0]["itemKey"] != wantKey {
+			t.Fatalf("after transient empty accountID = %+v, want preserved account key %s", items1, wantKey)
+		}
+
+		// Unreachable probe failure: keeps last windows and must keep account ID.
+		t2 := t1.Add(5 * time.Minute)
+		q.recordClaudeSlotAttempt("/default", "", unreached(t2), t2, true)
+		items2 := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items2) != 1 || items2[0]["identity"] != "account" || items2[0]["itemKey"] != wantKey {
+			t.Fatalf("after unreachable probe = %+v, want preserved account key %s", items2, wantKey)
+		}
+
+		// Answered refusal: keeps last windows with unavailable readiness, still same account key.
+		t3 := t2.Add(5 * time.Minute)
+		q.recordClaudeSlotAttempt("/default", "", refused(t3), t3, true)
+		items3 := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items3) != 1 || items3[0]["identity"] != "account" || items3[0]["itemKey"] != wantKey {
+			t.Fatalf("after refused probe = %+v, want preserved account key %s", items3, wantKey)
+		}
+		if readiness := items3[0]["readiness"].(map[string]any); readiness["state"] != "unavailable" {
+			t.Errorf("readiness after refusal = %+v, want unavailable", readiness)
+		}
+
+		// Explicit unsupported clears the account cleanly.
+		t4 := t3.Add(5 * time.Minute)
+		q.recordClaudeSlotAttempt("/default", "", unsupported(t4), t4, true)
+		if report := d.ObservationReport(); report != nil {
+			t.Fatalf("after unsupported = %+v, want nil report", report)
+		}
+	})
+
+	t.Run("claude noteClaudeProbe preserves account ID across transient empty ID", func(t *testing.T) {
+		t.Parallel()
+		q := &quotaState{}
+		d := &Daemon{quota: q}
+
+		q.noteClaudeProbe("claude-stable-hash", live(t0, 10), t0)
+		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-stable-hash", "")
+		t1 := t0.Add(5 * time.Minute)
+		q.noteClaudeProbe("", live(t1, 15), t1)
+		items := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items) != 1 || items[0]["identity"] != "account" || items[0]["itemKey"] != wantKey {
+			t.Fatalf("noteClaudeProbe transient empty ID = %+v, want preserved account key %s", items, wantKey)
+		}
+	})
+
+	t.Run("codex recordCodexSlotAttempt and noteCodexProbe preserve account ID across transient empty ID and failures", func(t *testing.T) {
+		t.Parallel()
+		q := &quotaState{}
+		d := &Daemon{quota: q}
+
+		q.recordCodexSlotAttempt("/default", "codex-stable-1", "pro", live(t0, 20), nil, t0, true)
+		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "codex-stable-1", "")
+
+		// Transient empty ID on live read
+		t1 := t0.Add(5 * time.Minute)
+		q.recordCodexSlotAttempt("/default", "", "pro", live(t1, 30), nil, t1, true)
+		items1 := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items1) != 1 || items1[0]["identity"] != "account" || items1[0]["itemKey"] != wantKey {
+			t.Fatalf("codex transient empty ID = %+v, want preserved account key %s", items1, wantKey)
+		}
+
+		// Transient unreachable probe failure (accountID="", plan="")
+		t2 := t1.Add(5 * time.Minute)
+		q.recordCodexSlotAttempt("/default", "", "", unreached(t2), nil, t2, true)
+		items2 := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items2) != 1 || items2[0]["identity"] != "account" || items2[0]["itemKey"] != wantKey {
+			t.Fatalf("codex unreachable probe = %+v, want preserved account key %s", items2, wantKey)
+		}
+		if items2[0]["definition"] != "openai-chatgpt:pro" {
+			t.Errorf("codex definition after transient failure = %v, want preserved openai-chatgpt:pro", items2[0]["definition"])
+		}
+
+		// Extra Codex slot also preserves its account ID across transient failures.
+		q.recordCodexSlotAttempt("/extra-a", "codex-extra-1", "team", live(t0, 10), nil, t0, false)
+		q.recordCodexSlotAttempt("/extra-a", "", "", unreached(t1), nil, t1, false)
+		att, ok := q.codexSlotAttempt("/extra-a")
+		if !ok || att.accountID != "codex-extra-1" || att.plan != "team" {
+			t.Fatalf("extra codex slot after transient failure = %+v, want preserved codex-extra-1/team", att)
+		}
+
+		// noteCodexProbe preserves account ID on transient failure too.
+		t3 := t2.Add(5 * time.Minute)
+		q.noteCodexProbe("", "", unreached(t3), t3)
+		items3 := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items3) != 1 || items3[0]["identity"] != "account" || items3[0]["itemKey"] != wantKey {
+			t.Fatalf("noteCodexProbe transient failure = %+v, want preserved account key %s", items3, wantKey)
+		}
+	})
+}
+
+// TestSubscriptionLoginItemKey_PreProbeTurnUpdateDoesNotMintHostScoped proves
+// that turn-driven quota updates arriving before the first probe populates an
+// account ID do not emit a temporary host-scoped item that later flips to
+// account-scoped (leaving a spurious gone row).
+func TestSubscriptionLoginItemKey_PreProbeTurnUpdateDoesNotMintHostScoped(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	update := func(at time.Time, used float64) agent.UsageLimitsUpdate {
+		return agent.UsageLimitsUpdate{
+			CheckedAt: agent.ISOTime(at),
+			Windows:   []agent.UsageWindow{{ID: "five_hour", Kind: agent.UsageWindowSession, UsedPercent: used}},
+		}
+	}
+	live := func(at time.Time, used float64) agent.UsageLimits {
+		return agent.MakeUsageLimits(agent.ISOTime(at), []agent.UsageWindow{
+			{ID: "five_hour", Kind: agent.UsageWindowSession, UsedPercent: used},
+		})
+	}
+	unreached := func(at time.Time) agent.UsageLimits {
+		return agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "timed out")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		harness  string
+		provider string
+		account  string
+		update   func(q *quotaState, at time.Time)
+		fail     func(q *quotaState, at time.Time)
+		probe    func(q *quotaState, at time.Time)
+	}{
+		{
+			name:     "claude turn update before first probe",
+			harness:  agent.UsageHarnessClaude,
+			provider: observation.ProviderAnthropicClaude,
+			account:  "claude-first-probe",
+			update:   func(q *quotaState, at time.Time) { q.noteClaudeUpdate(update(at, 15), at) },
+			fail:     func(q *quotaState, at time.Time) { q.recordClaudeSlotAttempt("/default", "", unreached(at), at, true) },
+			probe: func(q *quotaState, at time.Time) {
+				q.recordClaudeSlotAttempt("/default", "claude-first-probe", live(at, 20), at, true)
+			},
+		},
+		{
+			name:     "codex turn update before first probe",
+			harness:  agent.UsageHarnessCodex,
+			provider: observation.ProviderOpenAIChatGPT,
+			account:  "codex-first-probe",
+			update:   func(q *quotaState, at time.Time) { q.noteCodexUpdate(update(at, 15), at) },
+			fail: func(q *quotaState, at time.Time) {
+				q.recordCodexSlotAttempt("/default", "", "", unreached(at), nil, at, true)
+			},
+			probe: func(q *quotaState, at time.Time) {
+				q.recordCodexSlotAttempt("/default", "codex-first-probe", "pro", live(at, 20), nil, at, true)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			q := &quotaState{}
+			d := &Daemon{quota: q}
+
+			// Turn-driven update arrives before any probe has run.
+			tc.update(q, t0)
+			// QuotaSnapshot still carries the turn-driven windows for legacy consumers.
+			if snap := d.QuotaSnapshot(); len(snap) != 1 || snap[0].Provider != tc.harness {
+				t.Fatalf("QuotaSnapshot pre-probe = %+v, want legacy windows preserved", snap)
+			}
+			// ObservationReport must NOT emit a temporary host-scoped item.
+			if report := d.ObservationReport(); report != nil {
+				t.Fatalf("ObservationReport pre-probe = %+v, want nil (no temporary host-scoped item)", decodeObservationReportItems(t, report))
+			}
+
+			// Even if the first probe fails unreachable, still no temporary host-scoped item.
+			t1 := t0.Add(time.Minute)
+			tc.fail(q, t1)
+			if report := d.ObservationReport(); report != nil {
+				t.Fatalf("ObservationReport after unreachable first probe = %+v, want nil", decodeObservationReportItems(t, report))
+			}
+
+			// Once the probe succeeds with the account ID, emit directly as account-keyed.
+			t2 := t1.Add(time.Minute)
+			tc.probe(q, t2)
+			items := decodeObservationReportItems(t, d.ObservationReport())
+			wantKey := observation.SubscriptionLoginItemKey(tc.provider, tc.account, "")
+			if len(items) != 1 || items[0]["identity"] != "account" || items[0]["itemKey"] != wantKey {
+				t.Fatalf("ObservationReport after probe = %+v, want single account item %s", items, wantKey)
+			}
+		})
+	}
+
+	// Cold default Claude slot whose usage succeeds on the very first probe
+	// while loginAccountID times out (accountID == "") must also wait for
+	// identity instead of emitting a temporary host-scoped item.
+	t.Run("cold default claude slot with empty identity waits before publishing", func(t *testing.T) {
+		t.Parallel()
+		q := &quotaState{}
+		d := &Daemon{quota: q}
+
+		q.recordClaudeSlotAttempt("/default", "", live(t0, 25), t0, true)
+		if report := d.ObservationReport(); report != nil {
+			t.Fatalf("cold default claude with timed-out identity = %+v, want nil (no temporary host-scoped item)", decodeObservationReportItems(t, report))
+		}
+		t1 := t0.Add(5 * time.Minute)
+		q.recordClaudeSlotAttempt("/default", "claude-recovered", live(t1, 30), t1, true)
+		items := decodeObservationReportItems(t, d.ObservationReport())
+		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-recovered", "")
+		if len(items) != 1 || items[0]["identity"] != "account" || items[0]["itemKey"] != wantKey {
+			t.Fatalf("after identity recovers = %+v, want single account item %s", items, wantKey)
+		}
+	})
+}
