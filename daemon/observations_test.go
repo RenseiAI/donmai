@@ -562,3 +562,75 @@ func TestSubscriptionLoginItemKey_PreProbeTurnUpdateDoesNotMintHostScoped(t *tes
 		}
 	})
 }
+
+// TestSubscriptionLoginItemKey_OlderProbeDoesNotOverwriteNewer proves the
+// default-projection recency guards in recordClaudeSlotAttempt and
+// recordCodexSlotAttempt: delivering an older probe completion (both on a
+// rotated config home and on the same home) after a newer probe result never
+// regresses the newer account ID, itemKey, windows, or auth verdict.
+func TestSubscriptionLoginItemKey_OlderProbeDoesNotOverwriteNewer(t *testing.T) {
+	t.Parallel()
+
+	newerAt := time.Date(2026, 12, 4, 12, 10, 0, 0, time.UTC)
+	olderAt := newerAt.Add(-2 * time.Minute)
+	live := func(at time.Time, used float64) agent.UsageLimits {
+		return agent.MakeUsageLimits(agent.ISOTime(at), []agent.UsageWindow{
+			{ID: "five_hour", Kind: agent.UsageWindowSession, UsedPercent: used},
+		})
+	}
+	refused := func(at time.Time) agent.UsageLimits {
+		u := agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "not logged in")
+		u.Unavailable.Answered = true
+		return u
+	}
+
+	t.Run("claude default projection ignores older attempt across rotated home and same home", func(t *testing.T) {
+		t.Parallel()
+		q := &quotaState{}
+		d := &Daemon{quota: q}
+
+		// Newer probe lands on the rotated default home.
+		q.recordClaudeSlotAttempt("/claude-home-new", "claude-newer-acct", live(newerAt, 42), newerAt, true)
+
+		// Late completion from an older default probe on the previous home
+		// carries a different account ID, stale utilization, and a refusal.
+		q.recordClaudeSlotAttempt("/claude-home-old", "claude-older-acct", live(olderAt, 99), olderAt, true)
+		// Late completion on the same home with an older timestamp also ignored.
+		q.recordClaudeSlotAttempt("/claude-home-new", "claude-older-same", refused(olderAt), olderAt, true)
+
+		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-newer-acct", "")
+		items := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items) != 1 || items[0]["identity"] != "account" || items[0]["itemKey"] != wantKey {
+			t.Fatalf("observation after older claude probe = %+v, want newer key %s", items, wantKey)
+		}
+		snap := d.QuotaSnapshot()
+		if len(snap) != 1 || snap[0].ID != "claude-newer-acct" || len(snap[0].Limits.Windows) != 1 || snap[0].Limits.Windows[0].UsedPercent != 42 {
+			t.Fatalf("quota snapshot after older claude probe = %+v, want claude-newer-acct at 42%%", snap)
+		}
+		if snap[0].AuthCheck == nil || !snap[0].AuthCheck.OK || snap[0].AuthCheck.CheckedAt != agent.ISOTime(newerAt) {
+			t.Fatalf("authCheck after older claude probe = %+v, want ok:true at %s", snap[0].AuthCheck, agent.ISOTime(newerAt))
+		}
+	})
+
+	t.Run("codex default projection ignores older attempt across rotated home", func(t *testing.T) {
+		t.Parallel()
+		q := &quotaState{}
+		d := &Daemon{quota: q}
+
+		q.recordCodexSlotAttempt("/codex-home-new", "codex-newer-acct", "max", live(newerAt, 33), nil, newerAt, true)
+		q.recordCodexSlotAttempt("/codex-home-old", "codex-older-acct", "pro", live(olderAt, 88), nil, olderAt, true)
+
+		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "codex-newer-acct", "")
+		items := decodeObservationReportItems(t, d.ObservationReport())
+		if len(items) != 1 || items[0]["identity"] != "account" || items[0]["itemKey"] != wantKey {
+			t.Fatalf("observation after older codex probe = %+v, want newer key %s", items, wantKey)
+		}
+		snap := d.QuotaSnapshot()
+		if len(snap) != 1 || snap[0].ID != "codex-newer-acct" || snap[0].Plan != "max" || len(snap[0].Limits.Windows) != 1 || snap[0].Limits.Windows[0].UsedPercent != 33 {
+			t.Fatalf("quota snapshot after older codex probe = %+v, want codex-newer-acct/max at 33%%", snap)
+		}
+		if snap[0].AuthCheck == nil || !snap[0].AuthCheck.OK || snap[0].AuthCheck.CheckedAt != agent.ISOTime(newerAt) {
+			t.Fatalf("authCheck after older codex probe = %+v, want ok:true at %s", snap[0].AuthCheck, agent.ISOTime(newerAt))
+		}
+	})
+}
