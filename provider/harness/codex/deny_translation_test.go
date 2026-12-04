@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -743,6 +744,17 @@ func TestReadDenyPaths(t *testing.T) {
 		{deny: "Read(~/.{ssh,aws}/**)", cwd: "/w"},
 		{deny: "Read(/s/[ab].key)", cwd: "/w"},
 		{deny: "Read(][)", cwd: "/w"},
+		{deny: "Read(.)", cwd: "/w"},
+		{deny: "Read(..)", cwd: "/w"},
+		{deny: "Read(**/)", cwd: "/w"},
+		{deny: "Read(/*)", cwd: "/w"},
+		{deny: "Read(/*/**)", cwd: "/w"},
+		{deny: "Read(~/*)", cwd: "/w"},
+		{deny: "Read(./*)", cwd: "/w"},
+		// Invalid UTF-8 would become U+FFFD when encoded and deny another
+		// path; only the repository's rules refuse it.
+		{deny: "Read(/s/a\xffb)", cwd: "/w"},
+		{deny: "Read(a\xffb)", cwd: "/w"},
 		{deny: "Read(/s/\\*)", cwd: "/w"},
 		{deny: "Read(/s/(x))", cwd: "/w"},
 		{deny: "Read(/s/a**b)", cwd: "/w"},
@@ -759,6 +771,24 @@ func TestReadDenyPaths(t *testing.T) {
 		if err != nil || !slices.Equal(got, tc.want) {
 			t.Errorf("readDenyPaths(%q, %q) = %v, %v; want %v", tc.deny, tc.cwd, got, err, tc.want)
 		}
+	}
+}
+
+// TestCodexReadDenyWithInvalidUTF8_KeepsTheShellOff: the shell stays off and
+// the Bash line names the deny and the repository's rules.
+func TestCodexReadDenyWithInvalidUTF8_KeepsTheShellOff(t *testing.T) {
+	t.Parallel()
+	deny := "Read(/s/a\xffb)"
+	plan, err := translateDeniesOn(agent.Spec{Cwd: "/w", PermissionConfig: &agent.PermissionConfig{AllowPatterns: []string{"Read"}, DisallowPatterns: []string{"Bash", deny}}}, "darwin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.readOnlyShell || !plan.disableShell || plan.usesProfile() {
+		t.Fatalf("readOnlyShell %v, disableShell %v, profile %v; want the shell off", plan.readOnlyShell, plan.disableShell, plan.usesProfile())
+	}
+	i := slices.IndexFunc(plan.report, func(l DenyTranslation) bool { return l.Pattern == "Bash" })
+	if i < 0 || !strings.Contains(plan.report[i].Note, "repository's path rules") || !strings.Contains(plan.report[i].Note, strconv.Quote(deny)) {
+		t.Errorf("Bash line = %+v; want the deny and the reason named", plan.report)
 	}
 }
 

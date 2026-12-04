@@ -319,12 +319,15 @@ func allowAdmitsReading(cfg *agent.PermissionConfig) bool {
 //     in Codex; a glob key does not, so each glob key gets "<key>/**" beside
 //     it.
 //
-// Only Read(<path>) renders. A deny of every read ("Read", "Read()",
-// "Read(*)", "Read(**)", "/", "~", "~/"), a malformed spelling, a pattern the
-// repository's rules cannot compile (which there denies every path, such as
-// "Read(][)"), and every glob form not checked against Codex (brace sets,
-// character classes, escapes, parentheses, a "**" that is not a whole path
-// segment, "~user", ":special") do not render, and the shell stays off.
+// Only Read(<path>) renders. A deny of every read, of the whole home or of
+// the whole working directory ("Read", "Read()", "Read(*)", "Read(**)",
+// "Read(.)", "Read(..)", "Read(**/)", "Read(/*)", "Read(~/*)": any path made
+// only of wildcard, "." and ".." segments), a malformed spelling, every glob
+// form not checked against Codex (brace sets, character classes such as
+// "Read(][)", escapes, parentheses, a "**" that is not a whole path segment,
+// "~user", ":special"), and a pattern the repository's rules cannot compile
+// (which there denies every path, such as one with invalid UTF-8) do not
+// render, and the shell stays off.
 func readDenyPaths(deny, cwd string) ([]string, error) {
 	name, glob, scoped := splitToolPattern(strings.TrimSpace(deny))
 	switch {
@@ -338,6 +341,8 @@ func readDenyPaths(deny, cwd string) ([]string, error) {
 		return nil, errors.New("only ~/ home paths are supported")
 	case !wholeSegmentDoubleStars(glob):
 		return nil, errors.New(`"**" is rendered only as a whole path segment`)
+	case deniesEverything(strings.TrimPrefix(glob, "~/")):
+		return nil, errors.New("it denies every read, the whole home or the whole working directory")
 	}
 	// The repository's rules are the reference: a pattern they cannot
 	// compile denies every path there.
@@ -387,6 +392,19 @@ func readDenyKeys(key string) []string {
 		return []string{key}
 	}
 	return []string{key, key + "/**"}
+}
+
+// deniesEverything reports whether every segment of a path pattern is a
+// wildcard, "." or "..": such a deny covers every path, the whole home or the
+// whole working directory (or leaves it), and the shell could not read or
+// run.
+func deniesEverything(glob string) bool {
+	for _, segment := range strings.Split(glob, "/") {
+		if segment != "" && segment != "." && segment != ".." && strings.Trim(segment, "*?") != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // wholeSegmentDoubleStars reports whether every "**" in glob is a whole path
