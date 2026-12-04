@@ -444,6 +444,12 @@ type HeartbeatPayload struct {
 	// (GetLoadAverage returns ok=false), matching Load's contract.
 	LoadAverage *heartbeatLoadAverageFields `json:"loadAverage,omitempty"`
 
+	// PowerState carries the host's current power posture (AC/battery,
+	// laptop/desktop classification, battery level, lid state). Best-effort:
+	// nil omits the key entirely so older or unconfigured callers remain
+	// byte-identical.
+	PowerState *HostPowerState `json:"powerState,omitempty"`
+
 	// Quota carries the subscription quota snapshot for this host's
 	// signed-in accounts: one entry per account with its quota windows,
 	// plan, allowance bucket, reset credits and the harness's latest
