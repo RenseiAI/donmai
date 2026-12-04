@@ -400,14 +400,17 @@ func TestParseUsageReport_CommandDataEdgeCases(t *testing.T) {
 	t.Parallel()
 	valid := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.6,"reset_time":"2026-12-09T19:03:43Z"}]}]}}}`
 	for _, tc := range []struct {
-		name       string
-		out        string
-		exitedZero bool
-		verdict    LoginVerdict
-		reason     agent.UnavailableReason
-		windows    int
-		skipped    int
-		condition  ConditionKind
+		name            string
+		out             string
+		exitedZero      bool
+		verdict         LoginVerdict
+		reason          agent.UnavailableReason
+		windows         int
+		skipped         int
+		condition       ConditionKind
+		wantFirstID     string
+		wantFirstUsed   *float64
+		wantEvidenceLen int
 	}{
 		{
 			name: "status not SUCCESS fails closed", exitedZero: true,
@@ -433,6 +436,17 @@ func TestParseUsageReport_CommandDataEdgeCases(t *testing.T) {
 			name: "zero valid buckets fails closed with skipped count", exitedZero: true,
 			out:     `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-daily","window":"daily","remaining_fraction":0.5},{"id":"gemini-weekly","window":"weekly","remaining_fraction":1.5}]}]}}}`,
 			verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized, skipped: 2,
+		},
+		{
+			name: "non-numeric NaN string remaining_fraction fails closed", exitedZero: true,
+			out:     `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":"NaN"}]}]}}}`,
+			verdict: LoginUnknown, reason: agent.UsageUnavailableUnrecognized,
+		},
+		{
+			name: "repeated bucket id skips duplicate and keeps first", exitedZero: true,
+			out:     `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.8,"reset_time":"1970-01-01T00:00:00Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.2,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`,
+			verdict: LoginSignedIn, windows: 1, skipped: 1,
+			wantFirstID: "gemini-5h", wantFirstUsed: floatPtr(20), wantEvidenceLen: 1,
 		},
 		{
 			name: "non-zero exit with valid command payload fails closed", exitedZero: false,
@@ -482,6 +496,15 @@ func TestParseUsageReport_CommandDataEdgeCases(t *testing.T) {
 			if got.Skipped != tc.skipped {
 				t.Errorf("skipped = %d, want %d", got.Skipped, tc.skipped)
 			}
+			if tc.wantFirstID != "" && (len(got.Limits.Windows) == 0 || got.Limits.Windows[0].ID != tc.wantFirstID) {
+				t.Errorf("first window = %+v, want ID %q", got.Limits.Windows, tc.wantFirstID)
+			}
+			if tc.wantFirstUsed != nil && (len(got.Limits.Windows) == 0 || math.Abs(got.Limits.Windows[0].UsedPercent-*tc.wantFirstUsed) > 1e-6) {
+				t.Errorf("first window used = %+v, want %.2f", got.Limits.Windows, *tc.wantFirstUsed)
+			}
+			if tc.wantEvidenceLen > 0 && len(got.Limits.Evidence) != tc.wantEvidenceLen {
+				t.Errorf("evidence len = %d (%+v), want %d", len(got.Limits.Evidence), got.Limits.Evidence, tc.wantEvidenceLen)
+			}
 			switch {
 			case tc.reason == "" && got.Limits.Unavailable != nil:
 				t.Errorf("unavailable = %+v, want nil", got.Limits.Unavailable)
@@ -490,6 +513,35 @@ func TestParseUsageReport_CommandDataEdgeCases(t *testing.T) {
 			}
 			if (got.Condition == nil) != (tc.condition == "") || (got.Condition != nil && got.Condition.Kind != tc.condition) {
 				t.Errorf("condition = %+v, want %q", got.Condition, tc.condition)
+			}
+		})
+	}
+}
+
+func floatPtr(v float64) *float64 { return &v }
+
+// TestCommandBucketWindow_NonFiniteRemainingFraction verifies NaN and ±Inf
+// remaining fractions are explicitly rejected instead of clamping to 0% or 100%.
+func TestCommandBucketWindow_NonFiniteRemainingFraction(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		val  float64
+	}{
+		{name: "NaN", val: math.NaN()},
+		{name: "+Inf", val: math.Inf(1)},
+		{name: "-Inf", val: math.Inf(-1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			v := tc.val
+			w, pool, ok := commandBucketWindow("Gemini Models", usageCommandBucket{
+				ID:                "gemini-weekly",
+				Window:            "weekly",
+				RemainingFraction: &v,
+			}, commandDataReadTime)
+			if ok {
+				t.Fatalf("commandBucketWindow(%s) = (%+v, %q, true), want rejected (ok=false)", tc.name, w, pool)
 			}
 		})
 	}
