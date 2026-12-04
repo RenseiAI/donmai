@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"maps"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -834,20 +835,39 @@ func TestApplyPreparedSourceAuthorityCopiesStartInBypass(t *testing.T) {
 // lists a read-only research session (and an interview session) reaches the
 // runner with, through the runner's own translation on both code-intelligence
 // routes and both translation paths (an interview is also translated
-// human-controlled), into the Codex spawn plan: the shell tool stays on, so cat, rg,
-// git log and git diff are possible; the sandbox is read-only without
-// network on thread/start, thread/resume and every turn/start, whatever
-// sandbox level the work asked for; and the approval bridge declines any
-// command or file change the session asks about.
+// human-controlled), into the Codex spawn plan. Every list carries a realistic
+// credential-surface baseline of path-scoped Read denies, as every session
+// does. The shell tool stays on, so cat, rg, git log and git diff are
+// possible; thread/start, thread/resume and every turn/start select a
+// permission profile that extends the read-only sandbox, turns the network off
+// and makes every credential path unreadable, whatever sandbox level the work
+// asked for, and none carries sandbox or sandboxPolicy; and the approval
+// bridge declines any command or file change the session asks about.
 func TestCodexReadOnlyResearchSession_RunnerListsKeepAReadOnlyShell(t *testing.T) {
 	t.Parallel()
 	caps := (&codexbridge.Provider{}).Capabilities()
 	allow := append([]string{"Bash(*)", "Edit", "Write", "Read", "Grep", "Glob", "Task"}, codeintelcontract.Names()...)
-	researchDeny := []string{"Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "Task", "Agent"}
+	credentialBaseline := []string{
+		"Read(/home/**/.env*)", "Read(~/.aws/**)", "Read(~/.ssh/**)", "Read(~/.config/gh/**)", "Read(~/.netrc)",
+		"Read(~/.npmrc)", "Read(~/.docker/config.json)", "Read(~/.kube/**)", "Read(~/.gnupg/**)", "Read(.env*)",
+		"Bash(env)", "Bash(printenv*)", "Bash(gh secret*)", "WebFetch(domain:example.com)",
+	}
+	deniedPaths := []string{
+		"/home/**/.env*", "/home/**/.env*/**", "/tmp/wt/**/.env*", "/tmp/wt/**/.env*/**",
+		"~/.aws", "~/.ssh", "~/.config/gh", "~/.netrc", "~/.npmrc", "~/.docker/config.json", "~/.kube", "~/.gnupg",
+	}
+	researchSet := []string{"Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "Task", "Agent"}
+	researchDeny := append(slices.Clone(researchSet), credentialBaseline...)
 	native := codeIntelDeliverySelection{Route: codeIntelDeliveryNative, Tools: []string{codeintelcontract.ToolGetRepoMap, codeintelcontract.ToolSearchSymbols}}
 	legacy := codeIntelDeliverySelection{Route: codeIntelDeliveryLegacy}
-	readOnlyNoNetwork := map[string]any{"type": "readOnly", "networkAccess": false}
-	interviewDeny := append(defaultDisallowedTools(), "AskUserQuestion", "Write", "Edit", "Task", "Bash")
+	interviewDeny := append(append(defaultDisallowedTools(), credentialBaseline...), "AskUserQuestion", "Write", "Edit", "Task", "Bash")
+	// The research card's lists as they arrive: fully qualified MCP names in
+	// the allow list and the deny set twice (unioned from a role baseline).
+	fqAllow := []string{"Bash(*)", "Edit", "Write", "Read", "Grep", "Glob", "Task"}
+	for _, name := range codeintelcontract.Names() {
+		fqAllow = append(fqAllow, "mcp__"+codeintelcontract.ServerName+"__"+name)
+	}
+	doubledDeny := append(append(slices.Clone(researchSet), researchSet...), credentialBaseline...)
 	for _, tc := range []struct {
 		name       string
 		qw         prompt.QueuedWork
@@ -857,10 +877,12 @@ func TestCodexReadOnlyResearchSession_RunnerListsKeepAReadOnlyShell(t *testing.T
 	}{
 		{"research, legacy route", prompt.QueuedWork{WorkType: "research", AllowedTools: allow, DisallowedTools: researchDeny}, legacy, true, append(defaultDisallowedTools(), researchDeny...)},
 		{"research, native route", prompt.QueuedWork{WorkType: "research", AllowedTools: allow, DisallowedTools: researchDeny}, native, true, append(defaultDisallowedTools(), researchDeny...)},
-		{"interview, native route", prompt.QueuedWork{Mode: interview.InterviewRunMode}, native, true, interviewDeny},
-		{"interview, native route, human-controlled", prompt.QueuedWork{Mode: interview.InterviewRunMode}, native, false, interviewDeny},
-		{"interview, legacy route", prompt.QueuedWork{Mode: interview.InterviewRunMode}, legacy, true, interviewDeny},
-		{"interview, legacy route, human-controlled", prompt.QueuedWork{Mode: interview.InterviewRunMode}, legacy, false, interviewDeny},
+		{"research, deny set twice, legacy route", prompt.QueuedWork{WorkType: "research", AllowedTools: fqAllow, DisallowedTools: doubledDeny}, legacy, true, append(defaultDisallowedTools(), doubledDeny...)},
+		{"research, deny set twice, native route", prompt.QueuedWork{WorkType: "research", AllowedTools: fqAllow, DisallowedTools: doubledDeny}, native, true, append(defaultDisallowedTools(), doubledDeny...)},
+		{"interview, native route", prompt.QueuedWork{Mode: interview.InterviewRunMode, DisallowedTools: credentialBaseline}, native, true, interviewDeny},
+		{"interview, native route, human-controlled", prompt.QueuedWork{Mode: interview.InterviewRunMode, DisallowedTools: credentialBaseline}, native, false, interviewDeny},
+		{"interview, legacy route", prompt.QueuedWork{Mode: interview.InterviewRunMode, DisallowedTools: credentialBaseline}, legacy, true, interviewDeny},
+		{"interview, legacy route, human-controlled", prompt.QueuedWork{Mode: interview.InterviewRunMode, DisallowedTools: credentialBaseline}, legacy, false, interviewDeny},
 	} {
 		for _, profile := range []struct {
 			profile PermissionProfile
@@ -883,16 +905,39 @@ func TestCodexReadOnlyResearchSession_RunnerListsKeepAReadOnlyShell(t *testing.T
 				if plan.DenyErr != nil {
 					t.Fatal(plan.DenyErr)
 				}
-				for method, params := range map[string]map[string]any{"thread/start": plan.ThreadStart, "thread/resume": plan.ThreadResume} {
-					if config, ok := params["config"]; ok {
-						t.Errorf("%s config = %#v; the shell tool must stay on", method, config)
+				if !codexbridge.ReadDenyProfileEnforced(runtime.GOOS) {
+					// Fail closed where the profile is unverified: no shell.
+					shellOff := map[string]any{"features": map[string]any{"shell_tool": false}}
+					if got := plan.ThreadStart["config"]; !reflect.DeepEqual(got, shellOff) {
+						t.Errorf("thread/start config = %#v; want the shell tool off on %s", got, runtime.GOOS)
 					}
-					if got := params["sandbox"]; got != "read-only" {
-						t.Errorf("%s sandbox = %v, want read-only", method, got)
+					return
+				}
+				// The profile id is the wire value the Codex harness selects.
+				const profileID = "donmai-read-shell"
+				filesystem := map[string]any{}
+				for _, path := range deniedPaths {
+					filesystem[path] = "none"
+				}
+				wantConfig := map[string]any{"permissions": map[string]any{profileID: map[string]any{
+					"extends": ":read-only", "network": map[string]any{"enabled": false}, "filesystem": filesystem,
+				}}}
+				for method, params := range map[string]map[string]any{"thread/start": plan.ThreadStart, "thread/resume": plan.ThreadResume} {
+					if got := params["config"]; !reflect.DeepEqual(got, wantConfig) {
+						t.Errorf("%s config = %#v\nwant %#v (the shell tool stays on)", method, got, wantConfig)
+					}
+					if got := params["permissions"]; got != profileID {
+						t.Errorf("%s permissions = %v, want %s", method, got, profileID)
+					}
+					if got, ok := params["sandbox"]; ok {
+						t.Errorf("%s sandbox = %v; Codex refuses it beside permissions", method, got)
 					}
 				}
-				if got := plan.TurnStart["sandboxPolicy"]; !reflect.DeepEqual(got, readOnlyNoNetwork) {
-					t.Errorf("turn/start sandboxPolicy = %#v, want %#v", got, readOnlyNoNetwork)
+				if got := plan.TurnStart["permissions"]; got != profileID {
+					t.Errorf("turn/start permissions = %v, want %s", got, profileID)
+				}
+				if got, ok := plan.TurnStart["sandboxPolicy"]; ok {
+					t.Errorf("turn/start sandboxPolicy = %#v; it would replace the profile", got)
 				}
 				if i := slices.IndexFunc(plan.DenyReport, func(l codexbridge.DenyTranslation) bool { return l.Pattern == "Bash" }); i < 0 || plan.DenyReport[i].Status != codexbridge.DenyApproximated {
 					t.Errorf("deny report = %+v; want Bash approximated", plan.DenyReport)
