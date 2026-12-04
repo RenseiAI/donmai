@@ -70,8 +70,8 @@ func TestSubscriptionLoginItems(t *testing.T) {
 			wantReadiness: "ready", wantBilling: "allowance", wantAllowances: 1,
 		},
 		{
-			name: "claude without an account id", account: quotaAccount("claude", "", &no, 100),
-			wantIdentity: "host-scoped", wantKey: observation.HostScopedItemKey("subscription-login", "claude", "default"),
+			name: "codex without an account id after refusal", account: quotaAccount("codex", "", &no, 100),
+			wantIdentity: "host-scoped", wantKey: observation.HostScopedItemKey("subscription-login", "codex", "default"),
 			wantReadiness: "unavailable", wantReasons: 1, wantBilling: "unknown", wantAllowances: 1,
 		},
 		{
@@ -631,6 +631,72 @@ func TestSubscriptionLoginItemKey_OlderProbeDoesNotOverwriteNewer(t *testing.T) 
 		}
 		if snap[0].AuthCheck == nil || !snap[0].AuthCheck.OK || snap[0].AuthCheck.CheckedAt != agent.ISOTime(newerAt) {
 			t.Fatalf("authCheck after older codex probe = %+v, want ok:true at %s", snap[0].AuthCheck, agent.ISOTime(newerAt))
+		}
+	})
+}
+
+// TestSubscriptionLoginItemKey_ClaudePartialIdentitySkippedNeverHostScoped
+// proves that when Claude completes a probe without a full-identity account ID
+// (e.g., partial auth status missing orgId or email), the daemon skips
+// emitting the subscription-login observation rather than minting a partial or
+// host-scoped key, then emits the stable account key once full identity lands
+// and preserves that established key across later transient partial responses.
+func TestSubscriptionLoginItemKey_ClaudePartialIdentitySkippedNeverHostScoped(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	live := func(at time.Time, used float64) agent.UsageLimits {
+		return agent.MakeUsageLimits(agent.ISOTime(at), []agent.UsageWindow{
+			{ID: "five_hour", Kind: agent.UsageWindowSession, UsedPercent: used},
+		})
+	}
+
+	t.Run("completed claude probe with empty accountID skips observation via both probe paths", func(t *testing.T) {
+		t.Parallel()
+		// Direct noteClaudeProbe path (sets q.claudeAuth != nil with q.claudeID == "").
+		qNote := &quotaState{}
+		dNote := &Daemon{quota: qNote}
+		qNote.noteClaudeProbe("", live(t0, 20), t0)
+		if report := dNote.ObservationReport(); report != nil {
+			t.Fatalf("noteClaudeProbe with empty accountID emitted %+v, want nil (skip observation)", decodeObservationReportItems(t, report))
+		}
+
+		// Slot attempt path (cold default slot with empty accountID).
+		qSlot := &quotaState{}
+		dSlot := &Daemon{quota: qSlot}
+		qSlot.recordClaudeSlotAttempt("/default", "", live(t0, 20), t0, true)
+		if report := dSlot.ObservationReport(); report != nil {
+			t.Fatalf("recordClaudeSlotAttempt with empty accountID emitted %+v, want nil (skip observation)", decodeObservationReportItems(t, report))
+		}
+
+		// Direct subscriptionLoginReport path with AuthCheck ok=true or ok=false.
+		yes, no := true, false
+		for name, okPtr := range map[string]*bool{"ready": &yes, "refused": &no, "unknown": nil} {
+			report, err := subscriptionLoginReport([]quotaSlot{{accounts: []agent.UsageAccount{quotaAccount("claude", "", okPtr, 20)}}}, t0)
+			if err != nil {
+				t.Fatalf("%s: subscriptionLoginReport err = %v", name, err)
+			}
+			if report != nil {
+				t.Fatalf("%s: claude without accountID emitted %+v, want nil (no host-scoped fallback)", name, decodeObservationReportItems(t, report))
+			}
+		}
+
+		// Once full identity (orgId + email) arrives, emit the stable account key.
+		t1 := t0.Add(5 * time.Minute)
+		qNote.noteClaudeProbe("claude-full-identity", live(t1, 30), t1)
+		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-full-identity", "")
+		items1 := decodeObservationReportItems(t, dNote.ObservationReport())
+		if len(items1) != 1 || items1[0]["identity"] != "account" || items1[0]["itemKey"] != wantKey {
+			t.Fatalf("after full identity probe = %+v, want single account item %s", items1, wantKey)
+		}
+
+		// A subsequent transient partial response (accountID == "") preserves
+		// the established full-identity key with zero churn.
+		t2 := t1.Add(5 * time.Minute)
+		qNote.noteClaudeProbe("", live(t2, 40), t2)
+		items2 := decodeObservationReportItems(t, dNote.ObservationReport())
+		if len(items2) != 1 || items2[0]["identity"] != "account" || items2[0]["itemKey"] != wantKey {
+			t.Fatalf("after transient partial status = %+v, want preserved account item %s", items2, wantKey)
 		}
 	})
 }

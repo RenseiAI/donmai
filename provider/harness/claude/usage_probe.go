@@ -289,8 +289,8 @@ func loginRefused(ctx context.Context, binary string, baseEnv []string) bool {
 // over the owned `auth status --json` response. Volatile metadata, formatting,
 // and unknown or future fields are ignored so refreshes, plan changes, and
 // CLI releases keep the exact same account ID. Only the hash leaves this
-// function. A refused status, logged-out document, or document carrying
-// neither orgId nor email returns "".
+// function. A refused status, logged-out document, or document missing either
+// orgId or email returns "".
 func loginAccountID(ctx context.Context, binary string, baseEnv []string) string {
 	if strings.TrimSpace(binary) == "" {
 		return ""
@@ -313,8 +313,10 @@ func loginAccountID(ctx context.Context, binary string, baseEnv []string) string
 // planTier, orgName, authMethod, apiProvider, loginExpiresAt, token fields,
 // directory paths), whitespace, key order, and any additional or future
 // fields (accountId, userId, accountUuid, userUuid, etc.) — is ignored so
-// refreshes and CLI upgrades never change the key. A logged-out document or
-// one where both orgId and email are empty returns "".
+// refreshes and CLI upgrades never change the key. Both orgId and email are
+// required: a logged-out document or partial identity missing either field
+// returns "" so org-only keys never collide across users and partial keys
+// never churn once the missing field appears.
 func loginStatusAccountID(raw []byte) string {
 	var doc struct {
 		LoggedIn *bool  `json:"loggedIn"`
@@ -329,7 +331,7 @@ func loginStatusAccountID(raw []byte) string {
 	}
 	orgID := strings.ToLower(strings.TrimSpace(doc.OrgID))
 	email := strings.ToLower(strings.TrimSpace(doc.Email))
-	if orgID == "" && email == "" {
+	if orgID == "" || email == "" {
 		return ""
 	}
 	canonical := strings.Join([]string{

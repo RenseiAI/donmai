@@ -925,14 +925,6 @@ func TestLoginStatusAccountID_StabilityAndDistinctness(t *testing.T) {
 			name: "different org same email",
 			raw:  `{"loggedIn":true,"orgId":"org-stable-2","email":"alice@example.test"}`,
 		},
-		{
-			name: "orgId only without email",
-			raw:  `{"loggedIn":true,"orgId":"org-stable-1"}`,
-		},
-		{
-			name: "email only without orgId",
-			raw:  `{"loggedIn":true,"email":"alice@example.test"}`,
-		},
 	}
 	seen := map[string]string{baseID: "baseline"}
 	for _, tc := range distinctAccountCases {
@@ -954,6 +946,10 @@ func TestLoginStatusAccountID_StabilityAndDistinctness(t *testing.T) {
 	}{
 		{"loggedIn false with identity", `{"loggedIn":false,"orgId":"org-stable-1","email":"alice@example.test"}`},
 		{"missing loggedIn", `{"orgId":"org-stable-1","email":"alice@example.test"}`},
+		{"partial identity orgId only without email", `{"loggedIn":true,"orgId":"org-stable-1"}`},
+		{"partial identity orgId with blank email", `{"loggedIn":true,"orgId":"org-stable-1","email":"   "}`},
+		{"partial identity email only without orgId", `{"loggedIn":true,"email":"alice@example.test"}`},
+		{"partial identity blank orgId with email", `{"loggedIn":true,"orgId":"   ","email":"alice@example.test"}`},
 		{"no orgId or email even with extra fields", `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max","orgName":"Org","accountId":"acct-1","userId":"user-1","loginExpiresAt":"2026-12-19T00:00:00Z","unknown":"val"}`},
 		{"blank identity fields", `{"loggedIn":true,"orgId":"   ","email":""}`},
 		{"invalid json", `not json`},
@@ -1039,5 +1035,16 @@ func TestProbeUsage_StableAccountIDAcrossPlanWindowAndRefresh(t *testing.T) {
 		if gotKey := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, got, ""); gotKey != wantKey {
 			t.Errorf("%s: itemKey = %q, want %q", name, gotKey, wantKey)
 		}
+	}
+
+	// Partial identity (orgId only or email only) must emit no account ID so
+	// different users in one org never collide and partial keys never churn.
+	statusOrgOnly := `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","orgId":"org-1"}`
+	statusEmailOnly := `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"alice@example.test"}`
+	if got, _, _ := ProbeUsage(t.Context(), makeCLI(t, statusOrgOnly, usagePro)); got != "" {
+		t.Errorf("orgId-only status: accountID = %q, want empty", got)
+	}
+	if got, _, _ := ProbeUsage(t.Context(), makeCLI(t, statusEmailOnly, usagePro)); got != "" {
+		t.Errorf("email-only status: accountID = %q, want empty", got)
 	}
 }

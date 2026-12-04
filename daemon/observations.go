@@ -61,18 +61,19 @@ func (d *Daemon) observationSlots() []quotaSlot {
 		antigravity = []quotaSlot{{accounts: []agent.UsageAccount{account}, antigravity: true}}
 	}
 	var accounts []agent.UsageAccount
-	// Account-scoped harnesses (codex, claude) wait for a probe to establish
-	// identity or a probe verdict before emitting a subscription-login item:
-	// turn-driven quota updates arriving before the first probe carry no
-	// account ID, and emitting a temporary host-scoped item would flip to an
-	// account item once probed and leave a spurious gone row.
+	// Codex waits for a probe to establish identity or a probe verdict before
+	// emitting a subscription-login item (pre-probe turn updates carry no
+	// account ID). Claude requires an established full-identity account ID
+	// (both orgId and email from auth status) and never falls back to a
+	// host-scoped key, so an unidentified or partial-identity Claude login is
+	// skipped rather than emitting a churning or colliding key.
 	if q.codex != nil && q.codex.Unavailable == nil && (q.codexID != "" || q.codexAuth != nil) {
 		accounts = append(accounts, agent.UsageAccount{
 			ID: q.codexID, Provider: agent.UsageHarnessCodex, Plan: q.codexPlan,
 			LimitID: providercodex.CodexMainLimitID, Limits: copyUsageLimits(q.codex), AuthCheck: copyAuthCheck(q.codexAuth),
 		})
 	}
-	if q.claude != nil && q.claude.Unavailable == nil && (q.claudeID != "" || q.claudeAuth != nil) {
+	if q.claude != nil && q.claude.Unavailable == nil && q.claudeID != "" {
 		accounts = append(accounts, agent.UsageAccount{
 			ID: q.claudeID, Provider: agent.UsageHarnessClaude,
 			Limits: copyUsageLimits(q.claude), AuthCheck: copyAuthCheck(q.claudeAuth),
@@ -138,7 +139,7 @@ func subscriptionLoginReport(slots []quotaSlot, now time.Time) (*observation.Rep
 	var items []observation.Item
 	for _, slot := range slots {
 		for _, account := range slot.accounts {
-			if unprobedAccountScoped(slot, account) {
+			if omitAccountScoped(slot, account) {
 				continue
 			}
 			var programs []observation.AccessProgram
@@ -170,15 +171,22 @@ func subscriptionLoginReport(slots []quotaSlot, now time.Time) (*observation.Rep
 	return report, nil
 }
 
-// unprobedAccountScoped reports whether an account-scoped harness's default
-// slot has neither an established account ID nor a probe verdict (such as a
-// turn-driven quota update that arrived before the first probe ran).
-func unprobedAccountScoped(slot quotaSlot, account agent.UsageAccount) bool {
-	if slot.configHome != "" || slot.timedOut {
-		return false
-	}
+// omitAccountScoped reports whether an account-scoped harness entry lacks
+// the identity required to emit a stable subscription-login item:
+//   - Claude always requires a non-empty full-identity account ID (derived
+//     from both orgId and email); an unidentified or partial-identity Claude
+//     login is skipped rather than falling back to host-scoped.
+//   - Codex omits unprobed default-slot entries (no account ID and no probe
+//     verdict), while preserving declared extra-slot timeouts and post-probe
+//     host-scoped fallback for older app-server builds without accountId.
+func omitAccountScoped(slot quotaSlot, account agent.UsageAccount) bool {
 	switch account.Provider {
-	case agent.UsageHarnessClaude, agent.UsageHarnessCodex:
+	case agent.UsageHarnessClaude:
+		return account.ID == ""
+	case agent.UsageHarnessCodex:
+		if slot.configHome != "" || slot.timedOut {
+			return false
+		}
 		return account.ID == "" && account.AuthCheck == nil
 	default:
 		return false
