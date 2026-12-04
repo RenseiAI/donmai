@@ -4582,7 +4582,7 @@ func (d *Daemon) RegistrationStatus() RegistrationStatus {
 		return RegistrationDraining
 	}
 	switch d.State() {
-	case StateStarting, StateRecovering, StateDraining, StateUpdating:
+	case StateStarting, StateRecovering, StatePaused, StateDraining, StateUpdating:
 		return RegistrationDraining
 	case StateRunning:
 		cfg := d.Config()
