@@ -29,7 +29,7 @@ func writeClaudeMarkerCLI(t *testing.T, usageLog string) string {
 		"m=$(cat \"$CLAUDE_CONFIG_DIR/marker\" 2>/dev/null)\n" +
 		"case \" $* \" in *\" auth status --json \"*)\n" +
 		"  if [ -z \"$m\" ]; then printf '{\"loggedIn\":false,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\"}\\n'; exit 0; fi\n" +
-		"  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"m\":\"%s\"}\\n' \"$m\"; exit 0;;\n" +
+		"  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org-%s\",\"email\":\"%s@example.test\"}\\n' \"$m\" \"$m\"; exit 0;;\n" +
 		"esac\n" +
 		"echo \"usage $m\" >> \"" + usageLog + "\"\n" +
 		"case \"$m\" in *slow*) sleep 3;; esac\n" +
