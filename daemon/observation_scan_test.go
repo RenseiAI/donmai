@@ -50,7 +50,7 @@ func marksByKey(r *ObservationScanResult) map[string]ObservationMark {
 }
 
 var (
-	codexKey  = observation.StableSubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "acct-a", "")
+	codexKey  = observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "acct-a", "")
 	claudeKey = observation.StableSubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-acct-a", "")
 )
 

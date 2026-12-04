@@ -163,13 +163,20 @@ func TestEveryAttributeDeclaresDisclosure(t *testing.T) {
 }
 
 func TestStableSubscriptionLoginItemKeyFormat(t *testing.T) {
-	stable := StableSubscriptionLoginItemKey("openai-chatgpt", "acct-1", "")
-	stableSeat := StableSubscriptionLoginItemKey("openai-chatgpt", "acct-1", "user-1")
-	legacy := SubscriptionLoginItemKey("openai-chatgpt", "acct-1", "")
+	stable := StableSubscriptionLoginItemKey("anthropic-claude", "acct-1", "")
+	stableSeat := StableSubscriptionLoginItemKey("anthropic-claude", "acct-1", "user-1")
+	legacy := SubscriptionLoginItemKey("anthropic-claude", "acct-1", "")
+	legacySeat := SubscriptionLoginItemKey("anthropic-claude", "acct-1", "user-1")
 	hostScoped := HostScopedItemKey(KindSubscriptionLogin, "muse", DefaultSlot)
 
 	if !strings.HasPrefix(stable, StableItemKeyPrefix) || len(stable) != len(StableItemKeyPrefix)+64 {
 		t.Fatalf("stable key = %q, want %s<64 lowercase hex>", stable, StableItemKeyPrefix)
+	}
+	if strings.TrimPrefix(stable, StableItemKeyPrefix) != legacy {
+		t.Fatalf("stable key digest = %q, want exact SubscriptionLoginItemKey digest %q", strings.TrimPrefix(stable, StableItemKeyPrefix), legacy)
+	}
+	if strings.TrimPrefix(stableSeat, StableItemKeyPrefix) != legacySeat {
+		t.Fatalf("stable seat key digest = %q, want exact SubscriptionLoginItemKey digest %q", strings.TrimPrefix(stableSeat, StableItemKeyPrefix), legacySeat)
 	}
 	if !IsStableItemKey(stable) || !IsStableItemKey(stableSeat) {
 		t.Errorf("IsStableItemKey = false for v2 keys %q / %q", stable, stableSeat)
@@ -182,7 +189,7 @@ func TestStableSubscriptionLoginItemKeyFormat(t *testing.T) {
 	}
 	h := sampleHeader()
 	h.ItemKey = stable
-	if _, err := Encode(h, testKind{Name: "codex"}); err != nil {
+	if _, err := Encode(h, testKind{Name: "claude"}); err != nil {
 		t.Fatalf("Encode rejected v2 stable key %q: %v", stable, err)
 	}
 }

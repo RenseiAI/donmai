@@ -66,7 +66,12 @@ func TestSubscriptionLoginItems(t *testing.T) {
 	}{
 		{
 			name: "codex with an account id", account: quotaAccount("codex", "acct-raw-1", &yes, 40, 100),
-			wantIdentity: "account", wantKey: observation.StableSubscriptionLoginItemKey("openai-chatgpt", "acct-raw-1", ""),
+			wantIdentity: "account", wantKey: observation.SubscriptionLoginItemKey("openai-chatgpt", "acct-raw-1", ""),
+			wantReadiness: "ready", wantBilling: "allowance", wantAllowances: 1,
+		},
+		{
+			name: "claude with an account id", account: quotaAccount("claude", "claude-acct-1", &yes, 40, 100),
+			wantIdentity: "account", wantKey: observation.StableSubscriptionLoginItemKey("anthropic-claude", "claude-acct-1", ""),
 			wantReadiness: "ready", wantBilling: "allowance", wantAllowances: 1,
 		},
 		{
@@ -95,9 +100,16 @@ func TestSubscriptionLoginItems(t *testing.T) {
 			if item["identity"] != tt.wantIdentity || item["itemKey"] != tt.wantKey || item["slot"] != "default" {
 				t.Errorf("identity/itemKey/slot = %v/%v/%v, want %s/%s/default", item["identity"], item["itemKey"], item["slot"], tt.wantIdentity, tt.wantKey)
 			}
-			wantStable := tt.wantIdentity == "account"
-			if gotKey, _ := item["itemKey"].(string); observation.IsStableItemKey(gotKey) != wantStable {
+			wantStable := tt.wantIdentity == "account" && tt.account.Provider == agent.UsageHarnessClaude
+			gotKey, _ := item["itemKey"].(string)
+			if observation.IsStableItemKey(gotKey) != wantStable {
 				t.Errorf("IsStableItemKey(%q) = %v, want %v", gotKey, observation.IsStableItemKey(gotKey), wantStable)
+			}
+			if wantStable {
+				wantDigest := observation.SubscriptionLoginItemKey(subscriptionProviders[tt.account.Provider], tt.account.ID, "")
+				if strings.TrimPrefix(gotKey, observation.StableItemKeyPrefix) != wantDigest {
+					t.Errorf("stable key %q suffix != SubscriptionLoginItemKey digest %q", gotKey, wantDigest)
+				}
 			}
 			if readiness["state"] != tt.wantReadiness || len(reasons) != tt.wantReasons {
 				t.Errorf("readiness = %v, want %s with %d reasons", readiness, tt.wantReadiness, tt.wantReasons)
@@ -267,8 +279,11 @@ func TestSubscriptionLoginItemKey_StableAcrossLifecycleTransitions(t *testing.T)
 			t.Fatalf("baseline = %+v, want one account-keyed item", baseItems)
 		}
 		baseKey := baseItems[0]["itemKey"].(string)
-		if !observation.IsStableItemKey(baseKey) {
-			t.Fatalf("account key = %q, want %s prefix", baseKey, observation.StableItemKeyPrefix)
+		if observation.IsStableItemKey(baseKey) {
+			t.Fatalf("codex account key = %q, want unprefixed legacy format (no %s prefix)", baseKey, observation.StableItemKeyPrefix)
+		}
+		if wantCodex := observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "codex-acct-1", ""); baseKey != wantCodex {
+			t.Fatalf("codex account key = %q, want %q", baseKey, wantCodex)
 		}
 
 		// Plan upgrade (pro -> max) + window reset (40 -> 0, new resetsAt)
@@ -311,7 +326,10 @@ func TestSubscriptionLoginItemKey_StableAcrossLifecycleTransitions(t *testing.T)
 		}
 		baseKey := baseItems[0]["itemKey"].(string)
 		if !observation.IsStableItemKey(baseKey) {
-			t.Fatalf("account key = %q, want %s prefix", baseKey, observation.StableItemKeyPrefix)
+			t.Fatalf("claude account key = %q, want %s prefix", baseKey, observation.StableItemKeyPrefix)
+		}
+		if wantDigest := observation.SubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-acct-1", ""); strings.TrimPrefix(baseKey, observation.StableItemKeyPrefix) != wantDigest {
+			t.Fatalf("claude key suffix = %q, want exact SubscriptionLoginItemKey digest %q", strings.TrimPrefix(baseKey, observation.StableItemKeyPrefix), wantDigest)
 		}
 
 		// Window reset + quota change
@@ -421,7 +439,7 @@ func TestSubscriptionLoginItemKey_TransientIdentityFailurePreservesAccount(t *te
 		d := &Daemon{quota: q}
 
 		q.recordCodexSlotAttempt("/default", "codex-stable-1", "pro", live(t0, 20), nil, t0, true)
-		wantKey := observation.StableSubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "codex-stable-1", "")
+		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "codex-stable-1", "")
 
 		// Transient empty ID on live read
 		t1 := t0.Add(5 * time.Minute)
@@ -544,9 +562,14 @@ func TestSubscriptionLoginItemKey_PreProbeTurnUpdateDoesNotMintHostScoped(t *tes
 			t2 := t1.Add(time.Minute)
 			tc.probe(q, t2)
 			items := decodeObservationReportItems(t, d.ObservationReport())
-			wantKey := observation.StableSubscriptionLoginItemKey(tc.provider, tc.account, "")
-			if len(items) != 1 || items[0]["identity"] != "account" || items[0]["itemKey"] != wantKey || !observation.IsStableItemKey(wantKey) {
-				t.Fatalf("ObservationReport after probe = %+v, want single stable account item %s", items, wantKey)
+			wantKey := observation.SubscriptionLoginItemKey(tc.provider, tc.account, "")
+			wantStable := false
+			if tc.harness == agent.UsageHarnessClaude {
+				wantKey = observation.StableSubscriptionLoginItemKey(tc.provider, tc.account, "")
+				wantStable = true
+			}
+			if len(items) != 1 || items[0]["identity"] != "account" || items[0]["itemKey"] != wantKey || observation.IsStableItemKey(wantKey) != wantStable {
+				t.Fatalf("ObservationReport after probe = %+v, want single account item %s (stable=%v)", items, wantKey, wantStable)
 			}
 		})
 	}
@@ -630,7 +653,7 @@ func TestSubscriptionLoginItemKey_OlderProbeDoesNotOverwriteNewer(t *testing.T) 
 		q.recordCodexSlotAttempt("/codex-home-new", "codex-newer-acct", "max", live(newerAt, 33), nil, newerAt, true)
 		q.recordCodexSlotAttempt("/codex-home-old", "codex-older-acct", "pro", live(olderAt, 88), nil, olderAt, true)
 
-		wantKey := observation.StableSubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "codex-newer-acct", "")
+		wantKey := observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "codex-newer-acct", "")
 		items := decodeObservationReportItems(t, d.ObservationReport())
 		if len(items) != 1 || items[0]["identity"] != "account" || items[0]["itemKey"] != wantKey {
 			t.Fatalf("observation after older codex probe = %+v, want newer key %s", items, wantKey)

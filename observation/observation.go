@@ -238,20 +238,17 @@ func IsStableItemKey(key string) bool {
 	return strings.HasPrefix(key, StableItemKeyPrefix)
 }
 
-// StableSubscriptionLoginItemKey derives a version-prefixed ("v2:")
-// host-independent itemKey for a subscription login backed by a stable
-// account identity, plus userID while the provider meters per seat.
+// StableSubscriptionLoginItemKey prepends StableItemKeyPrefix ("v2:") to
+// SubscriptionLoginItemKey without changing the underlying hex digest, so
+// consumers can distinguish explicitly marked keys from legacy unprefixed
+// keys while preserving the digest derivation.
 func StableSubscriptionLoginItemKey(provider, accountID, userID string) string {
-	parts := []string{"donmai-subscription-login-v2", provider, accountID}
-	if userID != "" {
-		parts = append(parts, userID)
-	}
-	return StableItemKeyPrefix + hashHex(parts...)
+	return StableItemKeyPrefix + SubscriptionLoginItemKey(provider, accountID, userID)
 }
 
-// SubscriptionLoginItemKey derives a subscription login's legacy unprefixed
-// host-independent itemKey from the provider's stable account id, plus the
-// user id while the provider meters per seat.
+// SubscriptionLoginItemKey derives a subscription login's host-independent
+// itemKey from the provider's stable account id, plus the user id while
+// the provider meters per seat.
 func SubscriptionLoginItemKey(provider, accountID, userID string) string {
 	parts := []string{"donmai-subscription-login-v1", provider, accountID}
 	if userID != "" {

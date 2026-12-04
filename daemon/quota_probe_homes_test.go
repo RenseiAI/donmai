@@ -395,10 +395,10 @@ func TestScanObservations_CodexDeclaredExtrasReportPerSlot(t *testing.T) {
 	if !ok1 || !ok2 {
 		t.Fatalf("slots = %v, want %q and %q", bySlot, defSlot, extraSlot)
 	}
-	if defItem["itemKey"] != observation.StableSubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "fixture-codex-default", "") {
+	if defItem["itemKey"] != observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "fixture-codex-default", "") {
 		t.Errorf("default key = %v", defItem["itemKey"])
 	}
-	if extraItem["itemKey"] != observation.StableSubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "fixture-codex-a", "") {
+	if extraItem["itemKey"] != observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "fixture-codex-a", "") {
 		t.Errorf("extra key = %v", extraItem["itemKey"])
 	}
 	if !itemUsedSet(defItem)[10] || !itemUsedSet(extraItem)[11] {
@@ -501,7 +501,7 @@ func TestScanObservations_CodexSlowExtraKeepsDefaultReadyAndOrdersWrites(t *test
 	got, raw := decodeScanItems(t, now.Report)
 	found := false
 	for _, it := range got {
-		if it["itemKey"] == observation.StableSubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "newer-acct", "") && itemUsedSet(it)[42] {
+		if it["itemKey"] == observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "newer-acct", "") && itemUsedSet(it)[42] {
 			found = true
 			attrs, _ := it["attributes"].(map[string]any)
 			programs, _ := attrs["accessPrograms"].([]any)
@@ -517,7 +517,7 @@ func TestScanObservations_CodexSlowExtraKeepsDefaultReadyAndOrdersWrites(t *test
 				t.Fatalf("newer group = %v, want daybreak/enabled/blue: %s", group, raw)
 			}
 		}
-		if it["itemKey"] == observation.StableSubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "older-acct", "") {
+		if it["itemKey"] == observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "older-acct", "") {
 			t.Fatalf("stale older attempt replaced the newer result: %s", raw)
 		}
 		if strings.Contains(raw, "gpt-6-sol") && !strings.Contains(raw, "gpt-6.1-sol") {
