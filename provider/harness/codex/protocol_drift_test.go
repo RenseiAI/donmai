@@ -123,7 +123,9 @@ func TestCodexRequestParamDrift(t *testing.T) {
 	readOnlyPlan := NewSpawnPlan(readOnly)
 	profiled := spec
 	profiled.PermissionConfig = &agent.PermissionConfig{DisallowPatterns: []string{"Bash", "Read(~/.ssh/**)"}}
-	profiledPlan := NewSpawnPlan(profiled)
+	// The profile is used only where its enforcement is checked (macOS);
+	// build its requests for that OS so every host covers the keys.
+	profiledPlan := newSpawnPlanOn(profiled, "darwin")
 	for _, request := range []struct {
 		method string
 		params map[string]any

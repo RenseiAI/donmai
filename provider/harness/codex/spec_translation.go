@@ -3,6 +3,7 @@ package codex
 import (
 	"encoding/json"
 	"log/slog"
+	"runtime"
 	"strings"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -212,6 +213,12 @@ func threadResumeParams(threadID string, deny denyPlan) map[string]any {
 // The first turn's input carries the Spec.Prompt; resume + steering
 // flows reuse this builder with a different input slice.
 func turnStartParams(threadID string, spec agent.Spec, input []map[string]any) map[string]any {
+	deny, _ := translateDenies(spec)
+	return turnStartParamsFor(threadID, spec, input, deny)
+}
+
+// turnStartParamsFor is turnStartParams for an already translated deny plan.
+func turnStartParamsFor(threadID string, spec agent.Spec, input []map[string]any, deny denyPlan) map[string]any {
 	params := map[string]any{
 		"threadId":       threadID,
 		"input":          input,
@@ -223,7 +230,7 @@ func turnStartParams(threadID string, spec agent.Spec, input []map[string]any) m
 		params["effort"] = string(spec.Effort)
 	}
 	// A per-turn sandboxPolicy would replace the read-only shell's profile.
-	if readShellProfile(spec) {
+	if deny.usesProfile() {
 		params["permissions"] = codexReadShellProfileID
 	} else if policy := resolveSandboxPolicy(spec); policy != nil {
 		params["sandboxPolicy"] = policy
@@ -392,7 +399,12 @@ type SpecFieldNote struct {
 // ensure every relevant Spec field is either translated or
 // explicitly noted.
 func NewSpawnPlan(spec agent.Spec) SpawnPlan {
-	deny, denyErr := translateDenies(spec)
+	return newSpawnPlanOn(spec, runtime.GOOS)
+}
+
+// newSpawnPlanOn is NewSpawnPlan for host OS goos.
+func newSpawnPlanOn(spec agent.Spec, goos string) SpawnPlan {
+	deny, denyErr := translateDeniesOn(spec, goos)
 	plan := SpawnPlan{
 		MCPConfig:       mcpServersConfig(spec.MCPServers),
 		ThreadStart:     threadStartParams(spec, deny),
@@ -403,7 +415,7 @@ func NewSpawnPlan(spec agent.Spec) SpawnPlan {
 		ExecPolicyRules: deny.execPolicyRules(),
 		denyNotice:      deny.notice(),
 	}
-	plan.TurnStart = turnStartParams("", spec, plan.PromptInput)
+	plan.TurnStart = turnStartParamsFor("", spec, plan.PromptInput, deny)
 
 	plan.IgnoredFields = ignoredSpecFields(spec)
 	return plan
