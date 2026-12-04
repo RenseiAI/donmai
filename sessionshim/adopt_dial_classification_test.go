@@ -35,6 +35,18 @@ import (
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
+// adoptionTestDialTimeout is the per-attempt dial budget the interposer tests
+// configure. It bounds one HEALTHY handshake: a real in-process shim reached
+// through an interposer, under -race, on a loaded host, including the shim's
+// fsync-backed record publication when Welcome commits. Every deliberate stall
+// in these tests ends on the controller's own timeout or hangup rather than on
+// a test timer, so this value never decides whether a stall is long enough;
+// it only has to leave a healthy handshake room to finish. 300 ms, and even
+// 1 s, did not on a heavily loaded host: a healthy retry timed out reading
+// Adopted while the shim committed, and the lineage was quarantined. It equals
+// adoptionRetryDialTimeout, the largest budget a retry gets in production.
+const adoptionTestDialTimeout = adoptionRetryDialTimeout
+
 // stallingProxy fronts a real shim socket. It holds the FIRST connection open
 // without forwarding a byte — the shape of a shim that has accepted but is not
 // answering yet — and proxies every connection after that.
@@ -176,18 +188,23 @@ type postWelcomeAdoptedLossProxy struct {
 	connections                 atomic.Int32
 	retryHelloPreparedBeforeEOF atomic.Bool
 	retryAcceptArmedBeforeEOF   atomic.Bool
-	// stallFirstRetryHello delays the retry loop's first Hello forward by the
-	// configured span. It models one scheduling stall between the retry dial's
-	// accept and the Hello write, so a test can deterministically reproduce the
-	// signature of a retry attempt whose budget expired mid-exchange. Only the
-	// first served retry stalls; recovery attempts are served promptly.
-	stallFirstRetryHello time.Duration
-	mu                   sync.Mutex
-	conns                []net.Conn
-	closed               bool
-	exchanges            []postWelcomeExchange
-	err                  error
-	wg                   sync.WaitGroup
+	// stallFirstRetry withholds the Hello from the first retry the loop
+	// accepts until the controller hangs up on it. It models one scheduling
+	// stall between the retry dial's accept and the Hello write that outlasts
+	// the attempt's dial budget. The stall ends on the controller's own hangup,
+	// not on a timer, so the attempt is abandoned on every run however the
+	// machine is loaded. Only the first served retry stalls; recovery attempts
+	// are served promptly.
+	stallFirstRetry bool
+	// stalledRetryAbandoned records that the stalled retry was hung up by the
+	// controller before it saw any Hello.
+	stalledRetryAbandoned atomic.Bool
+	mu                    sync.Mutex
+	conns                 []net.Conn
+	closed                bool
+	exchanges             []postWelcomeExchange
+	err                   error
+	wg                    sync.WaitGroup
 }
 
 func (p *postWelcomeAdoptedLossProxy) track(conn net.Conn) {
@@ -221,22 +238,23 @@ func (p *postWelcomeAdoptedLossProxy) observations() ([]postWelcomeExchange, err
 }
 
 func startPostWelcomeAdoptedLossProxy(ctx context.Context, t *testing.T, path, target string, dropFirst bool) *postWelcomeAdoptedLossProxy {
-	return startPostWelcomeAdoptedLossProxyWithStall(ctx, t, path, target, dropFirst, 0)
+	return startPostWelcomeAdoptedLossProxyWithStall(ctx, t, path, target, dropFirst, false)
 }
 
 // startPostWelcomeAdoptedLossProxyWithStall fronts a real shim like
-// startPostWelcomeAdoptedLossProxy, and additionally stalls the retry loop's
-// first Hello forward by stallFirstRetryHello. A stalled first retry expires
-// that attempt's dial budget exactly as a scheduling stall under suite
-// contention does; the loop then serves the next attempt with a freshly
-// prepared Hello, so the test can tell an abandoned dial from a lost cause.
-func startPostWelcomeAdoptedLossProxyWithStall(ctx context.Context, t *testing.T, path, target string, dropFirst bool, stallFirstRetryHello time.Duration) *postWelcomeAdoptedLossProxy {
+// startPostWelcomeAdoptedLossProxy, and when stallFirstRetry is set withholds
+// the retry loop's first Hello until the controller abandons that attempt. A
+// stalled first retry expires that attempt's dial budget exactly as a
+// scheduling stall under suite contention does; the loop then serves the next
+// attempt with a Hello prepared while the stalled one was still waiting, so the
+// test can tell an abandoned dial from a lost cause.
+func startPostWelcomeAdoptedLossProxyWithStall(ctx context.Context, t *testing.T, path, target string, dropFirst, stallFirstRetry bool) *postWelcomeAdoptedLossProxy {
 	t.Helper()
 	listener, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatalf("listen on interposing socket: %v", err)
 	}
-	proxy := &postWelcomeAdoptedLossProxy{stallFirstRetryHello: stallFirstRetryHello}
+	proxy := &postWelcomeAdoptedLossProxy{stallFirstRetry: stallFirstRetry}
 	t.Cleanup(func() {
 		_ = listener.Close()
 		proxy.mu.Lock()
@@ -338,9 +356,33 @@ func startPostWelcomeAdoptedLossProxyWithStall(ctx context.Context, t *testing.T
 					}
 					retryNumber := proxy.connections.Add(1)
 					retryClientReader := shimwire.NewReader(retryClient)
-					if !stalled && proxy.stallFirstRetryHello > 0 {
+					if !stalled && proxy.stallFirstRetry {
 						stalled = true
-						time.Sleep(proxy.stallFirstRetryHello)
+						// This attempt never sees a Hello. Release the parked
+						// shim handshake now — it holds the shim's serialized
+						// Hello gate — and prepare the next attempt's Hello
+						// while the controller is still waiting on this one,
+						// so the recovery attempt's budget measures only its
+						// own handshake, as the first retry's does.
+						_ = upstream.Close()
+						fresh, freshReader, freshHello, prepareErr := proxy.prepareRetryHello(t, dial)
+						if prepareErr != nil {
+							_ = retryClient.Close()
+							proxy.fail(prepareErr)
+							return
+						}
+						upstream, reader, hello = fresh, freshReader, freshHello
+						// Stall until the controller's own dial budget expires
+						// and it hangs up. The controller speaks only after a
+						// Hello, so any frame here is a protocol violation.
+						if frame, readErr := retryClientReader.Read(); !isAbandonedRetryExchange(readErr) {
+							_ = retryClient.Close()
+							proxy.fail(fmt.Errorf("stalled retry %d: expected the controller to hang up, got frame %q error %v", retryNumber, frame.Type, readErr))
+							return
+						}
+						_ = retryClient.Close()
+						proxy.stalledRetryAbandoned.Store(true)
+						continue
 					}
 					if exchangeErr := proxy.exchange(retryClient, upstream, retryClientReader, reader, hello, false); exchangeErr != nil {
 						_ = retryClient.Close()
@@ -377,7 +419,7 @@ func startPostWelcomeAdoptedLossProxyWithStall(ctx context.Context, t *testing.T
 			<-retryAcceptArmed
 			proxy.retryAcceptArmedBeforeEOF.Store(true)
 			// EOF is the lost ACK. The retry accept/forward goroutine above is
-			// already armed, so proxy scheduling is outside the 300 ms budget.
+			// already armed, so proxy scheduling is outside the dial budget.
 			_ = firstUpstream.Close()
 			_ = client.Close()
 			return
@@ -563,9 +605,9 @@ func TestAdoptionRetriesAStalledShimInsteadOfCallingItUnreachable(t *testing.T) 
 		Registry:     reg,
 		ControllerID: "controller-stall",
 		Filter:       func(candidate Identity) bool { return candidate == id },
-		// Short enough that the stalled connection fails fast; the stall itself
-		// outlives the whole pass.
-		DialTimeout: 300 * time.Millisecond,
+		// The stalled connection fails when this budget expires; the stall
+		// itself outlives the whole pass.
+		DialTimeout: adoptionTestDialTimeout,
 	})
 	if err != nil {
 		t.Fatalf("Adopt: %v", err)
@@ -722,7 +764,7 @@ func TestTransientDialRetryDoesNotReprepareTheCandidate(t *testing.T) {
 		Registry:     reg,
 		ControllerID: "controller-reprepare",
 		Filter:       func(candidate Identity) bool { return candidate == id },
-		DialTimeout:  300 * time.Millisecond,
+		DialTimeout:  adoptionTestDialTimeout,
 		Prepare: func(context.Context, AdoptionPreparation) (PreparedAdoption, error) {
 			prepareMu.Lock()
 			defer prepareMu.Unlock()
@@ -796,7 +838,7 @@ func TestPostWelcomeTransientRetryRepreparesAgainstAdvancedGeneration(t *testing
 		Registry:     reg,
 		ControllerID: "controller-post-welcome-loss",
 		Filter:       func(candidate Identity) bool { return candidate == id },
-		DialTimeout:  300 * time.Millisecond,
+		DialTimeout:  adoptionTestDialTimeout,
 		Prepare: func(_ context.Context, evidence AdoptionPreparation) (PreparedAdoption, error) {
 			prepareMu.Lock()
 			defer prepareMu.Unlock()
@@ -859,12 +901,13 @@ func TestPostWelcomeTransientRetryRepreparesAgainstAdvancedGeneration(t *testing
 // TestPostWelcomeStalledRetryIsAbandonedAndServedAgain deterministically
 // reproduces the scheduling segment that exhausts a retry attempt's dial
 // budget: the interposer accepts the retry dial and then stalls before
-// forwarding the prepared Hello. The stalled attempt expires its budget and
-// hangs up — the broken-pipe write and the read-hello timeout the full suite
-// once reported — while the loop serves the next attempt with a freshly
-// prepared Hello. Exactly one Adopted reply is dropped, exactly one lineage is
-// adopted, and the abandoned dial leaves no preparation behind: it never lived
-// long enough to see a Hello.
+// forwarding any Hello. The stall ends when the controller hangs up — the
+// read-hello timeout the full suite once reported — never on a timer, so the
+// attempt is abandoned on every run. The loop serves the next attempt with a
+// Hello prepared while the stalled one waited, so the recovery attempt's
+// budget covers only its own handshake. Exactly one Adopted reply is dropped,
+// exactly one lineage is adopted, and the abandoned dial leaves no preparation
+// behind: it never lived long enough to see a Hello.
 func TestPostWelcomeStalledRetryIsAbandonedAndServedAgain(t *testing.T) {
 	if !peerCredSupported() {
 		t.Skip("session shim adoption is unsupported on this platform")
@@ -891,10 +934,10 @@ func TestPostWelcomeStalledRetryIsAbandonedAndServedAgain(t *testing.T) {
 		t.Fatalf("read the published record: %v", err)
 	}
 	proxyPath := dir + "/adopted-loss-stall.sock"
-	// The stall sits strictly inside the second attempt's budget: longer than
-	// its 300 ms dial timeout past the ~100 ms backoff, and short enough that
-	// the third attempt still owns a full budget when the loop recovers.
-	proxy := startPostWelcomeAdoptedLossProxyWithStall(ctx, t, proxyPath, record.SocketPath, true, 500*time.Millisecond)
+	// The stall lasts exactly as long as the second attempt's budget: the
+	// interposer withholds its Hello until the controller hangs up, and the
+	// third attempt is served with a Hello prepared before it dialed.
+	proxy := startPostWelcomeAdoptedLossProxyWithStall(ctx, t, proxyPath, record.SocketPath, true, true)
 	repointRecordAtSocket(t, reg, id, proxyPath)
 
 	var (
@@ -905,7 +948,7 @@ func TestPostWelcomeStalledRetryIsAbandonedAndServedAgain(t *testing.T) {
 		Registry:     reg,
 		ControllerID: "controller-post-welcome-stall",
 		Filter:       func(candidate Identity) bool { return candidate == id },
-		DialTimeout:  300 * time.Millisecond,
+		DialTimeout:  adoptionTestDialTimeout,
 		Prepare: func(_ context.Context, evidence AdoptionPreparation) (PreparedAdoption, error) {
 			prepareMu.Lock()
 			defer prepareMu.Unlock()
@@ -927,12 +970,15 @@ func TestPostWelcomeStalledRetryIsAbandonedAndServedAgain(t *testing.T) {
 	if !proxy.retryAcceptArmedBeforeEOF.Load() {
 		t.Fatal("retry client accept was not armed before the first controller received EOF")
 	}
+	if !proxy.stalledRetryAbandoned.Load() {
+		t.Fatal("the stalled retry was not abandoned by the controller before it saw a Hello")
+	}
 	exchanges, proxyErr := proxy.observations()
 	if proxyErr != nil {
 		t.Fatalf("proxy phase failed: %v; exchanges=%+v; quarantined=%+v", proxyErr, exchanges, result.Quarantined)
 	}
 	if len(exchanges) != 2 || !exchanges[0].Dropped || exchanges[1].Dropped {
-		t.Fatalf("expected one observed lost ACK and one delivered ACK: %+v", exchanges)
+		t.Fatalf("expected one observed lost ACK and one delivered ACK: %+v; quarantined=%+v", exchanges, result.Quarantined)
 	}
 	if exchanges[1].Hello.Generation != exchanges[0].Adopted.Generation {
 		t.Fatalf("retry Hello did not report committed first generation: %+v", exchanges)
