@@ -8,6 +8,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
+No unreleased changes.
+
+## v0.73.28 — 2026-12-04
+
 ### Fixes
 
 - Antigravity: the `/usage` JSON parser now reads the `command.data.groups[].buckets[]` usage envelope (`status: "SUCCESS"`, `command.name: "usage"`, `weekly` / `5h` / `five-hour` windows) alongside the existing top-level `quota` shape, tolerates leading non-JSON startup notices before the JSON object, and treats Unix epoch `reset_time` values (`1970-01-01T00:00:00Z`) on unused buckets as having no active reset instead of rejecting the bucket or emitting 1970. Separate model-group pools (such as `gemini` and `3p`) stay distinct in `Limits.Evidence` and are projected as separate `allowances` entries in the daemon's `subscription-login` observation report rather than collapsed together.
