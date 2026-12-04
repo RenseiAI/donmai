@@ -13,6 +13,7 @@ import (
 	"errors"
 	"go/parser"
 	"go/token"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1109,5 +1110,99 @@ func TestAntigravitySlot_RefusedMarksOnlyTheAntigravityLogin(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("refused marks by harness = %v, want %v", got, want)
+	}
+}
+
+// TestAntigravitySlot_CommandDataGroupsTwoPools verifies the daemon projects
+// the command.data.groups report as readiness "ready" with two distinct quota
+// pool allowances ("gemini" and "3p") and four windows total, without summing
+// pools or emitting epoch reset times.
+func TestAntigravitySlot_CommandDataGroupsTwoPools(t *testing.T) {
+	home, _ := antigravityHome(t)
+	t.Setenv("HOME", home)
+	base := readAdapterFixture(t, "command-data-groups.json")
+	now := time.Now().UTC().Truncate(time.Second)
+	wantWeeklyReset := now.Add(5 * 24 * time.Hour).Format(time.RFC3339)
+	wantFiveHourReset := now.Add(45 * time.Minute).Format(time.RFC3339)
+	answer := strings.ReplaceAll(base, "2026-12-09T19:03:43Z", wantWeeklyReset)
+	answer = strings.ReplaceAll(answer, "2026-12-04T15:32:52Z", wantFiveHourReset)
+	warningAnswer := "Gemini 3.6 Flash (High) is no longer available. Using Gemini 4 Neon (High).\n" + answer
+
+	for _, tc := range []struct {
+		name   string
+		answer string
+	}{
+		{name: "clean json", answer: answer},
+		{name: "leading deprecation warning", answer: warningAnswer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TMPDIR", t.TempDir())
+			program, _ := fakeAntigravity(t, tc.answer, 0, false)
+			d := antigravityDaemon(program)
+			t.Cleanup(d.stopAntigravityReads)
+			result, err := d.ScanObservations(context.Background(), nil)
+			if err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			rawReport, err := json.Marshal(result.Report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(rawReport), "1970") {
+				t.Fatalf("report leaked epoch reset time: %s", rawReport)
+			}
+			items := antigravityItems(t, result)
+			if len(items) != 1 {
+				t.Fatalf("items = %v, want one Antigravity login", items)
+			}
+			it := items[0]
+			state, reasons, totalWindows := itemReadiness(it)
+			if state != string(observation.ReadinessReady) || len(reasons) != 0 || totalWindows != 4 {
+				t.Fatalf("readiness = %s %v windows = %d, want ready [] with 4 windows (report: %s)", state, reasons, totalWindows, rawReport)
+			}
+			attrs, _ := it["attributes"].(map[string]any)
+			billing, _ := attrs["billing"].(map[string]any)
+			if billing["mode"] != observation.BillingAllowance {
+				t.Errorf("billing.mode = %v, want %s", billing["mode"], observation.BillingAllowance)
+			}
+			allowances, _ := attrs["allowances"].([]any)
+			if len(allowances) != 2 {
+				t.Fatalf("allowances = %v, want 2 separate pools (gemini and 3p)", allowances)
+			}
+			byPool := map[string]map[string]map[string]any{}
+			for _, rawA := range allowances {
+				a := rawA.(map[string]any)
+				id := a["id"].(string)
+				wins := map[string]map[string]any{}
+				for _, rawW := range a["windows"].([]any) {
+					w := rawW.(map[string]any)
+					wins[w["id"].(string)] = w
+				}
+				byPool[id] = wins
+			}
+			gemini, ok := byPool["gemini"]
+			if !ok || len(gemini) != 2 {
+				t.Fatalf("gemini pool = %v, want 2 windows", gemini)
+			}
+			if gw := gemini["gemini-weekly"]; gw == nil || math.Abs(gw["used"].(float64)-(1-0.5986483693122864)*100) > 1e-6 || gw["resetsAt"] != wantWeeklyReset {
+				t.Errorf("gemini-weekly = %v, want ~40.14%% used resetting at %s", gw, wantWeeklyReset)
+			}
+			if g5 := gemini["gemini-5h"]; g5 == nil || math.Abs(g5["used"].(float64)-(1-0.8090718984603882)*100) > 1e-6 || g5["resetsAt"] != wantFiveHourReset {
+				t.Errorf("gemini-5h = %v, want ~19.09%% used resetting at %s", g5, wantFiveHourReset)
+			}
+			thirdParty, ok := byPool["3p"]
+			if !ok || len(thirdParty) != 2 {
+				t.Fatalf("3p pool = %v, want 2 windows", thirdParty)
+			}
+			for _, id := range []string{"3p-weekly", "3p-5h"} {
+				w := thirdParty[id]
+				if w == nil || w["used"].(float64) != 0 {
+					t.Errorf("%s = %v, want 0%% used", id, w)
+				}
+				if _, hasReset := w["resetsAt"]; hasReset {
+					t.Errorf("%s has resetsAt = %v, want omitted for epoch reset_time", id, w["resetsAt"])
+				}
+			}
+		})
 	}
 }

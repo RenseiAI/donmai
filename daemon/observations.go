@@ -144,6 +144,7 @@ func subscriptionLoginReport(slots []quotaSlot, now time.Time) (*observation.Rep
 				// never the item or the rest of the report; any other
 				// encoding error stays an error.
 				account.Limits.Windows = nil
+				account.Limits.Evidence = nil
 				item, err = subscriptionLoginItem(slot.configHome, account, programs, now, slot.timedOut)
 			}
 			if err != nil {
@@ -203,27 +204,76 @@ func subscriptionLoginItem(configHome string, account agent.UsageAccount, progra
 	if harness == agent.UsageHarnessCodex && len(programs) > 0 {
 		attrs.AccessPrograms = copyAccessPrograms(programs)
 	}
-	if windows := account.Limits.Windows; len(windows) > 0 {
-		allowance := observation.Allowance{ID: account.LimitID, Unit: observation.UnitPercent}
-		if allowance.ID == "" {
-			allowance.ID = harness
-		}
-		for _, w := range windows {
-			out := observation.Window{ID: w.ID, Kind: string(w.Kind), Used: w.UsedPercent, ResetsAt: w.ResetsAt}
-			if w.WindowDurationMins != nil && *w.WindowDurationMins > 0 {
-				d := *w.WindowDurationMins
-				out.WindowDurationMins = &d
-			}
-			if w.UsedPercent < 100 {
-				attrs.Billing.Mode = observation.BillingAllowance
-			}
-			allowance.Windows = append(allowance.Windows, out)
-		}
-		attrs.Allowances = []observation.Allowance{allowance}
+	if len(account.Limits.Windows) > 0 {
+		attrs.Allowances, attrs.Billing.Mode = subscriptionLoginAllowances(harness, account.LimitID, account.Limits, attrs.Billing.Mode)
 	}
 	item, err := observation.Encode(header, attrs)
 	if err != nil {
 		return observation.Item{}, fmt.Errorf("subscription-login %s item: %w", harness, err)
 	}
 	return item, nil
+}
+
+// subscriptionLoginAllowances groups quota windows into observation allowances.
+// Antigravity reports distinct quota pools (for example Gemini Models and
+// third-party models) in Limits.Evidence; each pool becomes its own allowance
+// rather than collapsing separate pools together. Other harnesses keep one
+// allowance keyed by LimitID or harness.
+func subscriptionLoginAllowances(harness, limitID string, limits agent.UsageLimits, billingMode string) ([]observation.Allowance, string) {
+	defaultID := limitID
+	if defaultID == "" {
+		defaultID = harness
+	}
+	toWindow := func(w agent.UsageWindow) observation.Window {
+		out := observation.Window{ID: w.ID, Kind: string(w.Kind), Used: w.UsedPercent, ResetsAt: w.ResetsAt}
+		if w.WindowDurationMins != nil && *w.WindowDurationMins > 0 {
+			d := *w.WindowDurationMins
+			out.WindowDurationMins = &d
+		}
+		if w.UsedPercent < 100 {
+			billingMode = observation.BillingAllowance
+		}
+		return out
+	}
+	if harness == agent.UsageHarnessAntigravity && len(limits.Evidence) > 0 {
+		poolByWindow := make(map[string]string, len(limits.Evidence))
+		var order []string
+		seen := make(map[string]bool)
+		for _, ev := range limits.Evidence {
+			if ev.Window == "" || ev.Allowance == "" {
+				continue
+			}
+			poolByWindow[ev.Window] = ev.Allowance
+			if !seen[ev.Allowance] {
+				seen[ev.Allowance] = true
+				order = append(order, ev.Allowance)
+			}
+		}
+		if len(poolByWindow) > 0 {
+			grouped := make(map[string][]observation.Window, len(order))
+			for _, w := range limits.Windows {
+				pool := poolByWindow[w.ID]
+				if pool == "" {
+					pool = defaultID
+					if !seen[pool] {
+						seen[pool] = true
+						order = append(order, pool)
+					}
+				}
+				grouped[pool] = append(grouped[pool], toWindow(w))
+			}
+			allowances := make([]observation.Allowance, 0, len(order))
+			for _, pool := range order {
+				if ws := grouped[pool]; len(ws) > 0 {
+					allowances = append(allowances, observation.Allowance{ID: pool, Unit: observation.UnitPercent, Windows: ws})
+				}
+			}
+			return allowances, billingMode
+		}
+	}
+	allowance := observation.Allowance{ID: defaultID, Unit: observation.UnitPercent, Windows: make([]observation.Window, 0, len(limits.Windows))}
+	for _, w := range limits.Windows {
+		allowance.Windows = append(allowance.Windows, toWindow(w))
+	}
+	return []observation.Allowance{allowance}, billingMode
 }

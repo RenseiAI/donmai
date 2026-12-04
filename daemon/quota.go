@@ -150,6 +150,28 @@ func copyUsageLimits(src *agent.UsageLimits) agent.UsageLimits {
 		u := *src.Unavailable
 		out.Unavailable = &u
 	}
+	if src.Evidence != nil {
+		out.Evidence = make([]agent.UsageMeterEvidence, len(src.Evidence))
+		copy(out.Evidence, src.Evidence)
+		for i := range src.Evidence {
+			if src.Evidence[i].Limit != nil {
+				v := *src.Evidence[i].Limit
+				out.Evidence[i].Limit = &v
+			}
+			if src.Evidence[i].ResetsAt != nil {
+				v := *src.Evidence[i].ResetsAt
+				out.Evidence[i].ResetsAt = &v
+			}
+			if src.Evidence[i].DurationMins != nil {
+				v := *src.Evidence[i].DurationMins
+				out.Evidence[i].DurationMins = &v
+			}
+			if src.Evidence[i].Balance != nil {
+				v := *src.Evidence[i].Balance
+				out.Evidence[i].Balance = &v
+			}
+		}
+	}
 	return out
 }
 
