@@ -892,6 +892,8 @@ func TestHTTPClient_RedirectsRestrictedToSameOrigin(t *testing.T) {
 			{"ipv6 different port", "http://[::1]:8080/a", "http://[::1]:8081/b", true},
 			{"scheme downgrade", "https://example.com/a", "http://example.com/b", true},
 			{"scheme upgrade", "http://example.com/a", "https://example.com/b", true},
+			{"scheme downgrade same non-default port", "https://example.com:8443/a", "http://example.com:8443/b", true},
+			{"scheme upgrade same non-default port", "http://example.com:8443/a", "https://example.com:8443/b", true},
 			{"different host", "https://a.example.com/a", "https://b.example.com/b", true},
 			{"redirect with userinfo", "https://example.com/a", "https://user@example.com/b", true},
 			{"non-http scheme", "https://example.com/a", "file:///etc/passwd", true},
