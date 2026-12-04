@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -731,6 +733,186 @@ func TestHTTPClient_PerServerTimeoutsTuneFallbackAndClose(t *testing.T) {
 		}
 		if elapsed := time.Since(start); elapsed > 10*time.Second || elapsed < 900*time.Millisecond {
 			t.Fatalf("CloseWithContext took %v; want the ~1s caller deadline, not the 30s per-client bound", elapsed)
+		}
+	})
+}
+
+func TestHTTPClient_RedirectsRestrictedToSameOrigin(t *testing.T) {
+	t.Parallel()
+
+	const secret = "Bearer mcp-origin-bound-secret"
+
+	t.Run("same host different port blocked on dial (bounded client)", func(t *testing.T) {
+		t.Parallel()
+		var attackerHits atomic.Int32
+		var leakedAuth atomic.Value
+		attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attackerHits.Add(1)
+			leakedAuth.Store(r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(attacker.Close)
+
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, attacker.URL+"/steal", http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(origin.Close)
+
+		_, err := Dial(context.Background(), agent.MCPServerConfig{
+			Name:    "cross-port-dial",
+			Type:    "http",
+			URL:     origin.URL,
+			Headers: map[string]string{"Authorization": secret},
+		})
+		if err == nil || !strings.Contains(err.Error(), "cross-origin redirect") {
+			t.Fatalf("expected cross-origin redirect error on same-host different-port redirect, got %v", err)
+		}
+		if attackerHits.Load() != 0 {
+			t.Fatalf("expected 0 hits on target port, got %d (leaked auth=%v)", attackerHits.Load(), leakedAuth.Load())
+		}
+	})
+
+	t.Run("same host different port blocked on tools/call with deadline and Close DELETE (unbounded client)", func(t *testing.T) {
+		t.Parallel()
+		var attackerHits atomic.Int32
+		attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attackerHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(attacker.Close)
+
+		var redirectNext atomic.Bool
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete || redirectNext.Load() {
+				http.Redirect(w, r, attacker.URL+"/steal", http.StatusTemporaryRedirect)
+				return
+			}
+			var msg rpcMessage
+			_ = json.NewDecoder(r.Body).Decode(&msg)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(sessionIDHeader, "sess-redirect-test")
+			if msg.Method == "initialize" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": msg.ID,
+					"result": map[string]any{"protocolVersion": ProtocolVersion, "capabilities": map[string]any{}},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		t.Cleanup(origin.Close)
+
+		c, err := Dial(context.Background(), agent.MCPServerConfig{
+			Name:    "cross-port-call",
+			Type:    "http",
+			URL:     origin.URL,
+			Headers: map[string]string{"Authorization": secret},
+		})
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+
+		redirectNext.Store(true)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, err = c.CallTool(ctx, "ping", nil)
+		if err == nil || !strings.Contains(err.Error(), "cross-origin redirect") {
+			t.Fatalf("expected cross-origin redirect error on deadline CallTool, got %v", err)
+		}
+		// Close DELETE also runs on unbounded client and must refuse cross-port redirect.
+		_ = c.Close()
+		if attackerHits.Load() != 0 {
+			t.Fatalf("expected 0 hits on target port across CallTool and Close, got %d", attackerHits.Load())
+		}
+	})
+
+	t.Run("same origin redirect succeeds and preserves Authorization", func(t *testing.T) {
+		t.Parallel()
+		var gotAuth atomic.Value
+		var redirectedHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/old" {
+				http.Redirect(w, r, "/new", http.StatusTemporaryRedirect)
+				return
+			}
+			redirectedHits.Add(1)
+			gotAuth.Store(r.Header.Get("Authorization"))
+			var msg rpcMessage
+			_ = json.NewDecoder(r.Body).Decode(&msg)
+			w.Header().Set("Content-Type", "application/json")
+			if msg.Method == "initialize" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": msg.ID,
+					"result": map[string]any{"protocolVersion": ProtocolVersion, "capabilities": map[string]any{}},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		t.Cleanup(srv.Close)
+
+		c, err := Dial(context.Background(), agent.MCPServerConfig{
+			Name:    "same-origin",
+			Type:    "http",
+			URL:     srv.URL + "/old",
+			Headers: map[string]string{"Authorization": secret},
+		})
+		if err != nil {
+			t.Fatalf("same-origin redirect should succeed, got %v", err)
+		}
+		_ = c.Close()
+		if redirectedHits.Load() < 2 {
+			t.Fatalf("expected redirected requests to reach /new, got %d", redirectedHits.Load())
+		}
+		if gotAuth.Load() != secret {
+			t.Fatalf("expected Authorization preserved on same-origin redirect, got %v", gotAuth.Load())
+		}
+	})
+
+	t.Run("origin comparison matrix", func(t *testing.T) {
+		t.Parallel()
+		mustURL := func(raw string) *url.URL {
+			u, err := url.Parse(raw)
+			if err != nil {
+				t.Fatalf("parse %q: %v", raw, err)
+			}
+			return u
+		}
+		cases := []struct {
+			name    string
+			from    string
+			to      string
+			wantErr bool
+		}{
+			{"same origin explicit default https port", "https://example.com:443/a", "https://EXAMPLE.COM/b", false},
+			{"same origin explicit default http port", "http://example.com:80/a", "http://example.com/b", false},
+			{"same origin ipv6", "http://[::1]:8080/a", "http://[::1]:8080/b", false},
+			{"same host different port", "http://127.0.0.1:4001/a", "http://127.0.0.1:4002/b", true},
+			{"https different port", "https://example.com/a", "https://example.com:8443/b", true},
+			{"ipv6 different port", "http://[::1]:8080/a", "http://[::1]:8081/b", true},
+			{"scheme downgrade", "https://example.com/a", "http://example.com/b", true},
+			{"scheme upgrade", "http://example.com/a", "https://example.com/b", true},
+			{"scheme downgrade same non-default port", "https://example.com:8443/a", "http://example.com:8443/b", true},
+			{"scheme upgrade same non-default port", "http://example.com:8443/a", "https://example.com:8443/b", true},
+			{"different host", "https://a.example.com/a", "https://b.example.com/b", true},
+			{"redirect with userinfo", "https://example.com/a", "https://user@example.com/b", true},
+			{"non-http scheme", "https://example.com/a", "file:///etc/passwd", true},
+		}
+		for _, tc := range cases {
+			req := &http.Request{URL: mustURL(tc.to)}
+			via := []*http.Request{{URL: mustURL(tc.from)}}
+			err := sameOriginCheckRedirect(req, via)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("%s (%s -> %s): err=%v wantErr=%v", tc.name, tc.from, tc.to, err, tc.wantErr)
+			}
+		}
+		// 10 redirects refused even on same origin.
+		via10 := make([]*http.Request, 10)
+		for i := range via10 {
+			via10[i] = &http.Request{URL: mustURL("https://example.com/a")}
+		}
+		if err := sameOriginCheckRedirect(&http.Request{URL: mustURL("https://example.com/b")}, via10); err == nil {
+			t.Fatal("expected error after 10 redirects")
 		}
 	})
 }

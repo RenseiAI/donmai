@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -111,19 +113,75 @@ func dialHTTPTimeout(ctx context.Context, server agent.MCPServerConfig, clientTi
 	conn := &httpConn{
 		url:     server.URL,
 		headers: headers,
-		hc:      &http.Client{Timeout: hcTimeout},
+		hc: &http.Client{
+			Timeout:       hcTimeout,
+			CheckRedirect: sameOriginCheckRedirect,
+		},
 		// unbounded carries requests whose caller owns the bound (an
 		// explicit deadline, or a cancel-only context): the caller's
 		// context is the bound, so no client ceiling may cut it short.
 		// Background callers (nothing to cancel, no deadline) take the
 		// bounded client above so a wedged server cannot stall the CLI.
-		unbounded: &http.Client{},
+		unbounded: &http.Client{
+			CheckRedirect: sameOriginCheckRedirect,
+		},
 	}
 	c := &httpMCPClient{session: session{rpc: conn}, conn: conn, closeTimeout: closeTimeout}
 	if err := c.handshake(ctx); err != nil {
 		return nil, fmt.Errorf("runtime/mcp: server %q: %w", server.Name, err)
 	}
 	return c, nil
+}
+
+// canonicalOrigin returns scheme://host:effectivePort for http/https URLs so
+// redirect checks enforce full origin equality (scheme, host, and port).
+// Go's default net/http redirect policy only strips Authorization on domain
+// changes and would otherwise forward credentials across ports on the same
+// host (for example http://127.0.0.1:A -> http://127.0.0.1:B).
+func canonicalOrigin(u *url.URL) (string, bool) {
+	if u == nil {
+		return "", false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", false
+	}
+	port := strings.TrimSpace(u.Port())
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		default:
+			return "", false
+		}
+	} else if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	return scheme + "://" + net.JoinHostPort(host, port), true
+}
+
+// sameOriginCheckRedirect restricts HTTP redirects strictly to the original
+// request's origin (same scheme, host, and effective port) so Authorization
+// and session headers never leave the configured endpoint origin.
+func sameOriginCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("runtime/mcp: stopped after 10 redirects")
+	}
+	if req == nil || req.URL == nil || len(via) == 0 || via[0] == nil || via[0].URL == nil {
+		return fmt.Errorf("runtime/mcp: refusing redirect with missing URL")
+	}
+	if req.URL.User != nil {
+		return fmt.Errorf("runtime/mcp: refusing redirect containing userinfo")
+	}
+	orig, okOrig := canonicalOrigin(via[0].URL)
+	target, okTarget := canonicalOrigin(req.URL)
+	if !okOrig || !okTarget || orig != target {
+		return fmt.Errorf("runtime/mcp: refusing cross-origin redirect from %q to %q", orig, target)
+	}
+	return nil
 }
 
 // Close terminates the server-side session (best-effort DELETE with the
