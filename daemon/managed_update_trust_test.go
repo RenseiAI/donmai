@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -805,6 +806,50 @@ func TestManagedUpdateTrustHeartbeatOpts_Wiring(t *testing.T) {
 	}
 	if opts.OnManagedUpdateTrustObservation == nil {
 		t.Fatal("opted-in must wire observation consumer")
+	}
+	if opts.HTTPClient == nil || opts.HTTPClient.Timeout <= 0 {
+		t.Fatal("opted-in with nil lane client must supply an explicit deadline-bound client so the shipped binary enrolls")
+	}
+	// Production path: Daemon.Start passes its nil OrchestratorHTTPClient
+	// through, so apply must have made these exact options enrollable.
+	// Drive the production entry point and assert the enrollment member
+	// plus a configured projection applies.
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	wantPolicy, wantDigest := managedTrustTestPolicy()
+	wantEnvelope := managedTrustConfigured()
+	var requestBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf, _ := io.ReadAll(r.Body)
+		requestBody = buf
+		_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":` + wantEnvelope + `}`))
+	}))
+	t.Cleanup(srv.Close)
+	var gotObs []ManagedUpdateTrustObservation
+	opts.OrchestratorURL = srv.URL
+	opts.WorkerID = "wiring-prod-worker"
+	opts.Hostname = "wiring-prod-host"
+	opts.RuntimeJWT = "wiring-prod.jwt"
+	opts.GetActiveCount = func() int { return 0 }
+	opts.GetMaxCount = func() int { return 1 }
+	opts.GetStatus = func() RegistrationStatus { return RegistrationIdle }
+	opts.OnManagedUpdateTrustObservation = func(obs ManagedUpdateTrustObservation) error {
+		gotObs = append(gotObs, obs)
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := NewHeartbeatService(opts).sendOneResult(ctx); err != nil {
+		t.Fatalf("production-path beat: %v", err)
+	}
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(requestBody, &wire); err != nil {
+		t.Fatalf("production-path request malformed: %v", err)
+	}
+	if got := string(wire["managedUpdateTrust"]); got != `{"version":1,"enabled":true}` {
+		t.Fatalf("production-path enrollment = %s, want exact member", got)
+	}
+	if len(gotObs) != 1 || gotObs[0].Kind != ManagedUpdateTrustConfigured || string(gotObs[0].PolicyJSON) != wantPolicy || gotObs[0].Digest != wantDigest {
+		t.Fatalf("production-path observation = %+v, want configured with exact policy bytes/digest", gotObs)
 	}
 
 	optedOut := &Config{

@@ -40,6 +40,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,8 +107,10 @@ func managedUpdateTrustOptedIn(cfg *Config) bool {
 // same atomic persist+apply as the legacy consumer, so the updater gate
 // releases only on success. Opted-out hosts keep the exact legacy wire.
 // An existing positive budget is preserved; otherwise a bounded default is
-// supplied. Enrollment still refuses without an explicit caller-owned client
-// with a deadline (see managedUpdateTrustBudget).
+// supplied. When the daemon owns the lane (nil client meaning the generic
+// OSS default), a deadline-bound client is supplied so the opted-in host
+// enrolls through the shipped binary; an explicitly supplied client without
+// a deadline still refuses enrollment (see managedUpdateTrustBudget).
 func applyManagedUpdateTrustHeartbeatOpts(cfg *Config, opts *HeartbeatOptions, observe func(ManagedUpdateTrustObservation) error) {
 	if !managedUpdateTrustOptedIn(cfg) {
 		return
@@ -118,6 +121,9 @@ func applyManagedUpdateTrustHeartbeatOpts(cfg *Config, opts *HeartbeatOptions, o
 	opts.ManagedUpdateTrustEnabled = true
 	if opts.ManagedUpdateTrustResponseBudgetBytes <= 0 {
 		opts.ManagedUpdateTrustResponseBudgetBytes = 1 << 20
+	}
+	if opts.HTTPClient == nil {
+		opts.HTTPClient = &http.Client{Timeout: 5 * time.Second}
 	}
 	if observe != nil {
 		opts.OnManagedUpdateTrustObservation = observe
