@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -869,5 +870,209 @@ func TestManagedUpdateTrustHeartbeatOpts_Wiring(t *testing.T) {
 	applyManagedUpdateTrustHeartbeatOpts(unbound, &unb, func(ManagedUpdateTrustObservation) error { return nil })
 	if unb.ManagedUpdateTrustEnabled {
 		t.Fatal("unbound coordinator must not enable transport")
+	}
+}
+
+// B1: both consumers wired as Daemon.Start does must leave trust unchanged
+// on absent and legacy beats. Absent (no member) delivers Unconfigured and
+// never blocks; a legacy-shaped member is decided by the legacy consumer
+// only, never re-blocked by the observation adapter.
+func TestManagedUpdateTrustObservation_BothConsumersAbsentLegacyUnblocked(t *testing.T) {
+	customerVS, err := ca.NewVirtualSigstore()
+	if err != nil {
+		t.Fatalf("customer VS: %v", err)
+	}
+	validLegacy := managedTestProjection(t, customerVS, managedTestCustomerSAN, managedTestCustomerIssuer)
+	validLegacyJSON, err := json.Marshal(validLegacy)
+	if err != nil {
+		t.Fatalf("marshal legacy: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"absent member", `{"acknowledged":true}`},
+		{"explicit null", `{"acknowledged":true,"managedUpdateTrust":null}`},
+		{"legacy projection", `{"acknowledged":true,"managedUpdateTrust":` + string(validLegacyJSON) + `}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			configPath := filepath.Join(dir, "daemon.yaml")
+			d := newManagedTestDaemon(t, configPath, true, []UpdateSigner{{SAN: managedTestCustomerSAN, Issuer: managedTestCustomerIssuer}})
+			t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+			opts := HeartbeatOptions{
+				WorkerID: "both-consumers-worker", Hostname: "both-consumers-host",
+				OrchestratorURL: srv.URL, RuntimeJWT: "both-consumers-jwt",
+				HTTPClient:           &http.Client{Timeout: 5 * time.Second},
+				GetActiveCount:       func() int { return 0 },
+				GetMaxCount:          func() int { return 1 },
+				GetStatus:            func() RegistrationStatus { return RegistrationIdle },
+				OnManagedUpdateTrust: d.applyManagedUpdateTrustProjection,
+			}
+			applyManagedUpdateTrustHeartbeatOpts(d.Config(), &opts, d.handleManagedUpdateTrustObservation)
+			if !opts.ManagedUpdateTrustEnabled {
+				t.Fatal("opted-in must enroll via Start wiring")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := NewHeartbeatService(opts).sendOneResult(ctx); err != nil {
+				t.Fatalf("beat %s: %v", tc.name, err)
+			}
+			d.managedTrustMu.RLock()
+			blocked := d.managedTrustBlocked
+			reason := d.managedTrustBlockedReason
+			d.managedTrustMu.RUnlock()
+			if blocked {
+				t.Fatalf("%s must leave trust unchanged, blocked with %q", tc.name, reason)
+			}
+			if _, ok := d.managedUpdateVerifier(d.Config().AutoUpdate).(failClosedVerifier); ok {
+				t.Fatalf("%s verifier must not fail closed", tc.name)
+			}
+		})
+	}
+}
+
+// B2: the transport fixture's own canonical policy bytes must apply through
+// the observation consumer without the legacy empty-trust-root block.
+func TestManagedUpdateTrustObservation_CanonicalFixtureApplies(t *testing.T) {
+	policy, digest := managedTrustTestPolicy()
+	quoted, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatalf("quote policy: %v", err)
+	}
+	envelope := `{"state":"configured","policyJson":` + string(quoted) + `,"digest":"` + digest + `"}`
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "daemon.yaml")
+	d := newManagedTestDaemon(t, configPath, true, []UpdateSigner{{SAN: "local@example.com", Issuer: "https://issuer.example"}})
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":` + envelope + `}`))
+	}))
+	t.Cleanup(srv.Close)
+	opts := HeartbeatOptions{
+		WorkerID: "canonical-worker", Hostname: "canonical-host",
+		OrchestratorURL: srv.URL, RuntimeJWT: "canonical-jwt",
+		HTTPClient:                            &http.Client{Timeout: 5 * time.Second},
+		GetActiveCount:                        func() int { return 0 },
+		GetMaxCount:                           func() int { return 1 },
+		GetStatus:                             func() RegistrationStatus { return RegistrationIdle },
+		ManagedUpdateTrustEnabled:             true,
+		ManagedUpdateTrustResponseBudgetBytes: 1 << 20,
+		OnManagedUpdateTrustObservation:       d.handleManagedUpdateTrustObservation,
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := NewHeartbeatService(opts).sendOneResult(ctx); err != nil {
+		t.Fatalf("canonical beat: %v", err)
+	}
+	d.managedTrustMu.RLock()
+	blocked := d.managedTrustBlocked
+	reason := d.managedTrustBlockedReason
+	canonical := d.managedCanonicalActive
+	d.managedTrustMu.RUnlock()
+	if blocked {
+		t.Fatalf("canonical fixture must not block, got %q", reason)
+	}
+	if canonical == nil || canonical.Digest != digest || string(canonical.PolicyJSON) != policy {
+		t.Fatalf("canonical not active: %+v", canonical)
+	}
+	if _, err := os.Stat(ManagedUpdatePolicyStatePath(configPath)); err != nil {
+		t.Fatalf("canonical not persisted: %v", err)
+	}
+	// Restart reloads the persisted canonical pair.
+	second := newManagedTestDaemon(t, configPath, true, []UpdateSigner{{SAN: "local@example.com", Issuer: "https://issuer.example"}})
+	second.ensureManagedCanonicalLoaded()
+	second.managedTrustMu.RLock()
+	restarted := second.managedCanonicalActive
+	restartBlocked := second.managedTrustBlocked
+	second.managedTrustMu.RUnlock()
+	if restartBlocked || restarted == nil || restarted.Digest != digest {
+		t.Fatalf("restart did not reload canonical: active=%+v blocked=%v", restarted, restartBlocked)
+	}
+	if _, ok := second.managedUpdateVerifier(second.Config().AutoUpdate).(failClosedVerifier); ok {
+		t.Fatal("canonical verifier must not fail closed")
+	}
+}
+
+// B3: a transient transport failure must not set the sticky block, so a
+// 2xx-valid, 503, 2xx-unconfigured sequence stays unblocked with the prior
+// pair retained.
+func TestManagedUpdateTrustObservation_TransportFaultDoesNotStrand(t *testing.T) {
+	policy, digest := managedTrustTestPolicy()
+	quoted, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatalf("quote policy: %v", err)
+	}
+	validEnvelope := `{"state":"configured","policyJson":` + string(quoted) + `,"digest":"` + digest + `"}`
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "daemon.yaml")
+	d := newManagedTestDaemon(t, configPath, true, []UpdateSigner{{SAN: "local@example.com", Issuer: "https://issuer.example"}})
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	var phase atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch phase.Load() {
+		case 0:
+			_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":` + validEnvelope + `}`))
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"temporarily unavailable"}`))
+		default:
+			_, _ = w.Write([]byte(`{"acknowledged":true,"managedUpdateTrust":{"state":"unconfigured"}}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	mkOpts := func() HeartbeatOptions {
+		return HeartbeatOptions{
+			WorkerID: "strand-worker", Hostname: "strand-host",
+			OrchestratorURL: srv.URL, RuntimeJWT: "strand-jwt",
+			HTTPClient:                            &http.Client{Timeout: 5 * time.Second},
+			GetActiveCount:                        func() int { return 0 },
+			GetMaxCount:                           func() int { return 1 },
+			GetStatus:                             func() RegistrationStatus { return RegistrationIdle },
+			ManagedUpdateTrustEnabled:             true,
+			ManagedUpdateTrustResponseBudgetBytes: 1 << 20,
+			OnManagedUpdateTrustObservation:       d.handleManagedUpdateTrustObservation,
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	phase.Store(0)
+	if err := NewHeartbeatService(mkOpts()).sendOneResult(ctx); err != nil {
+		t.Fatalf("valid beat: %v", err)
+	}
+	d.managedTrustMu.RLock()
+	if d.managedTrustBlocked || d.managedCanonicalActive == nil {
+		blocked, active := d.managedTrustBlocked, d.managedCanonicalActive
+		d.managedTrustMu.RUnlock()
+		t.Fatalf("valid must activate unblocked: blocked=%v active=%+v", blocked, active)
+	}
+	d.managedTrustMu.RUnlock()
+	phase.Store(1)
+	_ = NewHeartbeatService(mkOpts()).sendOneResult(ctx)
+	d.managedTrustMu.RLock()
+	faultBlocked := d.managedTrustBlocked
+	faultActive := d.managedCanonicalActive
+	d.managedTrustMu.RUnlock()
+	if faultBlocked {
+		t.Fatalf("transport fault must not set sticky block")
+	}
+	if faultActive == nil || faultActive.Digest != digest {
+		t.Fatalf("transport fault must retain prior pair: %+v", faultActive)
+	}
+	phase.Store(2)
+	if err := NewHeartbeatService(mkOpts()).sendOneResult(ctx); err != nil {
+		t.Fatalf("unconfigured beat: %v", err)
+	}
+	d.managedTrustMu.RLock()
+	defer d.managedTrustMu.RUnlock()
+	if d.managedTrustBlocked {
+		t.Fatalf("unconfigured after transport fault must stay unblocked, got %q", d.managedTrustBlockedReason)
+	}
+	if d.managedCanonicalActive == nil || d.managedCanonicalActive.Digest != digest {
+		t.Fatalf("unconfigured must retain prior pair: %+v", d.managedCanonicalActive)
 	}
 }

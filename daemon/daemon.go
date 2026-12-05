@@ -801,6 +801,13 @@ type Daemon struct {
 	managedTrustBlocked       bool
 	managedTrustBlockedReason string
 	managedTrustLoaded        bool
+	// managedCanonicalActive holds the validated canonical policy
+	// ({version,signers,publicRootsPem}) delivered via the state-envelope
+	// transport. It shares managedTrustMu and the shared blocked gate so
+	// the updater sees one consistent managed decision. Nil means no
+	// canonical policy has been applied yet.
+	managedCanonicalActive *ManagedUpdatePolicy
+	managedCanonicalLoaded bool
 }
 
 // New constructs a Daemon. Call Start() to bring it online.

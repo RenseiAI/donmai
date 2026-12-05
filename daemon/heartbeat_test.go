@@ -1531,16 +1531,12 @@ func TestHeartbeatManagedUpdateTrust_RefusesUntrustedProjections(t *testing.T) {
 		wantReason string
 		wantErr    bool
 	}{
-		{"unknown state", func() {
-			respBody.Store(`{"acknowledged":true,"managedUpdateTrust":{"state":"future"}}`)
-		}, 0, "unknown-state", false},
 		{"wrong digest", func() {
 			respBody.Store(`{"acknowledged":true,"managedUpdateTrust":{"state":"configured","policyJson":` + string(policyQuoted) + `,"digest":"` + strings.Repeat("0", 64) + `"}}`)
 		}, 0, "digest-mismatch", false},
 		{"uppercase digest", func() {
 			respBody.Store(`{"acknowledged":true,"managedUpdateTrust":{"state":"configured","policyJson":` + string(policyQuoted) + `,"digest":"` + strings.ToUpper(digest) + `"}}`)
 		}, 0, "digest-mismatch", false},
-		{"missing member", func() { respBody.Store(`{"acknowledged":true}`) }, 0, "missing-projection", false},
 		{"unavailable", func() {
 			respBody.Store(`{"acknowledged":true,"managedUpdateTrust":{"state":"unavailable"}}`)
 		}, 0, "unavailable", false},
@@ -1910,7 +1906,7 @@ func TestHeartbeatManagedUpdateTrust_LegacyFenceKeepsNewEnvelope(t *testing.T) {
 		wantLegacy int32
 	}{
 		{"new envelope", configured, ManagedUpdateTrustConfigured, "", 0},
-		{"old shape", legacyShape, ManagedUpdateTrustRefused, "missing-state", 1},
+		{"old shape", legacyShape, ManagedUpdateTrustUnconfigured, "", 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -2075,5 +2071,50 @@ func TestHeartbeatManagedUpdateTrust_CustomRedirectCrossOriginRefused(t *testing
 	}
 	if len(obs.PolicyJSON) != 0 || obs.Digest != "" {
 		t.Fatalf("cross-origin refusal carries policy bytes/digest")
+	}
+}
+
+// Absent, null, legacy-shaped, and unknown-state envelopes leave trust
+// unchanged: they deliver Unconfigured, never a block, so an older
+// coordinator (no member) or a legacy projection does not strand an
+// opted-in host. The legacy consumer still decides legacy shapes.
+func TestHeartbeatManagedUpdateTrust_AbsentUnknownLeavesUnchanged(t *testing.T) {
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	legacyShape := `{"digest":"abc","signers":[],"trustRoot":"eA=="}`
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"absent member", `{"acknowledged":true}`},
+		{"explicit null", `{"acknowledged":true,"managedUpdateTrust":null}`},
+		{"legacy shape", `{"acknowledged":true,"managedUpdateTrust":` + legacyShape + `}`},
+		{"unknown state", `{"acknowledged":true,"managedUpdateTrust":{"state":"future"}}`},
+		{"empty object", `{"acknowledged":true,"managedUpdateTrust":{}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+			mc := &managedTrustCapture{}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := NewHeartbeatService(managedTrustTestOptions(srv.URL, mc)).sendOneResult(ctx); err != nil {
+				t.Fatalf("beat failed on %s: %v", tc.name, err)
+			}
+			mc.mu.Lock()
+			defer mc.mu.Unlock()
+			if len(mc.observations) != 1 {
+				t.Fatalf("observations = %d, want 1", len(mc.observations))
+			}
+			obs := mc.observations[0]
+			if obs.Kind != ManagedUpdateTrustUnconfigured {
+				t.Fatalf("observation = (%q, %q), want (unconfigured, \"\")", obs.Kind, obs.Reason)
+			}
+			if len(obs.PolicyJSON) != 0 || obs.Digest != "" {
+				t.Fatalf("unconfigured carries policy bytes/digest")
+			}
+		})
 	}
 }

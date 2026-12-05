@@ -1125,8 +1125,11 @@ func (h *HeartbeatService) classifyManagedUpdateTrust(resp *heartbeatResponseBod
 		return refuse("not-acknowledged")
 	}
 	raw := bytes.TrimSpace(resp.ManagedUpdateTrust)
-	if len(raw) == 0 {
-		return refuse("missing-projection")
+	if len(raw) == 0 || string(raw) == "null" {
+		// Absent (including explicit JSON null) leaves trust unchanged:
+		// an older coordinator omits the member, and a null member
+		// carries no projection. Never a block.
+		return ManagedUpdateTrustObservation{Kind: ManagedUpdateTrustUnconfigured}
 	}
 	if !heartbeatOriginMatches(h.opts.OrchestratorURL, resp.managedTrustRequestURL) {
 		return refuse("wrong-origin")
@@ -1137,7 +1140,11 @@ func (h *HeartbeatService) classifyManagedUpdateTrust(resp *heartbeatResponseBod
 	}
 	stateRaw, ok := members["state"]
 	if !ok || string(bytes.TrimSpace(stateRaw)) == "null" {
-		return refuse("missing-state")
+		// No state envelope: either a legacy-shaped member (handled by
+		// the legacy consumer) or a malformed member with no state.
+		// The observation adapter leaves trust unchanged so the two
+		// consumers never decide the same beat with opposite results.
+		return ManagedUpdateTrustObservation{Kind: ManagedUpdateTrustUnconfigured}
 	}
 	var state string
 	if err := json.Unmarshal(stateRaw, &state); err != nil {
@@ -1182,7 +1189,10 @@ func (h *HeartbeatService) classifyManagedUpdateTrust(resp *heartbeatResponseBod
 		}
 		return refuse("unavailable")
 	default:
-		return refuse("unknown-state")
+		// Unknown state from a newer producer leaves trust unchanged
+		// rather than blocking: fail-closed applies to validated
+		// policy decisions, not to unknown wire versions.
+		return ManagedUpdateTrustObservation{Kind: ManagedUpdateTrustUnconfigured}
 	}
 }
 
@@ -1438,7 +1448,9 @@ func (h *HeartbeatService) handleHeartbeatResponse(ctx context.Context, resp *he
 	if resp.ManagedUpdateTrust != nil && h.opts.OnManagedUpdateTrust != nil {
 		// Legacy shape only: a state envelope belongs to the observation
 		// adapter and must never trip the legacy rotation consumer.
-		if raw := resp.ManagedUpdateTrust; len(bytes.TrimSpace(raw)) > 0 && !managedTrustRawIsNewEnvelope(raw) {
+		// An absent member (nil), empty bytes, or explicit JSON null
+		// carries no projection for either consumer.
+		if raw := resp.ManagedUpdateTrust; len(bytes.TrimSpace(raw)) > 0 && strings.TrimSpace(string(bytes.TrimSpace(raw))) != "null" && !managedTrustRawIsNewEnvelope(raw) {
 			var proj ManagedUpdateTrustProjection
 			if err := json.Unmarshal(raw, &proj); err == nil {
 				h.opts.OnManagedUpdateTrust(&proj)

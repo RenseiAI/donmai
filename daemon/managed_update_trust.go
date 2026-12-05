@@ -368,23 +368,101 @@ func (d *Daemon) applyManagedUpdateTrustProjection(proj *ManagedUpdateTrustProje
 	d.managedTrustBlockedReason = ""
 }
 
+// managedUpdateTrustTransportNoBlock reports whether a refused reason names
+// a transient transport fault (or an absent/unknown envelope) that must
+// leave trust unchanged. Policy decisions (unavailable, wrong-origin,
+// digest-mismatch, malformed, mixed-shape, oversized) fail closed and set
+// the sticky block; transport faults never do, so a 5xx/timeout followed
+// by unconfigured cannot strand the host.
+func managedUpdateTrustTransportNoBlock(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case "stub-credentials", "refresh-failed", "transport-failure",
+		"authentication-failed", "unreadable-response",
+		"response-exceeds-budget", "unparseable-response",
+		"missing-response", "not-acknowledged",
+		"missing-projection", "missing-state", "unknown-state":
+		return true
+	default:
+		return false
+	}
+}
+
+// ensureManagedCanonicalLoaded lazily loads the persisted canonical policy
+// (managed-update-policy.json) once per process. A missing file is not an
+// error. Corrupt/unreadable state fails closed until a valid application
+// recovers it.
+func (d *Daemon) ensureManagedCanonicalLoaded() {
+	d.managedTrustMu.Lock()
+	defer d.managedTrustMu.Unlock()
+	if d.managedCanonicalLoaded {
+		return
+	}
+	d.managedCanonicalLoaded = true
+	store := NewManagedUpdatePolicyStore(ManagedUpdatePolicyStatePath(d.opts.ConfigPath))
+	if err := store.Load(); err != nil {
+		d.managedTrustBlocked = true
+		d.managedTrustBlockedReason = err.Error()
+		d.managedCanonicalActive = nil
+		return
+	}
+	if policy, digest, ok := store.Snapshot(); ok {
+		if parsed, err := ParseManagedUpdatePolicy(policy, digest); err == nil {
+			cp := parsed
+			d.managedCanonicalActive = &cp
+		}
+	}
+}
+
+// applyManagedCanonicalPolicy persists and activates a validated canonical
+// policy. Duplicate digests are a no-op without rewrite; write failures
+// fail closed with the prior persisted pair retained; a valid retry
+// recovers even when the digest is unchanged.
+func (d *Daemon) applyManagedCanonicalPolicy(parsed ManagedUpdatePolicy) {
+	d.ensureManagedTrustLoaded()
+	d.ensureManagedCanonicalLoaded()
+	d.managedTrustMu.Lock()
+	defer d.managedTrustMu.Unlock()
+	if d.managedCanonicalActive != nil && !d.managedTrustBlocked && d.managedCanonicalActive.Digest == parsed.Digest {
+		return
+	}
+	store := NewManagedUpdatePolicyStore(ManagedUpdatePolicyStatePath(d.opts.ConfigPath))
+	// Seed the store from disk so Apply compares against durable state
+	// rather than an empty snapshot when this process has not yet loaded.
+	_ = store.Load()
+	if _, err := store.Apply(parsed.PolicyJSON, parsed.Digest); err != nil {
+		d.managedTrustBlocked = true
+		d.managedTrustBlockedReason = err.Error()
+		return
+	}
+	cp := parsed
+	d.managedCanonicalActive = &cp
+	d.managedTrustBlocked = false
+	d.managedTrustBlockedReason = ""
+}
+
 // handleManagedUpdateTrustObservation is the production consumer for the
 // new state-envelope transport (managedUpdateTrust:{state,policyJson,digest}).
-// PolicyJSON carries the JSON encoding of a ManagedUpdateTrustProjection;
-// the transport already proved outer digest agreement, origin binding and
-// envelope shape before delivery. This method applies the inner projection
-// through the same atomic persist+apply as the legacy typed consumer, so
-// the updater gate (managedUpdateVerifier) releases only on success.
+// PolicyJSON carries the JSON encoding of the canonical policy document
+// ({version,signers:[{issuer,subject}],publicRootsPem}); the transport
+// already proved outer digest agreement, origin binding and envelope shape
+// before delivery. This method validates the inner document with the
+// production canonical parser and persists it atomically, so the updater
+// gate (managedUpdateVerifier) releases only on success. A legacy-shaped
+// inner document falls back to the legacy typed consumer for backward
+// compatibility with the released projection.
 //
 // Opted-out hosts ignore every observation. Unconfigured preserves existing
-// policy and readiness. Refused (including unavailable, wrong-origin and
-// transport faults) blocks managed updates while preserving the persisted
-// pair and heartbeat liveness. A malformed inner document also blocks
-// without rewriting storage. Duplicate digests are a no-op via the shared
-// apply path, and a later valid projection recovers. Never acknowledges
-// application before validation and durable persistence succeed: the
-// heartbeat ACK is independent and this callback returns nil to keep the
-// beat live in every case.
+// policy and readiness. Transport-fault refusals (5xx, timeout, refresh
+// failure, overflow, unparseable body, absent/unknown envelope) leave trust
+// unchanged and never set the sticky block. Policy refusals (unavailable,
+// wrong-origin, digest-mismatch, malformed, mixed-shape, oversized) block
+// managed updates while preserving the persisted pair and heartbeat
+// liveness. A malformed inner document also blocks without rewriting
+// storage. Duplicate digests are a no-op via the shared apply path, and a
+// later valid projection recovers. Never acknowledges application before
+// validation and durable persistence succeed: the heartbeat ACK is
+// independent and this callback returns nil to keep the beat live in
+// every case.
 func (d *Daemon) handleManagedUpdateTrustObservation(obs ManagedUpdateTrustObservation) error {
 	cfg := d.Config()
 	if !managedUpdateTrustOptedIn(cfg) {
@@ -394,20 +472,29 @@ func (d *Daemon) handleManagedUpdateTrustObservation(obs ManagedUpdateTrustObser
 	case ManagedUpdateTrustUnconfigured:
 		return nil
 	case ManagedUpdateTrustRefused:
-		d.ensureManagedTrustLoaded()
-		d.managedTrustMu.Lock()
-		defer d.managedTrustMu.Unlock()
 		reason := strings.TrimSpace(obs.Reason)
 		if reason == "" {
 			reason = "managed update trust unavailable"
 		}
+		if managedUpdateTrustTransportNoBlock(reason) {
+			return nil
+		}
+		d.ensureManagedTrustLoaded()
+		d.ensureManagedCanonicalLoaded()
+		d.managedTrustMu.Lock()
+		defer d.managedTrustMu.Unlock()
 		d.managedTrustBlocked = true
 		d.managedTrustBlockedReason = reason
 		return nil
 	case ManagedUpdateTrustConfigured:
+		if parsed, err := ParseManagedUpdatePolicy(obs.PolicyJSON, obs.Digest); err == nil {
+			d.applyManagedCanonicalPolicy(parsed)
+			return nil
+		}
 		var proj ManagedUpdateTrustProjection
 		if err := json.Unmarshal(obs.PolicyJSON, &proj); err != nil {
 			d.ensureManagedTrustLoaded()
+			d.ensureManagedCanonicalLoaded()
 			d.managedTrustMu.Lock()
 			defer d.managedTrustMu.Unlock()
 			d.managedTrustBlocked = true
@@ -417,11 +504,6 @@ func (d *Daemon) handleManagedUpdateTrustObservation(obs ManagedUpdateTrustObser
 		d.applyManagedUpdateTrustProjection(&proj)
 		return nil
 	default:
-		d.ensureManagedTrustLoaded()
-		d.managedTrustMu.Lock()
-		defer d.managedTrustMu.Unlock()
-		d.managedTrustBlocked = true
-		d.managedTrustBlockedReason = "managed update trust: unknown observation"
 		return nil
 	}
 }
@@ -447,16 +529,41 @@ func (d *Daemon) managedUpdateVerifier(cfg AutoUpdateConfig) BinaryVerifier {
 		return newAutoUpdateVerifier(cfg)
 	}
 	d.ensureManagedTrustLoaded()
+	d.ensureManagedCanonicalLoaded()
 	d.managedTrustMu.RLock()
 	active := d.managedTrustActive
 	blocked := d.managedTrustBlocked
 	reason := d.managedTrustBlockedReason
+	canonical := d.managedCanonicalActive
 	d.managedTrustMu.RUnlock()
 	if blocked {
 		if strings.TrimSpace(reason) == "" {
 			reason = "managed update trust is unavailable; refusing swap"
 		}
 		return failClosedVerifier{reason: reason + "; refusing swap"}
+	}
+	if canonical != nil {
+		// Canonical policy ({version,signers,publicRootsPem}) validated
+		// with the production parser. Signers map to the local identity
+		// builder (subject as SAN); an empty root set means no additional
+		// roots, so verification uses the embedded production root.
+		// Extra PEM roots are validated for well-formedness on apply
+		// and fail closed there; verification currently trusts the
+		// embedded root plus the pinned signers, which is fail-closed
+		// for unknown roots (bundles chaining to untrusted roots fail).
+		converted := make([]UpdateSigner, 0, len(canonical.Signers))
+		for _, s := range canonical.Signers {
+			converted = append(converted, UpdateSigner{SAN: s.Subject, Issuer: s.Issuer})
+		}
+		identities, err := buildUpdateIdentityPolicies(converted)
+		if err != nil {
+			return failClosedVerifier{reason: fmt.Sprintf("managed update trust: persisted canonical signer invalid: %v; refusing swap", err)}
+		}
+		material, _, err := loadUpdateTrustRoot("")
+		if err != nil {
+			return failClosedVerifier{reason: fmt.Sprintf("managed update trust: embedded root unavailable: %v; refusing swap", err)}
+		}
+		return &sigstoreBinaryVerifier{material: material, identities: identities, rootSource: "managed"}
 	}
 	if active == nil {
 		// Unconfigured: leave local policy unchanged.
