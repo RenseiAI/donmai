@@ -10,6 +10,12 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.29 — 2026-12-05
+
+### Chores
+
+- Make the stalled-retry adoption test deterministic
+
 ## v0.73.28 — 2026-12-04
 
 ### Fixes
