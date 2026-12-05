@@ -603,6 +603,15 @@ type Daemon struct {
 	// stopped by Stop.
 	quotaPoller *quotaPoller
 
+	// powerWatcher monitors host power state transitions and triggers an
+	// out-of-band heartbeat on debounced, rate-limited posture changes.
+	// Nil until Start wires it; stopped by Stop.
+	powerWatcher       *PowerWatcher
+	powerWatcherCancel context.CancelFunc
+	// powerSampleFunc is a package-private test seam overriding
+	// SamplePowerStateContext in Start. Production leaves it nil.
+	powerSampleFunc func(ctx context.Context) *HostPowerState
+
 	// observationScan bounds host-observation rescans and remembers the
 	// last two completed scans for the new marks.
 	observationScan observationScanner
@@ -2164,6 +2173,33 @@ func (d *Daemon) Start(ctx context.Context) error {
 		// 404 saying the orchestrator does not recognise this worker, we
 		// re-mint via RefreshRuntimeToken — which re-presents the existing
 		// registration wherever it still exists rather than replacing it.
+		// Power state watcher: polls host power posture in the background and
+		// feeds the heartbeat path via its in-memory cache (CachedState) so
+		// heartbeats never invoke OS power probes inline.
+		samplePowerCtx := SamplePowerStateContext
+		if d.powerSampleFunc != nil {
+			samplePowerCtx = d.powerSampleFunc
+		}
+		var hbRef atomic.Pointer[HeartbeatService]
+		powerWatcherCtx, powerWatcherCancel := context.WithCancel(context.Background())
+		pw := NewPowerWatcher(PowerWatcherOptions{
+			SampleContextFunc: samplePowerCtx,
+			OnTransition: func(_, _ *HostPowerState) {
+				hb := hbRef.Load()
+				if hb == nil {
+					return
+				}
+				sendCtx, cancel := context.WithTimeout(powerWatcherCtx, DefaultProbeTimeout)
+				defer cancel()
+				if err := hb.SendNow(sendCtx); err != nil {
+					slog.Warn("daemon power transition heartbeat failed", "error", err)
+				}
+			},
+			LogWarn: func(format string, args ...any) {
+				slog.Warn(fmt.Sprintf(format, args...))
+			},
+		})
+
 		heartbeatOpts := HeartbeatOptions{
 			WorkerID:        regResp.WorkerID,
 			Hostname:        cfg.Machine.ID,
@@ -2187,6 +2223,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 			// Best-effort stdlib probe; omits the load key when it can't sample.
 			GetLoad:        SampleLoad,
 			GetLoadAverage: SampleLoadAverage,
+			GetPowerState:  pw.CachedState,
 			OnReregister:   reregister,
 			LogWarn: func(format string, args ...any) {
 				slog.Warn(fmt.Sprintf(format, args...))
@@ -2253,6 +2290,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 			d.scheduleSessionShimReconciliation(d.sessionShimConfig().orgID(), sessionShimReconcileCauseHeartbeatRefused)
 		}
 		d.heartbeat = NewHeartbeatService(heartbeatOpts)
+		hbRef.Store(d.heartbeat)
 		credentials.Attach(d.heartbeat)
 		if d.sessionShimEnabled() {
 			if err := d.heartbeat.StartSynchronized(ctx); err != nil {
@@ -2290,6 +2328,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 					d.redeclareSessionShimStandDown(ctx, d.SessionShimHostAttestation())
 					d.heartbeat.Start()
 				} else {
+					powerWatcherCancel()
 					return fmt.Errorf("session shim: first recovery heartbeat: %w", err)
 				}
 			}
@@ -2314,6 +2353,15 @@ func (d *Daemon) Start(ctx context.Context) error {
 		d.quotaPoller = newQuotaPoller(d.quota, d.quotaProbes())
 		d.quotaPoller.antigravityInterval = d.antigravityReadInterval
 		d.quotaPoller.Start()
+
+		// Start the background power watcher (non-blocking). Heartbeats read
+		// pw.CachedState() without probing inline; Stop() cancels the watcher
+		// context and aborts any in-flight probe promptly.
+		d.lifecycleMu.Lock()
+		d.powerWatcher = pw
+		d.powerWatcherCancel = powerWatcherCancel
+		d.lifecycleMu.Unlock()
+		pw.Start(powerWatcherCtx)
 
 		// Hourly orphan-sweep loop — the startup pass in sweepCodexOrphans
 		// covers restart leftovers; this covers everything that lands
@@ -3021,6 +3069,18 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	// Only a fully joined attempt owns terminal publication. The loop stoppers
 	// precede the terminal state and Done publication, but never run under the
 	// lifecycle metadata lock.
+	d.lifecycleMu.Lock()
+	powerWatcher := d.powerWatcher
+	powerWatcherCancel := d.powerWatcherCancel
+	d.powerWatcher = nil
+	d.powerWatcherCancel = nil
+	d.lifecycleMu.Unlock()
+	if powerWatcherCancel != nil {
+		powerWatcherCancel()
+	}
+	if powerWatcher != nil {
+		powerWatcher.Stop()
+	}
 	if heartbeat != nil {
 		heartbeat.Stop()
 	}
@@ -4582,7 +4642,7 @@ func (d *Daemon) RegistrationStatus() RegistrationStatus {
 		return RegistrationDraining
 	}
 	switch d.State() {
-	case StateStarting, StateRecovering, StateDraining, StateUpdating:
+	case StateStarting, StateRecovering, StatePaused, StateDraining, StateUpdating:
 		return RegistrationDraining
 	case StateRunning:
 		cfg := d.Config()
