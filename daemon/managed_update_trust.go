@@ -321,6 +321,11 @@ func (d *Daemon) ensureManagedTrustLoaded() {
 // applyManagedUpdateTrustProjection is the heartbeat-goroutine entry point
 // for the managedUpdateTrust response field. Nil means unconfigured: leave
 // local policy unchanged. Opted-out hosts ignore every projection.
+//
+// A successful legacy application supersedes any canonical record: the most
+// recent valid application is authoritative across both formats, live and
+// after restart. The canonical file is removed so a restart cannot resurrect
+// the superseded signers; a removal failure fails closed.
 func (d *Daemon) applyManagedUpdateTrustProjection(proj *ManagedUpdateTrustProjection) {
 	if proj == nil {
 		return
@@ -330,6 +335,7 @@ func (d *Daemon) applyManagedUpdateTrustProjection(proj *ManagedUpdateTrustProje
 		return
 	}
 	d.ensureManagedTrustLoaded()
+	d.ensureManagedCanonicalLoaded()
 	d.managedTrustMu.Lock()
 	defer d.managedTrustMu.Unlock()
 	// Validate before the digest comparison: only a valid projection
@@ -348,7 +354,21 @@ func (d *Daemon) applyManagedUpdateTrustProjection(proj *ManagedUpdateTrustProje
 	}
 	if d.managedTrustActive != nil && !d.managedTrustBlocked && strings.EqualFold(strings.TrimSpace(d.managedTrustActive.Digest), strings.TrimSpace(proj.Digest)) {
 		// Repeated digest is a no-op: duplicate delivery is harmless and
-		// must not rewrite or re-block.
+		// must not rewrite or re-block. A superseded canonical record is
+		// still cleared so a duplicate legacy delivery converges the
+		// crash window where both files were persisted.
+		if d.managedCanonicalActive == nil {
+			return
+		}
+		d.managedCanonicalActive = nil
+		d.managedTrustBlocked = false
+		d.managedTrustBlockedReason = ""
+		if path := ManagedUpdatePolicyStatePath(d.opts.ConfigPath); strings.TrimSpace(path) != "" {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				d.managedTrustBlocked = true
+				d.managedTrustBlockedReason = fmt.Sprintf("managed update trust: supersede canonical failed: %v", err)
+			}
+		}
 		return
 	}
 	policy := managedUpdateTrustPolicy{
@@ -364,8 +384,15 @@ func (d *Daemon) applyManagedUpdateTrustProjection(proj *ManagedUpdateTrustProje
 	}
 	cp := policy
 	d.managedTrustActive = &cp
+	d.managedCanonicalActive = nil
 	d.managedTrustBlocked = false
 	d.managedTrustBlockedReason = ""
+	if path := ManagedUpdatePolicyStatePath(d.opts.ConfigPath); strings.TrimSpace(path) != "" {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			d.managedTrustBlocked = true
+			d.managedTrustBlockedReason = fmt.Sprintf("managed update trust: supersede canonical failed: %v", err)
+		}
+	}
 }
 
 // managedUpdateTrustTransportNoBlock reports whether a refused reason names
@@ -417,12 +444,32 @@ func (d *Daemon) ensureManagedCanonicalLoaded() {
 // policy. Duplicate digests are a no-op without rewrite; write failures
 // fail closed with the prior persisted pair retained; a valid retry
 // recovers even when the digest is unchanged.
+//
+// A successful canonical application supersedes any legacy record: the most
+// recent valid application is authoritative across both formats, live and
+// after restart. The legacy file is removed so a restart cannot resurrect
+// the superseded pair; a removal failure fails closed.
 func (d *Daemon) applyManagedCanonicalPolicy(parsed ManagedUpdatePolicy) {
 	d.ensureManagedTrustLoaded()
 	d.ensureManagedCanonicalLoaded()
 	d.managedTrustMu.Lock()
 	defer d.managedTrustMu.Unlock()
 	if d.managedCanonicalActive != nil && !d.managedTrustBlocked && d.managedCanonicalActive.Digest == parsed.Digest {
+		// Duplicate digest is a no-op without rewrite. A superseded legacy
+		// record is still cleared so a duplicate canonical delivery
+		// converges the crash window where both files were persisted.
+		if d.managedTrustActive == nil {
+			return
+		}
+		d.managedTrustActive = nil
+		d.managedTrustBlocked = false
+		d.managedTrustBlockedReason = ""
+		if path := managedUpdateTrustPath(d.opts.ConfigPath); strings.TrimSpace(path) != "" {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				d.managedTrustBlocked = true
+				d.managedTrustBlockedReason = fmt.Sprintf("managed update trust: supersede legacy failed: %v", err)
+			}
+		}
 		return
 	}
 	store := NewManagedUpdatePolicyStore(ManagedUpdatePolicyStatePath(d.opts.ConfigPath))
@@ -436,8 +483,15 @@ func (d *Daemon) applyManagedCanonicalPolicy(parsed ManagedUpdatePolicy) {
 	}
 	cp := parsed
 	d.managedCanonicalActive = &cp
+	d.managedTrustActive = nil
 	d.managedTrustBlocked = false
 	d.managedTrustBlockedReason = ""
+	if path := managedUpdateTrustPath(d.opts.ConfigPath); strings.TrimSpace(path) != "" {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			d.managedTrustBlocked = true
+			d.managedTrustBlockedReason = fmt.Sprintf("managed update trust: supersede legacy failed: %v", err)
+		}
+	}
 }
 
 // handleManagedUpdateTrustObservation is the production consumer for the

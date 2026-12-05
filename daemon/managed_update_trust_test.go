@@ -639,7 +639,6 @@ func TestManagedUpdateTrustObservation_RefusalsPreservePriorAndRecover(t *testin
 	quotedInner, _ := json.Marshal(string(inner))
 	badOuter := `{"state":"configured","policyJson":` + string(quotedInner) + `,"digest":"` + strings.Repeat("0", 64) + `"}`
 	unavailable := `{"state":"unavailable"}`
-	missing := ``
 	cases := []struct {
 		name     string
 		envelope string
@@ -647,7 +646,6 @@ func TestManagedUpdateTrustObservation_RefusalsPreservePriorAndRecover(t *testin
 	}{
 		{"outer digest mismatch", badOuter, false},
 		{"unavailable", unavailable, false},
-		{"missing member", missing, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -762,6 +760,59 @@ func TestManagedUpdateTrustObservation_RefusalsPreservePriorAndRecover(t *testin
 	}
 	if !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
 		t.Fatal("duplicate digest rewrote persisted pair")
+	}
+
+	// Absent member leaves trust unchanged: a fresh host holding a valid
+	// pair stays unblocked with the persisted pair retained and the
+	// verifier still enforcing it.
+	freshDir := t.TempDir()
+	freshConfig := filepath.Join(freshDir, "daemon.yaml")
+	fresh := newManagedTestDaemon(t, freshConfig, true, []UpdateSigner{{SAN: managedTestCustomerSAN, Issuer: managedTestCustomerIssuer}})
+	driveObservationThroughHeartbeat(t, fresh, validEnvelope)
+	freshBefore, err := os.ReadFile(managedUpdateTrustPath(freshConfig))
+	if err != nil {
+		t.Fatalf("seed fresh valid: %v", err)
+	}
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	absentSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"acknowledged":true}`))
+	}))
+	t.Cleanup(absentSrv.Close)
+	absentOpts := HeartbeatOptions{
+		WorkerID: "managed-obs-worker", Hostname: "managed-obs-host",
+		OrchestratorURL: absentSrv.URL, RuntimeJWT: "managed-obs-jwt",
+		HTTPClient:                            &http.Client{Timeout: 5 * time.Second},
+		GetActiveCount:                        func() int { return 0 },
+		GetMaxCount:                           func() int { return 1 },
+		GetStatus:                             func() RegistrationStatus { return RegistrationIdle },
+		ManagedUpdateTrustEnabled:             true,
+		ManagedUpdateTrustResponseBudgetBytes: 1 << 20,
+		OnManagedUpdateTrustObservation:       fresh.handleManagedUpdateTrustObservation,
+	}
+	absentCtx, absentCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer absentCancel()
+	if err := NewHeartbeatService(absentOpts).sendOneResult(absentCtx); err != nil {
+		t.Fatalf("absent beat: %v", err)
+	}
+	fresh.managedTrustMu.RLock()
+	absentBlocked := fresh.managedTrustBlocked
+	absentActive := fresh.managedTrustActive
+	fresh.managedTrustMu.RUnlock()
+	if absentBlocked {
+		t.Fatalf("absent member must leave trust unchanged, blocked with %q", fresh.managedTrustBlockedReason)
+	}
+	if absentActive == nil || !strings.EqualFold(absentActive.Digest, valid.Digest) {
+		t.Fatalf("absent member must preserve pair: %+v", absentActive)
+	}
+	freshAfter, err := os.ReadFile(managedUpdateTrustPath(freshConfig))
+	if err != nil {
+		t.Fatalf("read after absent: %v", err)
+	}
+	if string(freshBefore) != string(freshAfter) {
+		t.Fatal("absent member rewrote persisted pair")
+	}
+	if _, ok := fresh.managedUpdateVerifier(fresh.Config().AutoUpdate).(failClosedVerifier); ok {
+		t.Fatal("absent member verifier must not fail closed")
 	}
 }
 
@@ -1074,5 +1125,146 @@ func TestManagedUpdateTrustObservation_TransportFaultDoesNotStrand(t *testing.T)
 	}
 	if d.managedCanonicalActive == nil || d.managedCanonicalActive.Digest != digest {
 		t.Fatalf("unconfigured must retain prior pair: %+v", d.managedCanonicalActive)
+	}
+}
+
+// Most-recent valid application wins across formats: canonical A then a
+// valid legacy rotation B must leave B authoritative live and after
+// restart (B-signed binaries verify), and a later canonical application
+// must supersede the legacy record in turn. A legacy rotation arriving
+// through the legacy member consumer takes effect the same way.
+func TestManagedUpdateTrustObservation_CanonicalLegacyRotationAuthoritative(t *testing.T) {
+	customerVS, err := ca.NewVirtualSigstore()
+	if err != nil {
+		t.Fatalf("customer VS: %v", err)
+	}
+	vendorVS, err := ca.NewVirtualSigstore()
+	if err != nil {
+		t.Fatalf("vendor VS: %v", err)
+	}
+	policy, digest := managedTrustTestPolicy()
+	quoted, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatalf("quote policy: %v", err)
+	}
+	canonicalEnvelope := `{"state":"configured","policyJson":` + string(quoted) + `,"digest":"` + digest + `"}`
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "daemon.yaml")
+	d := newManagedTestDaemon(t, configPath, true, []UpdateSigner{{SAN: "local@example.com", Issuer: "https://issuer.example"}})
+
+	driveObservationThroughHeartbeat(t, d, canonicalEnvelope)
+	d.managedTrustMu.RLock()
+	if d.managedTrustBlocked || d.managedCanonicalActive == nil {
+		blocked, canonical := d.managedTrustBlocked, d.managedCanonicalActive
+		d.managedTrustMu.RUnlock()
+		t.Fatalf("canonical must activate unblocked: blocked=%v canonical=%+v", blocked, canonical)
+	}
+	d.managedTrustMu.RUnlock()
+
+	legacy := managedTestProjection(t, customerVS, managedTestCustomerSAN, managedTestCustomerIssuer)
+	driveObservationThroughHeartbeat(t, d, managedObservationEnvelope(t, legacy))
+
+	d.managedTrustMu.RLock()
+	blocked := d.managedTrustBlocked
+	reason := d.managedTrustBlockedReason
+	active := d.managedTrustActive
+	canonical := d.managedCanonicalActive
+	d.managedTrustMu.RUnlock()
+	if blocked {
+		t.Fatalf("legacy rotation must not block, got %q", reason)
+	}
+	if active == nil || !strings.EqualFold(active.Digest, legacy.Digest) {
+		t.Fatalf("legacy rotation not active: %+v", active)
+	}
+	if canonical != nil {
+		t.Fatalf("legacy rotation must supersede canonical, still active: %+v", canonical)
+	}
+	if _, err := os.Stat(managedUpdateTrustPath(configPath)); err != nil {
+		t.Fatalf("legacy pair not persisted: %v", err)
+	}
+	if _, err := os.Stat(ManagedUpdatePolicyStatePath(configPath)); !os.IsNotExist(err) {
+		t.Fatalf("superseded canonical record must be removed, stat err=%v", err)
+	}
+
+	binary := []byte("rotation-binary-v1")
+	customerEntity, err := customerVS.Sign(managedTestCustomerSAN, managedTestCustomerIssuer, binary)
+	if err != nil {
+		t.Fatalf("customer sign: %v", err)
+	}
+	vendorEntity, err := vendorVS.Sign(managedTestVendorSAN, managedTestVendorIssuer, binary)
+	if err != nil {
+		t.Fatalf("vendor sign: %v", err)
+	}
+	verifier := d.managedUpdateVerifier(d.Config().AutoUpdate)
+	sv, ok := verifier.(*sigstoreBinaryVerifier)
+	if !ok {
+		t.Fatalf("rotated verifier type = %T, want *sigstoreBinaryVerifier", verifier)
+	}
+	if ok, reason := sv.verifyEntity(customerEntity, hexSHA256(binary)); !ok {
+		t.Errorf("rotated customer binary: want valid, got invalid (%s)", reason)
+	}
+	if ok, _ := sv.verifyEntity(vendorEntity, hexSHA256(binary)); ok {
+		t.Error("rotated vendor binary: want invalid, got valid")
+	}
+
+	restarted := newManagedTestDaemon(t, configPath, true, []UpdateSigner{{SAN: "local@example.com", Issuer: "https://issuer.example"}})
+	restarted.ensureManagedTrustLoaded()
+	restarted.ensureManagedCanonicalLoaded()
+	restarted.managedTrustMu.RLock()
+	restartBlocked := restarted.managedTrustBlocked
+	restartActive := restarted.managedTrustActive
+	restartCanonical := restarted.managedCanonicalActive
+	restarted.managedTrustMu.RUnlock()
+	if restartBlocked || restartActive == nil || !strings.EqualFold(restartActive.Digest, legacy.Digest) {
+		t.Fatalf("restart must reload legacy pair: blocked=%v active=%+v", restartBlocked, restartActive)
+	}
+	if restartCanonical != nil {
+		t.Fatalf("restart must not resurrect canonical: %+v", restartCanonical)
+	}
+	rsv, ok := restarted.managedUpdateVerifier(restarted.Config().AutoUpdate).(*sigstoreBinaryVerifier)
+	if !ok {
+		t.Fatal("restarted verifier must enforce the managed pair")
+	}
+	if ok, reason := rsv.verifyEntity(customerEntity, hexSHA256(binary)); !ok {
+		t.Errorf("restarted customer binary: want valid, got invalid (%s)", reason)
+	}
+	if ok, _ := rsv.verifyEntity(vendorEntity, hexSHA256(binary)); ok {
+		t.Error("restarted vendor binary: want invalid, got valid")
+	}
+
+	// A later canonical application supersedes the legacy record in turn.
+	driveObservationThroughHeartbeat(t, restarted, canonicalEnvelope)
+	restarted.managedTrustMu.RLock()
+	rebBlocked := restarted.managedTrustBlocked
+	rebCanonical := restarted.managedCanonicalActive
+	rebActive := restarted.managedTrustActive
+	restarted.managedTrustMu.RUnlock()
+	if rebBlocked || rebCanonical == nil || rebCanonical.Digest != digest {
+		t.Fatalf("canonical re-application must activate: blocked=%v canonical=%+v", rebBlocked, rebCanonical)
+	}
+	if rebActive != nil {
+		t.Fatalf("canonical re-application must supersede legacy, still active: %+v", rebActive)
+	}
+	if _, err := os.Stat(ManagedUpdatePolicyStatePath(configPath)); err != nil {
+		t.Fatalf("canonical pair not persisted: %v", err)
+	}
+	if _, err := os.Stat(managedUpdateTrustPath(configPath)); !os.IsNotExist(err) {
+		t.Fatalf("superseded legacy record must be removed, stat err=%v", err)
+	}
+
+	// The legacy member consumer (Daemon.Start wiring) rotates back the
+	// same way.
+	driveManagedProjectionThroughHeartbeat(t, restarted, legacy)
+	restarted.managedTrustMu.RLock()
+	memBlocked := restarted.managedTrustBlocked
+	memActive := restarted.managedTrustActive
+	memCanonical := restarted.managedCanonicalActive
+	restarted.managedTrustMu.RUnlock()
+	if memBlocked || memActive == nil || !strings.EqualFold(memActive.Digest, legacy.Digest) {
+		t.Fatalf("legacy member rotation must activate: blocked=%v active=%+v", memBlocked, memActive)
+	}
+	if memCanonical != nil {
+		t.Fatalf("legacy member rotation must supersede canonical: %+v", memCanonical)
 	}
 }
