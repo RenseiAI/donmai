@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // SpanKind is the discriminant for Span variants.
@@ -366,4 +368,132 @@ func UnmarshalSpan(data []byte) (Span, error) {
 	default:
 		return nil, fmt.Errorf("agent: unknown span kind %q", head.Kind)
 	}
+}
+
+// ValidateTraceContext validates a dispatch correlation pair, returning
+// the original bytes when valid, empty/empty for a missing or invalid
+// parent, and parent/empty for a missing or invalid state. Valid input
+// (including separator spaces) is preserved byte-for-byte, never
+// truncated. Correlation only: never credentials, identity or authority.
+func ValidateTraceContext(traceparent, tracestate string) (string, string) {
+	if !validDispatchParent(traceparent) {
+		return "", ""
+	}
+	if !validDispatchState(tracestate) {
+		return traceparent, ""
+	}
+	return traceparent, tracestate
+}
+
+func validDispatchParent(tp string) bool {
+	p := strings.Split(tp, "-")
+	if len(p) != 4 || p[0] != "00" || len(p[1]) != 32 || len(p[2]) != 16 || len(p[3]) != 2 {
+		return false
+	}
+	if !isLowerHex(p[1]) || !isLowerHex(p[2]) {
+		return false
+	}
+	if p[1] == strings.Repeat("0", 32) || p[2] == strings.Repeat("0", 16) {
+		return false
+	}
+	_, err := hex.DecodeString(p[3])
+	return err == nil
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func validDispatchState(ts string) bool {
+	if ts == "" || len(ts) > 512 {
+		return false
+	}
+	for i := 0; i < len(ts); i++ {
+		if ts[i] < 0x20 || ts[i] > 0x7e {
+			return false
+		}
+	}
+	m := strings.Split(ts, ",")
+	if len(m) > 32 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(m))
+	for _, raw := range m {
+		t := strings.Trim(raw, " ")
+		if t == "" || strings.Count(t, "=") != 1 {
+			return false
+		}
+		eq := strings.Index(t, "=")
+		if !validDispatchStateKey(t[:eq]) || !validDispatchStateValue(t[eq+1:]) {
+			return false
+		}
+		if _, dup := seen[t[:eq]]; dup {
+			return false
+		}
+		seen[t[:eq]] = struct{}{}
+	}
+	return true
+}
+
+func validDispatchStateKey(key string) bool {
+	if key == "" || len(key) > 256 {
+		return false
+	}
+	if i := strings.Index(key, "@"); i >= 0 {
+		ten, sys := key[:i], key[i+1:]
+		if strings.Contains(sys, "@") || len(ten) == 0 || len(ten) > 241 || len(sys) == 0 || len(sys) > 14 {
+			return false
+		}
+		if !isKeyStart(ten[0], true) || !isKeyStart(sys[0], false) {
+			return false
+		}
+		for i := 0; i < len(ten); i++ {
+			if !isKeyChar(ten[i]) {
+				return false
+			}
+		}
+		for i := 0; i < len(sys); i++ {
+			if !isKeyChar(sys[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if key[0] < 'a' || key[0] > 'z' {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		if !isKeyChar(key[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isKeyStart(c byte, digitOK bool) bool {
+	if c >= 'a' && c <= 'z' {
+		return true
+	}
+	return digitOK && c >= '0' && c <= '9'
+}
+
+func isKeyChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '*' || c == '/'
+}
+
+func validDispatchStateValue(v string) bool {
+	if v == "" || len(v) > 256 || v[0] == ' ' || v[len(v)-1] == ' ' {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if c := v[i]; c < 0x20 || c > 0x7e || c == ',' || c == '=' {
+			return false
+		}
+	}
+	return true
 }

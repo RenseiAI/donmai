@@ -491,3 +491,86 @@ func TestProcessor_JoinIdentitiesFallbackAndOmission(t *testing.T) {
 		t.Errorf("present join identities not preserved verbatim: %+v", present.Donmai)
 	}
 }
+
+// TestProcessor_DispatchCorrelation drives NewProcessor->Process->Finish:
+// a valid parent is adopted on the root with nesting and joins intact,
+// while malformed parents mint a local trace with no dispatch parent.
+func TestProcessor_DispatchCorrelation(t *testing.T) {
+	t.Parallel()
+	const traceID = "0123456789abcdef0123456789abcdef"
+	const parentID = "0123456789abcdef"
+	t.Run("adopt", func(t *testing.T) {
+		t.Parallel()
+		recorder := &spanRecorder{}
+		now := time.Unix(1_700_000_000, 0)
+		ids := &sequentialIDs{}
+		p, err := NewProcessor(ProcessorConfig{
+			SessionID: "sess-1", OrgID: "org-1", WorkspaceID: "org-1",
+			Traceparent: "00-" + traceID + "-" + parentID + "-01", SessionStorageID: "sto-1", SessionPublicID: "pub-1", TrackerSessionID: "trk-1",
+			Sender: recorder, Now: func() time.Time { return now }, IDGenerator: ids.generate,
+		})
+		if err != nil {
+			t.Fatalf("NewProcessor: %v", err)
+		}
+		llmOut := p.Process(agent.LlmCallEvent{System: "anthropic", UsageSource: agent.LlmUsageProvider})[0].(agent.LlmCallEvent)
+		useOut := p.Process(agent.ToolUseEvent{ToolName: "Read", ToolUseID: "call-1"})[0].(agent.ToolUseEvent)
+		p.Process(agent.ToolResultEvent{ToolUseID: "call-1", Content: "ok"})
+		p.Process(agent.ResultEvent{Success: true})
+		p.Finish("completed", "")
+		spans := recorder.snapshot()
+		if len(spans) != 3 {
+			t.Fatalf("emitted %d spans, want 3", len(spans))
+		}
+		llm, tool, root := spans[0].(agent.LlmCallSpan), spans[1].(agent.ToolSpan), spans[2].(agent.SessionSpan)
+		if root.TraceID != traceID || root.ParentSpanID != parentID {
+			t.Errorf("root %q/%q want %q/%q", root.TraceID, root.ParentSpanID, traceID, parentID)
+		}
+		if llm.TraceID != traceID || llm.ParentSpanID != root.SpanID || tool.TraceID != traceID || tool.ParentSpanID != llm.SpanID {
+			t.Errorf("nesting broken: llm %q/%q tool %q/%q root %q", llm.TraceID, llm.ParentSpanID, tool.TraceID, tool.ParentSpanID, root.SpanID)
+		}
+		if llmOut.TraceID != traceID || useOut.TraceID != traceID {
+			t.Errorf("events not adopted: %q %q", llmOut.TraceID, useOut.TraceID)
+		}
+		if root.Donmai.SessionStorageID != "sto-1" || root.Donmai.SessionPublicID != "pub-1" || root.Donmai.TrackerSessionID != "trk-1" {
+			t.Errorf("joins not preserved: %+v", root.Donmai)
+		}
+	})
+	for _, parent := range []string{
+		"", "00-00000000000000000000000000000000-" + parentID + "-01", "00-" + traceID + "-0000000000000000-01",
+		"00-" + traceID + "-0123456789ABCDEF-01", "01-" + traceID + "-" + parentID + "-01", "00-" + traceID + "-" + parentID + "-0g", "not-a-traceparent",
+	} {
+		parent := parent
+		t.Run("mint/"+parent, func(t *testing.T) {
+			t.Parallel()
+			recorder := &spanRecorder{}
+			now := time.Unix(1_700_000_000, 0)
+			ids := &sequentialIDs{}
+			p, err := NewProcessor(ProcessorConfig{
+				SessionID: "sess-1", OrgID: "org-1", WorkspaceID: "org-1",
+				Traceparent: parent, Sender: recorder, Now: func() time.Time { return now }, IDGenerator: ids.generate,
+			})
+			if err != nil {
+				t.Fatalf("NewProcessor: %v", err)
+			}
+			p.Process(agent.LlmCallEvent{UsageSource: agent.LlmUsageProvider})
+			p.Process(agent.ResultEvent{Success: true})
+			p.Finish("completed", "")
+			var root agent.SessionSpan
+			found := false
+			for _, s := range recorder.snapshot() {
+				if r, ok := s.(agent.SessionSpan); ok {
+					root, found = r, true
+				}
+			}
+			if !found {
+				t.Fatal("no root")
+			}
+			if root.ParentSpanID != "" {
+				t.Errorf("parent %q adopted as %q", parent, root.ParentSpanID)
+			}
+			if !ValidTraceparent("00-"+root.TraceID+"-"+root.SpanID+"-01") || (parent != "" && root.TraceID == traceID) {
+				t.Errorf("bad mint: trace=%q span=%q", root.TraceID, root.SpanID)
+			}
+		})
+	}
+}
