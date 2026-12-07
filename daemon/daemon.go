@@ -4272,21 +4272,21 @@ func (d *Daemon) Update(ctx context.Context) (*UpdateResult, error) {
 // effectiveAutoUpdateConfig). The scheduled tick passes the snapshot it
 // pre-checked so neither a live reload nor a heartbeat landing mid-tick
 // can change the trust root, channel or origin between the pre-check and
-// the Update; the manual door resolves the live config once. fenceSwap
+// the Update; the manual door resolves the live config once. scheduled
 // is true only for the scheduled loop: a fenced swap latches
 // updateSwapApplied so Resume refuses and the restart handoff owns
 // completion. Manual updates leave the latch clear so the retained
 // manual-update contract (swap on disk, daemon draining, explicit resume
 // reopens admission) still holds.
-func (d *Daemon) updateWithConfig(ctx context.Context, autoCfg AutoUpdateConfig, fenceSwap bool) (*UpdateResult, error) {
+func (d *Daemon) updateWithConfig(ctx context.Context, autoCfg AutoUpdateConfig, scheduled bool) (*UpdateResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	attempt, err := d.beginUpdate(ctx)
+	attempt, err := d.beginUpdate(ctx, scheduled)
 	if err != nil {
 		return nil, err
 	}
-	return attempt.runWithConfig(ctx, autoCfg, fenceSwap)
+	return attempt.runWithConfig(ctx, autoCfg, scheduled)
 }
 
 // updateAttempt transfers the one lifecycle lease from synchronous restart
@@ -4298,12 +4298,18 @@ type updateAttempt struct {
 	lease  *lifecycleLease
 }
 
-func (d *Daemon) beginUpdate(ctx context.Context) (*updateAttempt, error) {
+func (d *Daemon) beginUpdate(ctx context.Context, scheduled bool) (*updateAttempt, error) {
 	lease, err := d.claimLifecycle(ctx, lifecycleUpdate)
 	if err != nil {
 		return nil, err
 	}
+	d.lifecycleMu.Lock()
+	wasAccepting := scheduled && d.State() == StateRunning && d.spawner != nil && d.spawner.IsAccepting()
+	d.lifecycleMu.Unlock()
 	if _, err := d.prepareRestartWithLease(ctx, lease); err != nil {
+		if wasAccepting && directOwnedSessionRefusalCount(err) > 0 {
+			d.rollbackScheduledUpdateDrain(lease)
+		}
 		d.releaseLifecycle(lease)
 		return nil, fmt.Errorf("prepare restart before update: %w", err)
 	}
@@ -4317,6 +4323,26 @@ func (d *Daemon) beginUpdate(ctx context.Context) (*updateAttempt, error) {
 	d.setState(StateUpdating)
 	d.lifecycleMu.Unlock()
 	return &updateAttempt{daemon: d, lease: lease}, nil
+}
+
+// rollbackScheduledUpdateDrain restores only admission the scheduled attempt
+// itself closed. The direct-owned check precedes all preparation or fence
+// writes, so there is no stop permission to abandon. Keep the update lease
+// until after rollback so a newer lifecycle operation cannot be undone.
+func (d *Daemon) rollbackScheduledUpdateDrain(lease *lifecycleLease) {
+	// A concurrent shim publication can independently close admission.
+	if !d.shims.publicationMu.TryLock() {
+		return
+	}
+	defer d.shims.publicationMu.Unlock()
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+	if !d.ownsLifecycleLocked(lease) || d.stopGen != nil || d.State() != StateDraining ||
+		d.sessionShimReadinessWithdrawn.Load() || d.updateSwapApplied.Load() {
+		return
+	}
+	d.spawner.Resume()
+	d.setState(StateRunning)
 }
 
 func (a *updateAttempt) finish() {

@@ -371,6 +371,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		ProcessPriority:         daemonProcessPriorityStatus(),
 		SeatBudget:              seatBudgetReportWithQoS(s.daemon.daemonSeatBudget(), s.daemon.daemonSeatQoS()),
 		Confinement:             confinementStatus(),
+		AutoUpdateDeferral:      s.daemon.autoUpdateDeferral(),
 		Timestamp:               time.Now().UTC().Format(time.RFC3339),
 	}
 	writeJSON(w, http.StatusOK, &resp)
@@ -705,7 +706,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// say "update initiated" only after the exact planned-stop authorization is
 	// already safe; an asynchronous preflight would let the caller race a swap or
 	// service-manager action ahead of durability.
-	attempt, err := s.daemon.beginUpdate(r.Context())
+	attempt, err := s.daemon.beginUpdate(r.Context(), false)
 	if err != nil {
 		writeRestartPreflightRefusal(w, err)
 		return

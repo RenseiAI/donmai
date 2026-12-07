@@ -18,8 +18,8 @@ import (
 )
 
 // ErrRestartPreflightRefused reports that a planned service-manager action did
-// not obtain the daemon-owned stop authorization. The daemon remains draining;
-// callers must not stop or restart the service.
+// not obtain the daemon-owned stop authorization. Callers must not stop or
+// restart the service.
 var ErrRestartPreflightRefused = errors.New("daemon: restart preflight refused")
 
 type restartPreparationState string
@@ -105,8 +105,9 @@ func (d *Daemon) prepareRestartWithLease(ctx context.Context, lease *lifecycleLe
 			return afclient.DaemonRestartPreflightResponse{}, restartPreflightCause(afclient.DaemonRestartCauseSettleSessionAdmissions, "settle session admissions", err)
 		}
 		if active, _ := spawner.ActiveSessionCounts(); active != 0 {
-			return afclient.DaemonRestartPreflightResponse{}, restartPreflightError(
-				"%d direct-owned session(s) remain outside session-shim coverage", active,
+			return afclient.DaemonRestartPreflightResponse{}, fmt.Errorf(
+				"%w: %d direct-owned session(s) remain outside session-shim coverage",
+				&restartPreflightStageError{cause: afclient.DaemonRestartCauseDirectOwnedSessions, directOwnedSessions: active}, active,
 			)
 		}
 	}
@@ -405,7 +406,10 @@ func restartPreflightError(format string, args ...any) error {
 // matching message strings. Its own message is exactly the refusal prefix and
 // it unwraps to the sentinel, so the composed error text stays byte-identical
 // to the untyped form.
-type restartPreflightStageError struct{ cause string }
+type restartPreflightStageError struct {
+	cause               string
+	directOwnedSessions int
+}
 
 func (e *restartPreflightStageError) Error() string { return ErrRestartPreflightRefused.Error() }
 func (e *restartPreflightStageError) Unwrap() error { return ErrRestartPreflightRefused }
@@ -423,6 +427,16 @@ func restartPreflightRefusalCause(err error) string {
 		return stage.cause
 	}
 	return afclient.DaemonRestartPreflightRefusalCode
+}
+
+// directOwnedSessionRefusalCount only recognizes the direct-owned stage,
+// not a downstream error wrapped by another preflight stage.
+func directOwnedSessionRefusalCount(err error) int {
+	var stage *restartPreflightStageError
+	if errors.As(err, &stage) && stage.cause == afclient.DaemonRestartCauseDirectOwnedSessions {
+		return stage.directOwnedSessions
+	}
+	return 0
 }
 
 func (d *Daemon) newRestartPreparationID() (string, error) {
