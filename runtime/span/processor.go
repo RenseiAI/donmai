@@ -752,31 +752,12 @@ func ValidTracestate(ts string) bool {
 }
 
 func parseTraceparent(tp string) (traceID, parentID string, ok bool) {
-	parts := strings.Split(tp, "-")
+	validated, _ := agent.ValidateTraceContext(tp, "")
+	if validated == "" {
+		return "", "", false
+	}
+	parts := strings.Split(validated, "-")
 	if len(parts) != 4 {
-		return "", "", false
-	}
-	if parts[0] != "00" {
-		return "", "", false
-	}
-	if !validHexID(parts[1], 16) || !validHexID(parts[2], 8) {
-		return "", "", false
-	}
-	if parts[1] == strings.Repeat("0", 32) || parts[2] == strings.Repeat("0", 16) {
-		return "", "", false
-	}
-	// Flags are an opaque 1-byte field: any two hex digits carry
-	// correlation (00 unsampled, 01 sampled, 03 sampled with a random
-	// trace id, and future flag assignments). Reject only malformed
-	// values so a valid sampled context is never dropped.
-	if len(parts[3]) != 2 {
-		return "", "", false
-	}
-	if _, err := hex.DecodeString(parts[3]); err != nil {
-		return "", "", false
-	}
-	// Lowercase canonical.
-	if parts[1] != strings.ToLower(parts[1]) || parts[2] != strings.ToLower(parts[2]) {
 		return "", "", false
 	}
 	return parts[1], parts[2], true

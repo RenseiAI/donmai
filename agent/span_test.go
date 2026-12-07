@@ -394,3 +394,56 @@ func TestSpan_JoinKeysOmittedWhenAbsent(t *testing.T) {
 		}
 	}
 }
+
+// TestValidateTraceContext pins byte preservation and every rejection
+// class: valid pairs round-trip, malformed parents yield empty/empty,
+// and missing/malformed states yield parent/empty without truncation.
+func TestValidateTraceContext(t *testing.T) {
+	t.Parallel()
+	parent := "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+	for _, state := range []string{"vendor=value", "a=1, b=2", "a=1 , b=2", "tenant@system=value", "a=hello world"} {
+		if gp, gs := ValidateTraceContext(parent, state); gp != parent || gs != state {
+			t.Errorf("preserve (%q,%q) got (%q,%q)", parent, state, gp, gs)
+		}
+	}
+	for _, f := range []string{"00", "01", "02", "09", "ff", "FF"} {
+		p := "00-0123456789abcdef0123456789abcdef-0123456789abcdef-" + f
+		if gp, gs := ValidateTraceContext(p, "vendor=value"); gp != p || gs != "vendor=value" {
+			t.Errorf("flags %q got (%q,%q)", f, gp, gs)
+		}
+	}
+	const tid = "0123456789abcdef0123456789abcdef"
+	const pid = "0123456789abcdef"
+	for _, p := range []string{
+		"", "00-00000000000000000000000000000000-" + pid + "-01", "00-" + tid + "-0000000000000000-01",
+		"00-0123456789ABCDEF0123456789ABCDEF-" + pid + "-01", "00-" + tid + "-0123456789ABCDEF-01",
+		"01-" + tid + "-" + pid + "-01", "00-" + tid + "-" + pid + "-0", "00-" + tid + "-" + pid + "-000",
+		"00-" + tid + "-" + pid + "-0g", "00-" + tid + "-" + pid + "-gg", "00-abc-" + pid + "-01", "not-a-traceparent",
+	} {
+		if gp, gs := ValidateTraceContext(p, "vendor=value"); gp != "" || gs != "" {
+			t.Errorf("parent %q got (%q,%q), want empty", p, gp, gs)
+		}
+	}
+	mk := func(n int) string {
+		p := make([]string, n)
+		for i := range p {
+			p[i] = "k" + string(rune('a'+i/26)) + string(rune('a'+i%26)) + "=v"
+		}
+		return strings.Join(p, ",")
+	}
+	at512 := "a=" + strings.Repeat("x", 256) + ",k=" + strings.Repeat("y", 251)
+	over512 := at512 + "y"
+	for _, s := range []string{
+		"", "a=1,,b=2", ",a=1", "a=1,", "a=1, ,b=2", "a=1,a=2", "a=\x01b", "a=\x7fb", "a=\xff",
+		"A=1", "1a=1", "=1", "a b=1", "tenant@=1", "a=", "a=b=c", "a= 1", mk(33), over512,
+	} {
+		if gp, gs := ValidateTraceContext(parent, s); gp != parent || gs != "" {
+			t.Errorf("state %q got (%q,%q), want (%q,\"\")", s, gp, gs, parent)
+		}
+	}
+	for _, s := range []string{mk(32), at512, "a=1,b=1", "0t@sys=value", "t@a=value"} {
+		if gp, gs := ValidateTraceContext(parent, s); gp != parent || gs != s {
+			t.Errorf("valid state %q got (%q,%q)", s, gp, gs)
+		}
+	}
+}
