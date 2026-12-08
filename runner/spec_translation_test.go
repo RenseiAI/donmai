@@ -919,9 +919,12 @@ func TestCodexReadOnlyResearchSession_RunnerListsKeepAReadOnlyShell(t *testing.T
 				for _, path := range deniedPaths {
 					filesystem[path] = "none"
 				}
-				wantConfig := map[string]any{"permissions": map[string]any{profileID: map[string]any{
-					"extends": ":read-only", "network": map[string]any{"enabled": false}, "filesystem": filesystem,
-				}}}
+				wantConfig := map[string]any{
+					"default_permissions": profileID,
+					"permissions": map[string]any{profileID: map[string]any{
+						"extends": ":read-only", "network": map[string]any{"enabled": false}, "filesystem": filesystem,
+					}},
+				}
 				for method, params := range map[string]map[string]any{"thread/start": plan.ThreadStart, "thread/resume": plan.ThreadResume} {
 					if got := params["config"]; !reflect.DeepEqual(got, wantConfig) {
 						t.Errorf("%s config = %#v\nwant %#v (the shell tool stays on)", method, got, wantConfig)

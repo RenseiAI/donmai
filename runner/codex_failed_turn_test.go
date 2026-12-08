@@ -404,3 +404,47 @@ func TestRun_NonProviderTerminalKeepsFailureTransition(t *testing.T) {
 		})
 	}
 }
+
+// TestRun_CodexLaunchParamRejectionNamesParameterInTerminalReason verifies that
+// when Codex rejects launch parameters on a turn failure (e.g. a workspace
+// requirements parameter rejection annotated by the Codex harness), the
+// session's terminal reason (res.Error) preserves the rejected parameter name.
+func TestRun_CodexLaunchParamRejectionNamesParameterInTerminalReason(t *testing.T) {
+	t.Parallel()
+	const launchErr = "failed to load workspace requirements: invalid input parameter (rejected launch parameters: config.default_permissions, config.permissions; sent thread/start=[approvalPolicy, config.permissions, cwd, model, permissions, serviceName]; sent turn/start=[approvalPolicy, cwd, model, permissions])"
+
+	h := newRunnerHarness(t)
+	base, err := stub.New()
+	if err != nil {
+		t.Fatalf("stub.New: %v", err)
+	}
+	hp, ok := base.(agent.HarnessProvider)
+	if !ok {
+		t.Fatal("stub provider does not satisfy HarnessProvider")
+	}
+	provider := &evidenceProvider{
+		HarnessProvider: hp,
+		spawnHandle:     newCodexFailedTurnHandle("", []string{launchErr}, "turn_failed"),
+	}
+	reg := NewRegistry()
+	if err := reg.Register(provider); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	h.runner.registry = reg
+	qw := h.queuedWork("CODEX-LAUNCH-PARAM")
+	qw.WorkType = "research"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := h.runner.Run(ctx, qw)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res == nil || res.Status != "failed" || res.FailureMode != FailureProviderError {
+		t.Fatalf("got result %+v; want failed provider-error", res)
+	}
+	for _, want := range []string{"config.default_permissions", "config.permissions", "permissions"} {
+		if !strings.Contains(res.Error, want) {
+			t.Errorf("terminal reason res.Error = %q; must name rejected parameter %q", res.Error, want)
+		}
+	}
+}

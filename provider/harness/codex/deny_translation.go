@@ -446,6 +446,13 @@ func (p denyPlan) threadConfig() map[string]any {
 		for _, path := range p.readDenyPaths {
 			filesystem[path] = "none"
 		}
+		// Codex requires default_permissions whenever a config layer defines
+		// [permissions] profiles. thread/start's request-level `permissions`
+		// param satisfies initial thread creation, but ChatGPT OAuth turns
+		// reload workspace requirements from the thread config layer alone
+		// and fail with "failed to load workspace requirements: invalid input
+		// parameter" if default_permissions is omitted.
+		config["default_permissions"] = codexReadShellProfileID
 		config["permissions"] = map[string]any{codexReadShellProfileID: map[string]any{
 			"extends":    ":read-only",
 			"network":    map[string]any{"enabled": false},

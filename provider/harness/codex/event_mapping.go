@@ -48,6 +48,10 @@ type mapperState struct {
 	// now overrides the wall clock for buffering durations; nil reads
 	// time.Now. Tests inject a fake clock.
 	now func() time.Time
+	// launchParams records the non-secret parameter keys sent on thread/start
+	// (or thread/resume) and turn/start so a launch-parameter turn failure
+	// names the rejected parameter in the session's terminal reason.
+	launchParams launchParamSummary
 }
 
 // mapNotification translates one inbound JSON-RPC notification into
@@ -351,6 +355,8 @@ func mapTurnCompleted(params json.RawMessage, state *mapperState, raw any) []age
 		errMsg := p.Turn.Error.Message
 		if errMsg == "" {
 			errMsg = "Turn failed"
+		} else {
+			errMsg = annotateLaunchTurnFailure(errMsg, state.launchParams)
 		}
 		subtype := p.Turn.Error.CodexErrorInfo
 		if subtype == "" {

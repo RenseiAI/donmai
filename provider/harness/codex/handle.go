@@ -312,6 +312,8 @@ func (h *Handle) start(ctx context.Context, plan SpawnPlan, resumeThreadID strin
 	}
 	h.denyNotice = plan.denyNotice
 
+	var threadMethod string
+	var threadParams map[string]any
 	if resumeThreadID != "" {
 		h.client.Subscribe(resumeThreadID, provisionalSub)
 		h.idMu.Lock()
@@ -320,6 +322,8 @@ func (h *Handle) start(ctx context.Context, plan SpawnPlan, resumeThreadID strin
 		params := threadResumeParams(resumeThreadID, denyPlan{})
 		maps.Copy(params, plan.ThreadResume)
 		params["threadId"] = resumeThreadID
+		threadMethod = "thread/resume"
+		threadParams = params
 		if _, err := h.client.RequestWithRetry(ctx, "thread/resume", params, h.rpcTimeout); err != nil {
 			h.client.Unsubscribe(resumeThreadID)
 			// A rejected resume is not a fresh spawn: when the backend
@@ -333,12 +337,14 @@ func (h *Handle) start(ctx context.Context, plan SpawnPlan, resumeThreadID strin
 			if isThreadNotFoundResumeError(err) {
 				return fmt.Errorf("%w: codex thread %q does not exist or has no resumable history: %w", agent.ErrSessionNotFound, resumeThreadID, err)
 			}
-			return fmt.Errorf("thread/resume: %w", err)
+			return annotateLaunchRPCError("thread/resume", params, nil, err)
 		}
 	} else {
+		threadMethod = "thread/start"
+		threadParams = plan.ThreadStart
 		raw, err := h.client.RequestWithRetry(ctx, "thread/start", plan.ThreadStart, h.rpcTimeout)
 		if err != nil {
-			return fmt.Errorf("thread/start: %w", err)
+			return annotateLaunchRPCError("thread/start", plan.ThreadStart, nil, err)
 		}
 		var resp struct {
 			Thread struct {
@@ -380,8 +386,9 @@ func (h *Handle) start(ctx context.Context, plan SpawnPlan, resumeThreadID strin
 	// First turn — fill in threadId now that we have it.
 	turnParams := plan.TurnStart
 	turnParams["threadId"] = h.SessionID()
+	h.state.launchParams = summarizeLaunchParams(threadMethod, threadParams, turnParams)
 	if _, err := h.client.RequestWithRetry(ctx, "turn/start", turnParams, h.rpcTimeout); err != nil {
-		return fmt.Errorf("turn/start: %w", err)
+		return annotateLaunchRPCError("turn/start", threadParams, turnParams, err)
 	}
 
 	// Context-notice tail: the thread's rollout file carries the token_count
