@@ -18,6 +18,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/agent/present"
+	spanruntime "github.com/RenseiAI/donmai/runtime/span"
 )
 
 // Default values for [Config]. Exposed so callers can tune individual
@@ -144,7 +145,11 @@ type Config struct {
 	CredentialProvider CredentialProvider
 
 	// Traceparent and Tracestate carry the optional dispatch W3C trace context.
-	// Empty values omit the corresponding request headers.
+	// Each field is emitted only when it passes validation
+	// (spanruntime.ValidTraceparent / spanruntime.ValidTracestate); a
+	// malformed or absent field is omitted while the event still sends.
+	// Runner sanitizing covers the consumer boundary; poster validation
+	// covers direct embedders.
 	Traceparent string
 	Tracestate  string
 
@@ -585,6 +590,12 @@ type payload struct {
 // provider may have a fresher token than our cached one — the next
 // attempt re-resolves credentials before sending.
 func (p *Poster) postActivity(ctx context.Context, body payload) error {
+	client := p.cfg.client()
+	if client.Timeout <= 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultHTTPTimeout)
+		defer cancel()
+	}
 	creds := p.cfg.credentials(ctx)
 	wireBody := activityPayload{
 		WorkerID: creds.WorkerID,
@@ -600,16 +611,16 @@ func (p *Poster) postActivity(ctx context.Context, body payload) error {
 		return fmt.Errorf("new request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if p.cfg.Traceparent != "" {
+	if spanruntime.ValidTraceparent(p.cfg.Traceparent) {
 		req.Header.Set("traceparent", p.cfg.Traceparent)
 	}
-	if p.cfg.Tracestate != "" {
+	if spanruntime.ValidTracestate(p.cfg.Tracestate) {
 		req.Header.Set("tracestate", p.cfg.Tracestate)
 	}
 	if creds.AuthToken != "" {
 		req.Header.Set("Authorization", "Bearer "+creds.AuthToken)
 	}
-	resp, err := p.cfg.client().Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("post: %w", err)
 	}
@@ -637,6 +648,12 @@ func (p *Poster) maybePostRunning(ctx context.Context) {
 	if !p.runningPosted.CompareAndSwap(false, true) {
 		return
 	}
+	client := p.cfg.client()
+	if client.Timeout <= 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultHTTPTimeout)
+		defer cancel()
+	}
 	creds := p.cfg.credentials(ctx)
 	body, err := json.Marshal(map[string]string{
 		"status":   "running",
@@ -655,16 +672,16 @@ func (p *Poster) maybePostRunning(ctx context.Context) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if p.cfg.Traceparent != "" {
+	if spanruntime.ValidTraceparent(p.cfg.Traceparent) {
 		req.Header.Set("traceparent", p.cfg.Traceparent)
 	}
-	if p.cfg.Tracestate != "" {
+	if spanruntime.ValidTracestate(p.cfg.Tracestate) {
 		req.Header.Set("tracestate", p.cfg.Tracestate)
 	}
 	if creds.AuthToken != "" {
 		req.Header.Set("Authorization", "Bearer "+creds.AuthToken)
 	}
-	resp, err := p.cfg.client().Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		p.cfg.logger().Debug("status=running post failed",
 			"sessionId", p.cfg.SessionID, "err", err)

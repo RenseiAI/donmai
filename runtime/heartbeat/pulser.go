@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	spanruntime "github.com/RenseiAI/donmai/runtime/span"
 )
 
 // DefaultInterval is the per-session heartbeat cadence. Aligned with
@@ -39,6 +41,12 @@ const DefaultStrikesUntilLost = 3
 // fail-fast fuse: a headless agent burning tokens without ownership should
 // stop promptly.
 const SessionClassInteractive = "interactive"
+
+// DefaultHTTPTimeout bounds one lock-refresh attempt when the resolved
+// client has no positive timeout (an injected zero-timeout client or the
+// unbounded default). The bound derives from the incoming tick context,
+// so earlier caller cancellation still wins.
+const DefaultHTTPTimeout = 5 * time.Second
 
 // DefaultMaxAttemptsPerTick is the HTTP retry budget for one tick.
 // Mirrors apiRequestWithError in afclient/retry.go (3 attempts with
@@ -93,7 +101,11 @@ type Config struct {
 	// httptest.Server without auth).
 	AuthToken string
 	// Traceparent and Tracestate carry the dispatch W3C trace context.
-	// Empty values omit the corresponding request headers.
+	// Each field is emitted only when it passes validation
+	// (spanruntime.ValidTraceparent / spanruntime.ValidTracestate); a
+	// malformed or absent field is omitted while the refresh still sends.
+	// Runner sanitizing covers the consumer boundary; pulser validation
+	// covers direct embedders.
 	Traceparent string
 	Tracestate  string
 	// SessionClass is the runtime session-class discriminator stamped on
@@ -950,6 +962,12 @@ func (e *lockRefreshStatusError) Error() string { return e.msg }
 // body (some operator-mode deployments respond 204) — the request landed
 // but there is nothing to decode.
 func (p *Pulser) postRefresh(ctx context.Context, ack string, dead []DeadLetteredInject) (*refreshResponse, error) {
+	client := p.cfg.client()
+	if client.Timeout <= 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultHTTPTimeout)
+		defer cancel()
+	}
 	creds := p.cfg.credentials(ctx)
 	body, err := json.Marshal(refreshRequest{
 		WorkerID:            creds.WorkerID,
@@ -967,16 +985,16 @@ func (p *Pulser) postRefresh(ctx context.Context, ack string, dead []DeadLettere
 		return nil, fmt.Errorf("new request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if p.cfg.Traceparent != "" {
+	if spanruntime.ValidTraceparent(p.cfg.Traceparent) {
 		req.Header.Set("traceparent", p.cfg.Traceparent)
 	}
-	if p.cfg.Tracestate != "" {
+	if spanruntime.ValidTracestate(p.cfg.Tracestate) {
 		req.Header.Set("tracestate", p.cfg.Tracestate)
 	}
 	if creds.AuthToken != "" {
 		req.Header.Set("Authorization", "Bearer "+creds.AuthToken)
 	}
-	resp, err := p.cfg.client().Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("post: %w", err)
 	}
