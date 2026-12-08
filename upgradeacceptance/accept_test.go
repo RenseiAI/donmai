@@ -838,15 +838,8 @@ func TestDirectOwnedPreflight(t *testing.T) {
 		if refusal.Code != afclient.DaemonRestartPreflightRefusalCode {
 			t.Fatalf("preflight refusal code = %q, want %q", refusal.Code, afclient.DaemonRestartPreflightRefusalCode)
 		}
-		// The uncovered-direct-owned stage has no assigned stage token:
-		// it raises the untyped refusal, and the route's typed writer
-		// carries the closed top-level code through as the cause. An
-		// empty cause would mean the refusal came from a daemon older
-		// than the cause registry — not this build — and any other
-		// token would name a different stage (fence, registry, or
-		// lifecycle) than the direct-owned count under test.
-		if refusal.Cause != afclient.DaemonRestartPreflightRefusalCode {
-			t.Fatalf("preflight refusal cause = %q, want the closed top-level code %q (the uncovered-direct-owned stage)", refusal.Cause, afclient.DaemonRestartPreflightRefusalCode)
+		if refusal.Cause != afclient.DaemonRestartCauseDirectOwnedSessions {
+			t.Fatalf("preflight refusal cause = %q, want %q", refusal.Cause, afclient.DaemonRestartCauseDirectOwnedSessions)
 		}
 	}
 

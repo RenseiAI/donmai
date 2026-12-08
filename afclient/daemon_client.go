@@ -117,8 +117,16 @@ type DaemonStatusResponse struct {
 	// and why not when it proves a partial one. Nil against a daemon
 	// older than this field.
 	Confinement *ConfinementStatus `json:"confinement,omitempty"`
+	// AutoUpdateDeferral reports a scheduled update deferred by active direct-owned sessions.
+	AutoUpdateDeferral *DaemonAutoUpdateDeferral `json:"autoUpdateDeferral,omitempty"`
 	// Timestamp is the RFC3339 time of this snapshot.
 	Timestamp string `json:"timestamp"`
+}
+
+// DaemonAutoUpdateDeferral describes why the latest scheduled update was deferred.
+type DaemonAutoUpdateDeferral struct {
+	Cause               string `json:"cause"`
+	DirectOwnedSessions int    `json:"directOwnedSessions"`
 }
 
 // ConfinementStatus is the additive OS-confinement posture for status and
@@ -430,6 +438,7 @@ const (
 	DaemonRestartCauseFenceRefused                                     = "restart_fence_refused"
 	DaemonRestartCauseAcquireLifecycle                                 = "acquire_lifecycle"
 	DaemonRestartCauseSettleSessionAdmissions                          = "settle_session_admissions"
+	DaemonRestartCauseDirectOwnedSessions                              = "direct_owned_sessions"
 	DaemonRestartCauseRevalidateCachedPreparedAuthorization            = "revalidate_cached_prepared_authorization"
 	DaemonRestartCauseRevalidateCachedNotRequiredAuthorization         = "revalidate_cached_not_required_authorization"
 	DaemonRestartCausePersistLocalPreparation                          = "persist_local_preparation"

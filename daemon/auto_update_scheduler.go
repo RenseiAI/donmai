@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/RenseiAI/donmai/afclient"
 )
 
 // auto_update_scheduler.go — the opt-in scheduled-update loop.
@@ -30,7 +32,9 @@ import (
 //	up-to-date manifest     no lifecycle step   running (never drained)
 //	pre-check failure       check failed        running (never drained,
 //	                                            no Update entered)
-//	preflight refused       Update refused      draining (explicit resume required)
+//	direct-owned sessions   Update deferred     restores admission if this tick
+//	                                            closed it, retries next tick
+//	other preflight refusal Update refused      draining (explicit resume required)
 //	Update-phase timeout/   Update error        draining (explicit resume required)
 //	failure                   after entering Update
 //	verification failed     swap refused        draining (explicit resume required)
@@ -39,8 +43,9 @@ import (
 //	                        scheduler takes     scheduler takes no further
 //	                        no further ticks    ticks (applied flag)
 //
-// A failed or refused attempt never resumes: finish leaves the daemon
-// draining, so a failure cannot silently undo a deliberate drain.
+// Only a direct-owned-session refusal can roll back the scheduler's own
+// drain. It happens before any restart preparation or fence is written.
+// A deliberate pause or drain is never reopened by an update attempt.
 //
 // The loop is owned by Start/Stop: Start constructs it (opted-in configs
 // only) and Stop cancels its context and joins the goroutine, so every
@@ -145,6 +150,8 @@ type autoUpdateScheduler struct {
 	// owns completion, so further ticks stop instead of re-applying the
 	// same release against the old running version.
 	applied atomic.Bool
+	// deferral is an immutable snapshot for the status endpoint.
+	deferral atomic.Pointer[afclient.DaemonAutoUpdateDeferral]
 }
 
 // startAutoUpdateScheduler constructs and starts the scheduled-update loop
@@ -307,6 +314,7 @@ func (s *autoUpdateScheduler) attemptOnce() {
 	}
 	if manifest == nil {
 		// Up-to-date: no lifecycle transition, the machine never drains.
+		s.deferral.Store(nil)
 		return
 	}
 	// Reuse the pre-checked snapshot so neither a live reload nor a
@@ -316,10 +324,17 @@ func (s *autoUpdateScheduler) attemptOnce() {
 	// checkAutoUpdateRelease), so the attempt deadline only bounds the
 	// network half.
 	result, err := d.updateWithConfig(ctx, autoCfg, true)
+	if count := directOwnedSessionRefusalCount(err); count > 0 {
+		deferral := &afclient.DaemonAutoUpdateDeferral{
+			Cause: afclient.DaemonRestartCauseDirectOwnedSessions, DirectOwnedSessions: count,
+		}
+		s.deferral.Store(deferral)
+		slog.Warn("daemon: scheduled auto-update deferred; will retry on next tick",
+			"cause", deferral.Cause, "direct_owned_sessions", count)
+		return
+	}
+	s.deferral.Store(nil)
 	if err != nil {
-		// Update leaves the daemon draining on every exit path; never
-		// resume here — a failed attempt must not silently abandon a
-		// deliberately drained host.
 		slog.Warn("daemon: scheduled auto-update failed; daemon remains draining", "error", err)
 		return
 	}
@@ -353,6 +368,16 @@ func (s *autoUpdateScheduler) attemptOnce() {
 		slog.Info("daemon: scheduled auto-update applied; requesting restart", "version", result.Version)
 		d.requestAutoUpdateRestart()
 	}
+}
+
+func (d *Daemon) autoUpdateDeferral() *afclient.DaemonAutoUpdateDeferral {
+	d.lifecycleMu.Lock()
+	scheduler := d.autoUpdateScheduler
+	d.lifecycleMu.Unlock()
+	if scheduler == nil {
+		return nil
+	}
+	return scheduler.deferral.Load()
 }
 
 // checkAutoUpdateRelease fetches the version manifest through the

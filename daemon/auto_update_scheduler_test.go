@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -662,34 +663,97 @@ func TestAutoUpdateScheduler_NewerReleaseReachesRealUpdateFailsClosed(t *testing
 	}
 }
 
-func TestAutoUpdateScheduler_PreflightRefusalBlocksBinaryFetch(t *testing.T) {
-	probe := newUpdateProbeServer(t, "9.9.9", []byte("new-binary"), "not-a-bundle")
-	d := newRestartTestDaemon(t, nil)
-	d.opts.Version = "0.1.0"
-	d.config = &Config{AutoUpdate: AutoUpdateConfig{
-		Channel: ChannelStable, Schedule: ScheduleNightly, Scheduled: true, DrainTimeoutSeconds: 1,
-		CDNBase: probe.srv.URL,
-		Signers: []UpdateSigner{
-			{SAN: "releases@example.com", Issuer: "https://issuer.example"},
-		},
-	}}
-	d.spawner.mu.Lock()
-	d.spawner.sessions["direct"] = &spawnedSession{
-		handle: SessionHandle{SessionID: "direct"}, spec: SessionSpec{SessionID: "direct"},
-	}
-	d.spawner.mu.Unlock()
-	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	s.ctx = ctx
-	s.attemptOnce()
-	// The pre-check still ran (one manifest fetch), but preflight refused
-	// before any binary download.
-	if got := probe.manifestHits.Load(); got != 1 {
-		t.Fatalf("manifest checks = %d, want exactly the pre-check", got)
-	}
-	if got := probe.binaryHits.Load(); got != 0 {
-		t.Fatalf("binary downloads = %d, want 0 (preflight refused)", got)
+func TestAutoUpdateScheduler_PreflightRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		initial      State
+		count        int
+		otherRefusal bool
+		want         State
+	}{
+		{name: "direct sessions resume and retry", initial: StateRunning, count: 2, want: StateRunning},
+		{name: "existing drain stays closed", initial: StateDraining, count: 1, want: StateDraining},
+		{name: "existing pause stays closed", initial: StatePaused, count: 1, want: StateDraining},
+		{name: "other refusal stays closed", initial: StateRunning, otherRefusal: true, want: StateDraining},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := newUpdateProbeServer(t, "9.9.9", []byte("new-binary"), "not-a-bundle")
+			d := newRestartTestDaemon(t, nil)
+			d.opts.Version = "0.1.0"
+			d.config = &Config{AutoUpdate: AutoUpdateConfig{
+				Channel: ChannelStable, Schedule: ScheduleNightly, Scheduled: true, DrainTimeoutSeconds: 1,
+				CDNBase: probe.srv.URL,
+				Signers: []UpdateSigner{{SAN: "releases@example.com", Issuer: "https://issuer.example"}},
+			}}
+			d.setState(tc.initial)
+			if tc.initial != StateRunning {
+				d.spawner.Pause()
+			}
+			for i := range tc.count {
+				id := fmt.Sprintf("direct-%d", i)
+				d.spawner.sessions[id] = &spawnedSession{handle: SessionHandle{SessionID: id}, spec: SessionSpec{SessionID: id}}
+			}
+			if tc.otherRefusal {
+				d.shims.restartID = func() (string, error) { return "", errors.New("entropy unavailable") }
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}, ctx: ctx}
+			d.autoUpdateScheduler = s
+			logs, restore := captureSlog(t)
+			defer restore()
+			s.attemptOnce()
+			if got := probe.manifestHits.Load(); got != 1 {
+				t.Errorf("manifest checks = %d, want only the pre-check", got)
+			}
+			if got := probe.binaryHits.Load(); got != 0 {
+				t.Errorf("binary downloads = %d, want 0 on refusal", got)
+			}
+			if got := d.State(); got != tc.want {
+				t.Errorf("state after refusal = %q, want %q", got, tc.want)
+			}
+			if got := d.spawner.IsAccepting(); got != (tc.want == StateRunning) {
+				t.Errorf("accepting after refusal = %t, want %t", got, tc.want == StateRunning)
+			}
+			checkStatus := func(wantCount int) {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				NewServer(d).httpd.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/daemon/status", nil))
+				var status struct {
+					AutoUpdateDeferral *struct {
+						Cause               string
+						DirectOwnedSessions int
+					}
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &status); rec.Code != http.StatusOK || err != nil {
+					t.Fatalf("status = %d, decode error = %v", rec.Code, err)
+				}
+				got := status.AutoUpdateDeferral
+				if wantCount == 0 {
+					if got != nil {
+						t.Errorf("unexpected auto-update deferral: %+v", got)
+					}
+				} else if got == nil || got.Cause != "direct_owned_sessions" || got.DirectOwnedSessions != wantCount {
+					t.Errorf("auto-update deferral = %+v, want direct_owned_sessions with count %d", got, wantCount)
+				}
+			}
+			checkStatus(tc.count)
+			if tc.count > 0 {
+				for _, field := range []string{`"cause":"direct_owned_sessions"`, fmt.Sprintf(`"direct_owned_sessions":%d`, tc.count)} {
+					if !strings.Contains(string(logs.snapshot()), field) {
+						t.Errorf("scheduled refusal log missing %s", field)
+					}
+				}
+			}
+			if tc.want == StateRunning {
+				clear(d.spawner.sessions)
+				s.attemptOnce()
+				if got := probe.binaryHits.Load(); got != 1 {
+					t.Errorf("binary downloads after sessions finish = %d, want 1 on next tick", got)
+				}
+				checkStatus(0)
+			}
+		})
 	}
 }
 
