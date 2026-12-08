@@ -569,7 +569,10 @@ func TestCodexResearchCardExactLists_WireKeepsAReadOnlyShell(t *testing.T) {
 				}
 				return
 			}
-			want := map[string]any{"permissions": wantCredentialProfile(cwd)}
+			want := map[string]any{
+				"default_permissions": codexReadShellProfileID,
+				"permissions":         wantCredentialProfile(cwd),
+			}
 			for _, method := range []string{"thread/start", "thread/resume"} {
 				sent := recordedParams(fs, method)
 				if len(sent) != 1 {
@@ -979,6 +982,7 @@ func TestCodexBareBashDeny_ShellDependsOnHowTheListsAdmitReading(t *testing.T) {
 				profiles, _ := config["permissions"].(map[string]any)
 				profile, _ := profiles[codexReadShellProfileID].(map[string]any)
 				viaProfile := plan.ThreadStart["permissions"] == codexReadShellProfileID && plan.TurnStart["permissions"] == codexReadShellProfileID &&
+					config["default_permissions"] == codexReadShellProfileID &&
 					profile["extends"] == ":read-only" && reflect.DeepEqual(profile["network"], map[string]any{"enabled": false})
 				if shellOff || (!legacy && !viaProfile) {
 					t.Errorf("thread/start %v, turn/start %v; want the shell on under read-only without network", plan.ThreadStart, plan.TurnStart)
@@ -989,5 +993,79 @@ func TestCodexBareBashDeny_ShellDependsOnHowTheListsAdmitReading(t *testing.T) {
 				t.Errorf("config %v; want the shell tool off", plan.ThreadStart["config"])
 			}
 		})
+	}
+}
+
+// TestCodexResearchCard_ConfigPermissionsSetsDefaultPermissions pins the
+// Codex config invariant across every host OS (via newSpawnPlanOn("darwin")):
+// whenever thread/start or thread/resume defines config.permissions, it MUST
+// also set config.default_permissions to the same profile id, and turn/start
+// must select that profile with permissions and no conflicting sandboxPolicy.
+// Without default_permissions, ChatGPT OAuth turns fail workspace-requirements
+// reload with "failed to load workspace requirements: invalid input parameter".
+func TestCodexResearchCard_ConfigPermissionsSetsDefaultPermissions(t *testing.T) {
+	t.Parallel()
+	// Representative research-card deny surface (credential read baseline +
+	// code-authoring denies).
+	researchDeny := []string{
+		"Read(/srv/**/.env*)", "Read(/home/**/.env*)", "Read(/root/**/.env*)",
+		"Read(/srv/**/.aws/**)", "Read(/home/**/.aws/**)", "Read(/root/**/.aws/**)",
+		"Read(/srv/**/.azure/**)", "Read(/home/**/.azure/**)",
+		"Read(/srv/**/.gcp/**)", "Read(/home/**/.gcp/**)",
+		"Read(/srv/**/.config/gcloud/**)", "Read(/home/**/.config/gcloud/**)",
+		"Read(/srv/**/.config/gh/**)", "Read(/home/**/.config/gh/**)",
+		"Read(/srv/**/.ssh/**)", "Read(/home/**/.ssh/**)", "Read(/root/**/.ssh/**)",
+		"Read(/srv/**/.netrc)", "Read(/home/**/.netrc)",
+		"Read(/etc/passwd)", "Read(/etc/shadow)",
+		"Bash(gh secret*)", "Bash(gh auth token*)", "Bash(gh auth status*)",
+		"Bash(env)", "Bash(printenv*)", "Bash(set)",
+		"WebFetch(domain:169.254.169.254)", "WebFetch(domain:metadata.google.internal)", "WebFetch(domain:100.100.100.200)",
+		"Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "Task", "Agent",
+	}
+	spec := agent.Spec{
+		Cwd:          "/tmp/wt",
+		Model:        "gpt-6.2-sol",
+		Effort:       agent.EffortHigh,
+		Prompt:       "research the question",
+		SandboxLevel: agent.SandboxWorkspaceWrite,
+		Autonomous:   true,
+		PermissionConfig: &agent.PermissionConfig{
+			DisallowPatterns: researchDeny,
+		},
+	}
+	plan := newSpawnPlanOn(spec, "darwin")
+	if plan.DenyErr != nil {
+		t.Fatalf("DenyErr = %v", plan.DenyErr)
+	}
+	for method, params := range map[string]map[string]any{
+		"thread/start":  plan.ThreadStart,
+		"thread/resume": plan.ThreadResume,
+	} {
+		cfg, ok := params["config"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s config missing: %#v", method, params)
+		}
+		if got := cfg["default_permissions"]; got != codexReadShellProfileID {
+			t.Errorf("%s config.default_permissions = %v, want %q (Codex rejects [permissions] without default_permissions on OAuth turn reload)", method, got, codexReadShellProfileID)
+		}
+		profiles, ok := cfg["permissions"].(map[string]any)
+		if !ok || profiles[codexReadShellProfileID] == nil {
+			t.Errorf("%s config.permissions missing %q: %#v", method, codexReadShellProfileID, cfg["permissions"])
+		}
+		if got := params["permissions"]; got != codexReadShellProfileID {
+			t.Errorf("%s permissions = %v, want %q", method, got, codexReadShellProfileID)
+		}
+		if _, hasSandbox := params["sandbox"]; hasSandbox {
+			t.Errorf("%s sent sandbox alongside permissions: %#v", method, params)
+		}
+	}
+	if got := plan.TurnStart["permissions"]; got != codexReadShellProfileID {
+		t.Errorf("turn/start permissions = %v, want %q", got, codexReadShellProfileID)
+	}
+	if _, hasPolicy := plan.TurnStart["sandboxPolicy"]; hasPolicy {
+		t.Errorf("turn/start sent sandboxPolicy alongside permissions: %#v", plan.TurnStart)
+	}
+	if got := plan.TurnStart["effort"]; got != string(agent.EffortHigh) {
+		t.Errorf("turn/start effort = %v, want %q", got, agent.EffortHigh)
 	}
 }
