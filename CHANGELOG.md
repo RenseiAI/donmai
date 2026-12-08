@@ -8,6 +8,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
+No unreleased changes.
+
+## v0.73.30 — 2026-12-08
+
 ### Fixes
 
 - Codex: read-only research sessions using the `donmai-read-shell` permission profile now also set `config.default_permissions = "donmai-read-shell"` on `thread/start` and `thread/resume`. Codex requires `default_permissions` whenever a config layer defines `[permissions]` profiles; omitting it let `thread/start` succeed via the request-level `permissions` field, then caused ChatGPT OAuth turns to fail workspace-requirements reload with `failed to load workspace requirements: invalid input parameter`. Launch-parameter rejections on `thread/start`, `thread/resume`, `turn/start`, and failed turns now also name the rejected launch parameter(s) in the session's terminal reason.
