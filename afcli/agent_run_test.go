@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -107,6 +108,263 @@ func TestOperationalPayloadRawPollThroughRealDetailHTTPIsLossless(t *testing.T) 
 	}
 	if len(digests) == 2 && digests[0] == digests[1] {
 		t.Fatalf("omitted and recursively present-empty poll fixtures produced one digest: %q", digests[0])
+	}
+}
+
+// TestDispatchTraceThroughPollDetailToSpans pins the headless consumer
+// boundary from raw poll JSON through the authenticated detail read and
+// detailToQueuedWork into Runner.Run span output. The projected row carries
+// a receipted operational projection whose five compatibility telemetry
+// values are overwritten on the detail mirror; the legacy row clears the
+// projection to model an older daemon. Both rows must complete with the
+// original trace context on the trace batch headers and on the emitted
+// agent root and LLM child spans.
+func TestDispatchTraceThroughPollDetailToSpans(t *testing.T) {
+	const (
+		traceID  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		parentID = "bbbbbbbbbbbbbbbb"
+		storage  = "sto-original-001"
+		public   = "pub-original-001"
+		tracker  = "trk-original-001"
+		orgID    = "org-trace-original-001"
+	)
+	traceparent := "00-" + traceID + "-" + parentID + "-01"
+	tracestate := "vendor=value"
+	const (
+		mirrorTraceparent = "00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01"
+		mirrorTracestate  = "mirror=mirror-value"
+		mirrorStorage     = "sto-mirror-001"
+		mirrorPublic      = "pub-mirror-001"
+		mirrorTracker     = "trk-mirror-001"
+		fixtureBearer     = "fixture-worker-bearer-trace-001"
+		fixtureWorker     = "worker-trace-001"
+	)
+	d, srv, cleanup := startBootstrapDaemon(t)
+	defer cleanup()
+	daemonURL := "http://" + srv.Addr()
+	detailClient := &http.Client{Timeout: 2 * time.Second}
+	rows := []struct {
+		name      string
+		sessionID string
+		projected bool
+	}{
+		{name: "projected", sessionID: "trace-dispatch-projected-001", projected: true},
+		{name: "legacy", sessionID: "trace-dispatch-legacy-001", projected: false},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			bareRepo := makeSpecDecoratorBareRepo(t)
+			var mu sync.Mutex
+			var traceHeaders []http.Header
+			var traceAuths []string
+			var batches [][]byte
+			rec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if strings.HasSuffix(r.URL.Path, "/execution-preflight-registration") {
+					_, _ = w.Write([]byte(`{"contractVersion":"execution-security-report/v1","decision":"accepted"}`))
+					return
+				}
+				if strings.HasSuffix(r.URL.Path, "/traces") {
+					body, _ := io.ReadAll(r.Body)
+					mu.Lock()
+					traceHeaders = append(traceHeaders, r.Header.Clone())
+					traceAuths = append(traceAuths, r.Header.Get("Authorization"))
+					batches = append(batches, body)
+					mu.Unlock()
+				}
+				_, _ = w.Write([]byte(`{"refreshed":true,"ok":true}`))
+			}))
+			t.Cleanup(rec.Close)
+			wire := map[string]any{
+				"sessionId": row.sessionID, "projectName": "demo", "repository": bareRepo,
+				"organizationId": orgID, "workType": "development",
+				"body": "trace dispatch body", "title": "trace dispatch",
+				"issueId": "issue-uuid-trace-001", "issueIdentifier": "TRACE-001",
+				"traceparent": traceparent, "tracestate": tracestate,
+				"sessionStorageId": storage, "sessionPublicId": public, "trackerSessionId": tracker,
+				"resolvedProfile": map[string]any{"provider": "stub"},
+				"capabilities":    map[string]any{"llm-span-ingest": true},
+			}
+			raw, err := json.Marshal(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var item daemon.PollWorkItem
+			if err := json.Unmarshal(raw, &item); err != nil {
+				t.Fatalf("decode raw poll: %v", err)
+			}
+			var savedCanonical []byte
+			var producerDigest string
+			if row.projected {
+				savedCanonical = bytes.Clone(item.OperationalPayload)
+				if len(savedCanonical) == 0 {
+					t.Fatal("projected row poll produced no operational projection")
+				}
+				producerDigest, err = executioncell.DigestOperationalPayload(item.OperationalPayload)
+				if err != nil {
+					t.Fatalf("producer digest: %v", err)
+				}
+			}
+			detail := daemon.PollItemToSessionDetail(item, []daemon.ProjectConfig{{ID: "demo", Repository: bareRepo}}, rec.URL, fixtureBearer, fixtureWorker)
+			if row.projected {
+				detail.Traceparent = mirrorTraceparent
+				detail.Tracestate = mirrorTracestate
+				detail.SessionStorageID = mirrorStorage
+				detail.SessionPublicID = mirrorPublic
+				detail.TrackerSessionID = mirrorTracker
+			} else {
+				detail.OperationalPayload = nil
+			}
+			// The daemon spawner allowlists the spec repository (demo/github.com/foo/bar
+			// in startBootstrapDaemon) while the runner clones the detail repository
+			// (the local bare repo). The spec only needs to satisfy admission; the
+			// stored detail carries the local clone source the runner consumes.
+			if _, err := d.AcceptWorkWithDetail(daemon.SessionSpec{SessionID: row.sessionID, Repository: "github.com/foo/bar"}, detail); err != nil {
+				t.Fatalf("AcceptWorkWithDetail: %v", err)
+			}
+			tok, ok := daemon.SessionReadTokenForTest(d, row.sessionID)
+			if !ok || tok == "" {
+				t.Fatalf("no session read credential for %q", row.sessionID)
+			}
+			fetched, err := fetchSessionDetail(context.Background(), detailClient, daemonURL, row.sessionID, tok)
+			if err != nil {
+				t.Fatalf("fetchSessionDetail: %v", err)
+			}
+			if row.projected {
+				if len(fetched.OperationalPayload) == 0 {
+					t.Fatal("projected row fetched without operational projection; want the receipted branch")
+				}
+				if !bytes.Equal(fetched.OperationalPayload, savedCanonical) {
+					t.Fatal("projected fetched payload bytes differ from the producer canonical bytes")
+				}
+			} else if len(fetched.OperationalPayload) != 0 {
+				t.Fatalf("legacy row fetched with %d payload bytes; want the legacy branch", len(fetched.OperationalPayload))
+			}
+			qw, err := detailToQueuedWork(fetched)
+			if err != nil {
+				t.Fatalf("detailToQueuedWork: %v", err)
+			}
+			if qw.Traceparent != traceparent || qw.Tracestate != tracestate || qw.SessionStorageID != storage || qw.SessionPublicID != public || qw.TrackerSessionID != tracker {
+				t.Fatalf("converted trace = %+v; want original", map[string]string{"traceparent": qw.Traceparent, "tracestate": qw.Tracestate, "storage": qw.SessionStorageID, "public": qw.SessionPublicID, "tracker": qw.TrackerSessionID})
+			}
+			if qw.OrganizationID != orgID || qw.SessionID != row.sessionID {
+				t.Fatalf("converted identity org=%q session=%q; want %q %q", qw.OrganizationID, qw.SessionID, orgID, row.sessionID)
+			}
+			if qw.WorkerID != fixtureWorker || qw.PlatformURL != rec.URL {
+				t.Fatalf("converted runtime worker=%q platform=%q; want %q %q", qw.WorkerID, qw.PlatformURL, fixtureWorker, rec.URL)
+			}
+			// AuthToken restoration is proven downstream on the trace POST bearer
+			// so a dropped restoration fails the bearer assertion, not here.
+			if !qw.Capabilities[runner.CapabilitySpanIngest] {
+				t.Fatal("converted work missing llm-span-ingest capability")
+			}
+			if row.projected {
+				consumerDigest, err := runner.DigestOperationalPayload(qw)
+				if err != nil || consumerDigest != producerDigest {
+					t.Fatalf("consumer digest = %q, %v; want producer %q", consumerDigest, err, producerDigest)
+				}
+			} else if len(qw.OperationalPayload) != 0 {
+				t.Fatalf("legacy converted work carries %d payload bytes; want legacy branch", len(qw.OperationalPayload))
+			}
+			manager, err := worktree.NewManager(worktree.Options{ParentDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			poster, err := result.NewPoster(result.Options{PlatformURL: rec.URL, WorkerID: fixtureWorker, AuthToken: fixtureBearer, HTTPClient: rec.Client(), BaseDelay: time.Millisecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			registry := runner.NewRegistry()
+			provider, err := providerstub.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := registry.Register(provider); err != nil {
+				t.Fatal(err)
+			}
+			run, err := runner.New(runner.Options{Registry: registry, WorktreeManager: manager, Poster: poster, HTTPClient: &http.Client{Timeout: 5 * time.Second}, SkipBackstop: true, SkipSteering: true, SkipPostSession: true, PreserveWorktreeAlways: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			res, err := run.Run(ctx, qw)
+			if err != nil {
+				t.Fatalf("Runner.Run: %v", err)
+			}
+			if res.Status != "completed" {
+				t.Fatalf("status = %q; want completed (%s)", res.Status, res.Error)
+			}
+			mu.Lock()
+			headersCopy := append([]http.Header(nil), traceHeaders...)
+			authsCopy := append([]string(nil), traceAuths...)
+			bodiesCopy := append([][]byte(nil), batches...)
+			mu.Unlock()
+			if len(headersCopy) == 0 {
+				t.Fatal("span ingest received no batch")
+			}
+			for i, hdr := range headersCopy {
+				if got := hdr.Get("traceparent"); got != traceparent {
+					t.Errorf("batch %d traceparent = %q; want %q", i, got, traceparent)
+				}
+				if got := hdr.Get("tracestate"); got != tracestate {
+					t.Errorf("batch %d tracestate = %q; want %q", i, got, tracestate)
+				}
+				if authsCopy[i] != "Bearer "+fixtureBearer {
+					t.Errorf("batch %d Authorization = %q; want Bearer fixture", i, authsCopy[i])
+				}
+			}
+			var root map[string]any
+			var llmChild map[string]any
+			for _, body := range bodiesCopy {
+				var spans []map[string]any
+				if err := json.Unmarshal(body, &spans); err != nil {
+					t.Fatalf("decode span batch: %v", err)
+				}
+				for _, s := range spans {
+					switch s["kind"] {
+					case string(agent.SpanKindAgent):
+						if s["traceId"] == traceID && s["parentSpanId"] == parentID {
+							root = s
+						}
+					case string(agent.SpanKindLLM):
+						if s["traceId"] == traceID {
+							llmChild = s
+						}
+					}
+				}
+			}
+			if root == nil {
+				t.Fatal("no agent root with dispatched trace id and remote parent in ingest batches")
+			}
+			rootID, _ := root["spanId"].(string)
+			if rootID == "" {
+				t.Fatal("agent root has no span id")
+			}
+			if llmChild == nil {
+				t.Fatal("no LLM child with dispatched trace id in ingest batches")
+			}
+			if llmChild["parentSpanId"] != rootID {
+				t.Errorf("LLM child parent = %v; want root span %q", llmChild["parentSpanId"], rootID)
+			}
+			for _, s := range []map[string]any{root, llmChild} {
+				donmai, _ := s["donmai"].(map[string]any)
+				if donmai == nil {
+					t.Fatalf("span %v missing donmai extensions", s["kind"])
+				}
+				for k, want := range map[string]string{"sessionStorageId": storage, "sessionPublicId": public, "trackerSessionId": tracker} {
+					if donmai[k] != want {
+						t.Errorf("%s donmai.%s = %v; want %q", s["kind"], k, donmai[k], want)
+					}
+				}
+				if donmai["orgId"] != orgID {
+					t.Errorf("%s donmai.orgId = %v; want %q", s["kind"], donmai["orgId"], orgID)
+				}
+				if donmai["sessionId"] != row.sessionID {
+					t.Errorf("%s donmai.sessionId = %v; want %q", s["kind"], donmai["sessionId"], row.sessionID)
+				}
+			}
+		})
 	}
 }
 
