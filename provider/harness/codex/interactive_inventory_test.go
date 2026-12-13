@@ -85,7 +85,7 @@ func TestVerifyExclusiveInteractiveMCPFailsBeforePTYOnReadbackError(t *testing.T
 	}
 }
 
-func TestVerifyExclusiveInteractiveMCPAcceptsCurrentCLIFixtureAndUnknownFields(t *testing.T) {
+func TestVerifyExclusiveInteractiveMCPAcceptsCurrentCLIFixtureAndFailsClosedOnUnknownFields(t *testing.T) {
 	const (
 		serverName = "donmai-platform"
 		serverURL  = "https://platform.example/api/mcp/session"
@@ -176,27 +176,60 @@ func TestVerifyExclusiveInteractiveMCPAcceptsCurrentCLIFixtureAndUnknownFields(t
 		t.Fatalf("current CLI fixture was rejected: %v", err)
 	}
 
-	// Unknown additive fields at top level and inside transport must be ignored.
-	withUnknownFields := strings.Replace(
+	// Explicit informational entry field (auth_status) and inert unknown fields
+	// (null, false, "", [], {}) are tolerated so unset optional fields added by
+	// newer Codex CLI releases do not break launch.
+	withInertUnknownFields := strings.Replace(
 		strings.Replace(
 			getFixture,
 			`"http_headers_helper": null`,
-			`"http_headers_helper": null, "future_transport_flag": true`,
+			`"http_headers_helper": null, "future_null": null, "future_false": false, "future_empty_str": "", "future_empty_arr": [], "future_empty_obj": {}`,
 			1,
 		),
 		`"tool_timeout_sec": null`,
-		`"tool_timeout_sec": null, "future_entry_meta": {"version": 2}`,
+		`"tool_timeout_sec": null, "auth_status": "unknown", "future_entry_null": null, "future_entry_empty": []`,
 		1,
 	)
-	if err := runFixture(withUnknownFields); err != nil {
-		t.Fatalf("fixture with unknown additive fields was rejected: %v", err)
+	if err := runFixture(withInertUnknownFields); err != nil {
+		t.Fatalf("fixture with inert unknown fields was rejected: %v", err)
 	}
 
-	// Security-relevant fields that widen what the server receives must still be refused.
+	// Non-empty unknown fields and security-relevant fields that could widen
+	// what the server receives must fail closed.
 	refusalCases := []struct {
 		name   string
 		mutate func(string) string
 	}{
+		{
+			name: "non-empty unknown transport flag (future_transport_flag)",
+			mutate: func(s string) string {
+				return strings.Replace(s, `"http_headers_helper": null`, `"http_headers_helper": null, "future_transport_flag": true`, 1)
+			},
+		},
+		{
+			name: "non-empty unknown entry object (future_entry_meta)",
+			mutate: func(s string) string {
+				return strings.Replace(s, `"tool_timeout_sec": null`, `"tool_timeout_sec": null, "future_entry_meta": {"version": 2}`, 1)
+			},
+		},
+		{
+			name: "non-empty unknown transport array",
+			mutate: func(s string) string {
+				return strings.Replace(s, `"http_headers_helper": null`, `"http_headers_helper": null, "extra_auth_sources": ["HOST_SECRET"]`, 1)
+			},
+		},
+		{
+			name: "unknown numeric transport field (even zero)",
+			mutate: func(s string) string {
+				return strings.Replace(s, `"http_headers_helper": null`, `"http_headers_helper": null, "future_timeout_sec": 0`, 1)
+			},
+		},
+		{
+			name: "duplicate key smuggling with trailing inert value",
+			mutate: func(s string) string {
+				return strings.Replace(s, `"http_headers_helper": null`, `"http_headers_helper": null, "future_flag": true, "future_flag": false`, 1)
+			},
+		},
 		{
 			name: "non-empty http_headers_helper_env_vars",
 			mutate: func(s string) string {
@@ -300,29 +333,41 @@ func TestVerifyExclusiveInteractiveMCPAcceptsStdioCurrentCLIFixture(t *testing.T
     "args": ["echo"],
     "env": null,
     "env_vars": ["ALLOWED_KEY"],
-    "cwd": null,
-    "future_stdio_field": "ignored"
+    "cwd": null
   },
   "enabled_tools": null,
   "disabled_tools": null,
   "startup_timeout_sec": null,
   "tool_timeout_sec": null
 }`
-	err = verifyExclusiveInteractiveMCP(
-		t.Context(),
-		func(_ context.Context, _ string, _ string, _ []string, _ []string, queryArgs []string) ([]byte, error) {
-			if len(queryArgs) >= 2 && queryArgs[1] == "list" {
-				return listJSON, nil
-			}
-			return []byte(getJSON), nil
-		},
-		"codex",
-		spec,
-		launch,
-		t.TempDir(),
-	)
-	if err != nil {
+	runStdio := func(body string) error {
+		return verifyExclusiveInteractiveMCP(
+			t.Context(),
+			func(_ context.Context, _ string, _ string, _ []string, _ []string, queryArgs []string) ([]byte, error) {
+				if len(queryArgs) >= 2 && queryArgs[1] == "list" {
+					return listJSON, nil
+				}
+				return []byte(body), nil
+			},
+			"codex",
+			spec,
+			launch,
+			t.TempDir(),
+		)
+	}
+	if err := runStdio(getJSON); err != nil {
 		t.Fatalf("stdio fixture was rejected: %v", err)
+	}
+
+	// Non-empty unknown field on stdio transport must fail closed.
+	withUnknownStdioField := strings.Replace(
+		getJSON,
+		`"cwd": null`,
+		`"cwd": null, "future_stdio_field": "present"`,
+		1,
+	)
+	if err := runStdio(withUnknownStdioField); !errors.Is(err, ErrInteractiveCodexMCPIsolation) {
+		t.Fatalf("stdio fixture with non-empty unknown field: got err=%v, want ErrInteractiveCodexMCPIsolation", err)
 	}
 }
 

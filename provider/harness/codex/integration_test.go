@@ -310,7 +310,7 @@ func TestIntegration_RealCodexPlatformMCPAndEnvironmentAuthIsolation(t *testing.
 	if err != nil {
 		t.Fatalf("real Codex get negative control: %v", err)
 	}
-	poisoned, err := decodeMCPInventoryEntry(getBody)
+	poisoned, err := decodeStrictMCPInventoryEntry(getBody)
 	if err != nil {
 		t.Fatal(err)
 	}
