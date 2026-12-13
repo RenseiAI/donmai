@@ -41,12 +41,12 @@ type codexMCPInventoryEntry struct {
 }
 
 type codexMCPInventoryTransport struct {
-	Type              string            `json:"type"`
-	Command           string            `json:"command"`
-	Args              []string          `json:"args"`
-	Env               map[string]string `json:"env"`
-	EnvVars           []string          `json:"env_vars"`
-	Cwd               *string           `json:"cwd"`
+	Type                     string            `json:"type"`
+	Command                  string            `json:"command"`
+	Args                     []string          `json:"args"`
+	Env                      map[string]string `json:"env"`
+	EnvVars                  []string          `json:"env_vars"`
+	Cwd                      *string           `json:"cwd"`
 	URL                      string            `json:"url"`
 	BearerTokenEnvVar        *string           `json:"bearer_token_env_var"`
 	HTTPHeaders              map[string]string `json:"http_headers"`

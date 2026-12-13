@@ -194,8 +194,8 @@ func TestVerifyExclusiveInteractiveMCPAcceptsCurrentCLIFixtureAndUnknownFields(t
 
 	// Security-relevant fields that widen what the server receives must still be refused.
 	refusalCases := []struct {
-		name    string
-		mutate  func(string) string
+		name   string
+		mutate func(string) string
 	}{
 		{
 			name: "non-empty http_headers_helper_env_vars",
