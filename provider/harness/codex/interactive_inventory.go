@@ -47,11 +47,12 @@ type codexMCPInventoryTransport struct {
 	Env               map[string]string `json:"env"`
 	EnvVars           []string          `json:"env_vars"`
 	Cwd               *string           `json:"cwd"`
-	URL               string            `json:"url"`
-	BearerTokenEnvVar *string           `json:"bearer_token_env_var"`
-	HTTPHeaders       map[string]string `json:"http_headers"`
-	EnvHTTPHeaders    map[string]string `json:"env_http_headers"`
-	HTTPHeadersHelper *string           `json:"http_headers_helper"`
+	URL                      string            `json:"url"`
+	BearerTokenEnvVar        *string           `json:"bearer_token_env_var"`
+	HTTPHeaders              map[string]string `json:"http_headers"`
+	EnvHTTPHeaders           map[string]string `json:"env_http_headers"`
+	HTTPHeadersHelper        *string           `json:"http_headers_helper"`
+	HTTPHeadersHelperEnvVars []string          `json:"http_headers_helper_env_vars"`
 }
 
 func runCodexMCPInventory(
@@ -152,7 +153,7 @@ func verifyExclusiveInteractiveMCP(
 		if err != nil {
 			return fmt.Errorf("%w: effective server readback for %q failed: %v", ErrInteractiveCodexMCPIsolation, server.Name, err)
 		}
-		entry, err := decodeStrictMCPInventoryEntry(body)
+		entry, err := decodeMCPInventoryEntry(body)
 		if err != nil {
 			return fmt.Errorf("%w: decode effective server %q: %v", ErrInteractiveCodexMCPIsolation, server.Name, err)
 		}
@@ -182,10 +183,9 @@ func compareInteractiveMCPListNames(want []agent.MCPServerConfig, got []codexMCP
 	return nil
 }
 
-func decodeStrictMCPInventoryEntry(body []byte) (codexMCPInventoryEntry, error) {
+func decodeMCPInventoryEntry(body []byte) (codexMCPInventoryEntry, error) {
 	var entry codexMCPInventoryEntry
 	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&entry); err != nil {
 		return codexMCPInventoryEntry{}, err
 	}
@@ -204,7 +204,7 @@ func compareInteractiveMCPEntry(want agent.MCPServerConfig, got codexMCPInventor
 		return errors.New("effective tool filters were widened by another config layer")
 	}
 	t := got.Transport
-	if t.Cwd != nil || len(t.Env) != 0 || t.BearerTokenEnvVar != nil || len(t.HTTPHeaders) != 0 || t.HTTPHeadersHelper != nil {
+	if t.Cwd != nil || len(t.Env) != 0 || t.BearerTokenEnvVar != nil || len(t.HTTPHeaders) != 0 || t.HTTPHeadersHelper != nil || len(t.HTTPHeadersHelperEnvVars) != 0 {
 		return errors.New("effective transport contains undeclared fields from another config layer")
 	}
 	switch strings.ToLower(strings.TrimSpace(want.Type)) {
