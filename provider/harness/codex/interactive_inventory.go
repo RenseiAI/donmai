@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -38,20 +39,22 @@ type codexMCPInventoryEntry struct {
 	ToolTimeout    *float64                   `json:"tool_timeout_sec"`
 	EnabledTools   []string                   `json:"enabled_tools"`
 	DisabledTools  []string                   `json:"disabled_tools"`
+	AuthStatus     *string                    `json:"auth_status"`
 }
 
 type codexMCPInventoryTransport struct {
-	Type              string            `json:"type"`
-	Command           string            `json:"command"`
-	Args              []string          `json:"args"`
-	Env               map[string]string `json:"env"`
-	EnvVars           []string          `json:"env_vars"`
-	Cwd               *string           `json:"cwd"`
-	URL               string            `json:"url"`
-	BearerTokenEnvVar *string           `json:"bearer_token_env_var"`
-	HTTPHeaders       map[string]string `json:"http_headers"`
-	EnvHTTPHeaders    map[string]string `json:"env_http_headers"`
-	HTTPHeadersHelper *string           `json:"http_headers_helper"`
+	Type                     string            `json:"type"`
+	Command                  string            `json:"command"`
+	Args                     []string          `json:"args"`
+	Env                      map[string]string `json:"env"`
+	EnvVars                  []string          `json:"env_vars"`
+	Cwd                      *string           `json:"cwd"`
+	URL                      string            `json:"url"`
+	BearerTokenEnvVar        *string           `json:"bearer_token_env_var"`
+	HTTPHeaders              map[string]string `json:"http_headers"`
+	EnvHTTPHeaders           map[string]string `json:"env_http_headers"`
+	HTTPHeadersHelper        *string           `json:"http_headers_helper"`
+	HTTPHeadersHelperEnvVars []string          `json:"http_headers_helper_env_vars"`
 }
 
 func runCodexMCPInventory(
@@ -182,9 +185,123 @@ func compareInteractiveMCPListNames(want []agent.MCPServerConfig, got []codexMCP
 	return nil
 }
 
+var (
+	knownCodexMCPEntryFields     = jsonFieldNames(reflect.TypeFor[codexMCPInventoryEntry]())
+	knownCodexMCPTransportFields = jsonFieldNames(reflect.TypeFor[codexMCPInventoryTransport]())
+)
+
+func jsonFieldNames(t reflect.Type) map[string]bool {
+	fields := make(map[string]bool, t.NumField())
+	for i := range t.NumField() {
+		tag := t.Field(i).Tag.Get("json")
+		name, _, _ := strings.Cut(tag, ",")
+		if name != "" && name != "-" {
+			fields[name] = true
+		}
+	}
+	return fields
+}
+
+// isInertMCPInventoryJSONValue reports whether a JSON value cannot grant or
+// alter MCP server authority: only null, false, "", [] and {} are inert.
+func isInertMCPInventoryJSONValue(raw json.RawMessage) bool {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return false
+	}
+	switch typed := v.(type) {
+	case nil:
+		return true
+	case bool:
+		return !typed
+	case string:
+		return typed == ""
+	case []any:
+		return len(typed) == 0
+	case map[string]any:
+		return len(typed) == 0
+	default:
+		return false
+	}
+}
+
+func filterStrictMCPJSONObject(
+	raw []byte,
+	known map[string]bool,
+	scope string,
+	nested map[string]map[string]bool,
+) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, fmt.Errorf("expected JSON object for %s", scope)
+	}
+	seen := make(map[string]bool)
+	filtered := make(map[string]json.RawMessage)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("expected string key in %s", scope)
+		}
+		if seen[key] {
+			return nil, fmt.Errorf("duplicate %s field %q", scope, key)
+		}
+		seen[key] = true
+
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, err
+		}
+		if known[key] {
+			if childKnown, hasChild := nested[key]; hasChild {
+				childFiltered, err := filterStrictMCPJSONObject(val, childKnown, key, nil)
+				if err != nil {
+					return nil, err
+				}
+				filtered[key] = childFiltered
+			} else {
+				filtered[key] = val
+			}
+			continue
+		}
+		if !isInertMCPInventoryJSONValue(val) {
+			return nil, fmt.Errorf("unknown non-empty %s field %q", scope, key)
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return nil, fmt.Errorf("expected closing brace for %s", scope)
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, errors.New("multiple JSON values in server readback")
+	}
+	return json.Marshal(filtered)
+}
+
 func decodeStrictMCPInventoryEntry(body []byte) (codexMCPInventoryEntry, error) {
+	filtered, err := filterStrictMCPJSONObject(
+		body,
+		knownCodexMCPEntryFields,
+		"entry",
+		map[string]map[string]bool{"transport": knownCodexMCPTransportFields},
+	)
+	if err != nil {
+		return codexMCPInventoryEntry{}, err
+	}
 	var entry codexMCPInventoryEntry
-	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder := json.NewDecoder(bytes.NewReader(filtered))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&entry); err != nil {
 		return codexMCPInventoryEntry{}, err
@@ -204,7 +321,7 @@ func compareInteractiveMCPEntry(want agent.MCPServerConfig, got codexMCPInventor
 		return errors.New("effective tool filters were widened by another config layer")
 	}
 	t := got.Transport
-	if t.Cwd != nil || len(t.Env) != 0 || t.BearerTokenEnvVar != nil || len(t.HTTPHeaders) != 0 || t.HTTPHeadersHelper != nil {
+	if t.Cwd != nil || len(t.Env) != 0 || t.BearerTokenEnvVar != nil || len(t.HTTPHeaders) != 0 || t.HTTPHeadersHelper != nil || len(t.HTTPHeadersHelperEnvVars) != 0 {
 		return errors.New("effective transport contains undeclared fields from another config layer")
 	}
 	switch strings.ToLower(strings.TrimSpace(want.Type)) {
