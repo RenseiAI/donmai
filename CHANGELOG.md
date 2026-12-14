@@ -10,6 +10,12 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.31 — 2026-12-14
+
+### Fixes
+
+- Fail-closed interactive MCP readback for http_headers_helper_env_vars and inert unknown fields
+
 ## v0.73.30 — 2026-12-08
 
 ### Fixes
