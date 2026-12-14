@@ -204,11 +204,20 @@ func (q *quotaState) noteCodexProbe(accountID, plan string, probed agent.UsageLi
 	if check := agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at); check != nil {
 		q.codexAuth = check
 	}
-	// Resolve keeps the previous pointer on a failed probe; only stamp
-	// identity when the probe produced a live snapshot.
+	// Resolve keeps the previous pointer on a failed probe; never wipe an
+	// already-known account ID with "" on a transient failure while the
+	// snapshot stays live. Clear identity only when the resolved snapshot
+	// is itself unavailable (authoritative sign-out / unsupported).
 	if q.codex != nil && q.codex.Unavailable == nil {
-		q.codexID = accountID
-		q.codexPlan = plan
+		if accountID != "" {
+			q.codexID = accountID
+		}
+		if probed.Unavailable == nil {
+			q.codexPlan = plan
+		}
+	} else {
+		q.codexID = ""
+		q.codexPlan = ""
 	}
 	q.codexPrograms = nil
 }
@@ -227,7 +236,11 @@ func (q *quotaState) noteClaudeProbe(accountID string, probed agent.UsageLimits,
 		q.claudeAuth = check
 	}
 	if q.claude != nil && q.claude.Unavailable == nil {
-		q.claudeID = accountID
+		if accountID != "" {
+			q.claudeID = accountID
+		}
+	} else {
+		q.claudeID = ""
 	}
 }
 
@@ -262,13 +275,27 @@ func (q *quotaState) recordClaudeSlotAttempt(home, accountID string, probed agen
 	if !isDefault {
 		return
 	}
+	if !q.claudeAt.IsZero() && q.claudeAt.After(at) {
+		return
+	}
 	q.claude = agent.ResolveUsageLimitsAfterProbe(q.claude, &probed)
 	q.claudeAt = at
-	if check := agent.UsageAuthCheckAfterProbe(agent.UsageHarnessClaude, &probed, at); check != nil {
-		q.claudeAuth = check
+	// On a cold default slot whose usage succeeded but whose identity lookup
+	// failed before any account ID was established, hold back the authCheck
+	// verdict so observations wait for a stable account ID instead of
+	// publishing a temporary host-scoped item. Once an account ID is known,
+	// preserve it across transient identity or probe failures.
+	if !(probed.Unavailable == nil && accountID == "" && q.claudeID == "") {
+		if check := agent.UsageAuthCheckAfterProbe(agent.UsageHarnessClaude, &probed, at); check != nil {
+			q.claudeAuth = check
+		}
 	}
 	if q.claude != nil && q.claude.Unavailable == nil {
-		q.claudeID = accountID
+		if accountID != "" {
+			q.claudeID = accountID
+		}
+	} else {
+		q.claudeID = ""
 	}
 }
 
@@ -335,11 +362,25 @@ func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed
 	// programs, even when its slot key differs after a home rotation.
 	// The slot write still lands so a re-declared home keeps its latest
 	// reading, but the default stays paired with its own publication.
-	if existing, ok := q.codexAttempts[home]; ok && existing.at.After(at) {
+	existing, hadExisting := q.codexAttempts[home]
+	if hadExisting && existing.at.After(at) {
 		return
 	}
+	slotAccountID := accountID
+	slotPlan := plan
+	if probed.Unavailable != nil && probed.Unavailable.Reason == agent.UsageUnavailableUnsupported {
+		slotAccountID = ""
+		slotPlan = ""
+	} else {
+		if slotAccountID == "" && hadExisting {
+			slotAccountID = existing.accountID
+		}
+		if probed.Unavailable != nil && hadExisting {
+			slotPlan = existing.plan
+		}
+	}
 	mapped := mapCodexPrograms(programs)
-	q.codexAttempts[home] = codexSlotAttempt{at: at, accountID: accountID, plan: plan, limits: probed, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at), programs: mapped}
+	q.codexAttempts[home] = codexSlotAttempt{at: at, accountID: slotAccountID, plan: slotPlan, limits: probed, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at), programs: mapped}
 	if !isDefault {
 		return
 	}
@@ -355,8 +396,15 @@ func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed
 		q.codexAuth = check
 	}
 	if q.codex != nil && q.codex.Unavailable == nil {
-		q.codexID = accountID
-		q.codexPlan = plan
+		if accountID != "" {
+			q.codexID = accountID
+		}
+		if probed.Unavailable == nil {
+			q.codexPlan = plan
+		}
+	} else {
+		q.codexID = ""
+		q.codexPlan = ""
 	}
 	q.codexPrograms = copyAccessPrograms(mapped)
 }

@@ -134,6 +134,9 @@ func probeUsage(ctx context.Context, binary, configDir string, useDefault bool) 
 		return "", out, ScopedLimitNames{}
 	}
 	limits, scoped := UsageResponseToLimits(raw, checkedAt)
+	if limits.Unavailable != nil {
+		return "", limits, scoped
+	}
 	return loginAccountID(probeCtx, binary, baseEnv), limits, scoped
 }
 
@@ -282,9 +285,12 @@ func loginRefused(ctx context.Context, binary string, baseEnv []string) bool {
 	return refused && checkCtx.Err() == nil
 }
 
-// loginAccountID names the probed account opaquely: a stable hash of the
-// one owned login response. Only the hash leaves this function. A refused
-// status names no account, so logged-out hosts never merge into one entry.
+// loginAccountID names the probed account opaquely using one fixed formula
+// over the owned `auth status --json` response. Volatile metadata, formatting,
+// and unknown or future fields are ignored so refreshes, plan changes, and
+// CLI releases keep the exact same account ID. Only the hash leaves this
+// function. A refused status, logged-out document, or document missing either
+// orgId or email returns "".
 func loginAccountID(ctx context.Context, binary string, baseEnv []string) string {
 	if strings.TrimSpace(binary) == "" {
 		return ""
@@ -298,6 +304,41 @@ func loginAccountID(ctx context.Context, binary string, baseEnv []string) string
 	if err != nil {
 		return ""
 	}
-	sum := sha256.Sum256(raw)
+	return loginStatusAccountID(raw)
+}
+
+// loginStatusAccountID extracts and hashes strictly the fixed, named
+// identity field set (orgId, email) from a `claude auth status --json`
+// document. Every other field — volatile metadata (subscriptionType, plan,
+// planTier, orgName, authMethod, apiProvider, loginExpiresAt, token fields,
+// directory paths), whitespace, key order, and any additional or future
+// fields (accountId, userId, accountUuid, userUuid, etc.) — is ignored so
+// refreshes and CLI upgrades never change the key. Both orgId and email are
+// required: a logged-out document or partial identity missing either field
+// returns "" so org-only keys never collide across users and partial keys
+// never churn once the missing field appears.
+func loginStatusAccountID(raw []byte) string {
+	var doc struct {
+		LoggedIn *bool  `json:"loggedIn"`
+		OrgID    string `json:"orgId"`
+		Email    string `json:"email"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &doc); err != nil {
+		return ""
+	}
+	if doc.LoggedIn == nil || !*doc.LoggedIn {
+		return ""
+	}
+	orgID := strings.ToLower(strings.TrimSpace(doc.OrgID))
+	email := strings.ToLower(strings.TrimSpace(doc.Email))
+	if orgID == "" || email == "" {
+		return ""
+	}
+	canonical := strings.Join([]string{
+		"claude-login-v1",
+		"org:" + orgID,
+		"email:" + email,
+	}, "\x00")
+	sum := sha256.Sum256([]byte(canonical))
 	return "claude-" + hex.EncodeToString(sum[:])
 }

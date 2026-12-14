@@ -31,8 +31,9 @@ type ReadinessState string
 // Wire constants: the report version, the default slot, disclosure
 // classes, item identities and readiness states.
 const (
-	ReportVersion = 1
-	DefaultSlot   = "default"
+	ReportVersion       = 1
+	DefaultSlot         = "default"
+	StableItemKeyPrefix = "v2:"
 
 	DisclosurePublic   Disclosure = "public"
 	DisclosureIdentity Disclosure = "identity"
@@ -80,12 +81,13 @@ type Header struct {
 }
 
 var (
-	hex64Pattern      = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	hex16Pattern      = regexp.MustCompile(`^[0-9a-f]{16}$`)
-	slugPattern       = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
-	reasonPattern     = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
-	scopePattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,127}$`)
-	definitionPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}:[a-z0-9][a-z0-9._-]{0,63}$`)
+	hex64Pattern         = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	stableItemKeyPattern = regexp.MustCompile(`^v2:[0-9a-f]{64}$`)
+	hex16Pattern         = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	slugPattern          = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
+	reasonPattern        = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+	scopePattern         = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,127}$`)
+	definitionPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}:[a-z0-9][a-z0-9._-]{0,63}$`)
 )
 
 func validTime(s string) bool {
@@ -113,8 +115,8 @@ func allMatch(re *regexp.Regexp, values []string) bool {
 
 func (h Header) normalize() (Header, error) {
 	switch {
-	case !hex64Pattern.MatchString(h.ItemKey):
-		return h, errors.New("itemKey is not 64 lowercase hex")
+	case !hex64Pattern.MatchString(h.ItemKey) && !stableItemKeyPattern.MatchString(h.ItemKey):
+		return h, errors.New("itemKey is neither 64 lowercase hex nor v2:<64 lowercase hex>")
 	case h.Slot != DefaultSlot && !hex16Pattern.MatchString(h.Slot):
 		return h, errors.New(`slot is neither "default" nor 16 lowercase hex`)
 	case !oneOf(h.Identity, IdentityAccount, IdentityHostScoped):
@@ -227,6 +229,21 @@ func NewReport(scannedAt time.Time, full bool, kinds []string, items []Item) (*R
 func hashHex(parts ...string) string {
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])
+}
+
+// IsStableItemKey reports whether key carries the explicit StableItemKeyPrefix
+// ("v2:") format marker so consumers can distinguish stable keys from legacy
+// unprefixed keys without guessing.
+func IsStableItemKey(key string) bool {
+	return strings.HasPrefix(key, StableItemKeyPrefix)
+}
+
+// StableSubscriptionLoginItemKey prepends StableItemKeyPrefix ("v2:") to
+// SubscriptionLoginItemKey without changing the underlying hex digest, so
+// consumers can distinguish explicitly marked keys from legacy unprefixed
+// keys while preserving the digest derivation.
+func StableSubscriptionLoginItemKey(provider, accountID, userID string) string {
+	return StableItemKeyPrefix + SubscriptionLoginItemKey(provider, accountID, userID)
 }
 
 // SubscriptionLoginItemKey derives a subscription login's host-independent

@@ -29,7 +29,7 @@ func codexFeed(id string, block bool) quotaProbeFunc {
 }
 
 func claudeFeed(_ context.Context, q *quotaState) {
-	q.noteClaudeProbe("", agent.MakeUsageLimits(agent.ISOTime(time.Now()), []agent.UsageWindow{
+	q.noteClaudeProbe("claude-acct-a", agent.MakeUsageLimits(agent.ISOTime(time.Now()), []agent.UsageWindow{
 		{ID: "five_hour", Kind: agent.UsageWindowSession, UsedPercent: 5},
 	}), time.Now())
 }
@@ -51,7 +51,7 @@ func marksByKey(r *ObservationScanResult) map[string]ObservationMark {
 
 var (
 	codexKey  = observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "acct-a", "")
-	claudeKey = observation.HostScopedItemKey(observation.KindSubscriptionLogin, "claude", observation.DefaultSlot)
+	claudeKey = observation.StableSubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "claude-acct-a", "")
 )
 
 func TestScanObservations_NewMarksAndRateLimit(t *testing.T) {
