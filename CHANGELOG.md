@@ -10,7 +10,16 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.33 — 2026-12-15
+
+### Fixes
+
+- Security: bump golang.org/x/net to v0.64.0 (GO-2026-7051)
+- Keep Codex quota identity paired with retained usage windows, and report a token-refresh failure as a failed auth check
+
 ## v0.73.32 — 2026-12-15
+
+Tag not published (release signature check failed); superseded by v0.73.33.
 
 ### Fixes
 
