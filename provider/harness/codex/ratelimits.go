@@ -650,7 +650,12 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 				return
 			}
 			result = fail()
+			return
 		}
+		provider.startMu.Lock()
+		stderr := provider.appServerStderr
+		provider.startMu.Unlock()
+		result.Limits = markLoginRefreshFailure(result.Limits, stderr)
 	}()
 	if err := provider.ensureProbeStarted(ctx); err != nil {
 		result = fail()
@@ -725,6 +730,62 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 	}
 	result.Programs = groups
 	return result
+}
+
+// LoginRefreshFailedMessage is the bounded, secret-free reason a quota
+// read reports when the probe's app-server could not refresh the stored
+// login token. The CLI's own login status still reports the login as
+// present in that state, because it only checks that the credential file
+// exists, so this is the only signal that the login no longer works.
+const LoginRefreshFailedMessage = "Codex could not refresh its login token; run codex login."
+
+// loginRefreshFailureMarkers are lowercase fragments of the app-server's
+// own log line when the stored login token cannot be refreshed. Only
+// their presence is used: no stderr content leaves this package.
+var loginRefreshFailureMarkers = []string{
+	"failed to refresh token",
+	"could not be refreshed",
+}
+
+// loginRefreshDrainTimeout bounds how long a finished probe waits for its
+// app-server's stderr to drain before classifying a failed read.
+const loginRefreshDrainTimeout = 500 * time.Millisecond
+
+// markLoginRefreshFailure upgrades a failed read the app-server never
+// answered into an answered login refusal when the probe's own app-server
+// logged that it could not refresh the stored login token. That is real
+// evidence the login is unusable, so the read then carries a not-ok login
+// verdict with LoginRefreshFailedMessage. A successful read, an already
+// answered refusal, an unrecognized read, or a stderr without the marker
+// passes through unchanged. stderr must belong to a child that has exited.
+func markLoginRefreshFailure(limits agent.UsageLimits, stderr *boundedBuffer) agent.UsageLimits {
+	u := limits.Unavailable
+	if u == nil || u.Reason != agent.UsageUnavailableProbeFailed || u.Answered || stderr == nil {
+		return limits
+	}
+	stderr.waitDrained(loginRefreshDrainTimeout)
+	if !loginRefreshFailed(stderr.String()) {
+		return limits
+	}
+	checkedAt := limits.CheckedAt
+	if checkedAt == "" {
+		checkedAt = agent.ISOTime(time.Now())
+	}
+	out := agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, LoginRefreshFailedMessage)
+	out.Unavailable.Answered = true
+	return out
+}
+
+// loginRefreshFailed reports whether an app-server's stderr records a
+// failed login token refresh.
+func loginRefreshFailed(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	for _, marker := range loginRefreshFailureMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // rateLimitsRefusalCode is the JSON-RPC code the app-server answers a

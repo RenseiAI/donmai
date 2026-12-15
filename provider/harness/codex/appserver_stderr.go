@@ -4,6 +4,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/RenseiAI/donmai/internal/diagnostic"
 )
@@ -55,11 +56,29 @@ const appServerStderrExcerptBytes = 4 * 1024
 // the whole point of draining stderr into a sink in the first place.
 func captureAppServerStderr(r io.ReadCloser) *boundedBuffer {
 	buf := newBoundedBuffer(appServerStderrRetentionBytes)
+	buf.drained = make(chan struct{})
 	go func() {
+		defer close(buf.drained)
 		defer func() { _ = r.Close() }()
 		_, _ = io.Copy(buf, r)
 	}()
 	return buf
+}
+
+// waitDrained waits up to timeout for the capture goroutine to reach the
+// end of the stream, so a reader after the child exits sees everything it
+// wrote. A buffer with no capture goroutine (or a nil buffer) returns at
+// once.
+func (b *boundedBuffer) waitDrained(timeout time.Duration) {
+	if b == nil || b.drained == nil {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-b.drained:
+	case <-timer.C:
+	}
 }
 
 // boundedBuffer accumulates the last `limit` bytes written, dropping the
@@ -74,6 +93,9 @@ type boundedBuffer struct {
 	mu    sync.Mutex
 	limit int
 	buf   []byte
+	// drained closes when the capture goroutine has copied the whole
+	// stream. Nil for a buffer nothing drains into.
+	drained chan struct{}
 }
 
 func newBoundedBuffer(limit int) *boundedBuffer {
