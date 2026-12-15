@@ -31,7 +31,12 @@ type quotaState struct {
 	museID     string
 	codexAuth  *agent.UsageAuthCheck
 	claudeAuth *agent.UsageAuthCheck
-	museAuth   *agent.UsageAuthCheck
+	// codexFailure is the bounded reason the latest default Codex usage
+	// read could not refresh the published windows. It rides on the
+	// published entry beside the retained windows and identity, and a
+	// read that publishes fresh windows clears it.
+	codexFailure *agent.UsageUnavailable
+	museAuth     *agent.UsageAuthCheck
 
 	claudeAttempts map[string]claudeSlotAttempt
 	codexAttempts  map[string]codexSlotAttempt
@@ -96,7 +101,7 @@ func (q *quotaState) snapshot() []agent.UsageAccount {
 			Provider:  agent.UsageHarnessCodex,
 			Plan:      q.codexPlan,
 			LimitID:   providercodex.CodexMainLimitID,
-			Limits:    copyUsageLimits(q.codex),
+			Limits:    q.codexPublishedLimits(),
 			AuthCheck: copyAuthCheck(q.codexAuth),
 		})
 	}
@@ -185,32 +190,97 @@ func copyAuthCheck(check *agent.UsageAuthCheck) *agent.UsageAuthCheck {
 	return &c
 }
 
-// noteCodexProbe records one codex quota probe outcome: a failed probe
-// keeps the last good windows, an unsupported reading clears them, and
-// a successful probe replaces the published windows outright. Either
-// way the probe is a login check, stamped with the probe time. Every
-// attempt advances the probe clock, so retries stay inside the
-// 5-minute cadence even when the read fails. It carries no catalog
-// evidence, so it clears the default program groups alongside the
-// quota projection.
+// noteCodexProbe records one codex quota probe outcome for the default
+// login under the rules of applyCodexDefaultProbe. Every attempt
+// advances the probe clock, so retries stay inside the 5-minute cadence
+// even when the read fails. It carries no catalog evidence, so it clears
+// the default program groups alongside the quota projection.
 func (q *quotaState) noteCodexProbe(accountID, plan string, probed agent.UsageLimits, at time.Time) {
 	if q == nil {
 		return
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.codex = agent.ResolveUsageLimitsAfterProbe(q.codex, &probed)
+	q.applyCodexDefaultProbe(accountID, plan, probed, at)
+	q.codexPrograms = nil
+}
+
+// Bounded, client-safe reasons for a Codex read that answered but could
+// not refresh the published windows.
+const (
+	codexNoAccountMessage = "Codex answered the usage request without naming the account."
+	codexNoWindowsMessage = "Codex answered the usage request without usage windows."
+)
+
+// applyCodexDefaultProbe folds one default-login Codex usage read into the
+// published projection. The caller holds q.mu.
+//
+// The account identity (id and plan) and the windows publish as one pair:
+//
+//   - A read that names its account replaces the pair outright.
+//   - A failed or unrecognized read keeps the last known pair and records
+//     the bounded reason beside it; with no known pair it publishes
+//     nothing. It never touches the identity on its own, so retained
+//     windows never ride under a blank account.
+//   - A successful read that names no account cannot be attributed, so it
+//     is treated as unrecognized: its windows never publish.
+//   - A successful read that names the same account but reports no
+//     windows, while that account's windows are published, is treated as
+//     unrecognized and keeps them. A different account with no windows
+//     replaces the pair; an account with nothing to report is truthful.
+//   - An unsupported reading is authoritative and clears the pair.
+//
+// The login verdict derives from the read as received, so a read the
+// provider answered successfully stays ok=true even when its payload is
+// unusable.
+func (q *quotaState) applyCodexDefaultProbe(accountID, plan string, probed agent.UsageLimits, at time.Time) {
 	q.codexAt = at
 	if check := agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at); check != nil {
 		q.codexAuth = check
 	}
-	// Resolve keeps the previous pointer on a failed probe; only stamp
-	// identity when the probe produced a live snapshot.
-	if q.codex != nil && q.codex.Unavailable == nil {
+	published := q.codex != nil && q.codex.Unavailable == nil
+	effective := probed
+	if probed.Unavailable == nil {
+		checkedAt := probed.CheckedAt
+		if checkedAt == "" {
+			checkedAt = agent.ISOTime(at)
+		}
+		switch {
+		case accountID == "":
+			effective = agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableUnrecognized, codexNoAccountMessage)
+		case len(probed.Windows) == 0 && published && accountID == q.codexID && len(q.codex.Windows) > 0:
+			effective = agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableUnrecognized, codexNoWindowsMessage)
+		}
+	}
+	u := effective.Unavailable
+	switch {
+	case u == nil:
+		q.codex = &effective
 		q.codexID = accountID
 		q.codexPlan = plan
+		q.codexFailure = nil
+	case (u.Reason == agent.UsageUnavailableProbeFailed || u.Reason == agent.UsageUnavailableUnrecognized) && published:
+		// Keep the last known pair; only the reason changes.
+		reason := *u
+		q.codexFailure = &reason
+	default:
+		q.codex = &effective
+		q.codexID = ""
+		q.codexPlan = ""
+		q.codexFailure = nil
 	}
-	q.codexPrograms = nil
+}
+
+// codexPublishedLimits copies the published default Codex limits and
+// attaches the latest read's failure reason, when the windows are
+// retained from an earlier read. The caller holds q.mu.
+func (q *quotaState) codexPublishedLimits() agent.UsageLimits {
+	out := copyUsageLimits(q.codex)
+	if q.codexFailure != nil {
+		u := *q.codexFailure
+		out.Unavailable = &u
+	}
+	return out
 }
 
 // noteClaudeProbe records one claude usage-read outcome under the same
@@ -339,7 +409,21 @@ func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed
 		return
 	}
 	mapped := mapCodexPrograms(programs)
-	q.codexAttempts[home] = codexSlotAttempt{at: at, accountID: accountID, plan: plan, limits: probed, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at), programs: mapped}
+	// A slot attempt publishes its own latest read. A read that names no
+	// account cannot be attributed, so its windows never publish under a
+	// blank identity; the login verdict still derives from the read as
+	// received.
+	slotLimits := probed
+	slotPlan := plan
+	if probed.Unavailable == nil && accountID == "" {
+		checkedAt := probed.CheckedAt
+		if checkedAt == "" {
+			checkedAt = agent.ISOTime(at)
+		}
+		slotLimits = agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableUnrecognized, codexNoAccountMessage)
+		slotPlan = ""
+	}
+	q.codexAttempts[home] = codexSlotAttempt{at: at, accountID: accountID, plan: slotPlan, limits: slotLimits, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at), programs: mapped}
 	if !isDefault {
 		return
 	}
@@ -349,15 +433,7 @@ func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed
 	if !q.codexAt.IsZero() && q.codexAt.After(at) {
 		return
 	}
-	q.codex = agent.ResolveUsageLimitsAfterProbe(q.codex, &probed)
-	q.codexAt = at
-	if check := agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at); check != nil {
-		q.codexAuth = check
-	}
-	if q.codex != nil && q.codex.Unavailable == nil {
-		q.codexID = accountID
-		q.codexPlan = plan
-	}
+	q.applyCodexDefaultProbe(accountID, plan, probed, at)
 	q.codexPrograms = copyAccessPrograms(mapped)
 }
 

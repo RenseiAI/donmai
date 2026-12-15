@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 )
 
 func quotaTestWindows() []agent.UsageWindow {
@@ -481,5 +482,200 @@ func TestDaemon_QuotaSnapshot_MuseWindowsEmptyArray(t *testing.T) {
 		if !strings.Contains(string(raw), `"windows":[]`) {
 			t.Errorf("%s: limits = %s, want an empty windows array", snap.name, raw)
 		}
+	}
+}
+
+// TestQuotaState_CodexIdentityStaysPairedWithWindows pins the pairing the
+// heartbeat consumer depends on: a Codex entry that publishes windows
+// always names the account those windows belong to. A failed, unanswered
+// or unattributable read keeps the last known identity beside the last
+// known windows (with a bounded reason), or publishes neither; it never
+// publishes retained windows under a blank account id or plan.
+func TestQuotaState_CodexIdentityStaysPairedWithWindows(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	later := base.Add(5 * time.Minute)
+	good := agent.MakeUsageLimits(agent.ISOTime(base), quotaTestWindows())
+	unanswered := agent.MakeUnavailableUsageLimits(agent.ISOTime(later), agent.UsageUnavailableProbeFailed, "Codex did not answer the usage request.")
+	windowless := agent.MakeUsageLimits(agent.ISOTime(later), nil)
+	laterGood := agent.MakeUsageLimits(agent.ISOTime(later), quotaTestWindows())
+	okAt := func(at time.Time) *agent.UsageAuthCheck {
+		return &agent.UsageAuthCheck{Harness: agent.UsageHarnessCodex, OK: true, CheckedAt: agent.ISOTime(at)}
+	}
+	notOKAt := func(at time.Time) *agent.UsageAuthCheck {
+		return &agent.UsageAuthCheck{Harness: agent.UsageHarnessCodex, OK: false, CheckedAt: agent.ISOTime(at)}
+	}
+
+	type probe struct {
+		id, plan string
+		limits   agent.UsageLimits
+		at       time.Time
+	}
+	tests := []struct {
+		name   string
+		probes []probe
+		// wantEntry false means no codex entry may be published.
+		wantEntry   bool
+		wantID      string
+		wantPlan    string
+		wantWindows int
+		wantReason  agent.UnavailableReason // "" means no reason on the entry
+		wantAuth    *agent.UsageAuthCheck
+	}{
+		{
+			name:        "unanswered probe after a good one keeps identity with the windows",
+			probes:      []probe{{"opaque-1", "promax", good, base}, {"", "", unanswered, later}},
+			wantEntry:   true,
+			wantID:      "opaque-1",
+			wantPlan:    "promax",
+			wantWindows: 1,
+			wantReason:  agent.UsageUnavailableProbeFailed,
+			wantAuth:    okAt(base),
+		},
+		{
+			name:        "refused probe after a good one keeps identity and reports not ok",
+			probes:      []probe{{"opaque-1", "promax", good, base}, {"", "", quotaTestRefusedProbe(later), later}},
+			wantEntry:   true,
+			wantID:      "opaque-1",
+			wantPlan:    "promax",
+			wantWindows: 1,
+			wantReason:  agent.UsageUnavailableProbeFailed,
+			wantAuth:    notOKAt(later),
+		},
+		{
+			name:      "successful read without an account id never publishes its windows",
+			probes:    []probe{{"", "promax", good, base}},
+			wantEntry: false,
+		},
+		{
+			name:        "successful read without an account id keeps the known pair and refreshes the login",
+			probes:      []probe{{"opaque-1", "promax", good, base}, {"", "plus", laterGood, later}},
+			wantEntry:   true,
+			wantID:      "opaque-1",
+			wantPlan:    "promax",
+			wantWindows: 1,
+			wantReason:  agent.UsageUnavailableUnrecognized,
+			wantAuth:    okAt(later),
+		},
+		{
+			name:        "same account answering without windows keeps the known windows",
+			probes:      []probe{{"opaque-1", "promax", good, base}, {"opaque-1", "promax", windowless, later}},
+			wantEntry:   true,
+			wantID:      "opaque-1",
+			wantPlan:    "promax",
+			wantWindows: 1,
+			wantReason:  agent.UsageUnavailableUnrecognized,
+			wantAuth:    okAt(later),
+		},
+		{
+			name:        "a different account answering without windows replaces the pair",
+			probes:      []probe{{"opaque-1", "promax", good, base}, {"opaque-2", "plus", windowless, later}},
+			wantEntry:   true,
+			wantID:      "opaque-2",
+			wantPlan:    "plus",
+			wantWindows: 0,
+			wantAuth:    okAt(later),
+		},
+		{
+			name:        "next good probe clears the reason",
+			probes:      []probe{{"opaque-1", "promax", good, base}, {"", "", unanswered, base.Add(time.Minute)}, {"opaque-1", "promax", laterGood, later}},
+			wantEntry:   true,
+			wantID:      "opaque-1",
+			wantPlan:    "promax",
+			wantWindows: 1,
+			wantAuth:    okAt(later),
+		},
+		{
+			name:      "unanswered probe on a cold cache publishes nothing",
+			probes:    []probe{{"", "", unanswered, later}},
+			wantEntry: false,
+		},
+	}
+	feeds := map[string]func(q *quotaState, p probe){
+		"noteCodexProbe": func(q *quotaState, p probe) { q.noteCodexProbe(p.id, p.plan, p.limits, p.at) },
+		"recordCodexSlotAttempt": func(q *quotaState, p probe) {
+			q.recordCodexSlotAttempt("", p.id, p.plan, p.limits, nil, p.at, true)
+		},
+	}
+	for feedName, feed := range feeds {
+		for _, tt := range tests {
+			t.Run(feedName+"/"+tt.name, func(t *testing.T) {
+				t.Parallel()
+				q := &quotaState{}
+				for _, p := range tt.probes {
+					feed(q, p)
+				}
+				var codex []agent.UsageAccount
+				for _, acct := range q.snapshot() {
+					if acct.Provider == agent.UsageHarnessCodex {
+						codex = append(codex, acct)
+					}
+				}
+				if !tt.wantEntry {
+					if len(codex) != 0 {
+						t.Fatalf("codex entries = %+v, want none", codex)
+					}
+					return
+				}
+				if len(codex) != 1 {
+					t.Fatalf("codex entries = %+v, want one", codex)
+				}
+				got := codex[0]
+				if len(got.Limits.Windows) > 0 && (got.ID == "" || got.Plan == "") {
+					t.Fatalf("entry publishes %d windows under id %q plan %q: windows without identity", len(got.Limits.Windows), got.ID, got.Plan)
+				}
+				if got.ID != tt.wantID || got.Plan != tt.wantPlan {
+					t.Errorf("identity = (%q, %q), want (%q, %q)", got.ID, got.Plan, tt.wantID, tt.wantPlan)
+				}
+				if len(got.Limits.Windows) != tt.wantWindows {
+					t.Errorf("windows = %+v, want %d", got.Limits.Windows, tt.wantWindows)
+				}
+				var reason agent.UnavailableReason
+				if got.Limits.Unavailable != nil {
+					reason = got.Limits.Unavailable.Reason
+					if got.Limits.Unavailable.Message == "" {
+						t.Errorf("unavailable = %+v, want a bounded message", got.Limits.Unavailable)
+					}
+				}
+				if reason != tt.wantReason {
+					t.Errorf("unavailable reason = %q, want %q", reason, tt.wantReason)
+				}
+				if !reflect.DeepEqual(got.AuthCheck, tt.wantAuth) {
+					t.Errorf("authCheck = %+v, want %+v", got.AuthCheck, tt.wantAuth)
+				}
+			})
+		}
+	}
+}
+
+// TestQuotaState_CodexTokenRefreshFailureStaysPublished pins the heartbeat
+// entry for a login whose stored token can no longer be refreshed: the
+// probe reports an answered refusal, so the entry keeps the known account
+// paired with its windows, carries the bounded reason, and reports the
+// login as not ok at the failure time, instead of a stale ok or an entry
+// with no windows.
+func TestQuotaState_CodexTokenRefreshFailureStaysPublished(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	later := base.Add(5 * time.Minute)
+	refused := agent.MakeUnavailableUsageLimits(agent.ISOTime(later), agent.UsageUnavailableProbeFailed, providercodex.LoginRefreshFailedMessage)
+	refused.Unavailable.Answered = true
+	q := &quotaState{}
+	q.recordCodexSlotAttempt("", "opaque-1", "promax", agent.MakeUsageLimits(agent.ISOTime(base), quotaTestWindows()), nil, base, true)
+	q.recordCodexSlotAttempt("", "", "", refused, nil, later, true)
+	snap := q.snapshot()
+	if len(snap) != 1 {
+		t.Fatalf("snapshot = %+v, want one codex entry", snap)
+	}
+	got := snap[0]
+	if got.ID != "opaque-1" || got.Plan != "promax" || len(got.Limits.Windows) == 0 {
+		t.Fatalf("entry = %+v, want the known account paired with its windows", got)
+	}
+	if got.Limits.Unavailable == nil || got.Limits.Unavailable.Message != providercodex.LoginRefreshFailedMessage {
+		t.Errorf("unavailable = %+v, want the token-refresh reason", got.Limits.Unavailable)
+	}
+	want := &agent.UsageAuthCheck{Harness: agent.UsageHarnessCodex, OK: false, CheckedAt: agent.ISOTime(later)}
+	if !reflect.DeepEqual(got.AuthCheck, want) {
+		t.Errorf("authCheck = %+v, want %+v", got.AuthCheck, want)
 	}
 }

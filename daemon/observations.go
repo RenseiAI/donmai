@@ -64,7 +64,7 @@ func (d *Daemon) observationSlots() []quotaSlot {
 	if q.codex != nil && q.codex.Unavailable == nil {
 		accounts = append(accounts, agent.UsageAccount{
 			ID: q.codexID, Provider: agent.UsageHarnessCodex, Plan: q.codexPlan,
-			LimitID: providercodex.CodexMainLimitID, Limits: copyUsageLimits(q.codex), AuthCheck: copyAuthCheck(q.codexAuth),
+			LimitID: providercodex.CodexMainLimitID, Limits: q.codexPublishedLimits(), AuthCheck: copyAuthCheck(q.codexAuth),
 		})
 	}
 	if q.claude != nil && q.claude.Unavailable == nil {
