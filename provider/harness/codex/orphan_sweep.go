@@ -986,6 +986,8 @@ var preSpawnEntries = map[string]bool{
 	donmaiOwnerManifestName: true,
 	codexConfigFileName:     true,
 	codexPluginCacheSubdir:  true,
+	// The live MCP gateway fallback bearer is written before spawn.
+	codexMCPGatewayFallbackFile: true,
 }
 
 // holdsOnlyPreSpawnEntries reports whether home holds nothing but
@@ -1105,7 +1107,9 @@ const DefaultRetainedHomeTTL = 30 * 24 * time.Hour
 func declaredDeletableEntries(kind string, hasSessionState bool) map[string]bool {
 	switch kind {
 	case sweepKindCodexHome:
-		deletable := map[string]bool{codexPluginCacheSubdir: true}
+		// The live MCP gateway fallback bearer is never resume state, so it
+		// is deletable even from a home that keeps session state.
+		deletable := map[string]bool{codexPluginCacheSubdir: true, codexMCPGatewayFallbackFile: true}
 		if hasSessionState {
 			// A resume key is present: keep config.toml, the auth link, and
 			// the manifest that proves who owns this directory. See

@@ -290,7 +290,7 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 // the provider holds no long-lived resources to release.
 func (*Provider) Shutdown(_ context.Context) error { return nil }
 
-// ReadsLiveMCPGatewayBearer reports that both Claude lanes re-read the gateway
-// bearer from MCP_GATEWAY_TOKEN_FILE through a headersHelper (see
-// clijsonl.WriteMCPConfigWithEnv).
-func (p *Provider) ReadsLiveMCPGatewayBearer(bool) bool { return true }
+// KeptLiveMCPGatewayBearer reports that both Claude lanes re-read the gateway
+// bearer from MCP_GATEWAY_TOKEN_FILE through a headersHelper whenever the
+// file is set (see clijsonl.WriteMCPConfigWithEnv).
+func (p *Provider) KeptLiveMCPGatewayBearer(tokenFile string) bool { return tokenFile != "" }

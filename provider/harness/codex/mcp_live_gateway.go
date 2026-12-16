@@ -7,8 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/RenseiAI/donmai/agent"
 )
@@ -25,12 +25,19 @@ const (
 	codexMCPGatewayFallbackFile = "mcp-gateway-fallback-bearer"
 )
 
-// ReadsLiveMCPGatewayBearer reports whether this harness re-reads the session
-// bearer from MCP_GATEWAY_TOKEN_FILE on each gateway connection. Interactive
-// sessions do whenever the installed codex accepts http_headers_helper; the
-// headless app-server lane still freezes the launch bearer in its config.
-func (p *Provider) ReadsLiveMCPGatewayBearer(interactive bool) bool {
-	return interactive && runtime.GOOS != "windows"
+// liveGatewayBearerSessions records, by token-file path, each interactive
+// spawn whose effective-config readback kept the live header helper. A path
+// is unique to one session, and the runner consumes the record once after
+// spawn through KeptLiveMCPGatewayBearer.
+var liveGatewayBearerSessions sync.Map
+
+// KeptLiveMCPGatewayBearer reports, and forgets, whether the session spawned
+// with tokenFile kept the live http_headers_helper. A codex that predates the
+// field keeps the static header, so its session reports false and the
+// bearer-expiry advisory still applies to it.
+func (p *Provider) KeptLiveMCPGatewayBearer(tokenFile string) bool {
+	_, kept := liveGatewayBearerSessions.LoadAndDelete(tokenFile)
+	return kept
 }
 
 // shellQuote single-quotes value for a POSIX shell.
@@ -184,5 +191,6 @@ func preferLiveInteractiveGatewayHeader(
 	if err := verifyExclusiveInteractiveMCP(ctx, opts.interactiveMCPInventoryRunner, bin, liveSpec, live, config.home); err != nil {
 		return keepStatic("installed codex did not accept http_headers_helper")
 	}
+	liveGatewayBearerSessions.Store(strings.TrimSpace(launch.env[mcpGatewayTokenFileEnv]), struct{}{})
 	return liveSpec, live, true
 }

@@ -252,6 +252,15 @@ func TestPreferLiveInteractiveGatewayHeader(t *testing.T) {
 			if live != tc.wantLive {
 				t.Fatalf("live = %v, want %v", live, tc.wantLive)
 			}
+			// The runner's bearer-expiry advisory is suppressed only when the
+			// helper was actually kept, and the record is consumed once.
+			p := &Provider{}
+			if kept := p.KeptLiveMCPGatewayBearer(tokenFile); kept != tc.wantLive {
+				t.Fatalf("KeptLiveMCPGatewayBearer = %v, want %v", kept, tc.wantLive)
+			}
+			if p.KeptLiveMCPGatewayBearer(tokenFile) {
+				t.Fatal("live bearer record was not consumed")
+			}
 			override := gotLaunch.argv[gotLaunch.mcpOverrideIndex]
 			_, fallbackErr := os.Stat(fallback)
 			if !tc.wantLive {
@@ -329,16 +338,5 @@ func TestCompareInteractiveMCPEntryHeadersHelper(t *testing.T) {
 				t.Fatalf("err = %v, want ok=%v", err, tc.ok)
 			}
 		})
-	}
-}
-
-func TestProviderReadsLiveMCPGatewayBearerOnlyInteractive(t *testing.T) {
-	t.Parallel()
-	p := &Provider{}
-	if p.ReadsLiveMCPGatewayBearer(false) {
-		t.Fatal("headless lane claims a live bearer")
-	}
-	if got, want := p.ReadsLiveMCPGatewayBearer(true), runtime.GOOS != "windows"; got != want {
-		t.Fatalf("interactive = %v, want %v", got, want)
 	}
 }

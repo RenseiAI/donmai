@@ -8,35 +8,33 @@ import (
 
 type liveBearerProvider struct {
 	agent.Provider
-	interactiveOnly bool
+	kept string
 }
 
-func (p liveBearerProvider) ReadsLiveMCPGatewayBearer(interactive bool) bool {
-	return !p.interactiveOnly || interactive
+func (p liveBearerProvider) KeptLiveMCPGatewayBearer(tokenFile string) bool {
+	return tokenFile == p.kept
 }
 
 type staticBearerProvider struct{ agent.Provider }
 
-func TestHarnessReadsLiveMCPGatewayBearer(t *testing.T) {
+func TestHarnessKeptLiveMCPGatewayBearer(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name        string
-		provider    agent.Provider
-		interactive bool
-		tokenFile   string
-		want        bool
+		name      string
+		provider  agent.Provider
+		tokenFile string
+		want      bool
 	}{
-		{"helper harness with token file", liveBearerProvider{}, false, "/tmp/token", true},
-		{"interactive-only harness interactive", liveBearerProvider{interactiveOnly: true}, true, "/tmp/token", true},
-		{"interactive-only harness headless", liveBearerProvider{interactiveOnly: true}, false, "/tmp/token", false},
-		{"no token file", liveBearerProvider{}, true, " ", false},
-		{"static harness", staticBearerProvider{}, true, "/tmp/token", false},
-		{"nil provider", nil, true, "/tmp/token", false},
+		{"harness kept the helper", liveBearerProvider{kept: "/tmp/token"}, "/tmp/token", true},
+		{"harness fell back to a static header", liveBearerProvider{kept: "/tmp/other"}, "/tmp/token", false},
+		{"no token file", liveBearerProvider{kept: " "}, " ", false},
+		{"static harness", staticBearerProvider{}, "/tmp/token", false},
+		{"nil provider", nil, "/tmp/token", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := harnessReadsLiveMCPGatewayBearer(tc.provider, tc.interactive, tc.tokenFile); got != tc.want {
+			if got := harnessKeptLiveMCPGatewayBearer(tc.provider, tc.tokenFile); got != tc.want {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})

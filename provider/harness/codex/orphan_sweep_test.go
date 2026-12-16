@@ -1956,3 +1956,77 @@ func TestClassifyHomeShapes(t *testing.T) {
 		t.Fatal("IsArtifactName fence is wrong")
 	}
 }
+
+// TestSweepOrphans_ReclaimsLiveGatewayFallbackBearer pins that a crashed home
+// never keeps the private MCP gateway fallback bearer: a never-used home is
+// fully reclaimed, and a resumable home loses the bearer but keeps its
+// session state.
+func TestSweepOrphans_ReclaimsLiveGatewayFallbackBearer(t *testing.T) {
+	requireManifestVerification(t)
+	tests := []struct {
+		name         string
+		sessionState bool
+	}{
+		{"never-used home", false},
+		{"resumable home", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			home := filepath.Join(root, codexHomePrefix+"fallback")
+			if err := os.Mkdir(home, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(home, codexConfigFileName), []byte("mcp_servers = {}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeGatewayFallbackBearer(filepath.Join(home, codexMCPGatewayFallbackFile), "fallback-fixture"); err != nil {
+				t.Fatal(err)
+			}
+			rollout := filepath.Join(home, "sessions", "2026", "12", "16", "rollout-x.jsonl")
+			if tc.sessionState {
+				if err := os.MkdirAll(filepath.Dir(rollout), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(rollout, []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			persistDonmaiOwnerManifest(home, donmaiOwnerManifest{OwnerPID: fakeDeadPID(t), StartedAt: time.Now()})
+			ageTree(t, home, time.Now(), 24*time.Hour)
+
+			report := SweepOrphans(context.Background(), SweepOptions{Root: root, MinAge: time.Hour})
+			if _, err := os.Stat(filepath.Join(home, codexMCPGatewayFallbackFile)); !os.IsNotExist(err) {
+				t.Fatalf("fallback bearer survived the sweep: err=%v report=%+v", err, report)
+			}
+			if !tc.sessionState {
+				if _, err := os.Stat(home); !os.IsNotExist(err) {
+					t.Fatalf("never-used home survived: err=%v report=%+v", err, report)
+				}
+				return
+			}
+			if _, err := os.Stat(rollout); err != nil {
+				t.Fatalf("session state was deleted: %v", err)
+			}
+		})
+	}
+}
+
+func TestHoldsOnlyPreSpawnEntries_FallbackBearerIsPreSpawn(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	for _, name := range []string{codexConfigFileName, codexMCPGatewayFallbackFile} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !holdsOnlyPreSpawnEntries(home) {
+		t.Fatal("a home holding only the config and the fallback bearer is not treated as never-spawned")
+	}
+	if err := os.WriteFile(filepath.Join(home, "state.db"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if holdsOnlyPreSpawnEntries(home) {
+		t.Fatal("codex-written state was treated as pre-spawn")
+	}
+}

@@ -2,7 +2,6 @@ package codex
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -984,9 +983,12 @@ func validProcessEnvKey(key string) bool {
 	return key != "" && !strings.ContainsAny(key, "=\x00")
 }
 
+// codexHTTPHeaderEnvName names the process variable that carries one HTTP
+// header value. It encodes only the server and header names, never the value:
+// a reversible hex encoding keeps the name a valid, injective variable name
+// (hex has no '_', so the separator is unambiguous) without hashing anything.
 func codexHTTPHeaderEnvName(server, header string) string {
-	sum := sha256.Sum256([]byte(server + "\x00" + header))
-	return "DONMAI_MCP_HEADER_" + strings.ToUpper(hex.EncodeToString(sum[:]))
+	return "DONMAI_MCP_HEADER_" + strings.ToUpper(hex.EncodeToString([]byte(server))) + "_" + strings.ToUpper(hex.EncodeToString([]byte(header)))
 }
 
 func validateCodexCLIMCPServers(servers []agent.MCPServerConfig) error {
