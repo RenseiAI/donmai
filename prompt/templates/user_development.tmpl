@@ -22,7 +22,7 @@ Start work on {{or .IssueIdentifier "<unidentified issue>"}}.
 6. Post the PR link as a comment on {{or .IssueIdentifier "the issue"}} via `{{.BrandCLI}} linear create-comment`.
 7. Before you finish, write your turn result to `.agent/turn-result.json` (relative to the worktree root) so the orchestrator can transition the issue. The file is JSON of the form `{"schemaVersion": 1, "verdict": "passed", "summary": "<one line>", "pullRequestUrl": "<pr url>"}`. The `verdict` is exactly one of:
 
-   - `passed` when the implementation is complete, local verification is green (tests, typecheck, lint), the branch is pushed, and the PR is open. Remote CI is NOT part of this definition — do not wait for it. Include the `pullRequestUrl`.
+   - `passed` when the implementation is complete, local verification is green (tests, typecheck, lint), the branch is pushed, and the PR is open. Remote CI is NOT part of this definition (see the hard rule below). Include the `pullRequestUrl`.
    - `failed` when you attempted the work but it regressed or could not be finished (e.g. tests you could not make pass, a broken build).
    - `blocked` when you deliberately declined to proceed because the work is not actionable as specified — an ambiguous or contradictory spec, missing acceptance criteria, or an unmet precondition. Prefer this over `failed` when there is nothing to fix without more input; add a `"blockedReason": "<reason>"` field. This is a reasoned refusal, not a crash, and the orchestrator routes it for clarification instead of retrying the same context.
 
