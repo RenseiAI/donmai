@@ -517,7 +517,7 @@ func (p *Provider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, er
 		return spawnInteractivePrepared(ctx, p.opts, spec)
 	}
 
-	ready, skills, err := p.ensureHeadlessReady(spec)
+	ready, skills, live, err := p.ensureHeadlessReady(spec)
 	if err != nil {
 		return nil, err
 	}
@@ -538,7 +538,7 @@ func (p *Provider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, er
 		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	plan := NewSpawnPlan(spec)
-	releaseMCP, err := p.acquireMCPConfig(ctx, plan.MCPConfig, spec.Cwd)
+	releaseMCP, err := p.acquireSessionMCPConfig(ctx, plan.MCPConfig, live, spec.Cwd)
 	if err != nil {
 		return nil, fmt.Errorf("%w: codex configure mcp servers: %w", agent.ErrSpawnFailed, persistHeadlessMCPApplicationDenial(spec, err))
 	}
@@ -568,7 +568,7 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", agent.ErrSpawnFailed, err)
 	}
-	ready, skills, err := p.ensureHeadlessReady(spec)
+	ready, skills, live, err := p.ensureHeadlessReady(spec)
 	if err != nil {
 		return nil, err
 	}
@@ -592,7 +592,7 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	plan := NewSpawnPlan(spec)
-	releaseMCP, err := p.acquireMCPConfig(ctx, plan.MCPConfig, spec.Cwd)
+	releaseMCP, err := p.acquireSessionMCPConfig(ctx, plan.MCPConfig, live, spec.Cwd)
 	if err != nil {
 		return nil, fmt.Errorf("%w: codex configure mcp servers: %w", agent.ErrSpawnFailed, persistHeadlessMCPApplicationDenial(spec, err))
 	}
@@ -645,19 +645,21 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 // It also stages the session's native skills in the private home (skills.go)
 // after every other check and before startLocked, because codex loads its
 // skill roots when it starts. The returned stagedSkills still need the
-// app-server's own confirmation (Provider.deliverSkills).
-func (p *Provider) ensureHeadlessReady(spec agent.Spec) (agent.Spec, stagedSkills, error) {
+// app-server's own confirmation (Provider.deliverSkills). The returned
+// headlessLiveGateway, when non-nil, is the live-bearer alternative of the
+// session's MCP config that acquireSessionMCPConfig tries first.
+func (p *Provider) ensureHeadlessReady(spec agent.Spec) (agent.Spec, stagedSkills, *headlessLiveGateway, error) {
 	p.startMu.Lock()
 	defer p.startMu.Unlock()
 	select {
 	case <-p.shutdown:
-		return spec, stagedSkills{}, fmt.Errorf("%w: %w: codex provider already shut down", agent.ErrSpawnFailed, agent.ErrProviderUnavailable)
+		return spec, stagedSkills{}, nil, fmt.Errorf("%w: %w: codex provider already shut down", agent.ErrSpawnFailed, agent.ErrProviderUnavailable)
 	default:
 	}
 	// A deny list Codex cannot enforce is refused here, before any side effect.
 	deny, err := translateDenies(spec)
 	if err != nil {
-		return spec, stagedSkills{}, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+		return spec, stagedSkills{}, nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	// Resolve the gateway route first: gatewayBinding is pure (no side
 	// effects) and the projected layer is what the running child actually
@@ -670,7 +672,7 @@ func (p *Provider) ensureHeadlessReady(spec agent.Spec) (agent.Spec, stagedSkill
 	// ordering: a refused spawn leaves no side effect.
 	baseURL, gatewayKey, gatewayRouted, routeErr := gatewayBinding(spec)
 	if routeErr != nil {
-		return spec, stagedSkills{}, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, routeErr)
+		return spec, stagedSkills{}, nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, routeErr)
 	}
 	projectedEnv := spec.Env
 	if gatewayRouted {
@@ -682,52 +684,55 @@ func (p *Provider) ensureHeadlessReady(spec agent.Spec) (agent.Spec, stagedSkill
 	// stayed on the first gateway — a silent misroute. Refuse it here,
 	// before the session-env check and before any side effect.
 	if err := p.checkGatewayRouteLocked(baseURL, gatewayRouted); err != nil {
-		return spec, stagedSkills{}, err
+		return spec, stagedSkills{}, nil, err
 	}
 	if err := p.checkSessionEnvLocked(projectedEnv); err != nil {
-		return spec, stagedSkills{}, err
+		return spec, stagedSkills{}, nil, err
 	}
 	if err := p.prepareHeadlessProtectedMCPAuthorityLocked(spec.MCPServers); err != nil {
-		return spec, stagedSkills{}, err
+		return spec, stagedSkills{}, nil, err
 	}
+	// The live gateway header pins the same protected MCP store, which only
+	// works before the app-server starts, so the candidate is prepared here.
+	live := p.headlessLiveGatewayLocked(spec)
 	// A gateway-routed cell skips the host-session auth link so the child
 	// cannot fall back to an operator login; the provider block plus the
 	// binding-selected key projected below are its only route.
 	if gatewayRouted {
 		if p.hostAuthFile != "" {
-			return spec, stagedSkills{}, fmt.Errorf("%w: codex gateway route cannot combine with host-session auth", agent.ErrSpawnFailed)
+			return spec, stagedSkills{}, nil, fmt.Errorf("%w: codex gateway route cannot combine with host-session auth", agent.ErrSpawnFailed)
 		}
 		nextEnv, err := p.config.appendGatewayProviderBlock(baseURL, gatewayKey, spec.Env)
 		if err != nil {
-			return spec, stagedSkills{}, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+			return spec, stagedSkills{}, nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 		}
 		if nextEnv == nil {
 			nextEnv = map[string]string{}
 		}
 		nextEnv[codexGatewayEnvKey] = gatewayKey
 		if strings.TrimSpace(nextEnv[codexGatewayEnvKey]) == "" {
-			return spec, stagedSkills{}, fmt.Errorf("%w: codex gateway route requires a key on %s", agent.ErrSpawnFailed, codexGatewayEnvKey)
+			return spec, stagedSkills{}, nil, fmt.Errorf("%w: codex gateway route requires a key on %s", agent.ErrSpawnFailed, codexGatewayEnvKey)
 		}
 		spec.Env = nextEnv
 	} else if p.hostAuthFile != "" {
 		if err := p.config.linkHostSessionAuth(p.hostAuthFile); err != nil {
-			return spec, stagedSkills{}, fmt.Errorf("%w: codex host-session auth: %w", agent.ErrSpawnFailed, err)
+			return spec, stagedSkills{}, nil, fmt.Errorf("%w: codex host-session auth: %w", agent.ErrSpawnFailed, err)
 		}
 	}
 	// Record the working directory as untrusted before the thread can load
 	// its project config (trust.go).
 	if err := p.recordUntrustedWorkspaceLocked(spec.Cwd); err != nil {
-		return spec, stagedSkills{}, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+		return spec, stagedSkills{}, nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	skills, err := p.stageSkillsLocked(spec)
 	if err != nil {
-		return spec, stagedSkills{}, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+		return spec, stagedSkills{}, nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	if err := p.stageExecPolicyRulesLocked(deny.execPolicyRules()); err != nil {
-		return spec, stagedSkills{}, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+		return spec, stagedSkills{}, nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	if err := p.startLocked(context.Background(), spec.Env); err != nil {
-		return spec, stagedSkills{}, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+		return spec, stagedSkills{}, nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	// Freeze the route the child was started with. baseURL is empty when the
 	// session is not gateway-routed, so the pin also refuses a later flip
@@ -735,7 +740,7 @@ func (p *Provider) ensureHeadlessReady(spec agent.Spec) (agent.Spec, stagedSkill
 	p.pinnedGatewayBaseURL = baseURL
 	p.pinnedGatewayRouted = gatewayRouted
 	p.gatewayRoutePinned = true
-	return spec, skills, nil
+	return spec, skills, live, nil
 }
 
 // stageExecPolicyRulesLocked writes the session's exec-policy rules into the
@@ -796,6 +801,14 @@ func (p *Provider) Shutdown(ctx context.Context) error {
 // and waits for every server previously managed by this Provider to leave the
 // inventory. Codex-owned ambient servers are outside this config's authority.
 func (p *Provider) acquireMCPConfig(ctx context.Context, mcpConfig map[string]any, cwd string) (func() error, error) {
+	return p.acquireSessionMCPConfig(ctx, mcpConfig, nil, cwd)
+}
+
+// acquireSessionMCPConfig is acquireMCPConfig that first tries live, the
+// config whose platform gateway entry re-reads MCP_GATEWAY_TOKEN_FILE. A
+// live config that the app-server rejects or does not read back exactly
+// never poisons the provider: the static mcpConfig is applied instead.
+func (p *Provider) acquireSessionMCPConfig(ctx context.Context, mcpConfig map[string]any, live *headlessLiveGateway, cwd string) (func() error, error) {
 	desired := mcpConfig
 	if desired == nil {
 		desired = map[string]any{}
@@ -812,20 +825,25 @@ func (p *Provider) acquireMCPConfig(ctx context.Context, mcpConfig map[string]an
 		return nil, codexMCPApplicationError("isolated MCP configuration is no longer safe to reuse")
 	}
 
-	changed := !p.mcpConfigKnown || digest != p.mcpConfigDigest
-	if changed && p.mcpUsers > 0 {
-		return nil, codexMCPApplicationError("requested MCP config conflicts with a live app-server session")
-	}
+	if liveDigest, ok := p.applyLiveMCPConfigLocked(ctx, live, cwd); ok {
+		desired, digest = live.config, liveDigest
+		liveGatewayBearerSessions.Store(live.tokenFile, struct{}{})
+	} else {
+		changed := !p.mcpConfigKnown || digest != p.mcpConfigDigest
+		if changed && p.mcpUsers > 0 {
+			return nil, codexMCPApplicationError("requested MCP config conflicts with a live app-server session")
+		}
 
-	// The first request always writes, even when empty. That explicit baseline
-	// plus exact read-back proves the process's user-config MCP set; the status
-	// inventory may separately include Codex-owned ambient servers.
-	if changed {
-		if err := p.applyMCPConfig(ctx, desired, cwd, true); err != nil {
+		// The first request always writes, even when empty. That explicit baseline
+		// plus exact read-back proves the process's user-config MCP set; the status
+		// inventory may separately include Codex-owned ambient servers.
+		if changed {
+			if err := p.applyMCPConfig(ctx, desired, cwd, true); err != nil {
+				return nil, p.poisonMCPApplication(err)
+			}
+		} else if err := p.verifyMCPConfig(ctx, desired, cwd, nil); err != nil {
 			return nil, p.poisonMCPApplication(err)
 		}
-	} else if err := p.verifyMCPConfig(ctx, desired, cwd, nil); err != nil {
-		return nil, p.poisonMCPApplication(err)
 	}
 	p.mcpConfigDigest = digest
 	p.mcpConfigKnown = true
@@ -842,6 +860,8 @@ func (p *Provider) acquireMCPConfig(ctx context.Context, mcpConfig map[string]an
 				p.mcpUsers--
 			}
 			if p.mcpUsers == 0 {
+				// The fallback bearer belongs to the session that wrote it.
+				p.removeGatewayFallbackLocked()
 				if p.client == nil || p.client.CloseErr() != nil {
 					p.mcpConfigKnown = false
 					if err := p.config.remove(); err != nil {
@@ -980,7 +1000,10 @@ func mcpConfigReadbackMatches(raw json.RawMessage, desired map[string]any) bool 
 }
 
 func mcpServerReadbackMatches(got, want map[string]any) bool {
-	for _, key := range []string{"command", "url", "default_tools_approval_mode"} {
+	// http_headers_helper is compared like the other scalars: a codex that
+	// does not know the field drops it from the typed config/read result, so
+	// an exact readback is the proof that the helper is in force.
+	for _, key := range []string{"command", "url", "default_tools_approval_mode", "http_headers_helper"} {
 		if value, exists := want[key]; exists && got[key] != value {
 			return false
 		}
