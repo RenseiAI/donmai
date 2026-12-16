@@ -551,6 +551,12 @@ func (b *codexConfigBoundary) remove() error {
 				return
 			}
 		}
+		// The live MCP gateway fallback bearer is never resume state: drop it
+		// before the retention decision so a retained home keeps no copy.
+		if err := os.Remove(filepath.Join(clean, codexMCPGatewayFallbackFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			b.cleanupErr = fmt.Errorf("remove MCP gateway fallback bearer: %w", err)
+			return
+		}
 		// A persisted rollout is Codex's resume key. This cleanup path is the
 		// normal lifecycle owner, so it must enforce the same retention rule as
 		// the post-crash orphan sweep: process termination is never authority to

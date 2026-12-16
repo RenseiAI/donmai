@@ -2,7 +2,6 @@ package codex
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -202,18 +201,24 @@ func spawnInteractivePreparedForGOOS(ctx context.Context, opts Options, spec age
 	// config preflight and the PTY process environment.
 	launch.env = clearInteractiveCodexAuthEnvironment(launch.env)
 	spec.Env = launch.env
-	if err := verifyExclusiveInteractiveMCP(
-		ctx,
-		opts.interactiveMCPInventoryRunner,
-		bin,
-		spec,
-		launch,
-		config.home,
-	); err != nil {
-		return nil, errors.Join(
-			fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err),
-			config.remove(),
-		)
+	// Prefer a live gateway header that re-reads MCP_GATEWAY_TOKEN_FILE on
+	// each connection; it is proved by the same readback below and falls back
+	// to the static launch on a codex without http_headers_helper.
+	spec, launch, liveVerified := preferLiveInteractiveGatewayHeader(ctx, opts, bin, spec, launch, config, goos)
+	if !liveVerified {
+		if err := verifyExclusiveInteractiveMCP(
+			ctx,
+			opts.interactiveMCPInventoryRunner,
+			bin,
+			spec,
+			launch,
+			config.home,
+		); err != nil {
+			return nil, errors.Join(
+				fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err),
+				config.remove(),
+			)
+		}
 	}
 	// Activity-hook telemetry installs after the MCP inventory readback
 	// so the fixture seam above observes the same private config as
@@ -682,6 +687,12 @@ func newInteractiveCodexConfigBoundary(tempDir string, specEnv map[string]string
 type interactiveLaunch struct {
 	argv []string
 	env  map[string]string
+	// mcpOverrideIndex is the argv index of the MCP override value, or 0
+	// when the launch carries none (index 0 can never hold it).
+	mcpOverrideIndex int
+	// mcpToolsApprovalMode is the approval mode the MCP override was
+	// rendered with, so the override can be re-rendered for a live helper.
+	mcpToolsApprovalMode string
 }
 
 // interactiveArgs builds the argv for codex's own interactive TUI. The codex
@@ -810,6 +821,7 @@ func buildInteractiveLaunchEnv(spec agent.Spec, getenv func(string) string) (int
 	if spec.SystemPromptAppend != "" {
 		args = append(args, "--config", "developer_instructions="+tomlBasicString(spec.SystemPromptAppend))
 	}
+	mcpOverrideIndex := 0
 	if len(spec.MCPServers) > 0 {
 		override, nextEnv, err := codexCLIMCPOverride(spec.MCPServers, env, mcpToolsApprovalMode(approvals))
 		if err != nil {
@@ -817,6 +829,7 @@ func buildInteractiveLaunchEnv(spec agent.Spec, getenv func(string) string) (int
 		}
 		env = nextEnv
 		args = append(args, "--config", override, "--strict-config")
+		mcpOverrideIndex = len(args) - 2
 	}
 	// Mere SessionName presence is NOT an attach signal: every current
 	// producer (custom name or the platform's canonical id-shaped name
@@ -839,6 +852,9 @@ func buildInteractiveLaunchEnv(spec agent.Spec, getenv func(string) string) (int
 	// appended LAST, as today.
 	if spec.SessionName != "" && attachToExistingNamedSession(spec) {
 		args = append([]string{"resume"}, args...)
+		if mcpOverrideIndex > 0 {
+			mcpOverrideIndex++
+		}
 		if spec.Prompt != "" {
 			args = append(args, "--", spec.SessionName, spec.Prompt)
 		} else {
@@ -847,7 +863,7 @@ func buildInteractiveLaunchEnv(spec agent.Spec, getenv func(string) string) (int
 	} else if spec.Prompt != "" {
 		args = append(args, "--", spec.Prompt)
 	}
-	return interactiveLaunch{argv: args, env: env}, nil
+	return interactiveLaunch{argv: args, env: env, mcpOverrideIndex: mcpOverrideIndex, mcpToolsApprovalMode: mcpToolsApprovalMode(approvals)}, nil
 }
 
 func cloneInteractiveEnv(in map[string]string) map[string]string {
@@ -967,9 +983,12 @@ func validProcessEnvKey(key string) bool {
 	return key != "" && !strings.ContainsAny(key, "=\x00")
 }
 
+// codexHTTPHeaderEnvName names the process variable that carries one HTTP
+// header value. It encodes only the server and header names, never the value:
+// a reversible hex encoding keeps the name a valid, injective variable name
+// (hex has no '_', so the separator is unambiguous) without hashing anything.
 func codexHTTPHeaderEnvName(server, header string) string {
-	sum := sha256.Sum256([]byte(server + "\x00" + header))
-	return "DONMAI_MCP_HEADER_" + strings.ToUpper(hex.EncodeToString(sum[:]))
+	return "DONMAI_MCP_HEADER_" + strings.ToUpper(hex.EncodeToString([]byte(server))) + "_" + strings.ToUpper(hex.EncodeToString([]byte(header)))
 }
 
 func validateCodexCLIMCPServers(servers []agent.MCPServerConfig) error {

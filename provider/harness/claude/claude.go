@@ -289,3 +289,8 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 // backed by its own subprocess that terminates with the Handle, so
 // the provider holds no long-lived resources to release.
 func (*Provider) Shutdown(_ context.Context) error { return nil }
+
+// KeptLiveMCPGatewayBearer reports that both Claude lanes re-read the gateway
+// bearer from MCP_GATEWAY_TOKEN_FILE through a headersHelper whenever the
+// file is set (see clijsonl.WriteMCPConfigWithEnv).
+func (p *Provider) KeptLiveMCPGatewayBearer(tokenFile string) bool { return tokenFile != "" }

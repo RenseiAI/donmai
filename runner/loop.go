@@ -985,15 +985,14 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// bearer is never substituted for the missing session bearer.
 	logMCPGatewayDegradedMint(r.logger, qw)
 	res.PostSessionWarnings = appendDegradedMintWarning(res.PostSessionWarnings, qw)
-	// Advisory only — see logMCPGatewayBearerExpiry. The bearer below is
-	// written into a config file nothing rewrites, so this line is the only
-	// warning an operator gets that the session's tools have a horizon.
-	// Skipped when v2 or a stdio MCP bridge is active because the bearer is
-	// read dynamically from MCP_GATEWAY_TOKEN_FILE rather than frozen in config.
+	// Advisory only — see logMCPGatewayBearerExpiry. A bearer written into a
+	// config file nothing rewrites has a horizon, and the advisory is the only
+	// warning an operator gets. It is emitted after spawn, because only the
+	// spawn knows whether the harness kept a live header helper. Skipped when
+	// v2 or a stdio MCP bridge is active because the bearer is then read
+	// dynamically from MCP_GATEWAY_TOKEN_FILE rather than frozen in config.
 	v2Applies := r.protectedRuntimeMCPV2Applies(qw, selection)
-	if !v2Applies && !platformMCPBridged {
-		logMCPGatewayBearerExpiry(r.logger, qw, mcpDefaults, time.Now())
-	}
+	staticBearerAdvisory := !v2Applies && !platformMCPBridged
 	mcpServers := mergeMCPServers(mcpDefaults, qw.McpServers)
 	if v2Applies {
 		mcpServers, err = applyProtectedRuntimeMCPV2(qw, selection, r.capabilityRealizations, r.protectedRuntimeMCPV2Selector, mcpServers, effectiveMCPBearerFile.Path)
@@ -1420,6 +1419,10 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// preparation phase exactly.
 	res.PreparationSeconds = preparationSeconds(r.now, time.UnixMilli(startedAt))
 	handle, err := r.spawnWithRetry(ctx, provider, spec, qw)
+	liveBearer := harnessKeptLiveMCPGatewayBearer(provider, effectiveMCPBearerFile.Path)
+	if err == nil && staticBearerAdvisory && !liveBearer {
+		logMCPGatewayBearerExpiry(r.logger, qw, mcpDefaults, time.Now())
+	}
 	if err != nil {
 		res.Status = "failed"
 		// No process existed, so the exit code stays null (never zero)
@@ -4554,6 +4557,25 @@ func protectedRuntimeMCPServer(qw QueuedWork, provider agent.Provider, mode agen
 			"Authorization": "Bearer " + qw.McpAuthToken,
 		},
 	}, nil
+}
+
+// liveMCPGatewayBearerReporter is implemented by harnesses whose spawned
+// session may re-read MCP_GATEWAY_TOKEN_FILE on each gateway connection.
+// The runner asks once per spawn, after it returns; an implementation may
+// release any per-session record it kept for tokenFile.
+type liveMCPGatewayBearerReporter interface {
+	KeptLiveMCPGatewayBearer(tokenFile string) bool
+}
+
+// harnessKeptLiveMCPGatewayBearer reports whether the spawned session reads
+// the gateway bearer from tokenFile on each connection, so the launch
+// bearer's expiry is no horizon for the session's tools.
+func harnessKeptLiveMCPGatewayBearer(provider agent.Provider, tokenFile string) bool {
+	if strings.TrimSpace(tokenFile) == "" || provider == nil {
+		return false
+	}
+	reporter, ok := provider.(liveMCPGatewayBearerReporter)
+	return ok && reporter.KeptLiveMCPGatewayBearer(tokenFile)
 }
 
 // logMCPGatewayBearerExpiry emits one advisory INFO line naming when the
