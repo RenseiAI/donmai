@@ -1471,6 +1471,16 @@ func (d *Daemon) startShimProcess(spec SessionSpec, launch sessionshim.Launch, e
 		launch.Identity, launch.ProcessEpoch, spec.Repository, spec.ProjectName, spec.Harness)); err != nil {
 		return sessionshim.ProcessIdentity{}, fmt.Errorf("session shim: write the session sidecar for %s: %w", launch.Identity, err)
 	}
+	// The restorable detail lets a later daemon generation that re-adopts
+	// this seat keep answering its runner's credential reads (see
+	// session_detail_restore.go). It is removed with the session sidecar.
+	// A failure does not refuse the launch — the session runs exactly as it
+	// would have before the sidecar existed — but it is said loudly, because
+	// the session will not survive a daemon restart with working credentials.
+	if err := d.writeSessionDetailSidecar(registry, launch.Identity, launch.ProcessEpoch); err != nil {
+		slog.Error("session shim: the session's credential entry will not survive a daemon restart",
+			"session", launch.Identity.String(), "error", err)
+	}
 	started := false
 	defer func() {
 		if started {
@@ -3320,6 +3330,12 @@ func (d *Daemon) finishAdoptedShim(id sessionshim.Identity, exit shimwire.ExitMs
 	d.shims.mu.Unlock()
 	if !stillOwned {
 		return
+	}
+	// A session this generation adopted rather than launched has no Ended
+	// listener to drop its restored credential entry; drop it here so the
+	// credentials do not outlive the session.
+	if !entry.launched && d.sessionDetails != nil {
+		d.sessionDetails.deleteRestored(id.SessionID)
 	}
 	if entry.controller != nil {
 		_ = entry.controller.Close()

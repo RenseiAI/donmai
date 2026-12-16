@@ -2823,6 +2823,10 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 			carrierBoundAtUnixNano: d.shimNow().UnixNano(),
 			consumedRecovery:       newSessionShimConsumedRecovery(preparation, receipt),
 		}
+		// The adoption is accepted. Reinstall the session's runtime-credential
+		// entry so its runner's next detail read succeeds and carries this
+		// generation's worker identity instead of answering 404 forever.
+		d.restoreAdoptedSessionDetail(registry, cfg, id, c.Hello().ProcessEpoch)
 	}
 
 	// A startup tombstone is the orphan path's retained positive evidence. Post

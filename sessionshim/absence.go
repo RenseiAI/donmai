@@ -176,5 +176,8 @@ func (r *Registry) DisposeWithdrawnAbsence(id Identity, shimID string, processEp
 	if err := root.Remove(sessionSidecarName(id, processEpoch)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("sessionshim: remove session sidecar: %w", err)
 	}
+	if err := root.Remove(sessionDetailSidecarName(id, processEpoch)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("sessionshim: remove session detail sidecar: %w", err)
+	}
 	return nil
 }
