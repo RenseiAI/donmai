@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -52,6 +53,14 @@ type fakeServer struct {
 	// set it after acquire to prove the final release fits one shared
 	// budget instead of holding the terminal past the run deadline.
 	hangBatchWrite bool
+
+	// dropReadbackMCPField, when set, is removed from every MCP server entry
+	// config/read reports, the way a codex that does not know the field
+	// drops it from its typed config. rejectBatchWriteContaining makes a
+	// config/batchWrite whose encoded params contain it fail with -32602.
+	// Both are set before run starts.
+	dropReadbackMCPField       string
+	rejectBatchWriteContaining string
 
 	// realThreadWire switches thread/start to the codex-cli 0.171+ wire:
 	// the response carries the full ThreadStartResponse field set and is
@@ -171,6 +180,13 @@ func (fs *fakeServer) run(t *testing.T, threadID string) {
 				fs.failNextBatchWrites = failRemaining - 1
 			}
 			fs.mu.Unlock()
+			if reject := fs.rejectBatchWriteContaining; reject != "" {
+				encoded, _ := json.Marshal(msg["params"])
+				if strings.Contains(string(encoded), reject) {
+					fs.write(t, map[string]any{"jsonrpc": "2.0", "id": idRaw, "error": map[string]any{"code": -32602, "message": "unknown field"}})
+					continue
+				}
+			}
 			if failRemaining > 0 {
 				code := failCode
 				if code == 0 {
@@ -199,6 +215,20 @@ func (fs *fakeServer) run(t *testing.T, threadID string) {
 			fs.mu.Lock()
 			active := fs.activeMCP
 			fs.mu.Unlock()
+			if drop := fs.dropReadbackMCPField; drop != "" {
+				typed := make(map[string]any, len(active))
+				for name, raw := range active {
+					entry, _ := raw.(map[string]any)
+					kept := make(map[string]any, len(entry))
+					for key, value := range entry {
+						if key != drop {
+							kept[key] = value
+						}
+					}
+					typed[name] = kept
+				}
+				active = typed
+			}
 			fs.write(t, map[string]any{
 				"jsonrpc": "2.0", "id": idRaw,
 				"result": map[string]any{"config": map[string]any{codexMCPConfigKeyPath: active}, "origins": map[string]any{}},
