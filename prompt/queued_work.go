@@ -229,14 +229,13 @@ type QueuedWork struct {
 	// correlation.
 	StageSourceEventID string `json:"stageSourceEventId,omitempty"`
 
-	// SystemPromptOverride is an upstream-supplied system prompt that
-	// replaces the runner's default system_base.tmpl content when
-	// non-empty. The override arrives opaquely from the platform's
-	// dispatch layer and is not interpreted by the runner beyond
-	// substituting the system prompt string. The runner always prefixes its
-	// immutable content-safety preamble. When empty or absent the runner falls
-	// back to the baseline system_base.tmpl rendering (backward-compatible; all
-	// existing dispatches without this field are unaffected).
+	// SystemPromptOverride is the upstream-supplied role prompt. Despite its
+	// historical wire name it does not override anything: when non-empty it
+	// is APPENDED after the runner's content-safety preamble, the
+	// system_base.tmpl operating rules, repository instructions and Kit
+	// skills, and before any memory block. It arrives opaquely from the
+	// dispatch layer and is not interpreted by the runner. When empty or
+	// absent only the baseline rendering is used.
 	//
 	// Wire shape: "systemPromptOverride" (camelCase, omitempty). Populated
 	// by the platform's agent.dispatch_stage action when the resolved

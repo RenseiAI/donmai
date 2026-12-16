@@ -139,3 +139,15 @@ CLOSED_TUI_REPO :: ^internal/credentials/blocklist\.go :: rens[e]i-tui :: (- ren
 CLOSED_TUI_REPO :: ^internal/credentials/blocklist_json_test\.go :: rens[e]i-tui :: (// rens[e]i-tui's generated baseline \(daemon/credentials/generated_blocklist\.go,|this constant is updated deliberately in the same commit — and rens[e]i-tui's|update this constant AND expect rens[e]i-tui/platform freshness checks)
 CLOSED_TUI_REPO :: ^internal/credentials/blocklist_test\.go :: rens[e]i-tui :: (// rens[e]i-tui's daemon/credentials/socket\.go hardcodes the same list and|AgentEnvBlocklist drifted \(sync with rens[e]i-tui daemon/credentials/socket\.go\))
 
+
+# prompt/builder_brand_test.go: the downstream-brand contract test must name
+# the embedding binary's brand to prove the statehome brand seam renders it
+# and never leaks it into an OSS render. Pre-existing; --staged scans the
+# whole file when an unrelated assertion in it changes. Scoped to the
+# brand-display and brand-CLI literals the test asserts on.
+BRAND_NAME :: ^prompt/builder_brand_test\.go: :: [Rr]ens[e]i :: (autonomous Rens[e]i agent|rens[e]i linear|"Rens[e]i"/"rens[e]i" brand)
+
+# prompt/testdata/*.user.golden: the recorded fixture issue context carries a
+# pre-existing team name; goldens are regenerated whenever any template line
+# changes. Scoped to that exact fixture line.
+BRAND_NAME :: ^prompt/testdata/[a-z-]+\.user\.golden: :: Rens[e]i :: ^<team name="Rens[e]i Smokes"/>$

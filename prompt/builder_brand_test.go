@@ -27,7 +27,7 @@ func brandFixture(workType prompt.WorkType) prompt.QueuedWork {
 
 // TestBuilderBuild_Brand_OSSDefault asserts the OSS default brand seam
 // (statehome brand "donmai") renders the donmai binary's own brand in both the
-// system identity line and the Linear CLI command examples — never the closed
+// system identity line and the user prompt's tracker CLI command examples — never the closed
 // "Rensei"/"rensei" brand. This is the OSS-hygiene contract: a bare donmai
 // build must not leak the platform brand.
 //
@@ -49,9 +49,8 @@ func TestBuilderBuild_Brand_OSSDefault(t *testing.T) {
 	if !strings.Contains(system, "autonomous Donmai agent") {
 		t.Errorf("system prompt missing OSS brand display %q\nsystem=%q", "autonomous Donmai agent", system)
 	}
-	if !strings.Contains(system, "`donmai linear`") {
-		t.Errorf("system prompt missing OSS brand CLI %q\nsystem=%q", "`donmai linear`", system)
-	}
+	// The system operating rules are tracker-neutral (the role names its
+	// tracker tools), so the brand CLI is asserted on the user prompt only.
 	if !strings.Contains(user, "`donmai linear create-comment`") {
 		t.Errorf("user prompt missing OSS brand CLI %q\nuser=%q", "`donmai linear create-comment`", user)
 	}
@@ -118,9 +117,8 @@ func assertPlatformBrand(t *testing.T, system, user string) {
 	if !strings.Contains(system, "autonomous Rensei agent") {
 		t.Errorf("platform render missing %q\nsystem=%q", "autonomous Rensei agent", system)
 	}
-	if !strings.Contains(system, "`rensei linear`") {
-		t.Errorf("platform render missing %q\nsystem=%q", "`rensei linear`", system)
-	}
+	// The system operating rules are tracker-neutral (the role names its
+	// tracker tools), so the brand CLI is asserted on the user prompt only.
 	if !strings.Contains(user, "`rensei linear create-comment`") {
 		t.Errorf("platform render missing %q\nuser=%q", "`rensei linear create-comment`", user)
 	}
