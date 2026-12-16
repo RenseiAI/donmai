@@ -312,6 +312,11 @@ type Pulser struct {
 	// alive.
 	degraded atomic.Bool
 
+	// authRejectionReported latches the one ERROR line a run of repeated
+	// credential rejections (401/403/404) earns. Cleared by the next
+	// successful tick.
+	authRejectionReported atomic.Bool
+
 	// stopRequested records that the platform sent the deterministic
 	// operator-cancel signal ({"stop": true} on a lock-refresh response).
 	// Set immediately before the LostOwnership channel is closed via the
@@ -819,6 +824,7 @@ func (p *Pulser) tick(ctx context.Context) {
 			// later, unrelated ownership loss (hand-off, stop) does not
 			// stamp a stale status from an already-recovered failure.
 			p.lastFailureStatus.Store(0)
+			p.authRejectionReported.Store(false)
 			tick := p.cfg.now().UnixMilli()
 			p.lastTick.Store(tick)
 			if observer := p.ackObserver(); observer != nil {
@@ -871,6 +877,20 @@ func (p *Pulser) tick(ctx context.Context) {
 		"strike", strike,
 		"strikesUntilLost", p.cfg.strikesUntilLost(),
 		"err", lastErr)
+	// A rejected CREDENTIAL that repeats is not a blip the strike counter
+	// should absorb: it means every tick from here on presents credentials
+	// the control plane no longer accepts. Say so once, at ERROR, on the
+	// first repeat — an interactive session would otherwise keep counting
+	// strikes for as long as it lives.
+	if strike >= 2 && isCredentialRejection(int(p.lastFailureStatus.Load())) &&
+		p.authRejectionReported.CompareAndSwap(false, true) {
+		p.cfg.logger().Error("heartbeat rejected: the control plane keeps refusing this session's credentials; "+
+			"the session is presenting stale credentials and will be treated as orphaned unless they are refreshed",
+			"sessionId", p.cfg.SessionID,
+			"status", p.lastFailureStatus.Load(),
+			"strike", strike,
+			"err", lastErr)
+	}
 	if p.cfg.interactiveClass() && int(strike) >= p.cfg.strikesUntilLost() &&
 		p.degraded.CompareAndSwap(false, true) {
 		// The crossing that would trip the fatal fuse for any other class.
@@ -882,6 +902,12 @@ func (p *Pulser) tick(ctx context.Context) {
 			"strike", strike,
 			"err", lastErr)
 	}
+}
+
+// isCredentialRejection reports whether a lock-refresh status says the
+// presented credentials (or the session they name) are not accepted.
+func isCredentialRejection(status int) bool {
+	return status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusNotFound
 }
 
 // refreshRequest is the body shape sent to /api/sessions/<id>/lock-refresh.

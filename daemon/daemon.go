@@ -1763,6 +1763,11 @@ func (d *Daemon) Start(ctx context.Context) error {
 		d.workerID = regResp.WorkerID
 		d.jwt = regResp.RuntimeToken
 		d.mu.Unlock()
+		// Sessions re-adopted before this daemon held a worker identity
+		// take the one it just registered under.
+		if d.sessionDetails != nil {
+			d.sessionDetails.stampAwaitingIdentity(regResp.WorkerID, regResp.RuntimeToken)
+		}
 		return nil
 	}
 

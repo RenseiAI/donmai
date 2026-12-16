@@ -187,9 +187,10 @@ func (r *Registry) SessionSidecar(id Identity, processEpoch uint64) (SessionSide
 	return s, true, nil
 }
 
-// RemoveSessionSidecar deletes one launch's sidecar. Idempotent: a missing
-// file is not an error, because the launch-failure path and the terminal
-// disposal path may both reach it.
+// RemoveSessionSidecar deletes one launch's sidecar, and the session-detail
+// sidecar written beside it. Idempotent: a missing file is not an error,
+// because the launch-failure path and the terminal disposal path may both
+// reach it.
 func (r *Registry) RemoveSessionSidecar(id Identity, processEpoch uint64) error {
 	root, err := r.openRoot()
 	if err != nil {
@@ -199,5 +200,5 @@ func (r *Registry) RemoveSessionSidecar(id Identity, processEpoch uint64) error 
 	if err := root.Remove(sessionSidecarName(id, processEpoch)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return errors.New("sessionshim: remove session sidecar")
 	}
-	return nil
+	return r.removeSessionDetailSidecar(id, processEpoch)
 }

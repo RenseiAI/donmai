@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"sync"
@@ -634,6 +635,17 @@ type sessionDetailStore struct {
 	// worker credentials so a runtime-token refresh that lands during
 	// the accept window is not lost when the completed detail publishes.
 	reserved map[string]*pendingSessionReservation
+	// readTokenDigests holds the SHA-256 of the read credential for a
+	// session this daemon generation did NOT accept but re-adopted after a
+	// restart (see restoreAdopted). The raw token lives only in the
+	// runner's memory; the launching generation persisted its digest beside
+	// the session record, which is enough to authenticate the runner's
+	// reads and useless for minting one.
+	readTokenDigests map[string][sha256.Size]byte
+	// restored marks the details reinstalled by restoreAdopted, keyed by
+	// session id. The value reports whether the entry still awaits this
+	// daemon's worker identity (adopted before the daemon registered).
+	restored map[string]bool
 }
 
 // pendingSessionReservation is the invisible ownership marker Reserve
@@ -922,6 +934,8 @@ func (s *sessionDetailStore) Delete(id string) {
 	// The read credential dies with the detail it names: a terminated
 	// session's credential must not outlive the session.
 	delete(s.readTokens, id)
+	delete(s.readTokenDigests, id)
+	delete(s.restored, id)
 }
 
 // DeleteIfOwner removes only the generation installed by lease. It is the
@@ -1001,7 +1015,13 @@ func (s *sessionDetailStore) verifySessionReadToken(id, bearer string) bool {
 	defer s.mu.RUnlock()
 	want, ok := s.readTokens[id]
 	if !ok || want == "" {
-		return false
+		// A re-adopted session's credential is known only by digest.
+		digest, restored := s.readTokenDigests[id]
+		if !restored {
+			return false
+		}
+		got := sha256.Sum256([]byte(bearer))
+		return subtle.ConstantTimeCompare(got[:], digest[:]) == 1
 	}
 	return subtle.ConstantTimeCompare([]byte(bearer), []byte(want)) == 1
 }

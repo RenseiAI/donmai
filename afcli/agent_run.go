@@ -496,6 +496,7 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 		daemonToken,
 		detail,
 	)
+	credentialCache.logger = logger
 
 	if opts.localRuntime {
 		credentialCache.localRuntime = true
@@ -1079,6 +1080,12 @@ type agentRunCredentialCache struct {
 	daemonToken  string
 	workerID     string
 	authToken    string
+	// logger overrides slog.Default() (tests capture it).
+	logger *slog.Logger
+	// rejections counts consecutive refresh reads the daemon refused with a
+	// 4xx; rejectionReported latches the one ERROR line a run of them earns.
+	rejections        int
+	rejectionReported bool
 }
 
 func newAgentRunCredentialCache(client *http.Client, daemonURL, sessionID, daemonToken string, initial *daemon.SessionDetail) *agentRunCredentialCache {
@@ -1112,6 +1119,7 @@ func (c *agentRunCredentialCache) current(ctx context.Context) (workerID, authTo
 		}
 		return c.workerID, c.daemonToken, nil
 	}
+	c.observeRefreshLocked(fetchErr)
 	if fetchErr == nil && detail != nil {
 		if detail.WorkerID != "" {
 			c.workerID = detail.WorkerID
@@ -1121,6 +1129,42 @@ func (c *agentRunCredentialCache) current(ctx context.Context) (workerID, authTo
 		}
 	}
 	return c.workerID, c.authToken, fetchErr
+}
+
+// observeRefreshLocked surfaces a daemon that keeps refusing this session's
+// credential refresh. Every platform call re-reads the detail, so a refusal
+// that persists means every call from here on presents credentials the daemon
+// no longer vouches for — the shape a daemon restart that lost the session's
+// entry produced, unseen for a day behind per-call warnings. The first REPEAT
+// is logged once at ERROR; a single refusal can be a race with a refresh, two
+// in a row are not. Recovery re-arms the line and says so.
+func (c *agentRunCredentialCache) observeRefreshLocked(fetchErr error) {
+	logger := c.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	var perm *permanentFetchError
+	if !errors.As(fetchErr, &perm) {
+		if fetchErr == nil {
+			if c.rejectionReported {
+				logger.Info("agent run: daemon accepts this session's credential refresh again",
+					"sessionId", c.sessionID, "refusedReads", c.rejections)
+			}
+			c.rejections = 0
+			c.rejectionReported = false
+		}
+		return
+	}
+	c.rejections++
+	if c.rejections < 2 || c.rejectionReported {
+		return
+	}
+	c.rejectionReported = true
+	logger.Error("agent run: the daemon keeps refusing this session's credential refresh; "+
+		"platform calls now present stale credentials and will be rejected until the daemon serves this session again",
+		"sessionId", c.sessionID,
+		"status", perm.StatusCode,
+		"daemonUrl", c.daemonURL)
 }
 
 func (c *agentRunCredentialCache) runnerCredentials(ctx context.Context) (runner.RuntimeCredentials, error) {

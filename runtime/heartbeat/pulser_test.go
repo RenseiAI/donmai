@@ -2037,3 +2037,62 @@ func TestTransportAfterAuthFailureRetainsZero(t *testing.T) {
 		t.Fatalf("LostOwnershipError = %q; want bare %q", got, heartbeat.ErrLostOwnership.Error())
 	}
 }
+
+// TestRepeatedCredentialRejectionIsLoggedOnceAtError pins the escalation of
+// a rejection that repeats: an interactive session whose credentials went
+// stale used to count strikes into the hundreds at WARN. The first REPEAT of a
+// 401/403/404 is logged once at ERROR; a transient 5xx is not, and a single
+// rejection is not.
+func TestRepeatedCredentialRejectionIsLoggedOnceAtError(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		status     int
+		failures   int64
+		wantErrors int
+	}{
+		{name: "repeated 401", status: http.StatusUnauthorized, failures: 6, wantErrors: 1},
+		{name: "repeated 404", status: http.StatusNotFound, failures: 4, wantErrors: 1},
+		{name: "single 401", status: http.StatusUnauthorized, failures: 1, wantErrors: 0},
+		{name: "repeated 503", status: http.StatusServiceUnavailable, failures: 6, wantErrors: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var hits atomic.Int64
+			srv := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				if hits.Add(1) <= tc.failures {
+					http.Error(w, "rejected", tc.status)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"refreshed": true})
+			})
+			logs := &threadSafeBuffer{}
+			p, err := heartbeat.New(heartbeat.Config{
+				SessionID:          "s-rejected",
+				BaseURL:            srv.URL,
+				HTTPClient:         srv.Client(),
+				Interval:           time.Millisecond,
+				MaxAttemptsPerTick: 1,
+				StrikesUntilLost:   3,
+				Sleep:              func(time.Duration) {},
+				SessionClass:       heartbeat.SessionClassInteractive,
+				Logger:             slog.New(slog.NewTextHandler(logs, nil)),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = p.Stop() })
+			if !waitFor(t, 5*time.Second, func() bool { return hits.Load() > tc.failures && p.Strikes() == 0 }) {
+				t.Fatalf("heartbeat did not recover (hits=%d strikes=%d)", hits.Load(), p.Strikes())
+			}
+			_ = p.Stop()
+			if n := strings.Count(logs.String(), "level=ERROR"); n != tc.wantErrors {
+				t.Fatalf("ERROR lines = %d, want %d; logs:\n%s", n, tc.wantErrors, logs.String())
+			}
+		})
+	}
+}
