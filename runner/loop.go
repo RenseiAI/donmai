@@ -988,10 +988,12 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// Advisory only — see logMCPGatewayBearerExpiry. The bearer below is
 	// written into a config file nothing rewrites, so this line is the only
 	// warning an operator gets that the session's tools have a horizon.
-	// Skipped when v2 or a stdio MCP bridge is active because the bearer is
-	// read dynamically from MCP_GATEWAY_TOKEN_FILE rather than frozen in config.
+	// Skipped when v2, a stdio MCP bridge, or a harness header helper is
+	// active because the bearer is then read dynamically from
+	// MCP_GATEWAY_TOKEN_FILE rather than frozen in config.
 	v2Applies := r.protectedRuntimeMCPV2Applies(qw, selection)
-	if !v2Applies && !platformMCPBridged {
+	liveBearer := harnessReadsLiveMCPGatewayBearer(provider, qw.isInteractive(), effectiveMCPBearerFile.Path)
+	if !v2Applies && !platformMCPBridged && !liveBearer {
 		logMCPGatewayBearerExpiry(r.logger, qw, mcpDefaults, time.Now())
 	}
 	mcpServers := mergeMCPServers(mcpDefaults, qw.McpServers)
@@ -4554,6 +4556,23 @@ func protectedRuntimeMCPServer(qw QueuedWork, provider agent.Provider, mode agen
 			"Authorization": "Bearer " + qw.McpAuthToken,
 		},
 	}, nil
+}
+
+// liveMCPGatewayBearerReader is implemented by harnesses whose MCP config
+// re-reads MCP_GATEWAY_TOKEN_FILE on each gateway connection.
+type liveMCPGatewayBearerReader interface {
+	ReadsLiveMCPGatewayBearer(interactive bool) bool
+}
+
+// harnessReadsLiveMCPGatewayBearer reports whether the selected harness reads
+// the gateway bearer from tokenFile on each connection, so the launch bearer's
+// expiry is no horizon for the session's tools.
+func harnessReadsLiveMCPGatewayBearer(provider agent.Provider, interactive bool, tokenFile string) bool {
+	if strings.TrimSpace(tokenFile) == "" || provider == nil {
+		return false
+	}
+	reader, ok := provider.(liveMCPGatewayBearerReader)
+	return ok && reader.ReadsLiveMCPGatewayBearer(interactive)
 }
 
 // logMCPGatewayBearerExpiry emits one advisory INFO line naming when the

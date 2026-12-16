@@ -321,8 +321,15 @@ func compareInteractiveMCPEntry(want agent.MCPServerConfig, got codexMCPInventor
 		return errors.New("effective tool filters were widened by another config layer")
 	}
 	t := got.Transport
-	if t.Cwd != nil || len(t.Env) != 0 || t.BearerTokenEnvVar != nil || len(t.HTTPHeaders) != 0 || t.HTTPHeadersHelper != nil || len(t.HTTPHeadersHelperEnvVars) != 0 {
+	if t.Cwd != nil || len(t.Env) != 0 || t.BearerTokenEnvVar != nil || len(t.HTTPHeaders) != 0 || len(t.HTTPHeadersHelperEnvVars) != 0 {
 		return errors.New("effective transport contains undeclared fields from another config layer")
+	}
+	// A requested header helper must read back exactly; an unrequested one is
+	// a widening. A codex that predates the field reads back none, which
+	// fails here and keeps the caller on its static launch.
+	wantHelper, hasHelper := agent.ProtectedRuntimeMCPHeadersHelper(want)
+	if hasHelper != (t.HTTPHeadersHelper != nil) || (hasHelper && *t.HTTPHeadersHelper != wantHelper) {
+		return errors.New("effective HTTP headers helper differs from the requested server")
 	}
 	switch strings.ToLower(strings.TrimSpace(want.Type)) {
 	case "", "stdio":
