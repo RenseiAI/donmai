@@ -677,28 +677,36 @@ func (s *Server) stopTimeouts() (attempt, retry time.Duration) {
 	return attempt, retry
 }
 
+// handleDrain closes admission and waits for directly-owned sessions to finish.
+//
+// timeoutSeconds is an explicit terminate-after deadline: only a value > 0
+// asks the daemon to stop the sessions still running once it elapses. A zero or
+// missing value waits for as long as the sessions run and never terminates
+// anything — there is no default deadline. The request context bounds only the
+// response: a client that disconnects ends its own wait, the daemon stays
+// draining, and no session is terminated on its account.
 func (s *Server) handleDrain(w http.ResponseWriter, r *http.Request) {
 	var body afclient.DaemonDrainRequest
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, &afclient.DaemonActionResponse{OK: false, Message: "invalid drain request: " + err.Error()})
 		return
 	}
-	timeout := time.Duration(body.TimeoutSeconds) * time.Second
-	if timeout <= 0 {
-		if cfg := s.daemon.Config(); cfg != nil && cfg.AutoUpdate.DrainTimeoutSeconds > 0 {
-			timeout = time.Duration(cfg.AutoUpdate.DrainTimeoutSeconds) * time.Second
-		} else {
-			timeout = 30 * time.Second
-		}
+	var terminateAfter time.Duration
+	writeDeadline := time.Time{} // no deadline: the wait is as long as the sessions run
+	if body.TimeoutSeconds > 0 {
+		terminateAfter = time.Duration(body.TimeoutSeconds) * time.Second
+		writeDeadline = time.Now().Add(terminateAfter + drainResponseWriteGrace)
 	}
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout + drainResponseWriteGrace))
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
-	defer cancel()
-	if err := s.daemon.Drain(ctx); err != nil {
+	_ = http.NewResponseController(w).SetWriteDeadline(writeDeadline)
+	if err := s.daemon.DrainTerminateAfter(r.Context(), terminateAfter); err != nil {
 		writeJSON(w, http.StatusConflict, &afclient.DaemonActionResponse{OK: false, Message: "drain incomplete: " + err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, &afclient.DaemonActionResponse{OK: true, Message: fmt.Sprintf("drained (timeout %s)", timeout)})
+	message := "drained (no terminate deadline)"
+	if terminateAfter > 0 {
+		message = fmt.Sprintf("drained (timeout %s)", terminateAfter)
+	}
+	writeJSON(w, http.StatusOK, &afclient.DaemonActionResponse{OK: true, Message: message})
 }
 
 func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {

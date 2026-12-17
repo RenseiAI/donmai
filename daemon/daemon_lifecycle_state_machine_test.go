@@ -63,7 +63,11 @@ func TestLifecycleLeaseWaitHonorsContextForStartAndUpdateOwners(t *testing.T) {
 	}
 }
 
-func TestDaemonResumeRejectsActiveManualDrainGeneration(t *testing.T) {
+// TestDaemonResumeDuringActiveManualDrainReopensAdmission pins that a manual
+// drain does not hold the lifecycle lease while it waits: Resume succeeds while
+// the drain is still settling a pending reservation, and the drain then returns
+// without terminating anything.
+func TestDaemonResumeDuringActiveManualDrainReopensAdmission(t *testing.T) {
 	preSpawnEntered := make(chan struct{})
 	releasePreSpawn := make(chan struct{})
 	spawner := NewWorkerSpawner(SpawnerOptions{
@@ -99,14 +103,11 @@ func TestDaemonResumeRejectsActiveManualDrainGeneration(t *testing.T) {
 	cancelDrain()
 	awaitLifecycleSignal(t, drainSnapshotEntered, "manual drain final snapshot")
 
-	if d.Resume() {
-		t.Fatal("Resume reopened admission while manual Drain still owned lifecycle")
+	if !d.Resume() {
+		t.Fatalf("Resume refused while manual Drain was waiting (state %q)", d.State())
 	}
-	if d.State() != StateDraining {
-		t.Fatalf("State during active Drain = %q, want draining", d.State())
-	}
-	if spawner.IsAccepting() {
-		t.Fatal("spawner accepted work while manual Drain was active")
+	if d.State() != StateRunning || !spawner.IsAccepting() {
+		t.Fatalf("Resume during Drain state/admission = (%q, %v), want (running, true)", d.State(), spawner.IsAccepting())
 	}
 
 	close(releasePreSpawn)
@@ -127,12 +128,8 @@ func TestDaemonResumeRejectsActiveManualDrainGeneration(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("manual Drain did not return after reservation release")
 	}
-
-	if !d.Resume() {
-		t.Fatal("Resume did not reopen admission after Drain returned")
-	}
 	if d.State() != StateRunning || !spawner.IsAccepting() {
-		t.Fatalf("manual drain resume state/admission = (%q, %v), want (running, true)", d.State(), spawner.IsAccepting())
+		t.Fatalf("state/admission after the cancelled Drain returned = (%q, %v), want (running, true)", d.State(), spawner.IsAccepting())
 	}
 }
 

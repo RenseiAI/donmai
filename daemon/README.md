@@ -516,6 +516,24 @@ heartbeat, process, and viewer-wire effects. The standalone target-owned
 mutator and its closed command protocol live in
 `cmd/session-shim-acceptance-mutator/`.
 
+`POST /api/daemon/drain` closes admission and waits for directly-owned
+sessions to finish on their own. Its optional body is
+`{"timeoutSeconds": N}`. `N > 0` is an explicit terminate-after deadline: once
+it elapses, the sessions still running are asked to stop (SIGTERM, then SIGKILL
+after the cooperative window). A zero or missing `timeoutSeconds` has no
+deadline: the drain waits for as long as the sessions run and never terminates
+anything. The wait is bound to the request only for the response. A client that
+disconnects ends its own wait, the daemon stays draining, and no session is
+terminated. While a drain waits, the lifecycle accepts these transitions:
+
+| From | Request | To | Effect on the waiting drain |
+|------|---------|----|-----------------------------|
+| running, paused, draining | `drain` | draining | a newer drain replaces an older wait and its deadline |
+| draining (drain waiting) | `pause` | paused | wait cancelled; pending termination withdrawn |
+| draining | `resume` | running | wait cancelled; pending termination withdrawn |
+| draining | `stop` | stopped | wait ends; stop owns termination and the drain deadline never fires |
+| draining | `restart/prepare`, `update` | draining | wait ends; that operation owns draining and the drain deadline never fires |
+
 `POST /api/daemon/update` crosses the same preflight synchronously before it
 reports that an update was initiated. Update success, failure, or absence leaves
 the daemon draining until that explicit resume path runs.

@@ -1025,8 +1025,9 @@ func newDaemonDrainCmd(factory daemonClientFactory) *cobra.Command {
 		Short: "Gracefully drain in-flight work",
 		Long: "Signal the daemon to stop accepting new sessions and wait for in-flight\n" +
 			"sessions to complete while keeping the daemon running and resumable.\n" +
-			"Use --timeout to cap the wait.\n" +
-			"0 means use the daemon's configured drain timeout.",
+			"Without --timeout the drain waits for sessions to finish and never\n" +
+			"terminates them. --timeout N stops the sessions still running after N\n" +
+			"seconds. Interrupting this command never terminates sessions.",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := afclient.DefaultDaemonConfig()
@@ -1047,7 +1048,7 @@ func newDaemonDrainCmd(factory daemonClientFactory) *cobra.Command {
 
 	cmd.Flags().IntVar(&port, "port", 0, "Daemon HTTP port (default from daemon.yaml: 7734)")
 	cmd.Flags().StringVar(&host, "host", "", "Daemon HTTP host (default: 127.0.0.1)")
-	cmd.Flags().IntVar(&timeout, "timeout", 0, "Max seconds to wait for drain (0 = daemon default)")
+	cmd.Flags().IntVar(&timeout, "timeout", 0, "Stop sessions still running after N seconds (0 = no deadline, never stop)")
 
 	return cmd
 }
