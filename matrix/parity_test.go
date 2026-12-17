@@ -318,6 +318,7 @@ func TestParity_ManifestAgreesWithCapabilities(t *testing.T) {
 		check("AcceptsAllowedToolsList", mf.Caps.AcceptsAllowedToolsList, caps.AcceptsAllowedToolsList)
 		check("EmitsSubagentEvents", mf.Caps.EmitsSubagentEvents, caps.EmitsSubagentEvents)
 		check("SupportsReasoningEffort", mf.Caps.SupportsReasoningEffort, caps.SupportsReasoningEffort)
+		check("SupportsServiceSpeed", mf.Caps.SupportsServiceSpeed, caps.SupportsServiceSpeed)
 		check("ToolPermissionFormat", mf.Caps.ToolPermissionFormat, caps.ToolPermissionFormat)
 	}
 }

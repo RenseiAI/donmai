@@ -437,6 +437,14 @@ type SessionResolvedProfile struct {
 	CredentialID   string         `json:"credentialId,omitempty"`
 	ProviderConfig map[string]any `json:"providerConfig,omitempty"`
 
+	// Speed is the service-speed tier the control plane resolved
+	// (standard | fast | ultrafast) and SpeedParam its provider wire
+	// mapping (e.g. {"service_tier":"priority"}). Forwarded opaquely; the
+	// runner reconciles them into agent.Spec.Speed / SpeedParam. Additive
+	// + omitempty: absent on every dispatch without a configured speed.
+	Speed      string         `json:"speed,omitempty"`
+	SpeedParam map[string]any `json:"speedParam,omitempty"`
+
 	// ContextWindow is the context-window size in tokens the control plane
 	// resolved for this dispatch (e.g. 1_000_000 for a 1M-context model),
 	// stamped as a top-level resolvedProfile field. The json name matches

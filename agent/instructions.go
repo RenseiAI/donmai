@@ -61,6 +61,7 @@ const (
 	InstructionToolPolicy   = "toolPolicy"
 	InstructionOutputSchema = "outputSchema"
 	InstructionEffort       = "effort"
+	InstructionSpeed        = "speed"
 	InstructionModel        = "model"
 	InstructionSandbox      = "sandbox"
 )

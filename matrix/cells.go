@@ -49,7 +49,12 @@ import (
 //
 // p1.4 -> p1.5: additive `subscriptionProviders` array in capability-matrix.json,
 // matrix.json and SUPPORT.md; descriptive data and defaults that grant nothing.
-const SchemaVersion = "p1.5"
+//
+// p1.5 -> p1.6: additive `serviceSpeed` harness capability (and the matching
+// narrowing-only cell override): whether the harness applies a requested
+// Spec.Speed to the provider's serving tier. Consumers that ignore unknown
+// keys are unaffected.
+const SchemaVersion = "p1.6"
 
 // ContractABI pins the matrix-document contract version (distinct from the
 // per-manifest harness/v2 and model-endpoint/v1 ABIs).
@@ -81,6 +86,7 @@ type CapsOverride struct {
 	// overrides are rejected: subagent evidence is computed by the generator.
 	EmitsSubagentEvents     *bool `json:"subagents,omitempty"`
 	SupportsReasoningEffort *bool `json:"reasoningEffort,omitempty"`
+	SupportsServiceSpeed    *bool `json:"serviceSpeed,omitempty"`
 }
 
 // HarnessEndpointCell is one hand-authored valid cell — a (harness × endpoint

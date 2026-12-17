@@ -354,6 +354,17 @@ type ResolvedProfile struct {
 	// with SupportsReasoningEffort=true.
 	Effort agent.EffortLevel `json:"effort,omitempty"`
 
+	// Speed is the normalized service-speed tier (standard | fast |
+	// ultrafast) the control plane resolved. Forwarded into
+	// agent.Spec.Speed; empty or standard sends nothing.
+	Speed agent.SpeedLevel `json:"speed,omitempty"`
+
+	// SpeedParam is the control plane's provider wire mapping for Speed
+	// (e.g. {"service_tier":"priority"}). Forwarded into
+	// agent.Spec.SpeedParam, where it overrides the harness's default
+	// mapping.
+	SpeedParam map[string]any `json:"speedParam,omitempty"`
+
 	// CredentialID identifies the credential entry the daemon should
 	// resolve into provider-native auth (e.g. ANTHROPIC_API_KEY) and
 	// inject via Spec.Env.

@@ -348,6 +348,8 @@ func TestIsSupported(t *testing.T) {
 		{"tool-perm-claude-codex", CapToolPermissionFormatClaude, Capabilities{ToolPermissionFormat: "codex"}, false},
 		{"turn-input-context-true", CapTurnInputContext, Capabilities{SupportsTurnInputContext: true}, true},
 		{"turn-input-context-false", CapTurnInputContext, Capabilities{}, false},
+		{"service-speed-true", CapServiceSpeed, Capabilities{SupportsServiceSpeed: true}, true},
+		{"service-speed-false", CapServiceSpeed, caps, false},
 		{"unknown-capability", Capability("nonexistent"), caps, false},
 	}
 	for _, tt := range tests {

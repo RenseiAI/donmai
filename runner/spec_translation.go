@@ -151,6 +151,8 @@ func translateSpecWithToolPolicy(qw QueuedWork, caps agent.Capabilities, in Spec
 		MCPServers:         in.MCPServers,
 		Model:              strings.TrimSpace(qw.ResolvedProfile.Model),
 		Effort:             qw.ResolvedProfile.Effort,
+		Speed:              qw.ResolvedProfile.Speed,
+		SpeedParam:         copyProviderConfig(qw.ResolvedProfile.SpeedParam),
 		SystemPromptAppend: in.SystemPromptAppend,
 		PromptPlan:         in.PromptPlan,
 		InitialContext:     in.InitialContext,

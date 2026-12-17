@@ -28,6 +28,15 @@ func translateInstructions(spec agent.Spec) agent.TranslationReport {
 		}
 		add(line)
 	}
+	if spec.Speed.Requested() {
+		line := agent.TranslationLine{Instruction: agent.InstructionSpeed, Requested: string(spec.Speed), Outcome: agent.TranslationUnsupported}
+		if tier, err := resolveServiceTier(spec); err == nil && tier != "" {
+			line.Outcome, line.Native = agent.TranslationApplied, "thread/start, thread/resume and turn/start serviceTier="+tier
+		} else if err != nil {
+			line.Note = err.Error()
+		}
+		add(line)
+	}
 	if requested := requestedSandboxMode(spec); readShellProfile(spec) {
 		add(agent.TranslationLine{
 			Instruction: agent.InstructionSandbox, Requested: requested, Outcome: agent.TranslationApproximated,
@@ -116,6 +125,7 @@ func effectiveSettings(spec agent.Spec, response json.RawMessage) (agent.Effecti
 		ReasoningEffort string          `json:"reasoningEffort"`
 		Sandbox         json.RawMessage `json:"sandbox"`
 		ApprovalPolicy  json.RawMessage `json:"approvalPolicy"`
+		ServiceTier     string          `json:"serviceTier"`
 	}
 	if json.Unmarshal(response, &resp) != nil || resp.Model == "" {
 		return agent.EffectiveSettingsEvent{}, false
@@ -137,6 +147,15 @@ func effectiveSettings(spec agent.Spec, response json.RawMessage) (agent.Effecti
 		effort,
 		agent.NewEffectiveSetting(agent.InstructionSandbox, resolveSandboxMode(spec), codexSandboxName(sandbox.Type), echo),
 		agent.NewEffectiveSetting(agent.InstructionApprovals, resolveApprovalPolicy(spec), approval, echo),
+	}
+	// A requested speed adds a row: the tier sent against the tier the
+	// thread/start response reports. Codex drops a tier the model does not
+	// offer without an error, so an empty applied value is the evidence.
+	if tier, err := resolveServiceTier(spec); err == nil && tier != "" {
+		if tier == "fast" {
+			tier = codexServiceTierFast // the app-server echoes the legacy alias as priority
+		}
+		settings = append(settings, agent.NewEffectiveSetting(agent.InstructionSpeed, tier, resp.ServiceTier, echo))
 	}
 	if readOnlyShell(spec) {
 		// SandboxPolicy carries networkAccess as a boolean (default false) or,

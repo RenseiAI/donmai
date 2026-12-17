@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "p1.5",
+  "schemaVersion": "p1.6",
   "contractAbi": "capability-matrix/v1",
   "generatedFrom": "donmai/matrix (go generate ./matrix/...)",
   "harnesses": [
@@ -21,6 +21,7 @@
         "nativeJsonMode": false,
         "toolPermissionFormat": "claude",
         "streamingTransport": "ndjson",
+        "serviceSpeed": false,
         "interactivePty": false,
         "noticeDelivery": "acp",
         "noticeDeliveryEvidence": "approximated",
@@ -165,6 +166,7 @@
         "nativeJsonMode": false,
         "toolPermissionFormat": "claude",
         "streamingTransport": "ndjson",
+        "serviceSpeed": false,
         "interactivePty": true,
         "multiRepositoryWorkareaProtocols": [
           "session-root-v1"
@@ -362,6 +364,7 @@
         "nativeJsonMode": true,
         "toolPermissionFormat": "codex",
         "streamingTransport": "none",
+        "serviceSpeed": true,
         "interactivePty": true,
         "multiRepositoryWorkareaProtocols": [
           "session-root-v1"
@@ -590,6 +593,7 @@
         "nativeJsonMode": true,
         "toolPermissionFormat": "gemini",
         "streamingTransport": "none",
+        "serviceSpeed": false,
         "interactivePty": false,
         "noticeDelivery": "in-box-loop",
         "drives": [
@@ -731,6 +735,7 @@
         "nativeJsonMode": false,
         "toolPermissionFormat": "muse",
         "streamingTransport": "none",
+        "serviceSpeed": false,
         "interactivePty": true,
         "multiRepositoryWorkareaProtocols": [
           "session-root-v1"
@@ -923,6 +928,7 @@
         "nativeJsonMode": true,
         "toolPermissionFormat": "claude",
         "streamingTransport": "ndjson",
+        "serviceSpeed": false,
         "interactivePty": false,
         "noticeDelivery": "none",
         "drives": [
@@ -1056,6 +1062,7 @@
         "nativeJsonMode": true,
         "toolPermissionFormat": "claude",
         "streamingTransport": "ndjson",
+        "serviceSpeed": false,
         "interactivePty": false,
         "noticeDelivery": "http-session",
         "drives": [
@@ -1210,6 +1217,7 @@
         "nativeJsonMode": false,
         "toolPermissionFormat": "claude",
         "streamingTransport": "ndjson",
+        "serviceSpeed": false,
         "interactivePty": true,
         "noticeDelivery": "rpc-steer",
         "contextUsageSource": "rpc-usage",
@@ -1410,6 +1418,7 @@
         "nativeJsonMode": false,
         "toolPermissionFormat": "",
         "streamingTransport": "none",
+        "serviceSpeed": false,
         "interactivePty": true,
         "noticeDelivery": "pty-notice",
         "drives": [],
@@ -1535,6 +1544,7 @@
         "nativeJsonMode": true,
         "toolPermissionFormat": "claude",
         "streamingTransport": "none",
+        "serviceSpeed": false,
         "interactivePty": true,
         "noticeDelivery": "in-box-loop",
         "drives": [

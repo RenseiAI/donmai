@@ -324,6 +324,11 @@ type harnessAuthorityProjection struct {
 	// compiled without the request byte-identical to the pre-field
 	// projection.
 	StartInBypass bool `json:"startInBypass,omitempty"`
+	// Speed and SpeedParam bind the requested serving tier. omitempty keeps
+	// every plan compiled without a speed byte-identical to the pre-field
+	// projection.
+	Speed      SpeedLevel     `json:"speed,omitempty"`
+	SpeedParam map[string]any `json:"speedParam,omitempty"`
 }
 
 func newHarnessAuthorityProjection(spec Spec, plan *PreparedHarness) harnessAuthorityProjection {
@@ -356,6 +361,8 @@ func newHarnessAuthorityProjection(spec Spec, plan *PreparedHarness) harnessAuth
 		ExecutionSecurity:  normalized.ExecutionSecurity,
 		Skills:             skillPlanAuthority(normalized.Skills),
 		StartInBypass:      normalized.StartInBypass,
+		Speed:              normalized.Speed,
+		SpeedParam:         normalized.SpeedParam,
 	}
 }
 
@@ -419,6 +426,12 @@ func authorityFieldDigests(p harnessAuthorityProjection) map[string]string {
 	}
 	if p.StartInBypass {
 		digests["startInBypass"] = digestValue(p.StartInBypass)
+	}
+	if p.Speed != "" {
+		digests["speed"] = digestValue(p.Speed)
+	}
+	if len(p.SpeedParam) > 0 {
+		digests["speedParam"] = digestValue(p.SpeedParam)
 	}
 	return digests
 }

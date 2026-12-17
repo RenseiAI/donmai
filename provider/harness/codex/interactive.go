@@ -762,6 +762,10 @@ func buildInteractiveLaunchEnv(spec agent.Spec, getenv func(string) string) (int
 	if err := interactiveCyberAccessRefusal(spec); err != nil {
 		return interactiveLaunch{}, err
 	}
+	serviceTier, err := resolveServiceTier(spec)
+	if err != nil {
+		return interactiveLaunch{}, err
+	}
 	env := cloneInteractiveEnv(spec.Env)
 	var args []string
 	hooks, err := codexHooksPolicy(getenv)
@@ -817,6 +821,13 @@ func buildInteractiveLaunchEnv(spec agent.Spec, getenv func(string) string) (int
 	// session's behalf.
 	if effort := strings.TrimSpace(string(spec.Effort)); effort != "" {
 		args = append(args, "--config", "model_reasoning_effort="+tomlBasicString(effort))
+	}
+	// Speed rides the same override as service_tier, codex's own config key
+	// for the value the headless lane sends as serviceTier (speed.go). The
+	// named bootstrap app-server inherits it through appServerConfigArgs.
+	// Standard or empty emits nothing.
+	if serviceTier != "" {
+		args = append(args, "--config", "service_tier="+tomlBasicString(serviceTier))
 	}
 	if spec.SystemPromptAppend != "" {
 		args = append(args, "--config", "developer_instructions="+tomlBasicString(spec.SystemPromptAppend))
