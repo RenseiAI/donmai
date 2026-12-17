@@ -20,6 +20,9 @@ const CodexLoginFile = "auth.json"
 // the home directory's.
 const claudeAccountFile = ".claude.json"
 
+// loginFileNames are the only files LoginFileCredential reads.
+var loginFileNames = map[string]bool{CodexLoginFile: true, claudeAccountFile: true}
+
 // AccountCredential derives the host-login credential identity from the
 // content of a harness login file. Only the account identity is read and
 // fingerprinted — never a token or the file's path — so two login folders
@@ -131,9 +134,11 @@ type claudeAccountFileShape struct {
 }
 
 // LoginFileCredential reads the account identity of the login file at
-// path. Unknown when the file is absent, unreadable or names no identity.
+// path. Unknown when the file is absent, unreadable or names no identity,
+// and for a path that is not an absolute, cleaned path to a login file.
 func LoginFileCredential(harness, path string) Credential {
-	if path == "" {
+	path = filepath.Clean(path)
+	if !filepath.IsAbs(path) || strings.Contains(path, "..") || !loginFileNames[filepath.Base(path)] {
 		return Credential{}
 	}
 	f, err := os.Open(path) //nolint:gosec // G304: a harness login file this host chose; only its identity is read.
