@@ -10,6 +10,19 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.34 — 2026-12-17
+
+### Features
+
+- Carry a service-speed tier to the harness; apply it on codex
+
+### Fixes
+
+- Re-read the MCP gateway bearer file in interactive sessions
+- Re-read the MCP gateway bearer file in headless sessions
+- Keep re-adopted sessions on fresh runtime credentials
+- Make base operating rules defer to role instructions
+
 ## v0.73.33 — 2026-12-15
 
 ### Fixes
