@@ -103,6 +103,7 @@ func (*Provider) Capabilities() agent.Capabilities {
 		SupportsCodeIntelligenceEnforcement: false, // v0.5.0; flips in F.5 wrapper
 		EmitsSubagentEvents:                 true,
 		SupportsReasoningEffort:             true,
+		SupportsServiceSpeed:                true, // "fastMode": true on --settings (speed.go)
 		ToolPermissionFormat:                "claude",
 		// Tool-use surface (002 v2): both wired through the CLI.
 		// Spec.AllowedTools → --allowedTools; Spec.MCPServers →
@@ -131,6 +132,11 @@ func (p *Provider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, er
 	var err error
 	spec, err = agent.PrepareHarness(spec, p.Manifest())
 	if err != nil {
+		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+	}
+	// A speed this harness cannot select is refused before anything
+	// starts, never run at the standard speed (speed.go).
+	if _, err := resolveFastMode(spec); err != nil {
 		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	// Project the resolved model-endpoint binding (when set) onto the spec
@@ -236,6 +242,10 @@ func (p *Provider) spawn(ctx context.Context, spec agent.Spec, resumeSessionID, 
 		return nil, err
 	}
 	handle.AddCleanup(skills.Cleanup)
+	// Fast mode falls back to the standard speed without failing the turn
+	// (speed.go): echo the speed each result reports against the one asked
+	// for, so a fallback is visible.
+	handle.RecordRequestedSpeed(requestedClaudeSpeed(spec))
 	return handle, nil
 }
 
@@ -268,6 +278,11 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 	var err error
 	spec, err = agent.PrepareHarness(spec, p.Manifest())
 	if err != nil {
+		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+	}
+	// A speed this harness cannot select is refused before anything
+	// starts, never run at the standard speed (speed.go).
+	if _, err := resolveFastMode(spec); err != nil {
 		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	spec, err = applyEndpoint(spec)

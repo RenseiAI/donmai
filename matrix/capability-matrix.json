@@ -166,7 +166,7 @@
         "nativeJsonMode": false,
         "toolPermissionFormat": "claude",
         "streamingTransport": "ndjson",
-        "serviceSpeed": false,
+        "serviceSpeed": true,
         "interactivePty": true,
         "multiRepositoryWorkareaProtocols": [
           "session-root-v1"
@@ -1217,7 +1217,7 @@
         "nativeJsonMode": false,
         "toolPermissionFormat": "claude",
         "streamingTransport": "ndjson",
-        "serviceSpeed": false,
+        "serviceSpeed": true,
         "interactivePty": true,
         "noticeDelivery": "rpc-steer",
         "contextUsageSource": "rpc-usage",

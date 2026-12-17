@@ -75,6 +75,7 @@ func (p *Provider) Manifest() agent.HarnessManifest {
 			EmitsSubagentEvents:     false,
 			SetsParentToolUseID:     false, // the rpc protocol exposes no parent delegation id; the field stays empty by contract
 			SupportsReasoningEffort: true,  // set_thinking_level off…max
+			SupportsServiceSpeed:    true,  // provider speed field via the extension, direct Anthropic/OpenAI cells only (speed.go)
 			SupportsOneShot:         true,  // pi --mode json single-shot lane
 			NativeJSONMode:          false, // no server-constrained structured output ⇒ spawn-collect
 			ToolPermissionFormat:    "claude",
@@ -262,6 +263,7 @@ func (p *Provider) Capabilities() agent.Capabilities {
 		NeedsPermissionConfig:   true,
 		EmitsSubagentEvents:     false,
 		SupportsReasoningEffort: true,
+		SupportsServiceSpeed:    true,
 		ToolPermissionFormat:    "claude",
 		AcceptsAllowedToolsList: true,
 		AcceptsMcpServerSpec:    false,

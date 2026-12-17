@@ -442,6 +442,38 @@ export function fitOutputLimitToWindow(payload: any, contextWindow: number, maxT
   return next;
 }
 
+// --- Service-speed pin ---
+//
+// The harness exports the session's service speed as DONMAI_PI_SPEED_PARAM:
+// a JSON object with exactly one string field — the provider's own request
+// key (speed on Anthropic Messages, service_tier on OpenAI) — and only for
+// a direct cell whose provider documents that key (speed.go). pi has no
+// speed setting of its own, so the before_provider_request hook merges the
+// field into every request payload for the injected provider. Anything
+// other than one non-empty string field reads as no pin: a speed is never
+// invented. Exported for the scripted conformance fixture.
+export function parseSpeedParam(raw: unknown): Record<string, string> | undefined {
+  if (typeof raw !== "string" || raw.trim() === "") return undefined;
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const entries = Object.entries(parsed);
+  if (entries.length !== 1) return undefined;
+  const [key, value] = entries[0];
+  if (key === "" || typeof value !== "string" || value.trim() === "") return undefined;
+  return { [key]: value };
+}
+
+export function withSpeedParam(payload: any, pin: Record<string, string> | undefined): any {
+  if (pin === undefined) return undefined;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  return { ...payload, ...pin };
+}
+
 // --- Context-overflow wording pi does not recognize ---
 //
 // The same gateway words its overflow "exceeds the model's context window".
@@ -1064,12 +1096,18 @@ export default async function activate(pi: ExtensionAPI) {
     // Fit the requested output into the registered window on every request
     // to this provider (fitOutputLimitToWindow above). Without a registered
     // window there is nothing to fit against, and pi's own sizing stands.
-    if (contextWindow !== undefined) {
+    // The same hook merges the service-speed pin (withSpeedParam above) into
+    // every request to this provider; one handler does both, so neither
+    // replacement can drop the other.
+    const speedPin = parseSpeedParam(process.env.DONMAI_PI_SPEED_PARAM);
+    if (contextWindow !== undefined || speedPin !== undefined) {
       pi.on("before_provider_request", (event: any, ctx: any) => {
         const active = ctx?.model;
         const ours = active ? active.provider === "donmai" : event?.payload?.model === model;
         if (!ours) return undefined;
-        return fitOutputLimitToWindow(event?.payload, contextWindow, maxTokens);
+        const fitted =
+          contextWindow === undefined ? undefined : fitOutputLimitToWindow(event?.payload, contextWindow, maxTokens);
+        return withSpeedParam(fitted ?? event?.payload, speedPin) ?? fitted;
       });
     }
   }

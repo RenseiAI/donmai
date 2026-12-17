@@ -105,6 +105,7 @@ failing the spawn).
 | `SupportsCodeIntelligenceEnforcement` | **false** | The `canUseTool` callback is not yet exposed by the CLI. Re-enable in F.5 when a wrapper sidecar lands. |
 | `EmitsSubagentEvents` | true | Mirrors legacy provider. |
 | `SupportsReasoningEffort` | true | `--effort` flag. |
+| `SupportsServiceSpeed` | true | `fast` adds `"fastMode": true` to the `--settings` string (spawn, every `--resume`, and the interactive REPL); the headless lane echoes each result's `usage.speed` as an effective setting. `ultrafast` is refused. |
 | `ToolPermissionFormat` | `claude` | `Bash(prefix:glob)` grammar. |
 
 The remaining bolded flags reflect the v0.5.0 CLI shell-out approach.

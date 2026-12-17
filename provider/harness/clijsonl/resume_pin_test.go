@@ -108,6 +108,10 @@ func TestIsRoutingPinJSON(t *testing.T) {
 		// loses to it.
 		`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:1/v1","CLAUDE_CODE_USE_BEDROCK":"","CLAUDE_CODE_USE_VERTEX":"","CLAUDE_CODE_USE_FOUNDRY":"","ANTHROPIC_BEDROCK_BASE_URL":"","ANTHROPIC_VERTEX_BASE_URL":"","ANTHROPIC_FOUNDRY_BASE_URL":"","CLAUDE_CODE_USE_ANTHROPIC_AWS":"","CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD":"","CLAUDE_CODE_USE_MANTLE":"","CLAUDE_CODE_USE_GATEWAY":"","ANTHROPIC_AWS_BASE_URL":"","ANTHROPIC_GOOGLE_CLOUD_BASE_URL":"","ANTHROPIC_BEDROCK_MANTLE_BASE_URL":"","ANTHROPIC_UNIX_SOCKET":"","HTTP_PROXY":"","HTTPS_PROXY":"","ALL_PROXY":"","http_proxy":"","https_proxy":"","all_proxy":""}}`,
 		`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:1/v1","HTTPS_PROXY":"http://proxy.internal:8080"}}`,
+		// Fast mode rides the resume pin so a resumed turn keeps the
+		// session's speed: alone, or beside the routing env.
+		`{"fastMode":true}`,
+		`{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:1/v1"},"fastMode":true}`,
 	}
 	for _, raw := range good {
 		if !isRoutingPinJSON(raw) {
@@ -128,6 +132,13 @@ func TestIsRoutingPinJSON(t *testing.T) {
 		`{"env":{"UNRELATED":"x"}}`,
 		`{"env":"http://127.0.0.1:1/v1"}`,
 		`[]`,
+		`{"fastMode":false}`,
+		`{"fastMode":"true"}`,
+		`{"fastMode":null}`,
+		`{"fastMode":true,"hooks":{}}`,
+		`{"fastMode":true,"model":"opus"}`,
+		`{"fastMode":true,"env":{}}`,
+		`{"fastMode":true,"env":{"UNRELATED":"x"}}`,
 	}
 	for _, raw := range bad {
 		if isRoutingPinJSON(raw) {

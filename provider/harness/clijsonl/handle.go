@@ -979,6 +979,15 @@ func isSkillPluginDir(dir string) bool {
 		strings.HasPrefix(filepath.Base(dir), skillPluginDirPrefix)
 }
 
+// RecordRequestedSpeed records the wire speed the harness asked the CLI to
+// serve, so every later result line — the first turn's and each Inject
+// turn's — also yields an effective-settings echo of the speed the API
+// served (LineMapper.RecordRequestedSpeed). Call it right after spawn: a
+// result line needs a full model round trip, so none can be mapped first.
+func (h *Handle) RecordRequestedSpeed(speed string) {
+	h.mapper.RecordRequestedSpeed(speed)
+}
+
 // AddCleanup registers fn to run when the handle stops, after the
 // subprocess is torn down: the harness hands the handle what it
 // materialized for the session (a skill plugin directory) so the resume

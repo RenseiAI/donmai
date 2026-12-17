@@ -349,6 +349,11 @@ func (p *Provider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, er
 	if err != nil {
 		return nil, err
 	}
+	// A speed this cell cannot carry is refused before the child starts,
+	// never run at the standard speed (speed.go).
+	if _, err := resolveSpeedPin(spec); err != nil {
+		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+	}
 	// Interactive PTY spawn mode: capability-gated on the LIVE manifest (mirrors
 	// claude.go / codex.go), so an edit that flips SupportsInteractivePTY back to
 	// false silently falls through to the headless RPC lane instead of crashing.
@@ -465,6 +470,11 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 	spec, err := p.prepare(ctx, spec)
 	if err != nil {
 		return nil, err
+	}
+	// A speed this cell cannot carry is refused before the child starts,
+	// never run at the standard speed (speed.go).
+	if _, err := resolveSpeedPin(spec); err != nil {
+		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	return p.launch(ctx, spec, launchResume, sessionID)
 }

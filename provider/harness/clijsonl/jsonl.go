@@ -240,6 +240,11 @@ type LineMapper struct {
 	// from the probe result; mapRateLimitEvent reads it for the
 	// overage-included event type.
 	scopedNames scopedUsageNames
+	// requestedSpeed is the wire speed the harness asked the CLI for
+	// (RecordRequestedSpeed); "" when the session asked for none. When set,
+	// every result line is preceded by an effective-settings echo of
+	// the speed the API reports it served.
+	requestedSpeed string
 }
 
 // scopedUsageNames records the model-scoped bucket name the usage read
@@ -267,6 +272,14 @@ func (m *LineMapper) MapLine(line []byte) []agent.Event {
 		m.pending = make(map[string]string)
 	}
 	for _, ev := range events {
+		// The speed echo goes BEFORE its result: consumers treat the
+		// result as the turn's terminal event.
+		if e, ok := ev.(agent.ResultEvent); ok {
+			raw, _ := e.Raw.(json.RawMessage)
+			if echo, ok := speedEcho(m.requestedSpeed, raw); ok {
+				out = append(out, echo)
+			}
+		}
 		out = append(out, ev)
 		switch e := ev.(type) {
 		case agent.ToolUseEvent:
@@ -302,6 +315,43 @@ func (m *LineMapper) MapLine(line []byte) []agent.Event {
 		}
 	}
 	return out
+}
+
+// RecordRequestedSpeed records the wire speed the harness asked the CLI to
+// serve (for example "fast"), so each later result line also yields an
+// effective-settings echo of the speed the API reports in usage.speed. An
+// empty value clears the record: no echo is emitted.
+func (m *LineMapper) RecordRequestedSpeed(speed string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.requestedSpeed = speed
+}
+
+// speedEcho builds the effective-settings echo for a result line: the speed
+// requested against the usage.speed the result reports. The CLI falls back
+// to the standard speed without failing the turn, so a mismatch here is
+// the only sign a fast session ran at the standard speed. No echo is built
+// when no speed was requested or the line carries no usage.speed.
+func speedEcho(requested string, raw json.RawMessage) (agent.EffectiveSettingsEvent, bool) {
+	if requested == "" || len(raw) == 0 {
+		return agent.EffectiveSettingsEvent{}, false
+	}
+	var r struct {
+		Usage struct {
+			Speed string `json:"speed"`
+		} `json:"usage"`
+		FastModeState string `json:"fast_mode_state"`
+	}
+	if json.Unmarshal(raw, &r) != nil || r.Usage.Speed == "" {
+		return agent.EffectiveSettingsEvent{}, false
+	}
+	return agent.EffectiveSettingsEvent{
+		Settings: []agent.EffectiveSetting{agent.NewEffectiveSetting(agent.InstructionSpeed, requested, r.Usage.Speed, agent.EvidenceNativeEcho)},
+		Raw:      map[string]any{"usage.speed": r.Usage.Speed, "fast_mode_state": r.FastModeState},
+	}, true
 }
 
 // scopedNamesFor returns the quota names a rate-limit line maps with.
