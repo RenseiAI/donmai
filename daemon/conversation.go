@@ -762,8 +762,11 @@ func adoptableHome(home string, roots []string) (string, error) {
 		if err != nil {
 			continue
 		}
-		if rel, err := filepath.Rel(r, resolved); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return filepath.Join(r, rel), nil
+		// A cleaned path with the root (plus a separator) as its prefix is
+		// strictly inside it: Clean removed every "..".
+		candidate := filepath.Clean(resolved)
+		if strings.HasPrefix(candidate, filepath.Clean(r)+string(filepath.Separator)) {
+			return candidate, nil
 		}
 	}
 	return "", errors.New("codexHome is outside the user's home and temp directories")
