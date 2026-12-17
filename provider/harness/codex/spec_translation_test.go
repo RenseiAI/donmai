@@ -175,6 +175,10 @@ func TestSpecFieldCoverage(t *testing.T) {
 		// folded into SystemPromptAppend by the runner before this
 		// translation runs.
 		"Skills",
+		// NativeResume is consumed by Provider.Resume, which stages the
+		// retained rollout into the private CODEX_HOME before thread/resume
+		// (native_resume.go); no JSON-RPC param carries it.
+		"NativeResume",
 	}
 	all := append([]string{}, translatedFields...)
 	all = append(all, ignoredFields...)

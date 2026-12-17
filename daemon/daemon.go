@@ -26,6 +26,7 @@ import (
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/rulesetsnapshot"
 	"github.com/RenseiAI/donmai/runner"
+	"github.com/RenseiAI/donmai/runtime/conversation"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 	"github.com/RenseiAI/donmai/runtime/repokeeper"
 	"github.com/RenseiAI/donmai/runtime/workarea"
@@ -168,6 +169,22 @@ type Options struct {
 	// a test — including every test that predates this field and never
 	// mentions it — never does.
 	CodexOrphanSweeper CodexOrphanSweepFunc
+
+	// ConversationDir is where the daemon keeps session conversation
+	// records and their retained copies (see conversation.go). Empty means
+	// conversations/ under the state home.
+	ConversationDir string
+	// conversationProcessGone replaces the harness liveness probe in tests.
+	conversationProcessGone func(pid int) bool
+	// conversationHostCredential replaces the host credential lookup in
+	// tests, so they never read this host's login files.
+	conversationHostCredential func(harness string, env map[string]string) conversation.Credential
+	// conversationAdoptRoots replaces the directories an adopted codex
+	// home must live under (default: the user's home and temp directories)
+	// in tests.
+	conversationAdoptRoots []string
+	// workerHostID replaces this host's worker host id lookup in tests.
+	workerHostID func(orgID string) string
 
 	// TempJanitor reclaims the temp artefacts probes, harness sessions and
 	// the runner record under the system temp folder (tempown owner-tagged
@@ -699,6 +716,11 @@ type Daemon struct {
 	// hands out to `donmai agent run` workers via the local control
 	// HTTP API at /api/daemon/sessions/<id>.
 	sessionDetails *sessionDetailStore
+
+	// conversations is the conversation store (conversation.go), created
+	// on first use.
+	conversationsOnce sync.Once
+	conversations     *conversation.Store
 
 	// controlURL is the base URL of the local control API above, published by
 	// Server.Start once the listener has bound. Workers this daemon spawns are
@@ -2088,6 +2110,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 			d.spawner.CleanupSessionTmpDir(ev.Spec.SessionID)
 		}
 	})
+	// Retain the session's harness conversation and delete its declared
+	// credentials when it ends (conversation.go).
+	d.spawner.On(d.onSessionEndedConversation)
 	// Cleanup the per-session detail store when sessions end so
 	// stale auth tokens do not linger.
 	d.spawner.On(func(ev SessionEvent) {
@@ -2364,6 +2389,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		// end with their parent context rather than with Stop.
 		d.startCodexOrphanSweepLoop(ctx)
 		d.startTempJanitorLoop(ctx)
+		d.startConversationSweepLoop(ctx)
 
 		// Poll loop — the binding constraint that makes the daemon actually
 		// receive work. Without this the platform's heartbeat-only sidecar
@@ -3362,6 +3388,9 @@ func (d *Daemon) handlePollWorkItem(item PollWorkItem, orchestratorURL string) e
 	// A snapshot that turned exhausted after the request left still refuses
 	// here, before reserve or spawn, through the existing rejection/NACK
 	// branch, the sole release call.
+	if hostErr := d.targetHostAdmission(item); hostErr != nil {
+		return d.nackRejectedClaim(item, hostErr, orchestratorURL)
+	}
 	if quotaErr := d.quotaClaimAdmission(spec); quotaErr != nil {
 		return d.nackRejectedClaim(item, quotaErr, orchestratorURL)
 	}
@@ -3419,6 +3448,21 @@ func (d *Daemon) handlePollWorkItem(item PollWorkItem, orchestratorURL string) e
 			}
 			slog.Warn("daemon poll: terminal execution-security refusal not delivered; falling back to nack",
 				"sessionId", item.SessionID, "code", refusal.Code, "postErr", postErr.Error())
+		}
+		// A refused native resume is permanent for this claim: the
+		// retained conversation lives on this host only, so a requeue
+		// would only bounce it. Report it terminal with its reason codes;
+		// only an undelivered report falls back to the NACK below.
+		var resumeRefusal *ResumeRefusal
+		if errors.As(err, &resumeRefusal) {
+			postErr := d.reportResumeRefusal(orchestratorURL, item.SessionID, resumeRefusal)
+			if postErr == nil {
+				slog.Warn("daemon poll: refused session for its native resume directive; reported terminal",
+					"sessionId", item.SessionID, "predecessorSessionId", resumeRefusal.PredecessorSessionID)
+				return fmt.Errorf("accept work %s: %w", item.SessionID, err)
+			}
+			slog.Warn("daemon poll: terminal resume refusal not delivered; falling back to nack",
+				"sessionId", item.SessionID, "postErr", postErr.Error())
 		}
 		// Local accept-work failure means the orchestrator's claim of this
 		// session is stale on first contact — the session is in `claimed`
@@ -3488,6 +3532,32 @@ func (d *Daemon) reportExecutionSecurityRefusal(orchestratorURL, sessionID strin
 	outcome := poster.PostWithOptionsOutcome(ctx, sessionID, agent.Result{
 		Status: "failed", FailureMode: runner.FailureExecutionSecurity, Error: cause.Error(),
 		ExecutionSecurityRefusal: refusal,
+	}, result.PostOptions{})
+	return outcome.StatusErr
+}
+
+// FailureNativeResumeRefused is the failure mode of a session refused at
+// claim for a native resume whose preconditions failed.
+const FailureNativeResumeRefused = "native-resume-refused"
+
+// reportResumeRefusal posts the terminal status of a session refused at
+// claim for its native resume directive: failed, with the reason codes in
+// the error text. Same endpoint and credentials as a runner's report.
+func (d *Daemon) reportResumeRefusal(orchestratorURL, sessionID string, refusal *ResumeRefusal) error {
+	workerID, runtimeJWT := d.WorkerID(), d.runtimeJWT()
+	if strings.TrimSpace(orchestratorURL) == "" || workerID == "" {
+		return errors.New("resume refusal report requires the orchestrator URL and worker identity")
+	}
+	poster, err := result.NewPoster(result.Options{
+		PlatformURL: orchestratorURL, WorkerID: workerID, AuthToken: runtimeJWT, MaxAttempts: 3,
+	})
+	if err != nil {
+		return fmt.Errorf("resume refusal poster: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), executionSecurityRefusalReportTimeout)
+	defer cancel()
+	outcome := poster.PostWithOptionsOutcome(ctx, sessionID, agent.Result{
+		Status: "failed", FailureMode: FailureNativeResumeRefused, Error: refusal.Error(),
 	}, result.PostOptions{})
 	return outcome.StatusErr
 }
@@ -3656,6 +3726,33 @@ func (d *Daemon) AcceptWorkWithDetail(spec SessionSpec, detail *SessionDetail) (
 }
 
 func (d *Daemon) acceptWorkWithDetail(spec SessionSpec, detail *SessionDetail, permit *localLaunchPermit) (*SessionHandle, error) {
+	// A resume directive is applied first, as part of this one admission:
+	// the successor is launched by the claim, never by a separate call.
+	// A session this host already runs skips it, so a re-delivered claim
+	// cannot restage or withdraw a running successor's resume.
+	if spec.Resume != nil && !d.sessionRunningHere(spec.SessionID) {
+		rollback, err := d.admitResume(spec, detail)
+		if err != nil {
+			return nil, err
+		}
+		handle, err := d.acceptWorkAdmitted(spec, detail, permit)
+		if err != nil {
+			rollback()
+			return nil, err
+		}
+		d.recordHarnessStateRetention(spec)
+		return handle, nil
+	}
+	handle, err := d.acceptWorkAdmitted(spec, detail, permit)
+	if err == nil {
+		d.recordHarnessStateRetention(spec)
+	}
+	return handle, err
+}
+
+// acceptWorkAdmitted is the ordinary admission, after any resume directive
+// was applied.
+func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, permit *localLaunchPermit) (*SessionHandle, error) {
 	if local := d.localRuntime.Load(); local != nil {
 		if err := local.allowAccept(spec, detail, permit); err != nil {
 			return nil, err

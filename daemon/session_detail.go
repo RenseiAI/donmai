@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"sync"
 
+	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/kit"
 	"github.com/RenseiAI/donmai/runner/access"
+	"github.com/RenseiAI/donmai/runtime/conversation"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/stagewire"
@@ -47,6 +49,20 @@ type SessionDetail struct {
 	// harness session. It remains unchanged across daemon and runner hops.
 	SessionName string                 `json:"sessionName,omitempty"`
 	ResumeKey   *sessionshim.ResumeKey `json:"resumeKey,omitempty"`
+	// NativeResume is set on a successor the daemon admitted through
+	// POST /api/daemon/sessions/<predecessor>/resume in native mode: the
+	// predecessor's conversation id and the staged copy of its retained
+	// state. Nil on every other session.
+	NativeResume *agent.NativeResume `json:"nativeResume,omitempty"`
+	// ResumeBriefing is the resume directive's briefing for an interactive
+	// successor this host runs lossy whose claim carries no initial prompt.
+	// The runner delivers it as the first user turn (from a file when it is
+	// too large for the harness's launch arguments).
+	ResumeBriefing string `json:"resumeBriefing,omitempty"`
+	// Resume is the outcome of the session's resume directive: the mode
+	// asked for, the mode used, and why they differ. Nil for a session
+	// that carried no directive.
+	Resume *conversation.ResumeOutcome `json:"resume,omitempty"`
 
 	// AdmissionReceipt is the opaque, immutable execution-cell admission
 	// evidence produced before enqueue. The runner owns strict decoding.

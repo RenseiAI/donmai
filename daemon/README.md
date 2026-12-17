@@ -493,6 +493,9 @@ Localhost-only (binds 127.0.0.1). Endpoints:
 | `POST   /api/daemon/sessions`          | Accept a session (test entrypoint) |
 | `GET    /api/daemon/sessions/<id>`     | **F.2.8** — per-session detail for the spawned worker |
 | `POST   /api/daemon/sessions/<id>/stop`| Per-session kill: terminate one session + free its slot (200 on stop, 404 if unknown). Siblings unaffected — the HOL-isolation cancel path |
+| `POST   /api/daemon/sessions/<id>/conversation` | The session's runner reports its harness conversation (session credential); see "Native resume of an ended session" |
+| `GET    /api/daemon/sessions/<id>/conversation` | The durable conversation record, readable after the session ends |
+| `POST   /api/daemon/sessions/<id>/resume` | Preflight (dry run only): what a successor claimed now would get, native or briefed (lossy) |
 | `GET    /api/daemon/heartbeat`         | Most-recent heartbeat payload |
 | `GET    /api/daemon/doctor`            | Aggregated health snapshot |
 | `GET    /healthz`                      | Liveness probe |
@@ -597,6 +600,194 @@ readiness resolver on every beat and must be true. Declaring the
 `durable_carrier_proof_v2` capability is not readiness evidence. Missing,
 malformed, changed, or non-exactly-echoed readiness fails the beat closed; older
 JSON readers may ignore the additive keys.
+
+### Native resume of an ended session
+
+A session's harness conversation can be continued by a new, linked
+successor after the session has ended (ADR-2026-11-23, amendment
+2026-12-17). The successor is a new session with its own id and worktree on
+the predecessor's branch; it resumes the harness's own conversation rather
+than a summary of it.
+
+**Capture.** Right after the harness starts, the runner posts the
+conversation's locator to `POST /api/daemon/sessions/<id>/conversation`
+with the session's own runtime credential: harness (`codex` or `claude-code`),
+`conversationId` (the codex thread id, or the Claude session id), the state
+location (`stateKind` `codex-home` with the session's private `CODEX_HOME`,
+or `claude-config` with the config directory the CLI reads), the per-session
+credential files the host must delete, `cwd`, `branch`, the account or key
+identity (`credential.kind` `host-login` or `api-key`, and a fingerprint:
+a digest of the key, or of the login's ACCOUNT identity — never the login
+folder's path and never a token), and the harness process (its pid and OS
+start identity, pinned while it runs; an interactive PTY session reports
+its child's pid this way). The account is read from the session's own
+login link when its state location holds one (a private `CODEX_HOME`'s
+`auth.json`), else from this host's login file: codex
+`<CODEX_HOME or ~/.codex>/auth.json` (its account id and the user its id
+token names), Claude `<CLAUDE_CONFIG_DIR or ~>/.claude.json`
+(`oauthAccount`). Another account logged into the same folder is another
+credential. Interactive Claude sessions now launch on an explicit
+`--session-id`, carried on the handle and the init event, so they are
+captured too. An interactive codex TUI creates its thread on its first
+turn, so its capture waits for it: the thread the named app-server reported,
+otherwise the newest top-level rollout under the session's `CODEX_HOME`
+whose `session_meta` names the session's cwd and started after the session
+did. The runner re-checks every 10 seconds and once more when the run ends.
+A private per-session `CODEX_HOME` declares its login link and gateway
+bearer; the operator's own codex home declares none.
+
+**Retention.** When the session ends the daemon copies the conversation
+files (the codex rollouts of that thread; the Claude transcript and its
+sidechain directory) into `~/.donmai/conversations/<id>/state/`,
+deletes the declared credential files (codex `auth.json` and the MCP gateway
+fallback bearer; a Claude config directory declares none) — a record that
+names no account yet first records the account from its own login link,
+durably, before the file goes — and keeps the
+copy for the configured retention:
+
+```yaml
+sessionConversation:
+  retentionDays: 30   # default; 0 or absent = 30, negative keeps nothing past the next sweep
+```
+
+A polled work item's `harnessStateRetentionDays` sets the period for that
+session (a resume directive's own `retentionDays` wins over it). The
+configured period bounds how long the codex orphan sweep keeps a private
+`CODEX_HOME` that holds session state; when that sweep deletes such a
+home's login link it first records the login's account identity (kind and
+fingerprint only) in the home's `donmai-account.json`, and keeps the link if
+it cannot, so a later adoption still knows the account. An hourly sweep removes records past
+retention, and closes as `failed` a record that never saw an end when this
+host can prove the harness process is gone. Without that proof the record
+stays open and a resume refuses.
+
+**Resume is a claim.** A successor is an ordinary session whose claimed
+work item or session spec carries a resume directive; the daemon applies
+it as part of that one admission, so a successor is never launched twice
+(once by a client, once by the control plane's queue):
+
+```jsonc
+"resume": {
+  "predecessorSessionId": "<ended session>",
+  "mode": "auto",                 // auto (default) | native | lossy
+  "conversationId": "<thread>",   // optional: the conversation expected
+  "retentionDays": 30,            // optional: this successor's own retention
+  "prompt": "...",                // optional: first new user turn of a native resume
+  "briefing": "...",              // optional: the carry-over a lossy continuation starts from
+  "requireSameAccount": false,    // optional: refuse every mode, lossy included, on another account
+  "adopt": { ... }                // optional: see "Sessions that ended before capture"
+}
+```
+
+`briefing` is the initial prompt of a successor this host runs lossy: the
+first user turn of an interactive session (or the user prompt of a headless
+one) when the claim carries none — a briefing larger than the harness's
+launch input is written to `<worktree>/.agent/resume-briefing.md` and the
+first turn points to it, so its size never fails the spawn — whether `auto` degraded a failed
+native precondition at the claim or the harness did not start the native
+resume afterwards. A native resume never receives it. `requireSameAccount`
+is set by a control plane where a provider's terms forbid carrying a
+session to another account: the successor is then refused in every mode
+(`credential_mismatch`, or `credential_unverified` when either account is
+unknown or the predecessor has no record) unless this host's current
+account is the one the predecessor recorded. The preflight accepts
+`requireSameAccount` too.
+
+The successor's credential identity is computed from the claim's own env
+(an API key there) or the account of this host's current login for the
+harness; one that cannot be identified is `credential_unverified`. Native
+needs: the predecessor ended (or proven dead: its pinned harness process is
+gone or its pid now names another process, or the session shim's tombstone
+proves it reaped the harness — how an interactive session a daemon restart
+killed is resumed), a retained readable copy
+within retention holding the expected conversation, a supported harness
+(codex and Claude, headless and interactive), the same harness on the
+successor, the same account or key, and no other successor having resumed
+it already. Reason codes: `state_missing`, `state_expired`,
+`unsupported_harness`, `harness_mismatch`, `credential_mismatch`,
+`credential_unverified`, `predecessor_running`,
+`predecessor_liveness_unproven`, `predecessor_already_resumed`, and
+`harness_resume_unconfirmed` (below). `native` refuses the claim on any of
+them: the session never starts, and a polled claim is reported terminal
+(`failureMode: native-resume-refused`, reason codes in `error`) instead of
+being NACKed, since the state lives on this host only. `auto` starts the
+session fresh (lossy) and records the reasons; a running or unproven
+predecessor refuses in every mode.
+
+A predecessor resumes at most once: a native admission claims it for the
+successor (an idempotency key on the predecessor id; a re-delivered claim
+of the same successor is accepted, a failed admission releases its own
+claim). For a native launch the daemon copies (never moves) the retained
+conversation into the successor's staging directory and sets
+`detail.nativeResume`; the successor's adapter copies it into its own fresh
+home and resumes the conversation by id, with the directive's `prompt` as
+the first new user turn (it is delivered only that way; without one the
+session's ordinary prompt stands). A work item's `targetWorkerHostId` pins
+the claim to one host: a host that knows its worker host id and is not the
+target NACKs it. Every status post the session makes (the running posts
+and the terminal one) carries `resumeOutcome: {mode, reasons[{code,
+message}], conversationId?}`, so a control plane that dropped an early
+report still learns it; a harness that does not confirm the resume turns
+it into `lossy` with `harness_resume_unconfirmed`. The outcome (`requestedMode`, `mode`, `reasons`,
+`conversationId`, `predecessorSessionId`) is on the session's detail
+(`GET /api/daemon/sessions/<id>`, field `resume`) and on its conversation
+view (`resume`; the predecessor's view names `resumedBy`). The runner checks
+the credential identity again before starting the harness: a mismatch, or a
+harness that cannot load the conversation, fails a `native` successor and
+starts an `auto` one fresh. The successor's own capture records
+`resumedFrom` only when the harness reports the requested conversation; an
+`auto` resume the harness did not start, or that came up on another
+conversation, records `resumeReasons` with `harness_resume_unconfirmed`
+instead.
+
+**Preflight.** `POST /api/daemon/sessions/<predecessor>/resume` (control
+credential) answers what a successor claimed now would get and changes
+nothing; it requires `dryRun: true` (anything else is a 400):
+
+```jsonc
+{
+  "mode": "auto",
+  "dryRun": true,
+  "harness": "codex",                  // optional: the predecessor's
+  "conversationId": "<thread>",        // optional
+  "credential": {"kind": "api-key", "fingerprint": "..."},  // optional: this host's own
+  "adopt": { ... }                     // optional
+}
+```
+
+The response carries `predecessorSessionId`, `requestedMode`, `mode`,
+`refused`, `reasons`, `harness`, `conversationId`, `branch`, `dryRun`,
+`credentialSource` (`request` or `host`), `resumedBy`, and the predecessor's
+liveness as this host can prove it: `predecessor` (`running`, `ended` or
+`unknown`) with `predecessorEvidence`. Only positive evidence is `ended`:
+`recorded_end` (this host observed the session end), `process_gone` (no
+process has the recorded harness pid), `pid_reused` (the pid now names
+another process) or `shim_reaped` (the session shim's tombstone proves it
+reaped the harness). `running_here` is `running`. A session this host never
+saw or holds no record of (`no_record`), an unended record without proof
+(`no_proof`) and a record adopted from surviving state (`adopted_state`) are
+`unknown`; a caller must treat them as unproven whatever `mode` and the
+status say (a lossy answer for an unknown predecessor is not proof that it
+ended). Status: 200, 409 for a native refusal, 400 malformed.
+
+An interactive codex successor stages the rollout into its own private
+`CODEX_HOME` (never the predecessor's `auth.json`; it gets this host's
+login fresh) and runs `codex resume <thread-id>` in its new worktree.
+
+**Sessions that ended before capture.** With no record for the
+predecessor, the daemon adopts surviving codex state: the directive's (or
+preflight's) `adopt: {codexHome, conversationId?, cwd?, branch?}`, or else the resume key the session shim recorded for an
+interactive codex session (its live record or its tombstone). Adoption
+needs `codexHome` to be an absolute, present, readable directory under the
+user's home or temp directory, holding a readable rollout of the thread; otherwise the resume reports
+`state_missing`. An adoption at claim captures and ends the session like
+any other (retaining the rollout, deleting a private home's login link). The
+credential identity is the account read from a private home's login link
+(only its account identity, before anything deletes it). The operator's own
+codex home holds the host's current login rather than the account the
+session ran as, and a link that is gone or names no account proves
+nothing: those are `credential_unverified`, which `native` refuses and
+`auto` continues lossy.
 
 ## Auto-update signing
 

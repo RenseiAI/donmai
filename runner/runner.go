@@ -558,6 +558,12 @@ type Options struct {
 	// and leaves every event stream untouched.
 	QuotaReporterForSession func(sessionID, harness string) *QuotaReporter
 
+	// ConversationReporter receives each session's harness conversation
+	// capture (id, state location, credential identity) right after the
+	// harness starts, so the host can retain the conversation for a later
+	// native resume. Nil disables reporting.
+	ConversationReporter ConversationReporter
+
 	// ShimSeat marks this Runner as the worker of a seat launched under
 	// per-session shim ownership. When non-nil the runner persists every
 	// terminal status body in the lease-independent terminal-status
@@ -714,6 +720,16 @@ type Runner struct {
 	// quotaReporterForSession builds the per-session quota reporter
 	// (see Options.QuotaReporterForSession). Nil disables reporting.
 	quotaReporterForSession func(sessionID, harness string) *QuotaReporter
+	// conversationReporter is Options.ConversationReporter.
+	conversationReporter ConversationReporter
+	// loginLookup returns the process environment reader and home
+	// directory the host-login account is read under; nil uses the real
+	// process (os.Getenv, os.UserHomeDir). Tests point it at fixtures.
+	loginLookup func() (getenv func(string) string, home string)
+	// conversationWatches holds the sessions whose conversation is not yet
+	// resolved (watchConversation), guarded by conversationWatchMu.
+	conversationWatchMu sync.Mutex
+	conversationWatches map[string]*conversationWatch
 	// quotaReporters holds the live per-session reporters, keyed by
 	// session id. A reporter is registered once per Run and released
 	// when the run ends, so the consecutive-update dedup sees every
@@ -835,6 +851,7 @@ func New(opts Options) (*Runner, error) {
 		narrationNudgeLimit:               opts.NarrationNudgeLimit,
 		maxToolOutputBytes:                opts.MaxToolOutputBytes,
 		quotaReporterForSession:           opts.QuotaReporterForSession,
+		conversationReporter:              opts.ConversationReporter,
 		quotaReporters:                    map[string]*QuotaReporter{},
 		interactiveUsage:                  map[string]*interactiveUsageTotals{},
 		shimSeat:                          opts.ShimSeat,

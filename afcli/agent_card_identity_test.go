@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/agent"
+
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/daemon"
 	providerstub "github.com/RenseiAI/donmai/provider/harness/stub"
@@ -67,6 +69,11 @@ func TestStandaloneAgentCardPollHandleDetailAndRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(fetched.OperationalPayload) == 0 {
+		t.Fatal("fixture detail carries no admitted payload; the admitted path is untested")
+	}
+	// The host's native resume block rides beside the admitted payload.
+	fetched.NativeResume = &agent.NativeResume{PredecessorSessionID: "pred", ConversationID: "thread-1", StagedPath: "/staged"}
 	queued, err := detailToQueuedWork(fetched)
 	if err != nil {
 		t.Fatal(err)
@@ -74,6 +81,10 @@ func TestStandaloneAgentCardPollHandleDetailAndRun(t *testing.T) {
 	if queued.AgentCardID != "card-review" || queued.AgentCardName != "Reviewer" {
 		t.Fatalf("queued work lost explicit card: %+v", queued.QueuedWork)
 	}
+	if queued.NativeResume == nil || queued.NativeResume.ConversationID != "thread-1" {
+		t.Fatalf("admitted path dropped the native resume block: %+v", queued.NativeResume)
+	}
+	fetched.NativeResume = nil
 	// Field-less older dispatches have no immutable raw sidecar; exercise the
 	// compatibility converter as well as the admitted-payload path above.
 	legacy := *fetched

@@ -107,6 +107,15 @@ func spawnInteractivePreparedForGOOS(ctx context.Context, opts Options, spec age
 				if homeErr != nil {
 					return nil, fmt.Errorf("%w: %v", agent.ErrSpawnFailed, homeErr)
 				}
+				// A shim-launched session names its own CODEX_HOME in the
+				// session env; the successor's rollout goes there.
+				stageHome := home
+				if own := launch.env["CODEX_HOME"]; own != "" {
+					stageHome = own
+				}
+				if err := stageInteractiveNativeResume(stageHome, spec); err != nil {
+					return nil, fmt.Errorf("%w: codex native resume: %w", agent.ErrSpawnFailed, err)
+				}
 				server, nameErr := startNamedInteractiveAppServer(ctx, bin, opts, spec, launch, launch.env, home)
 				if nameErr != nil {
 					return nil, fmt.Errorf("%w: name codex interactive session: %w", agent.ErrSpawnFailed, nameErr)
@@ -121,7 +130,7 @@ func spawnInteractivePreparedForGOOS(ctx context.Context, opts Options, spec age
 			if err != nil {
 				return nil, err
 			}
-			return wrapInteractiveConversationHandle(handle, launch.env["CODEX_HOME"], nil, newInteractiveConversationContextSource(launch.env["CODEX_HOME"], nil)), nil
+			return wrapInteractiveConversationHandle(handle, spec.Cwd, launch.env["CODEX_HOME"], nil, newInteractiveConversationContextSource(launch.env["CODEX_HOME"], nil)), nil
 		}
 	}
 	// A gateway-routed cell falls through to the isolated boundary below so
@@ -261,6 +270,10 @@ func spawnInteractivePreparedForGOOS(ctx context.Context, opts Options, spec age
 		}
 		relay = newRelay
 	}
+	if err := stageInteractiveNativeResume(config.home, spec); err != nil {
+		closeRelay()
+		return nil, errors.Join(fmt.Errorf("%w: codex native resume: %w", agent.ErrSpawnFailed, err), config.remove())
+	}
 	if opts.interactiveBeforePTYSpawn != nil {
 		if err := opts.interactiveBeforePTYSpawn(ctx, bin, spec, launch, config.home); err != nil {
 			closeRelay()
@@ -312,7 +325,7 @@ func spawnInteractivePreparedForGOOS(ctx context.Context, opts Options, spec age
 		closeRelay()
 		return nil, err
 	}
-	conversation := wrapInteractiveConversationHandle(handle, config.home, nil, newInteractiveConversationContextSource(config.home, nil))
+	conversation := wrapInteractiveConversationHandle(handle, spec.Cwd, config.home, nil, newInteractiveConversationContextSource(config.home, nil))
 	if relay != nil {
 		return wrapActivityHandle(conversation, relay), nil
 	}
@@ -415,9 +428,13 @@ const (
 // the caller drains Events — the tailer stops on Done and never blocks,
 // and the coarse sends always fit the reserved slots — after which Events
 // closes.
-func wrapInteractiveConversationHandle(handle *ptycli.Handle, home string, resolveThreadID func() string, ctxSource *interactiveConversationContextSource) *interactiveConversationHandle {
+func wrapInteractiveConversationHandle(handle *ptycli.Handle, cwd, home string, resolveThreadID func() string, ctxSource *interactiveConversationContextSource) *interactiveConversationHandle {
 	w := &interactiveConversationHandle{
 		Handle:          handle,
+		cwd:             cwd,
+		home:            home,
+		resolveThread:   resolveThreadID,
+		startedAt:       time.Now(),
 		events:          make(chan agent.Event, interactiveConversationCoarseSlots+interactiveConversationEventSlots),
 		activityFlushed: make(chan struct{}),
 		finished:        make(chan struct{}),
@@ -490,6 +507,15 @@ func wrapInteractiveConversationHandle(handle *ptycli.Handle, home string, resol
 type interactiveConversationHandle struct {
 	*ptycli.Handle
 	events chan agent.Event
+	// cwd, home, resolveThread and startedAt locate the session's
+	// conversation for capture (ResolveConversation): the CODEX_HOME the
+	// TUI writes rollouts under ("" means the ambient home), the thread the
+	// app-server reported when the session is named, and otherwise the
+	// newest top-level rollout this session's cwd started after startedAt.
+	cwd           string
+	home          string
+	resolveThread func() string
+	startedAt     time.Time
 	// contextSource carries the session's context-usage signal for the
 	// runner's session-scoped watcher (nil on paths where the thread is
 	// never known — the watcher then stays quiet). It is separate from
@@ -589,7 +615,7 @@ func spawnNamedInteractivePTY(
 	ctxSource := &interactiveConversationContextSource{home: home, thread: &currentThreadID}
 	if attachToExistingNamedSession(spec) {
 		currentThreadID.Store(spec.SessionName)
-		return wrapInteractiveConversationHandle(handle, home, resolveThreadID, ctxSource), nil
+		return wrapInteractiveConversationHandle(handle, spec.Cwd, home, resolveThreadID, ctxSource), nil
 	}
 	nameTimeout := opts.HandshakeTimeout
 	if nameTimeout <= 0 {
@@ -619,7 +645,7 @@ func spawnNamedInteractivePTY(
 	// race, so the resume key is recorded only after the native state exists.
 	recordResumeKey(spec.Env["CODEX_HOME"], threadID)
 	currentThreadID.Store(threadID)
-	return wrapInteractiveConversationHandle(handle, home, resolveThreadID, ctxSource), nil
+	return wrapInteractiveConversationHandle(handle, spec.Cwd, home, resolveThreadID, ctxSource), nil
 }
 
 // validateNamedInteractiveTransport keeps the optional naming layer honest on
@@ -1120,3 +1146,6 @@ func persistInteractiveMCPApplicationDenial(spec agent.Spec, applicationErr erro
 	}
 	return applicationErr
 }
+
+// The interactive handle reports its PTY harness process for capture.
+var _ agent.HarnessProcess = (*interactiveConversationHandle)(nil)

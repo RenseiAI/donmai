@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/RenseiAI/donmai/runtime/conversation"
+
 	"github.com/spf13/cobra"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -683,6 +685,10 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 		QuotaReporterForSession: func(_, harness string) *runner.QuotaReporter {
 			return runner.NewQuotaReporter(callbackClient, daemonURL, sessionID, harness, daemonToken, logger)
 		},
+		// The harness conversation's id and state location ride back to the
+		// admitting daemon, which retains the conversation when the session
+		// ends so a successor can resume it natively.
+		ConversationReporter: runner.NewDaemonConversationReporter(callbackClient, daemonURL, daemonToken, logger),
 	}
 	applyAgentRunCapabilityOptions(&runnerOptions, opts)
 	r, err := runner.New(runnerOptions)
@@ -725,6 +731,13 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 	// discards the conflict at debug; postSessionRunning below treats a 409
 	// on its own retries as "an earlier attempt landed" for the same
 	// reason).
+	// A successor's resume outcome, as the daemon decided it at claim, rides
+	// every status post of this session from the first one on; the runner
+	// downgrades it if the harness does not confirm the resume.
+	if detail != nil && detail.Resume != nil {
+		conversation.SetStatusOutcome(sessionID, detail.Resume.Status())
+		defer conversation.SetStatusOutcome(sessionID, nil)
+	}
 	if admissionErr == nil {
 		runningToken := detail.AuthToken
 		if opts.localRuntime {
@@ -892,10 +905,16 @@ func postSessionRunning(ctx context.Context, client *http.Client, logger *slog.L
 	if logger == nil {
 		logger = slog.Default()
 	}
-	body, err := json.Marshal(map[string]string{
+	running := map[string]any{
 		"status":   "running",
 		"workerId": workerID,
-	})
+	}
+	// A successor's resume outcome rides every status post (see
+	// conversation.StatusOutcome).
+	if outcome := conversation.StatusOutcomeFor(sessionID); outcome != nil {
+		running["resumeOutcome"] = outcome
+	}
+	body, err := json.Marshal(running)
 	if err != nil {
 		logger.Debug("agent run: status=running marshal failed", "sessionId", sessionID, "err", err)
 		return
@@ -1844,6 +1863,8 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 		RepositoryFilter:        d.RepositoryFilter,
 		CacheSeedID:             d.CacheSeedID,
 		PullRequest:             d.PullRequest,
+		NativeResume:            cloneNativeResume(d.NativeResume),
+		ResumeBriefing:          d.ResumeBriefing,
 		QueuedWork: prompt.QueuedWork{
 			SessionID:            d.SessionID,
 			SessionName:          d.SessionName,
@@ -1946,6 +1967,9 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 			return runner.QueuedWork{}, errors.New("operational payload provider policy differs from the session detail's provider policy")
 		}
 		qw = admitted
+		// The native resume block is the host's own launch input (the
+		// staged copy it prepared), never part of the admitted payload.
+		qw.NativeResume = cloneNativeResume(d.NativeResume)
 		qw.AdmissionReceipt = bytes.Clone(d.AdmissionReceipt)
 		qw.ClaimReceipt = bytes.Clone(d.ClaimReceipt)
 		qw.EffectiveCell = bytes.Clone(d.EffectiveCell)
@@ -2199,4 +2223,14 @@ func localWorkerTransport(contract string) runner.RuntimeTransportMode {
 		return runner.RuntimeTransportLocalV2
 	}
 	return runner.RuntimeTransportLocal
+}
+
+// cloneNativeResume copies the detail's native-resume block so the work item
+// never aliases the detail.
+func cloneNativeResume(in *agent.NativeResume) *agent.NativeResume {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
 }

@@ -2653,31 +2653,31 @@
       "harness": "claude-code",
       "adapterVersion": "claude-code/headless/tool-lifecycle-v1",
       "mode": "autonomous",
-      "resumeQualified": false
+      "resumeQualified": true
     },
     {
       "harness": "claude-code",
       "adapterVersion": "claude-code/interactive/tool-lifecycle-v2",
       "mode": "human_controlled",
-      "resumeQualified": false
+      "resumeQualified": true
     },
     {
       "harness": "codex",
       "adapterVersion": "codex/headless/tool-lifecycle-v1",
       "mode": "autonomous",
-      "resumeQualified": false
+      "resumeQualified": true
     },
     {
       "harness": "codex",
       "adapterVersion": "codex/interactive/tool-lifecycle-v1",
       "mode": "human_controlled",
-      "resumeQualified": false
+      "resumeQualified": true
     },
     {
       "harness": "codex",
       "adapterVersion": "codex/interactive/tool-lifecycle-v2",
       "mode": "human_controlled",
-      "resumeQualified": false
+      "resumeQualified": true
     },
     {
       "harness": "gemini-direct",

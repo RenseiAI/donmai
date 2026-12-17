@@ -448,6 +448,10 @@ type Spec struct {
 	// with a native naming surface project it at fresh startup; empty preserves
 	// the harness's generated-name behavior.
 	SessionName string `json:"sessionName,omitempty"`
+	// NativeResume, when set, asks Provider.Resume to continue a prior
+	// session's harness conversation from a staged copy of its retained
+	// state. Nil on every ordinary spawn.
+	NativeResume *NativeResume `json:"nativeResume,omitempty"`
 	// Prompt is the task-specific directive.
 	Prompt string `json:"prompt"`
 

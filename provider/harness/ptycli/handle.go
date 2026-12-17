@@ -32,6 +32,9 @@ type Handle struct {
 	sess         *ptyhost.Session
 	events       chan agent.Event
 	terminalCost func() *agent.CostData
+	// conversationID is SpawnOptions.ConversationID: the id the caller
+	// pinned at launch, or "".
+	conversationID string
 
 	// shim is non-nil when this process OWNS the session on behalf of a
 	// replaceable controller (ADR-2026-08-17 §D1). The handle still drives the
@@ -108,6 +111,11 @@ type SpawnOptions struct {
 	// the previous cost rather than reporting a zero that never ran, so
 	// a session whose records are absent is "unknown", never "free".
 	TerminalCost func() *agent.CostData
+
+	// ConversationID is the harness-native conversation id the harness was
+	// launched with, when the caller pinned one. It rides the InitEvent and
+	// SessionID so the runner records it; empty keeps the bare InitEvent.
+	ConversationID string
 }
 
 // SpawnWithOptions is Spawn with the optional per-spawn controls in opts.
@@ -158,15 +166,16 @@ func SpawnWithOptions(ctx context.Context, binary string, argv []string, spec ag
 		// Buffered for exactly the two events this driver ever emits
 		// (InitEvent, terminal ResultEvent) so sendEvent never blocks on a
 		// slow/absent consumer.
-		events:       make(chan agent.Event, 2),
-		cleanupFn:    cleanup,
-		terminalCost: opts.TerminalCost,
+		events:         make(chan agent.Event, 2),
+		cleanupFn:      cleanup,
+		terminalCost:   opts.TerminalCost,
+		conversationID: opts.ConversationID,
 	}
 	// The session is up the instant ptyhost.Spawn returns (pty.StartWithSize
 	// blocks until fork+exec completes) — emit InitEvent synchronously,
 	// before run()/watchCtx() start, so it is queued before the Handle is
 	// even returned to the caller.
-	h.events <- agent.InitEvent{}
+	h.events <- agent.InitEvent{SessionID: opts.ConversationID}
 
 	go h.run()
 	//nolint:gosec // G118: spawn ctx is the lifecycle source we want (matches clijsonl's watchCtx)
@@ -379,10 +388,22 @@ func buildResult(exit attachwire.ExitPayload) agent.Event {
 	}
 }
 
-// SessionID always returns "" — no harness's interactive TUI exposes a
-// provider-native session id on its own stdout (see doc.go). Distinct from
+// SessionID returns the conversation id the caller pinned at launch
+// (SpawnOptions.ConversationID), or "" — no harness's interactive TUI exposes
+// a provider-native session id on its own stdout (see doc.go). Distinct from
 // the interactive-attach-v1 session identity, which the composing layer owns.
-func (h *Handle) SessionID() string { return "" }
+func (h *Handle) SessionID() string { return h.conversationID }
+
+// HarnessPID is the PTY child's process id (agent.HarnessProcess), or 0.
+// Interactive sessions report no OnProcessSpawned, so this is how their
+// conversation capture records the harness process a host later proves
+// dead after, say, a daemon restart killed the session.
+func (h *Handle) HarnessPID() int {
+	if h == nil || h.sess == nil {
+		return 0
+	}
+	return h.sess.PID()
+}
 
 // Events returns the read-only event channel; see doc.go for the exact
 // two-event sequence (InitEvent, terminal ResultEvent).

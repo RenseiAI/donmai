@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/runtime/conversation"
+
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/runtime/activity"
 )
@@ -1649,5 +1651,37 @@ func TestToolResultNamingAndOutput(t *testing.T) {
 				t.Fatalf("result activity = %+v; want name %q and output %q", res, tc.wantName, tc.wantOut)
 			}
 		})
+	}
+}
+
+// TestRunningNudgeCarriesTheResumeOutcome pins the activity-gated running
+// post of a successor: it carries the session's resumeOutcome.
+func TestRunningNudgeCarriesTheResumeOutcome(t *testing.T) {
+	t.Parallel()
+	var carried atomic.Bool
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.HasSuffix(r.URL.Path, "/status") && strings.Contains(string(body), `"resumeOutcome":{"mode":"lossy"`) {
+			carried.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	conversation.SetStatusOutcome("s-resumed", &conversation.StatusOutcome{Mode: conversation.ModeLossy, Reasons: []conversation.Reason{}})
+	t.Cleanup(func() { conversation.SetStatusOutcome("s-resumed", nil) })
+	p, err := activity.New(activity.Config{SessionID: "s-resumed", WorkerID: "w1", AuthToken: "tok", BaseURL: srv.URL, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Stop() })
+	p.Send(context.Background(), agent.AssistantTextEvent{Text: "thinking"})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !carried.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !carried.Load() {
+		t.Fatal("the running nudge did not carry the resume outcome")
 	}
 }

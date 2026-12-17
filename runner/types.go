@@ -23,6 +23,18 @@ import (
 type QueuedWork struct {
 	prompt.QueuedWork
 
+	// NativeResume, when set, continues a prior session's harness
+	// conversation natively from the staged copy the host prepared
+	// (ADR-2026-11-23, 2026-12-17 amendment). Nil is an ordinary spawn.
+	NativeResume *agent.NativeResume `json:"nativeResume,omitempty"`
+
+	// ResumeBriefing is the resume directive's briefing for an interactive
+	// successor the host runs lossy, when the claim carries no initial
+	// prompt of its own. The runner seeds it as the first user turn, or a
+	// pointer to it on disk when it exceeds the harness's launch-argument
+	// limit (briefingSeed), so a large briefing never fails the spawn.
+	ResumeBriefing string `json:"resumeBriefing,omitempty"`
+
 	// toolLifecycleProfileID is trusted process selection. It is absent from
 	// every session and operational-payload wire representation.
 	toolLifecycleProfileID string

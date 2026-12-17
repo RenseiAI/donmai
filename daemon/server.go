@@ -946,6 +946,12 @@ func (s *Server) handleSessionSubrouteAuth(w http.ResponseWriter, r *http.Reques
 		s.handleSessionUsage(w, r, id)
 		return
 	}
+	// The runner reports its conversation with its own session credential,
+	// like the usage leaf; reading the record stays behind the control gate.
+	if id, ok := conversationPath(r.URL.Path, "conversation"); ok && r.Method == http.MethodPost {
+		s.handleConversationCapture(w, r, id)
+		return
+	}
 	s.requireControlAuth(s.handleSessionSubroute)(w, r)
 }
 
@@ -971,6 +977,18 @@ func (s *Server) handleSessionSubroute(w http.ResponseWriter, r *http.Request) {
 	}
 	if id, ok := strings.CutSuffix(tail, "/usage"); ok {
 		s.handleSessionUsage(w, r, id)
+		return
+	}
+	if id, ok := conversationPath(r.URL.Path, "conversation"); ok {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleConversationRecord(w, r, id)
+		return
+	}
+	if id, ok := conversationPath(r.URL.Path, "resume"); ok {
+		s.handleSessionResume(w, r, id)
 		return
 	}
 	s.handleSessionDetail(w, r, tail)

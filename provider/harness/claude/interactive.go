@@ -79,7 +79,7 @@ func (p *Provider) spawnInteractive(ctx context.Context, spec agent.Spec) (agent
 	}
 	// Pin a fresh Claude conversation identity before spawn, so its transcript
 	// can be found even if the process dies before invoking its first Stop hook.
-	sessionID := uuid.NewString()
+	idFlag, sessionID := interactiveIDArgs(spec)
 	if hookErr == nil {
 		hook.usageSessionID = sessionID
 		hook.usageConfigDir = interactiveUsageConfigDir(spec.Env)
@@ -152,8 +152,10 @@ func (p *Provider) spawnInteractive(ctx context.Context, spec agent.Spec) (agent
 		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 
-	argv := append([]string{"--session-id", sessionID}, interactiveArgsWith(spec, mcpPath, settings)...)
-	h, err := ptycli.SpawnWithCleanup(ctx, p.binary, argv, spec, p.Manifest(), cleanup)
+	argv := append([]string{idFlag, sessionID}, interactiveArgsWith(spec, mcpPath, settings)...)
+	// The pinned id rides the InitEvent, so the runner records the
+	// conversation a later successor resumes.
+	h, err := ptycli.SpawnWithOptions(ctx, p.binary, argv, spec, p.Manifest(), ptycli.SpawnOptions{Cleanup: cleanup, ConversationID: sessionID})
 	if err != nil {
 		if relay != nil {
 			_ = relay.Close()
@@ -620,4 +622,15 @@ func interactiveArgsWith(spec agent.Spec, mcpConfigPath, settingsJSON string) []
 		argv = append(argv, "--", claudeSeedMessage(spec.Prompt))
 	}
 	return argv
+}
+
+// interactiveIDArgs picks the conversation-id flag an interactive launch
+// pins: a fresh conversation on a minted id, or, for a successor resuming an
+// ended session natively, `--resume` on that conversation's own id (Resume
+// staged its transcript under this cwd's project first).
+func interactiveIDArgs(spec agent.Spec) (flag, id string) {
+	if spec.NativeResume != nil {
+		return "--resume", spec.NativeResume.ConversationID
+	}
+	return "--session-id", uuid.NewString()
 }

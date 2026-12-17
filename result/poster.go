@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/RenseiAI/donmai/runtime/conversation"
+
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/runtime/workarea"
@@ -205,16 +207,20 @@ type completionRequest struct {
 // the handler could add strict StatusRequestBody validation without ever
 // seeing failureMode/summary.
 type statusRequest struct {
-	GenerationIDs     []string       `json:"generationIds,omitempty"`
-	WorkerID          string         `json:"workerId"`
-	Status            string         `json:"status"`
-	ProviderSessionID string         `json:"providerSessionId,omitempty"`
-	WorktreePath      string         `json:"worktreePath,omitempty"`
-	Error             *errorEnvelope `json:"error,omitempty"`
-	TotalCostUsd      float64        `json:"totalCostUsd,omitempty"`
-	InputTokens       int64          `json:"inputTokens,omitempty"`
-	OutputTokens      int64          `json:"outputTokens,omitempty"`
-	Model             string         `json:"model,omitempty"`
+	// ResumeOutcome is a successor's resume outcome. It rides every status
+	// post of the session, terminal included, so a receiver that dropped an
+	// earlier report still learns it.
+	ResumeOutcome     *conversation.StatusOutcome `json:"resumeOutcome,omitempty"`
+	GenerationIDs     []string                    `json:"generationIds,omitempty"`
+	WorkerID          string                      `json:"workerId"`
+	Status            string                      `json:"status"`
+	ProviderSessionID string                      `json:"providerSessionId,omitempty"`
+	WorktreePath      string                      `json:"worktreePath,omitempty"`
+	Error             *errorEnvelope              `json:"error,omitempty"`
+	TotalCostUsd      float64                     `json:"totalCostUsd,omitempty"`
+	InputTokens       int64                       `json:"inputTokens,omitempty"`
+	OutputTokens      int64                       `json:"outputTokens,omitempty"`
+	Model             string                      `json:"model,omitempty"`
 	// CacheReadTokens is the cache-read token count carried from
 	// CostData.CachedInputTokens. Additive and backward-compatible:
 	// omitted when zero, so an old receiver that ignores the key still
@@ -449,6 +455,7 @@ type statusRequest struct {
 // runningStatusRequest is the wire body for running status posts carrying
 // chat readiness. Additive and best-effort; failures never fail the session.
 type runningStatusRequest struct {
+	ResumeOutcome *conversation.StatusOutcome    `json:"resumeOutcome,omitempty"`
 	WorkerID      string                         `json:"workerId"`
 	Status        string                         `json:"status"`
 	ChatReadiness *afclient.SessionChatReadiness `json:"chatReadiness,omitempty"`
@@ -462,7 +469,10 @@ func (p *Poster) PostRunningChatReadiness(ctx context.Context, sessionID string,
 		return errors.New("result: sessionID is required")
 	}
 	creds := p.credentials(ctx)
-	payload, err := json.Marshal(runningStatusRequest{WorkerID: creds.WorkerID, Status: "running", ChatReadiness: readiness})
+	payload, err := json.Marshal(runningStatusRequest{
+		ResumeOutcome: conversation.StatusOutcomeFor(sessionID),
+		WorkerID:      creds.WorkerID, Status: "running", ChatReadiness: readiness,
+	})
 	if err != nil {
 		return fmt.Errorf("marshal running status body: %w", err)
 	}
@@ -590,6 +600,7 @@ func (p *Poster) PrepareTerminalStatusBodyWithOptions(ctx context.Context, sessi
 		return nil, errors.New("result: agent.Result.Status is required")
 	}
 	body := buildStatusRequest(p.credentials(ctx), r, opts)
+	body.ResumeOutcome = conversation.StatusOutcomeFor(sessionID)
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("marshal terminal status body: %w", err)
@@ -755,7 +766,9 @@ func completionOutcome(status string) string {
 func (p *Poster) postStatus(ctx context.Context, sessionID string, r agent.Result, opts PostOptions) error {
 	path := fmt.Sprintf("/api/sessions/%s/status", sessionID)
 	return p.doRetried(ctx, path, func(creds RuntimeCredentials) any {
-		return buildStatusRequest(creds, r, opts)
+		body := buildStatusRequest(creds, r, opts)
+		body.ResumeOutcome = conversation.StatusOutcomeFor(sessionID)
+		return body
 	})
 }
 
