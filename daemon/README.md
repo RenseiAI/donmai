@@ -670,9 +670,23 @@ it as part of that one admission, so a successor is never launched twice
   "conversationId": "<thread>",   // optional: the conversation expected
   "retentionDays": 30,            // optional: this successor's own retention
   "prompt": "...",                // optional: first new user turn of a native resume
+  "briefing": "...",              // optional: the carry-over a lossy continuation starts from
+  "requireSameAccount": false,    // optional: refuse every mode, lossy included, on another account
   "adopt": { ... }                // optional: see "Sessions that ended before capture"
 }
 ```
+
+`briefing` is the initial prompt of a successor this host runs lossy: the
+first terminal input of an interactive session (or the user prompt of a
+headless one) when the claim carries none, whether `auto` degraded a failed
+native precondition at the claim or the harness did not start the native
+resume afterwards. A native resume never receives it. `requireSameAccount`
+is set by a control plane where a provider's terms forbid carrying a
+session to another account: the successor is then refused in every mode
+(`credential_mismatch`, or `credential_unverified` when either account is
+unknown or the predecessor has no record) unless this host's current
+account is the one the predecessor recorded. The preflight accepts
+`requireSameAccount` too.
 
 The successor's credential identity is computed from the claim's own env
 (an API key there) or the account of this host's current login for the

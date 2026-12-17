@@ -342,6 +342,18 @@ type ResumeDirective struct {
 	// Prompt is passed to a natively resumed conversation as its first new
 	// user turn. Absent keeps the session's ordinary prompt.
 	Prompt string `json:"prompt,omitempty"`
+	// Briefing is the carry-over text a lossy continuation starts from. It
+	// becomes the successor's initial prompt whenever this host runs the
+	// successor lossy instead of natively: a directive whose native
+	// preconditions fail under auto, and a native resume the harness does
+	// not start under auto. A native resume never receives it. Absent keeps
+	// the session's ordinary prompt.
+	Briefing string `json:"briefing,omitempty"`
+	// RequireSameAccount refuses the successor in every mode, lossy
+	// included, unless this host's current account for the harness is the
+	// one the predecessor recorded. The control plane sets it where a
+	// provider's terms forbid carrying a session to another account.
+	RequireSameAccount bool `json:"requireSameAccount,omitempty"`
 	// Adopt names surviving codex state for a predecessor this host holds
 	// no conversation record for. See AdoptCodexState.
 	Adopt *AdoptCodexState `json:"adopt,omitempty"`
@@ -364,6 +376,9 @@ type ResumeRequest struct {
 	// Credential is the successor's account or key identity. Absent
 	// compares this host's current credential for the harness.
 	Credential *conversation.Credential `json:"credential,omitempty"`
+	// RequireSameAccount asks what a successor under
+	// ResumeDirective.RequireSameAccount would get.
+	RequireSameAccount bool `json:"requireSameAccount,omitempty"`
 	// Adopt names surviving codex state; see AdoptCodexState. A preflight
 	// validates it without writing anything.
 	Adopt *AdoptCodexState `json:"adopt,omitempty"`
@@ -435,6 +450,7 @@ func (d *Daemon) ResumeSession(predecessorID string, req ResumeRequest) (*Resume
 	ev := d.evaluateResume(resumeInput{
 		predecessorID: predecessorID, mode: mode, harness: req.Harness,
 		conversationID: req.ConversationID, credential: req.Credential, adopt: req.Adopt,
+		requireSameAccount: req.RequireSameAccount,
 	})
 	resp.Mode, resp.Refused, resp.Reasons = ev.mode, ev.refused, ev.reasons
 	resp.Harness, resp.ConversationID, resp.Branch = ev.harness, ev.conversationID, ev.branch
@@ -465,6 +481,9 @@ type resumeInput struct {
 	// persist adopts surviving state for real (a claim); a preflight only
 	// validates it.
 	persist bool
+	// requireSameAccount refuses every mode, lossy included, unless the
+	// successor's account is the one the predecessor recorded.
+	requireSameAccount bool
 }
 
 // resumeEvaluation is the answer: the mode to use (native or lossy), or a
@@ -556,7 +575,30 @@ func (d *Daemon) evaluateResume(in resumeInput) resumeEvaluation {
 	} else if len(pre) > 0 && decision.Refused {
 		ev.reasons = append(pre, ev.reasons...)
 	}
+	if in.requireSameAccount && !ev.refused {
+		if why, ok := sameAccount(rec, ev.credential); !ok {
+			ev.mode, ev.refused = "", true
+			ev.reasons = append(ev.reasons, why)
+		}
+	}
 	return ev
+}
+
+// sameAccount is the account check a successor under RequireSameAccount
+// passes in every mode, lossy included: the predecessor recorded an
+// account or key and the successor's is the same one. A predecessor with
+// no record, or either side unidentifiable, cannot prove it.
+func sameAccount(rec *conversation.Record, successor conversation.Credential) (conversation.Reason, bool) {
+	const policy = "; this continuation requires the same account"
+	switch {
+	case rec == nil || !rec.Credential.Known():
+		return conversation.Reason{Code: conversation.ReasonCredentialUnverified, Message: "the original session recorded no account" + policy}, false
+	case !successor.Known():
+		return conversation.Reason{Code: conversation.ReasonCredentialUnverified, Message: "the successor's account or key cannot be identified" + policy}, false
+	case successor != rec.Credential:
+		return conversation.Reason{Code: conversation.ReasonCredentialMismatch, Message: "the successor runs with a different account or key" + policy}, false
+	}
+	return conversation.Reason{}, true
 }
 
 // ResumeRefusal is a claim refused because its resume directive asked for
@@ -602,6 +644,13 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 		if mode == conversation.ModeNative {
 			return refuse(conversation.Reason{Code: conversation.ReasonStateMissing, Message: "this host keeps no conversation state"})
 		}
+		if dir.RequireSameAccount {
+			why, _ := sameAccount(nil, conversation.Credential{})
+			return refuse(why)
+		}
+		if detail != nil {
+			briefLossySuccessor(detail, dir.Briefing)
+		}
 		return noop, nil
 	}
 	orgID := spec.OrganizationID
@@ -612,6 +661,7 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 		predecessorID: dir.PredecessorSessionID, successorID: spec.SessionID, mode: mode,
 		harness: spec.Harness, conversationID: dir.ConversationID, env: spec.Env,
 		adopt: dir.Adopt, orgID: orgID, persist: true,
+		requireSameAccount: dir.RequireSameAccount,
 	})
 	if ev.refused {
 		return refuse(ev.reasons...)
@@ -681,7 +731,11 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 				ExpectedCredentialKind:        ev.rec.Credential.Kind,
 				ExpectedCredentialFingerprint: ev.rec.Credential.Fingerprint,
 				Prompt:                        dir.Prompt,
+				Briefing:                      dir.Briefing,
 			}
+		}
+		if ev.mode == conversation.ModeLossy {
+			briefLossySuccessor(detail, dir.Briefing)
 		}
 		out := outcome
 		detail.Resume = &out
@@ -695,6 +749,25 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 			store.DiscardSession(spec.SessionID)
 		}
 	}, nil
+}
+
+// briefLossySuccessor makes the directive's briefing the initial prompt
+// of a successor this host runs lossy: the first terminal input of an
+// interactive session, or the user prompt of a headless one. A prompt the
+// claim already carries is kept.
+func briefLossySuccessor(detail *SessionDetail, briefing string) {
+	if strings.TrimSpace(briefing) == "" {
+		return
+	}
+	if detail.Mode == "interactive" {
+		if detail.InitialPrompt == "" {
+			detail.InitialPrompt = briefing
+		}
+		return
+	}
+	if detail.StagePrompt == "" {
+		detail.StagePrompt = briefing
+	}
 }
 
 // shimResumeKeyAdoption reads the codex resume locator the session shim

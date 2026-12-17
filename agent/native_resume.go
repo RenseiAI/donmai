@@ -29,6 +29,10 @@ type NativeResume struct {
 	// Prompt, when set, is the first new user turn of the resumed
 	// conversation, in place of the session's ordinary prompt.
 	Prompt string `json:"prompt,omitempty"`
+	// Briefing, when set, is the carry-over text a fresh conversation
+	// starts from when this resume does not start and the session falls
+	// back to lossy (auto only). A started native resume never sees it.
+	Briefing string `json:"briefing,omitempty"`
 }
 
 // ConversationState locates a running session's harness conversation on the

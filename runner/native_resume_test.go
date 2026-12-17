@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -25,10 +26,11 @@ type resumeFakeProvider struct {
 	cannotResume bool
 	resumeErr    error
 
-	spawns  atomic.Int64
-	mu      sync.Mutex
-	resumed string
-	spec    agent.Spec
+	spawns    atomic.Int64
+	mu        sync.Mutex
+	resumed   string
+	spec      agent.Spec
+	spawnSpec agent.Spec
 }
 
 func (p *resumeFakeProvider) Manifest() agent.HarnessManifest {
@@ -43,6 +45,9 @@ func (p *resumeFakeProvider) Capabilities() agent.Capabilities {
 
 func (p *resumeFakeProvider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, error) {
 	p.spawns.Add(1)
+	p.mu.Lock()
+	p.spawnSpec = spec
+	p.mu.Unlock()
 	return p.Provider.Spawn(ctx, spec)
 }
 
@@ -538,5 +543,54 @@ func TestCaptureRecordsTheSessionsOwnAccount(t *testing.T) {
 	want := conversation.LoginFileCredential(conversation.HarnessCodex, filepath.Join(sessionHome, "auth.json"))
 	if !want.Known() || captured[0].Credential != want {
 		t.Fatalf("captured credential = %+v, want the session home's account %+v", captured[0].Credential, want)
+	}
+}
+
+// TestAutoFallbackStartsFromTheBriefing pins the runner half of the lossy
+// fallback: a native resume the harness does not start under auto spawns a
+// fresh conversation whose user prompt (plain and in the prompt plan) is
+// the directive's briefing, not the session's ordinary prompt. A native
+// resume that starts never sees the briefing.
+func TestAutoFallbackStartsFromTheBriefing(t *testing.T) {
+	t.Parallel()
+	const briefing = "Carry-over: the nonce is 7f3a."
+	for _, resumeFails := range []bool{true, false} {
+		t.Run(fmt.Sprintf("resumeFails=%v", resumeFails), func(t *testing.T) {
+			t.Parallel()
+			inner, err := stub.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider := &resumeFakeProvider{Provider: inner}
+			if resumeFails {
+				provider.resumeErr = errors.New("thread not found")
+			}
+			r := &Runner{logger: slog.New(slog.NewTextHandler(io.Discard, nil)), loginLookup: noHostLogin}
+			qw := QueuedWork{NativeResume: &agent.NativeResume{
+				PredecessorSessionID: "pred", Harness: "codex", ConversationID: "thread-1", StagedPath: "/staged", Briefing: briefing,
+			}}
+			qw.SessionID = fmt.Sprintf("succ-brief-%v", resumeFails)
+			spec := agent.Spec{Prompt: "ordinary", PromptPlan: &agent.PromptPlan{UserPrompt: agent.PromptContent{ID: "runner-user-task", Text: "ordinary"}}}
+			handle, err := r.spawnWithRetry(context.Background(), provider, spec, qw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = handle.Stop(context.Background()) }()
+			provider.mu.Lock()
+			defer provider.mu.Unlock()
+			if !resumeFails {
+				if provider.spec.Prompt == briefing || provider.spec.PromptPlan.UserPrompt.Text == briefing {
+					t.Fatalf("a started native resume was prompted with the briefing: %+v", provider.spec)
+				}
+				return
+			}
+			got := provider.spawnSpec
+			if got.Prompt != briefing || got.PromptPlan == nil || got.PromptPlan.UserPrompt.Text != briefing || !got.PromptPlan.UserPrompt.Required {
+				t.Fatalf("fallback spawn prompt = %q plan %+v; want the briefing", got.Prompt, got.PromptPlan)
+			}
+			if spec.PromptPlan.UserPrompt.Text != "ordinary" {
+				t.Error("the fallback mutated the caller's prompt plan")
+			}
+		})
 	}
 }

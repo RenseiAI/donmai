@@ -53,6 +53,9 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 		// conversation; the caller's briefing in the prompt carries the work.
 		r.logger.Warn("native resume did not start; starting a fresh conversation instead (lossy)",
 			"sessionId", qw.SessionID, "predecessorSessionId", qw.NativeResume.PredecessorSessionID, "err", err)
+		// The fresh conversation starts from the directive's briefing, so
+		// the fallback carries the predecessor's context forward.
+		spec = withUserPrompt(spec, qw.NativeResume.Briefing)
 	}
 	handle, err := provider.Spawn(ctx, spec)
 	for attempt := 1; spawnRetryAllowed(qw, attempt, err); attempt++ {

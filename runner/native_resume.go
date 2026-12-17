@@ -50,6 +50,25 @@ func (r *Runner) loginSource() (func(string) string, string) {
 	return os.Getenv, home
 }
 
+// withUserPrompt returns spec with text as its user prompt, in both the
+// plain prompt and the typed prompt plan the provider compiles. Blank text
+// keeps spec's own prompt.
+func withUserPrompt(spec agent.Spec, text string) agent.Spec {
+	if strings.TrimSpace(text) == "" {
+		return spec
+	}
+	spec.Prompt = text
+	if spec.PromptPlan != nil {
+		plan := *spec.PromptPlan
+		plan.UserPrompt = agent.PromptContent{ID: plan.UserPrompt.ID, Text: text, Required: true}
+		if plan.UserPrompt.ID == "" {
+			plan.UserPrompt.ID = "runner-user-task"
+		}
+		spec.PromptPlan = &plan
+	}
+	return spec
+}
+
 // harnessNameOf returns the provider's harness identity, or "" when the
 // provider does not declare one.
 func harnessNameOf(provider agent.Provider) string {
@@ -83,11 +102,9 @@ func (r *Runner) resumeNatively(ctx context.Context, provider agent.Provider, sp
 		}
 	}
 	spec.NativeResume = &nr
-	if strings.TrimSpace(nr.Prompt) != "" {
-		// The directive's prompt is the resumed conversation's first new
-		// user turn, in place of the session's ordinary (briefing) prompt.
-		spec.Prompt = nr.Prompt
-	}
+	// The directive's prompt is the resumed conversation's first new user
+	// turn, in place of the session's ordinary prompt.
+	spec = withUserPrompt(spec, nr.Prompt)
 	handle, err := provider.Resume(ctx, nr.ConversationID, spec)
 	if err != nil {
 		return nil, fmt.Errorf("native resume of conversation %s: %w", nr.ConversationID, err)
