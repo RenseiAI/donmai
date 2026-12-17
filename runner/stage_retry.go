@@ -32,12 +32,14 @@ import (
 func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, spec agent.Spec, qw QueuedWork) (agent.Handle, error) {
 	var harnessPID atomic.Int64
 	spec = withHarnessPIDCapture(spec, &harnessPID)
+	var resumeErr error
 	if qw.NativeResume != nil {
 		handle, err := r.resumeNatively(ctx, provider, spec, qw)
 		if err == nil {
-			r.reportConversation(ctx, provider, spec, qw, handle, int(harnessPID.Load()), true)
+			r.reportConversation(ctx, provider, spec, qw, handle, int(harnessPID.Load()), nil)
 			return handle, nil
 		}
+		resumeErr = err
 		if qw.NativeResume.Strict {
 			return nil, err
 		}
@@ -61,7 +63,7 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 		handle, err = provider.Spawn(ctx, spec)
 	}
 	if err == nil {
-		r.reportConversation(ctx, provider, spec, qw, handle, int(harnessPID.Load()), false)
+		r.reportConversation(ctx, provider, spec, qw, handle, int(harnessPID.Load()), resumeErr)
 	}
 	return handle, err
 }

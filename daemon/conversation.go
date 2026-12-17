@@ -31,6 +31,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/runtime/conversation"
 	"github.com/RenseiAI/donmai/runtime/statehome"
+	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 // conversationSweepInterval is how often the retention sweep runs.
@@ -267,9 +268,31 @@ type ResumeRequest struct {
 	// caller knows it. Absent defers the comparison to the successor's
 	// runner, which refuses (native) or starts fresh (auto) on a mismatch.
 	Credential *conversation.Credential `json:"credential,omitempty"`
+	// Adopt names an ended session's surviving codex state when this host
+	// holds no conversation record for it: a session that ended before
+	// capture existed. Ignored when a record exists.
+	Adopt *AdoptCodexState `json:"adopt,omitempty"`
 	// Successor is the successor's launch spec. Required unless DryRun;
 	// on a dry run its spec's harness, when set, is checked.
 	Successor *ResumeSuccessor `json:"successor,omitempty"`
+}
+
+// AdoptCodexState names a codex conversation that survives on disk without
+// a conversation record. The host accepts it only while codexHome is
+// present and readable and holds a rollout of the thread.
+type AdoptCodexState struct {
+	// CodexHome is the absolute CODEX_HOME the session ran under.
+	CodexHome string `json:"codexHome"`
+	// ConversationID is the recorded thread id. Empty infers it: the
+	// newest top-level thread in CodexHome (whose cwd is Cwd, when set).
+	ConversationID string `json:"conversationId,omitempty"`
+	Cwd            string `json:"cwd,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	// Credential is the operator's statement of the account or key the
+	// session ran with. Empty infers this host's codex login when
+	// CodexHome's login link is still that login's own file; otherwise the
+	// credential is unverified and a native resume refuses.
+	Credential *conversation.Credential `json:"credential,omitempty"`
 }
 
 // ResumeSuccessor is the successor's launch request, exactly as the
@@ -357,8 +380,25 @@ func (d *Daemon) ResumeSession(predecessorID string, req ResumeRequest) (*Resume
 		}
 		liveness = conversation.LivenessEnded
 	}
+	var adoptReason *conversation.Reason
+	adopt := req.Adopt
+	if rec == nil && adopt == nil && liveness == conversation.LivenessEnded {
+		orgID := ""
+		if reqSpec != nil {
+			orgID = reqSpec.OrganizationID
+		}
+		adopt = d.shimResumeKeyAdoption(predecessorID, orgID)
+	}
+	if rec == nil && adopt != nil && liveness == conversation.LivenessEnded && store != nil {
+		adopted, err := d.adoptCodexState(store, predecessorID, *adopt, req.DryRun)
+		if err != nil {
+			adoptReason = &conversation.Reason{Code: conversation.ReasonStateMissing, Message: "the named codex state cannot be adopted: " + err.Error()}
+		} else {
+			rec = adopted
+		}
+	}
 	if rec != nil {
-		readable = store.RetainedReadable(predecessorID)
+		readable = store.RetainedReadable(predecessorID) || (req.DryRun && adopt != nil && rec.Retained)
 		resp.Harness, resp.ConversationID, resp.Branch = rec.Harness, rec.ConversationID, rec.Branch
 	}
 	creq := conversation.Request{Mode: mode}
@@ -370,6 +410,9 @@ func (d *Daemon) ResumeSession(predecessorID string, req ResumeRequest) (*Resume
 	}
 	decision := conversation.Decide(rec, readable, liveness, creq, time.Now())
 	resp.Mode, resp.Refused, resp.Reasons = decision.Mode, decision.Refused, decision.Reasons
+	if adoptReason != nil {
+		resp.Reasons = append([]conversation.Reason{*adoptReason}, resp.Reasons...)
+	}
 	if decision.Refused {
 		return resp, http.StatusConflict
 	}
@@ -421,4 +464,144 @@ func (d *Daemon) ResumeSession(predecessorID string, req ResumeRequest) (*Resume
 	}
 	resp.Successor = handle
 	return resp, http.StatusAccepted
+}
+
+// shimResumeKeyAdoption reads the codex resume locator the session shim
+// recorded for an interactive session (its live record, or the tombstone
+// it left when it ended): the conversation of a session that ended before
+// this host captured conversations. Nil when the shim recorded none.
+func (d *Daemon) shimResumeKeyAdoption(sessionID, organizationID string) *AdoptCodexState {
+	key, found := d.sessionResumeKey(sessionID, organizationID)
+	if !found {
+		registry, err := d.sessionShimRegistry()
+		if err != nil {
+			return nil
+		}
+		orgID := organizationID
+		if orgID == "" {
+			orgID = d.sessionShimConfig().orgID()
+		}
+		tomb, err := registry.GetTombstone(sessionshim.Identity{OrgID: orgID, SessionID: sessionID})
+		if err != nil || tomb.ResumeKey == nil {
+			return nil
+		}
+		key = tomb.ResumeKey
+	}
+	return &AdoptCodexState{CodexHome: key.CodexHome, ConversationID: key.ThreadID}
+}
+
+// adoptCodexState turns a surviving codex home into the predecessor's
+// conversation record: captured, closed as ended, and retained like any
+// other. A dry run validates the same way and builds the record in memory
+// without writing anything.
+func (d *Daemon) adoptCodexState(store *conversation.Store, predecessorID string, adopt AdoptCodexState, dryRun bool) (*conversation.Record, error) {
+	home := strings.TrimSpace(adopt.CodexHome)
+	if !filepath.IsAbs(home) {
+		return nil, errors.New("codexHome must be an absolute path")
+	}
+	home, err := adoptableHome(home, d.opts.conversationAdoptRoots)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(home)
+	if err != nil || !info.IsDir() {
+		return nil, errors.New("codexHome is not present")
+	}
+	if _, err := os.ReadDir(home); err != nil {
+		return nil, errors.New("codexHome is not readable")
+	}
+	id := strings.TrimSpace(adopt.ConversationID)
+	if id == "" {
+		inferred, ok := conversation.ResolveCodexThread(home, adopt.Cwd, time.Time{})
+		if !ok {
+			return nil, errors.New("codexHome holds no top-level thread to infer")
+		}
+		id = inferred
+	}
+	if !conversation.CodexThreadRetained(home, id) {
+		return nil, fmt.Errorf("codexHome holds no readable rollout of thread %s", id)
+	}
+	capture := conversation.Capture{
+		Harness:        conversation.HarnessCodex,
+		ConversationID: id,
+		StateKind:      conversation.StateKindCodexHome,
+		StatePath:      home,
+		Cwd:            adopt.Cwd,
+		Branch:         adopt.Branch,
+		Credential:     adoptedCodexCredential(home, adopt.Credential),
+	}
+	// A private per-session home (the harness names them
+	// donmai-codex-home-*) still holds that session's login link and
+	// gateway bearer; adopting it ends the session the same way capture
+	// does, so they go. The operator's own codex home declares none.
+	if strings.HasPrefix(filepath.Base(home), "donmai-codex-home-") {
+		capture.CredentialFiles = []string{filepath.Join(home, "auth.json"), filepath.Join(home, "mcp-gateway-fallback-bearer")}
+	}
+	if err := capture.Validate(); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	if dryRun {
+		until := now.Add(d.conversationRetention())
+		return &conversation.Record{SessionID: predecessorID, Capture: capture, CapturedAt: now, EndedAt: &now, EndStatus: conversation.EndStatusEnded, Retained: true, RetainUntil: &until}, nil
+	}
+	if _, err := store.Capture(predecessorID, capture, now); err != nil {
+		return nil, err
+	}
+	rec, _, err := store.Finalize(predecessorID, conversation.EndStatusEnded, "adopted from surviving codex state", now, d.conversationRetention())
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// adoptableHome resolves a named codex home and accepts it only under a
+// root a codex home lives in on this host: the user's home directory or the
+// temp directory where the harness creates private per-session homes
+// (roots, when set, replaces both).
+func adoptableHome(home string, roots []string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(filepath.Clean(home))
+	if err != nil {
+		return "", errors.New("codexHome is not present")
+	}
+	if len(roots) == 0 {
+		if userHome, err := os.UserHomeDir(); err == nil {
+			roots = append(roots, userHome)
+		}
+		roots = append(roots, os.TempDir())
+	}
+	for _, root := range roots {
+		r, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			continue
+		}
+		if rel, err := filepath.Rel(r, resolved); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return filepath.Join(r, rel), nil
+		}
+	}
+	return "", errors.New("codexHome is outside the user's home and temp directories")
+}
+
+// adoptedCodexCredential is the adopted session's credential identity: the
+// caller's when given; this host's codex login when the home's auth link is
+// that login's own file; otherwise unknown.
+func adoptedCodexCredential(home string, given *conversation.Credential) conversation.Credential {
+	if given != nil && given.Known() {
+		return *given
+	}
+	userHome, _ := os.UserHomeDir()
+	login := conversation.CredentialFor(conversation.HarnessCodex, nil, os.Getenv, userHome)
+	slot := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+	if slot == "" && userHome != "" {
+		slot = filepath.Join(userHome, ".codex")
+	}
+	linked, err1 := os.Stat(filepath.Join(home, "auth.json"))
+	hostAuth, err2 := os.Stat(filepath.Join(slot, "auth.json")) //nolint:gosec // G703: stat only, of the operator's own codex login slot.
+	if err1 == nil && err2 == nil && os.SameFile(linked, hostAuth) {
+		return login
+	}
+	if filepath.Clean(home) == filepath.Clean(slot) {
+		return login
+	}
+	return conversation.Credential{}
 }

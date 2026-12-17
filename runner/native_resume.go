@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -76,12 +77,49 @@ func (r *Runner) resumeNatively(ctx context.Context, provider agent.Provider, sp
 }
 
 // reportConversation hands the started session's conversation locator to
-// the configured reporter. resumed is true when the harness continued the
-// predecessor's conversation natively, false for a fresh one (including an
-// auto resume that fell back). A provider that cannot locate its
-// conversation, or a handle with no conversation id yet, reports nothing.
-func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider, spec agent.Spec, qw QueuedWork, handle agent.Handle, pid int, resumed bool) {
+// the configured reporter. For a native successor, resumeErr is nil when
+// the harness started the resume and the error that made an auto resume
+// fall back to a fresh conversation otherwise. A resume counts as
+// confirmed only when the harness reports the requested conversation;
+// anything else is recorded as harness_resume_unconfirmed. A handle that
+// learns its conversation only after start (agent.ConversationResolver: an
+// interactive codex TUI creates its thread on the first turn) is watched
+// until it resolves, with a final attempt when the run ends
+// (finishConversationCapture). Otherwise the provider locates the
+// conversation by the handle's id; a provider that cannot, or a handle
+// with no id, reports nothing.
+func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider, spec agent.Spec, qw QueuedWork, handle agent.Handle, pid int, resumeErr error) {
 	if r == nil || r.conversationReporter == nil || handle == nil || qw.SessionID == "" {
+		return
+	}
+	started := qw.NativeResume != nil && resumeErr == nil
+	capture := func(id string, where agent.ConversationState) conversation.Capture {
+		harness := harnessNameOf(provider)
+		home, _ := os.UserHomeDir()
+		c := conversation.Capture{
+			Harness:         harness,
+			AdapterVersion:  qw.toolLifecycleProfileID,
+			ConversationID:  id,
+			StateKind:       where.Kind,
+			StatePath:       where.Path,
+			CredentialFiles: append([]string(nil), where.CredentialFiles...),
+			Cwd:             spec.Cwd,
+			Repository:      qw.Repository,
+			Branch:          qw.Branch,
+			Credential:      conversation.CredentialFor(harness, spec.Env, os.Getenv, home),
+			HarnessPID:      pid,
+		}
+		if nr := qw.NativeResume; nr != nil {
+			c.ResumedFrom, c.ResumeReasons = resumeOutcome(*nr, id, resumeErr)
+		}
+		return c
+	}
+	if resolver, ok := handle.(agent.ConversationResolver); ok {
+		if id, where, ok := resolver.ResolveConversation(); ok {
+			r.conversationReporter(ctx, qw.SessionID, capture(id, where))
+			return
+		}
+		r.watchConversation(ctx, qw.SessionID, resolver, capture)
 		return
 	}
 	locator, ok := provider.(agent.ConversationLocator)
@@ -89,7 +127,7 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 		return
 	}
 	id := handle.SessionID()
-	if id == "" && resumed {
+	if id == "" && started {
 		id = qw.NativeResume.ConversationID
 	}
 	if id == "" {
@@ -99,25 +137,98 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 	if !ok {
 		return
 	}
-	harness := harnessNameOf(provider)
-	home, _ := os.UserHomeDir()
-	capture := conversation.Capture{
-		Harness:         harness,
-		AdapterVersion:  qw.toolLifecycleProfileID,
-		ConversationID:  id,
-		StateKind:       where.Kind,
-		StatePath:       where.Path,
-		CredentialFiles: append([]string(nil), where.CredentialFiles...),
-		Cwd:             spec.Cwd,
-		Repository:      qw.Repository,
-		Branch:          qw.Branch,
-		Credential:      conversation.CredentialFor(harness, spec.Env, os.Getenv, home),
-		HarnessPID:      pid,
+	r.conversationReporter(ctx, qw.SessionID, capture(id, where))
+}
+
+// resumeOutcome judges a native successor's resume from what the harness
+// reported: the predecessor it continues when the harness confirmed the
+// requested conversation, otherwise the harness_resume_unconfirmed reason.
+func resumeOutcome(nr agent.NativeResume, reportedID string, resumeErr error) (string, []conversation.Reason) {
+	switch {
+	case resumeErr != nil:
+		return "", []conversation.Reason{{
+			Code:    conversation.ReasonHarnessResumeUnconfirmed,
+			Message: "the harness did not start the resume; the session runs a fresh conversation: " + resumeErr.Error(),
+		}}
+	case reportedID != nr.ConversationID:
+		return "", []conversation.Reason{{
+			Code:    conversation.ReasonHarnessResumeUnconfirmed,
+			Message: fmt.Sprintf("the harness reports conversation %s, not the requested %s", reportedID, nr.ConversationID),
+		}}
+	default:
+		return nr.PredecessorSessionID, nil
 	}
-	if resumed {
-		capture.ResumedFrom = qw.NativeResume.PredecessorSessionID
+}
+
+// conversationWatchInterval is how often a session whose conversation is
+// not yet known is re-resolved.
+var conversationWatchInterval = 10 * time.Second
+
+// conversationWatch is one session's pending capture.
+type conversationWatch struct {
+	once    sync.Once
+	stop    chan struct{}
+	attempt func() bool
+}
+
+// watchConversation re-resolves the session's conversation until it is
+// known, reporting it once. The run's end makes one final attempt and
+// stops the watch (finishConversationCapture).
+func (r *Runner) watchConversation(ctx context.Context, sessionID string, resolver agent.ConversationResolver, capture func(string, agent.ConversationState) conversation.Capture) {
+	w := &conversationWatch{stop: make(chan struct{})}
+	var reported atomic.Bool
+	w.attempt = func() bool {
+		if reported.Load() {
+			return true
+		}
+		id, where, ok := resolver.ResolveConversation()
+		if !ok || !reported.CompareAndSwap(false, true) {
+			return ok
+		}
+		r.conversationReporter(context.WithoutCancel(ctx), sessionID, capture(id, where))
+		return true
 	}
-	r.conversationReporter(ctx, qw.SessionID, capture)
+	r.conversationWatchMu.Lock()
+	if r.conversationWatches == nil {
+		r.conversationWatches = map[string]*conversationWatch{}
+	}
+	r.conversationWatches[sessionID] = w
+	r.conversationWatchMu.Unlock()
+	go func() {
+		ticker := time.NewTicker(conversationWatchInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-w.stop:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if w.attempt() {
+					return
+				}
+			}
+		}
+	}()
+}
+
+// finishConversationCapture makes the final capture attempt for a session
+// whose conversation was still unresolved, and stops its watch. Called
+// when the run ends, before the worker exits and the host closes the
+// session's record.
+func (r *Runner) finishConversationCapture(sessionID string) {
+	if r == nil {
+		return
+	}
+	r.conversationWatchMu.Lock()
+	w := r.conversationWatches[sessionID]
+	delete(r.conversationWatches, sessionID)
+	r.conversationWatchMu.Unlock()
+	if w == nil {
+		return
+	}
+	w.once.Do(func() { close(w.stop) })
+	w.attempt()
 }
 
 // conversationReportTimeout bounds one capture POST to the daemon.

@@ -60,7 +60,8 @@ const (
 const DefaultRetention = 30 * 24 * time.Hour
 
 // Credential identifies which account or key a session ran with, without
-// carrying any secret: Fingerprint is a truncated SHA-256 digest.
+// carrying any secret: Fingerprint is a slow, salted key derivation of the
+// key or login slot (PBKDF2-SHA-256), truncated.
 type Credential struct {
 	Kind        string `json:"kind,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
@@ -164,6 +165,11 @@ type Capture struct {
 	// ResumedFrom names the predecessor session when this session resumed
 	// a retained conversation natively.
 	ResumedFrom string `json:"resumedFrom,omitempty"`
+	// ResumeReasons explains why a session launched as a native successor
+	// is not one: harness_resume_unconfirmed when the harness did not
+	// confirm the resume after start. Empty for a confirmed resume and for
+	// a session that never asked for one.
+	ResumeReasons []Reason `json:"resumeReasons,omitempty"`
 }
 
 // Validate refuses a capture that could not drive a later resume or that

@@ -2671,13 +2671,13 @@
       "harness": "codex",
       "adapterVersion": "codex/interactive/tool-lifecycle-v1",
       "mode": "human_controlled",
-      "resumeQualified": false
+      "resumeQualified": true
     },
     {
       "harness": "codex",
       "adapterVersion": "codex/interactive/tool-lifecycle-v2",
       "mode": "human_controlled",
-      "resumeQualified": false
+      "resumeQualified": true
     },
     {
       "harness": "gemini-direct",

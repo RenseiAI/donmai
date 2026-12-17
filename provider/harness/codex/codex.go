@@ -574,6 +574,16 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", agent.ErrSpawnFailed, err)
 	}
+	// An interactive successor resuming an ended session's thread runs the
+	// TUI as `codex resume <thread-id>` in its own CODEX_HOME, after the
+	// retained rollout is staged there (interactiveNativeResumeSpec).
+	if spec.Interactive != nil && spec.NativeResume != nil && p.Manifest().Caps.SupportsInteractivePTY {
+		resumed, err := interactiveNativeResumeSpec(spec, sessionID)
+		if err != nil {
+			return nil, fmt.Errorf("%w: codex native resume: %w", agent.ErrSpawnFailed, err)
+		}
+		return spawnInteractivePrepared(ctx, p.opts, resumed)
+	}
 	if _, err := resolveServiceTier(spec); err != nil {
 		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}

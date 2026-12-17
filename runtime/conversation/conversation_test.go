@@ -355,7 +355,7 @@ func TestDecide(t *testing.T) {
 		{"state gone from disk", good, false, LivenessEnded, Request{Mode: ModeNative}, "", true, ReasonStateMissing},
 		{"expired", func() *Record { r := good(); r.RetainUntil = &past; return r }, true, LivenessEnded, Request{Mode: ModeNative}, "", true, ReasonStateExpired},
 		{"unsupported harness", func() *Record { r := good(); r.Harness = "pi"; return r }, true, LivenessEnded, Request{Mode: ModeNative}, "", true, ReasonUnsupportedHarness},
-		{"unqualified adapter version", func() *Record { r := good(); r.AdapterVersion = "codex/interactive/tool-lifecycle-v2"; return r }, true, LivenessEnded, Request{Mode: ModeNative}, "", true, ReasonUnsupportedHarness},
+		{"unqualified adapter version", func() *Record { r := good(); r.AdapterVersion = "codex/interactive/tool-lifecycle-v3"; return r }, true, LivenessEnded, Request{Mode: ModeNative}, "", true, ReasonUnsupportedHarness},
 		{"qualified adapter version", func() *Record { r := good(); r.AdapterVersion = "codex/headless/tool-lifecycle-v1"; return r }, true, LivenessEnded, Request{Mode: ModeNative}, ModeNative, false, ""},
 		{"harness mismatch", good, true, LivenessEnded, Request{Mode: ModeNative, Harness: HarnessClaude}, "", true, ReasonHarnessMismatch},
 		{"credential mismatch auto", good, true, LivenessEnded, Request{Mode: ModeAuto, Credential: Credential{Kind: CredentialKindAPIKey, Fingerprint: "bb"}}, ModeLossy, false, ReasonCredentialMismatch},

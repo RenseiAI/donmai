@@ -161,6 +161,13 @@ func TestSpawnWithRetryNativeResume(t *testing.T) {
 			if tc.wantSpawns == 1 && (c.ConversationID == "thread-1" || c.ResumedFrom != "") {
 				t.Errorf("fallback capture = %+v, want a fresh conversation not marked resumed", c)
 			}
+			// An auto resume that fell back says why, on the successor's
+			// own capture; a confirmed resume carries no reason.
+			wantUnconfirmed := tc.wantSpawns == 1
+			gotUnconfirmed := len(c.ResumeReasons) == 1 && c.ResumeReasons[0].Code == conversation.ReasonHarnessResumeUnconfirmed
+			if gotUnconfirmed != wantUnconfirmed || (!wantUnconfirmed && len(c.ResumeReasons) != 0) {
+				t.Errorf("resume reasons = %+v, want harness_resume_unconfirmed %v", c.ResumeReasons, wantUnconfirmed)
+			}
 		})
 	}
 }
@@ -194,5 +201,96 @@ func TestSpawnWithRetryReportsFreshConversation(t *testing.T) {
 	}
 	if len(captured) != 1 || captured[0].ConversationID != handle.SessionID() || captured[0].Branch != "feature/y" || captured[0].ResumedFrom != "" {
 		t.Fatalf("captures = %+v, want one fresh capture of %q on feature/y", captured, handle.SessionID())
+	}
+}
+
+// TestResumeOutcome pins when a native successor counts as resumed: only
+// when the harness reports the requested conversation.
+func TestResumeOutcome(t *testing.T) {
+	t.Parallel()
+	nr := agent.NativeResume{PredecessorSessionID: "pred", ConversationID: "thread-1"}
+	tests := []struct {
+		name           string
+		reported       string
+		resumeErr      error
+		wantFrom       string
+		wantUnconfirmd bool
+	}{
+		{name: "confirmed", reported: "thread-1", wantFrom: "pred"},
+		{name: "another conversation", reported: "thread-2", wantUnconfirmd: true},
+		{name: "did not start", reported: "fresh", resumeErr: errors.New("thread not found"), wantUnconfirmd: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			from, reasons := resumeOutcome(nr, tc.reported, tc.resumeErr)
+			if from != tc.wantFrom {
+				t.Errorf("resumedFrom = %q, want %q", from, tc.wantFrom)
+			}
+			got := len(reasons) == 1 && reasons[0].Code == conversation.ReasonHarnessResumeUnconfirmed
+			if got != tc.wantUnconfirmd || (!tc.wantUnconfirmd && len(reasons) != 0) {
+				t.Errorf("reasons = %+v, want unconfirmed %v", reasons, tc.wantUnconfirmd)
+			}
+		})
+	}
+}
+
+// lateHandle learns its conversation only after start, as an interactive
+// codex TUI does on its first turn.
+type lateHandle struct {
+	agent.Handle
+	mu sync.Mutex
+	id string
+}
+
+func (h *lateHandle) learn(id string) { h.mu.Lock(); h.id = id; h.mu.Unlock() }
+
+func (h *lateHandle) ResolveConversation() (string, agent.ConversationState, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.id == "" {
+		return "", agent.ConversationState{}, false
+	}
+	return h.id, agent.ConversationState{Kind: conversation.StateKindCodexHome, Path: "/tmp/donmai-codex-home-late"}, true
+}
+
+// TestReportConversationWaitsForALateConversation pins capture of a
+// conversation the harness reveals after start: nothing is reported while
+// it is unknown, and the run's end reports it exactly once.
+func TestReportConversationWaitsForALateConversation(t *testing.T) {
+	t.Parallel()
+	inner, err := stub.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var captured []conversation.Capture
+	r := &Runner{
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		conversationReporter: func(_ context.Context, _ string, c conversation.Capture) {
+			mu.Lock()
+			captured = append(captured, c)
+			mu.Unlock()
+		},
+	}
+	h := &lateHandle{}
+	qw := QueuedWork{}
+	qw.SessionID = "late"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.reportConversation(ctx, inner, agent.Spec{}, qw, h, 0, nil)
+	mu.Lock()
+	early := len(captured)
+	mu.Unlock()
+	if early != 0 {
+		t.Fatalf("reported %d captures before the conversation was known", early)
+	}
+	h.learn("thread-late")
+	r.finishConversationCapture("late")
+	r.finishConversationCapture("late")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 1 || captured[0].ConversationID != "thread-late" || captured[0].StatePath == "" {
+		t.Fatalf("captures = %+v, want one capture of thread-late", captured)
 	}
 }

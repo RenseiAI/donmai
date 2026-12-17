@@ -722,6 +722,10 @@ type Runner struct {
 	quotaReporterForSession func(sessionID, harness string) *QuotaReporter
 	// conversationReporter is Options.ConversationReporter.
 	conversationReporter ConversationReporter
+	// conversationWatches holds the sessions whose conversation is not yet
+	// resolved (watchConversation), guarded by conversationWatchMu.
+	conversationWatchMu sync.Mutex
+	conversationWatches map[string]*conversationWatch
 	// quotaReporters holds the live per-session reporters, keyed by
 	// session id. A reporter is registered once per Run and released
 	// when the run ends, so the consecutive-update dedup sees every

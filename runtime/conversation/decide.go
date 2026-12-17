@@ -36,6 +36,11 @@ const (
 	ReasonCredentialUnverified        = "credential_unverified" //nolint:gosec // G101: a reason code, not a credential.
 	ReasonPredecessorRunning          = "predecessor_running"
 	ReasonPredecessorLivenessUnproven = "predecessor_liveness_unproven"
+	// ReasonHarnessResumeUnconfirmed is recorded on a successor's capture,
+	// not returned by Decide: an auto resume whose harness did not start
+	// the resume, or started a conversation other than the requested one.
+	// The successor runs as a fresh conversation (lossy).
+	ReasonHarnessResumeUnconfirmed = "harness_resume_unconfirmed"
 )
 
 // Reason is one failed precondition.
@@ -91,6 +96,8 @@ var ResumeCapableAdapterVersions = map[string]bool{
 	"claude-code/headless/tool-lifecycle-v1":    true,
 	"claude-code/interactive/tool-lifecycle-v2": true,
 	"codex/headless/tool-lifecycle-v1":          true,
+	"codex/interactive/tool-lifecycle-v1":       true,
+	"codex/interactive/tool-lifecycle-v2":       true,
 }
 
 // resumeCapable reports whether rec's harness and adapter version can be

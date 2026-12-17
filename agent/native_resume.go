@@ -50,3 +50,12 @@ type ConversationLocator interface {
 	// locate it.
 	ConversationState(spec Spec, conversationID string) (ConversationState, bool)
 }
+
+// ConversationResolver is implemented by a handle whose conversation id is
+// learned only after the harness starts: an interactive TUI creates its
+// thread on the first turn. ResolveConversation reports the id and where
+// the conversation lives once known; ok is false until then. Safe to call
+// repeatedly and concurrently with the session.
+type ConversationResolver interface {
+	ResolveConversation() (conversationID string, state ConversationState, ok bool)
+}

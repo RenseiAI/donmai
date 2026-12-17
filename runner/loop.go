@@ -197,6 +197,9 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// sees every loop of the session. Released at the end of the run.
 	r.registerQuotaReporter(qw.SessionID, provider)
 	defer r.releaseQuotaReporter(qw.SessionID)
+	// A conversation the harness reveals only after start (an interactive
+	// TUI's thread) gets one final capture attempt when the run ends.
+	defer r.finishConversationCapture(qw.SessionID)
 	// Refuse a stamped execution-security level this exact harness cannot
 	// render in the session's mode before any workarea, credential or
 	// provider side effect. The same function re-checks the final spec

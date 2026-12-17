@@ -176,6 +176,10 @@ type Options struct {
 	ConversationDir string
 	// conversationProcessGone replaces the harness liveness probe in tests.
 	conversationProcessGone func(pid int) bool
+	// conversationAdoptRoots replaces the directories an adopted codex
+	// home must live under (default: the user's home and temp directories)
+	// in tests.
+	conversationAdoptRoots []string
 
 	// TempJanitor reclaims the temp artefacts probes, harness sessions and
 	// the runner record under the system temp folder (tempown owner-tagged

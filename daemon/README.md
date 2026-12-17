@@ -611,7 +611,7 @@ than a summary of it.
 
 **Capture.** Right after the harness starts, the runner posts the
 conversation's locator to `POST /api/daemon/sessions/<id>/conversation`
-with the session's own credential: harness (`codex` or `claude-code`),
+with the session's own runtime credential: harness (`codex` or `claude-code`),
 `conversationId` (the codex thread id, or the Claude session id), the state
 location (`stateKind` `codex-home` with the session's private `CODEX_HOME`,
 or `claude-config` with the config directory the CLI reads), the per-session
@@ -620,7 +620,13 @@ identity (`credential.kind` `host-login` or `api-key`, and a fingerprint:
 a digest of the key or of the login slot path, never the secret), and the
 harness process id. Interactive Claude sessions now launch on an explicit
 `--session-id`, carried on the handle and the init event, so they are
-captured too. Interactive codex sessions are not captured.
+captured too. An interactive codex TUI creates its thread on its first
+turn, so its capture waits for it: the thread the named app-server reported,
+otherwise the newest top-level rollout under the session's `CODEX_HOME`
+whose `session_meta` names the session's cwd and started after the session
+did. The runner re-checks every 10 seconds and once more when the run ends.
+A private per-session `CODEX_HOME` declares its login link and gateway
+bearer; the operator's own codex home declares none.
 
 **Retention.** When the session ends the daemon copies the conversation
 files (the codex rollouts of that thread; the Claude transcript and its
@@ -648,6 +654,13 @@ credential):
   "mode": "auto",                      // auto (default) | native | lossy
   "dryRun": false,                     // true answers the decision only
   "credential": {"kind": "api-key", "fingerprint": "..."},   // optional
+  "adopt": {                           // optional: state with no record
+    "codexHome": "/abs/path/to/CODEX_HOME",
+    "conversationId": "<thread id>",   // optional: inferred when empty
+    "cwd": "/abs/worktree",            // narrows the inference
+    "branch": "feature/x",
+    "credential": {"kind": "host-login", "fingerprint": "..."}  // optional
+  },
   "successor": {
     "spec":   { "sessionId": "<new successor id>", ... },    // SessionSpec
     "detail": { "sessionId": "<new successor id>", ... }     // SessionDetail
@@ -662,11 +675,12 @@ on a launch, `successor` (the successor's SessionHandle). Status: 200 dry run, 2
 launched, 409 refused (nothing started), 400 malformed.
 
 Native needs: the predecessor ended (or proven dead), a retained readable
-copy within retention, a supported harness (codex headless, Claude headless
-and interactive), the same harness on the successor, and the same account or
+copy within retention, a supported harness (codex and Claude, headless and
+interactive), the same harness on the successor, and the same account or
 key. Reason codes: `state_missing`, `state_expired`, `unsupported_harness`,
 `harness_mismatch`, `credential_mismatch`, `credential_unverified`,
-`predecessor_running`, `predecessor_liveness_unproven`. `native` refuses on
+`predecessor_running`, `predecessor_liveness_unproven`, and
+`harness_resume_unconfirmed` (below). `native` refuses on
 any of them; `auto` falls back to `lossy` and reports the reasons; a running
 or unproven predecessor refuses in every mode. For a native launch the
 daemon copies (never moves) the retained conversation into the successor's
@@ -675,7 +689,26 @@ copies it into its own fresh home and resumes the conversation by id. The
 runner checks the credential identity again before starting the harness: a
 mismatch, or a harness that cannot load the conversation, fails a `native`
 successor and starts an `auto` one fresh. The successor's own capture
-records `resumedFrom`.
+records `resumedFrom` only when the harness reports the requested
+conversation; an `auto` resume the harness did not start, or that came up
+on another conversation, records `resumeReasons` with
+`harness_resume_unconfirmed` instead.
+
+An interactive codex successor stages the rollout into its own private
+`CODEX_HOME` (never the predecessor's `auth.json`; it gets this host's
+login fresh) and runs `codex resume <thread-id>` in its new worktree.
+
+**Sessions that ended before capture.** With no record for the
+predecessor, the daemon adopts surviving codex state: the request's
+`adopt`, or else the resume key the session shim recorded for an
+interactive codex session (its live record or its tombstone). Adoption
+needs `codexHome` to be an absolute, present, readable directory holding a
+readable rollout of the thread; otherwise the resume reports
+`state_missing`. A non-dry-run adoption captures and ends the session like
+any other (retaining the rollout, deleting a private home's login link). The
+credential identity is the request's statement, or this host's codex login
+when the home's login link is still that login's own file; otherwise it is
+unverified and `native` refuses.
 
 ## Auto-update signing
 

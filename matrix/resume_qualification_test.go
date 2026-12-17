@@ -16,6 +16,8 @@ var wantResumeQualified = map[string]bool{
 	"claude-code/headless/tool-lifecycle-v1":    true,
 	"claude-code/interactive/tool-lifecycle-v2": true,
 	"codex/headless/tool-lifecycle-v1":          true,
+	"codex/interactive/tool-lifecycle-v1":       true,
+	"codex/interactive/tool-lifecycle-v2":       true,
 }
 
 // TestResumeCapableAdapterVersionsMatchTheMatrix keeps the daemon's

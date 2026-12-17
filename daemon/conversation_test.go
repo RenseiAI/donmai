@@ -14,6 +14,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/runtime/conversation"
+	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 // codexConversationFixture builds a per-session codex home holding one
@@ -47,7 +48,8 @@ func codexConversationFixture(t *testing.T) conversation.Capture {
 
 func newConversationDaemon(t *testing.T) *Daemon {
 	t.Helper()
-	return New(Options{ConversationDir: t.TempDir()})
+	// A private shim registry: a resume without a record consults it.
+	return New(Options{ConversationDir: t.TempDir(), SessionShim: SessionShimConfig{RegistryDir: t.TempDir()}})
 }
 
 func postJSON(t *testing.T, url string, body any) (*http.Response, []byte) {
@@ -395,5 +397,193 @@ func TestSessionResumeLaunchesNativeSuccessor(t *testing.T) {
 	}
 	if !d.conversationStore().RetainedReadable("pred") {
 		t.Error("staging moved the retained copy; it must copy")
+	}
+}
+
+// adoptableCodexHome writes a private per-session codex home that survived
+// its session: the TUI's rollout of thread and a login link.
+func adoptableCodexHome(t *testing.T, thread, cwd string) string {
+	t.Helper()
+	home := filepath.Join(t.TempDir(), "donmai-codex-home-legacy")
+	rollout := filepath.Join(home, "sessions", "2026", "12", "01", "rollout-2026-12-01T00-00-00-"+thread+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(rollout), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	meta := `{"type":"session_meta","payload":{"id":"` + thread + `","timestamp":"2026-12-01T00:00:00Z","cwd":"` + cwd + `","source":"cli"}}` + "\n"
+	if err := os.WriteFile(rollout, []byte(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return home
+}
+
+// TestSessionResumeAdoptsSurvivingCodexState pins resume of a session that
+// ended before this host captured conversations: a named (or inferred)
+// thread in a CODEX_HOME that is still present and readable is adopted;
+// anything else refuses with state_missing. A dry run writes nothing.
+func TestSessionResumeAdoptsSurvivingCodexState(t *testing.T) {
+	t.Parallel()
+	login := &conversation.Credential{Kind: conversation.CredentialKindHostLogin, Fingerprint: "login-a"}
+	tests := []struct {
+		name     string
+		adopt    func(home string) *AdoptCodexState
+		mode     string
+		wantCode int
+		wantMode conversation.Mode
+		wantID   string
+		wantWhy  string
+	}{
+		{
+			name: "recorded thread", mode: "native", wantCode: http.StatusOK, wantMode: conversation.ModeNative, wantID: "thread-legacy",
+			adopt: func(home string) *AdoptCodexState {
+				return &AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy", Credential: login}
+			},
+		},
+		{
+			name: "inferred thread", mode: "native", wantCode: http.StatusOK, wantMode: conversation.ModeNative, wantID: "thread-legacy",
+			adopt: func(home string) *AdoptCodexState {
+				return &AdoptCodexState{CodexHome: home, Cwd: "/w/legacy", Credential: login}
+			},
+		},
+		{
+			name: "home gone", mode: "native", wantCode: http.StatusConflict, wantWhy: conversation.ReasonStateMissing,
+			adopt: func(home string) *AdoptCodexState {
+				return &AdoptCodexState{CodexHome: filepath.Join(home, "missing"), ConversationID: "thread-legacy", Credential: login}
+			},
+		},
+		{
+			name: "thread not in the home", mode: "native", wantCode: http.StatusConflict, wantWhy: conversation.ReasonStateMissing,
+			adopt: func(home string) *AdoptCodexState {
+				return &AdoptCodexState{CodexHome: home, ConversationID: "thread-other", Credential: login}
+			},
+		},
+		{
+			name: "relative home", mode: "native", wantCode: http.StatusConflict, wantWhy: conversation.ReasonStateMissing,
+			adopt: func(string) *AdoptCodexState {
+				return &AdoptCodexState{CodexHome: "relative/home", ConversationID: "thread-legacy", Credential: login}
+			},
+		},
+		{
+			name: "unverified login refuses native", mode: "native", wantCode: http.StatusConflict, wantWhy: conversation.ReasonCredentialUnverified,
+			adopt: func(home string) *AdoptCodexState {
+				return &AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy"}
+			},
+		},
+		{
+			name: "home gone, auto falls back", mode: "auto", wantCode: http.StatusOK, wantMode: conversation.ModeLossy, wantWhy: conversation.ReasonStateMissing,
+			adopt: func(home string) *AdoptCodexState {
+				return &AdoptCodexState{CodexHome: filepath.Join(home, "missing"), ConversationID: "thread-legacy", Credential: login}
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := newConversationDaemon(t)
+			home := adoptableCodexHome(t, "thread-legacy", "/w/legacy")
+			resp, status := d.ResumeSession("legacy", ResumeRequest{Mode: tc.mode, DryRun: true, Adopt: tc.adopt(home)})
+			if status != tc.wantCode || resp.Mode != tc.wantMode {
+				t.Fatalf("status=%d mode=%q reasons=%+v; want %d %q", status, resp.Mode, resp.Reasons, tc.wantCode, tc.wantMode)
+			}
+			if tc.wantID != "" && resp.ConversationID != tc.wantID {
+				t.Errorf("conversationId = %q, want %q", resp.ConversationID, tc.wantID)
+			}
+			if tc.wantWhy != "" && !hasReason(resp.Reasons, tc.wantWhy) {
+				t.Errorf("reasons = %+v, want %s", resp.Reasons, tc.wantWhy)
+			}
+			if _, found, _ := d.conversationStore().Get("legacy"); found {
+				t.Error("a dry run wrote a conversation record")
+			}
+			if _, err := os.Stat(filepath.Join(home, "auth.json")); err != nil {
+				t.Errorf("a dry run touched the adopted home's login: %v", err)
+			}
+		})
+	}
+}
+
+func hasReason(reasons []conversation.Reason, code string) bool {
+	for _, r := range reasons {
+		if r.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
+// TestAdoptCodexStateRetainsAndEndsTheSession pins a real adoption: the
+// thread's rollout is retained under the store, the legacy home's login
+// link is deleted, and the login never reaches the retained copy.
+func TestAdoptCodexStateRetainsAndEndsTheSession(t *testing.T) {
+	t.Parallel()
+	d := newConversationDaemon(t)
+	home := adoptableCodexHome(t, "thread-legacy", "/w/legacy")
+	store := d.conversationStore()
+	rec, err := d.adoptCodexState(store, "legacy", AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rec.Ended() || !rec.Retained || !store.RetainedReadable("legacy") {
+		t.Fatalf("record = %+v, want an ended, retained conversation", rec)
+	}
+	if _, err := os.Lstat(filepath.Join(home, "auth.json")); !os.IsNotExist(err) {
+		t.Errorf("the legacy home's login survived adoption: %v", err)
+	}
+	retained, err := store.RetainedPath("legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(retained, "auth.json")); !os.IsNotExist(err) {
+		t.Errorf("the login reached the retained copy: %v", err)
+	}
+}
+
+// TestSessionResumeAdoptsTheShimResumeKey pins the legacy source the host
+// already holds: the resume key a session shim recorded for an interactive
+// codex session, read from the tombstone it left when the session ended.
+func TestSessionResumeAdoptsTheShimResumeKey(t *testing.T) {
+	t.Parallel()
+	d := newConversationDaemon(t)
+	home := adoptableCodexHome(t, "thread-legacy", "/w/legacy")
+	registry, err := d.sessionShimRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.PutTombstone(sessionshim.Tombstone{
+		SchemaVersion: sessionshim.RecordSchemaVersion,
+		OrgID:         d.sessionShimConfig().orgID(), SessionID: "legacy",
+		ShimID: "shim-legacy", ProcessEpoch: 1, ObservedAtUnixNano: time.Now().UnixNano(),
+		ResumeKey: &sessionshim.ResumeKey{CodexHome: home, ThreadID: "thread-legacy"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp, status := d.ResumeSession("legacy", ResumeRequest{Mode: "auto", DryRun: true})
+	if status != http.StatusOK || resp.ConversationID != "thread-legacy" || resp.Harness != conversation.HarnessCodex {
+		t.Fatalf("status=%d resp=%+v; want the shim's thread adopted", status, resp)
+	}
+	if hasReason(resp.Reasons, conversation.ReasonStateMissing) {
+		t.Errorf("reasons = %+v; the shim's surviving home reads as missing", resp.Reasons)
+	}
+	missing, status := d.ResumeSession("other", ResumeRequest{Mode: "native", DryRun: true})
+	if status != http.StatusConflict || !hasReason(missing.Reasons, conversation.ReasonStateMissing) {
+		t.Errorf("a session with no record and no shim key: status=%d reasons=%+v; want state_missing", status, missing.Reasons)
+	}
+}
+
+// TestAdoptCodexStateRefusesAHomeOutsideTheRoots pins the confinement of a
+// caller-named codex home: a present, readable home holding the thread is
+// still refused when it lies outside the directories codex homes live in.
+func TestAdoptCodexStateRefusesAHomeOutsideTheRoots(t *testing.T) {
+	t.Parallel()
+	d := New(Options{ConversationDir: t.TempDir(), SessionShim: SessionShimConfig{RegistryDir: t.TempDir()}, conversationAdoptRoots: []string{t.TempDir()}})
+	home := adoptableCodexHome(t, "thread-legacy", "/w/legacy")
+	login := &conversation.Credential{Kind: conversation.CredentialKindHostLogin, Fingerprint: "login-a"}
+	resp, status := d.ResumeSession("legacy", ResumeRequest{Mode: "native", DryRun: true, Adopt: &AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy", Credential: login}})
+	if status != http.StatusConflict || !hasReason(resp.Reasons, conversation.ReasonStateMissing) {
+		t.Fatalf("status=%d reasons=%+v; want a state_missing refusal", status, resp.Reasons)
+	}
+	if _, err := os.Stat(filepath.Join(home, "auth.json")); err != nil {
+		t.Errorf("a refused adoption touched the home: %v", err)
 	}
 }
