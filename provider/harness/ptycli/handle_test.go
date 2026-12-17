@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 // requireShell skips the test on platforms/environments this pty-spawning
@@ -611,5 +612,30 @@ func TestSpawnWithOptions_ConversationIDRidesInitAndSessionID(t *testing.T) {
 	}
 	if init, ok := evs[0].(agent.InitEvent); !ok || init.SessionID != "conv-1" {
 		t.Fatalf("event[0] = %#v, want InitEvent{SessionID: conv-1}", evs[0])
+	}
+}
+
+// TestHandle_HarnessPID_IsThePTYChild pins agent.HarnessProcess: the
+// interactive handle reports its PTY child's pid, the process a capture
+// pins so a host can later prove a restart-killed session dead.
+func TestHandle_HarnessPID_IsThePTYChild(t *testing.T) {
+	t.Parallel()
+	requireShell(t)
+
+	h, err := Spawn(context.Background(), "sh", []string{"-c", "sleep 5"}, agent.Spec{
+		Cwd: t.TempDir(), Interactive: &agent.InteractiveSpec{},
+	}, ptyNoticeManifest())
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Stop(context.Background()) })
+
+	var hp agent.HarnessProcess = h
+	pid := hp.HarnessPID()
+	if pid <= 0 || pid == os.Getpid() {
+		t.Fatalf("HarnessPID() = %d, want the PTY child's pid", pid)
+	}
+	if _, err := sessionshim.ProcessIdentityFor(pid); err != nil {
+		t.Fatalf("HarnessPID() = %d names no live process: %v", pid, err)
 	}
 }

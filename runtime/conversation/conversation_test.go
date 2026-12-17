@@ -29,6 +29,10 @@ func TestCredentialFor(t *testing.T) {
 	t.Parallel()
 	getenv := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 	key := CredentialFor(HarnessClaude, map[string]string{"ANTHROPIC_API_KEY": "k1"}, nil, "/home/u")
+	home := t.TempDir()
+	writeClaudeAccount(t, home, "acct-1")
+	codexHome := t.TempDir()
+	writeCodexAuth(t, codexHome, "acct-1", "user-1")
 	tests := []struct {
 		name     string
 		harness  string
@@ -42,13 +46,14 @@ func TestCredentialFor(t *testing.T) {
 		{name: "claude other key differs", harness: HarnessClaude, env: map[string]string{"ANTHROPIC_API_KEY": "k2"}, wantKind: CredentialKindAPIKey, differs: &key},
 		{name: "claude host login", harness: HarnessClaude, wantKind: CredentialKindHostLogin},
 		{name: "codex api key", harness: HarnessCodex, env: map[string]string{"OPENAI_API_KEY": "sk"}, wantKind: CredentialKindAPIKey},
-		{name: "codex host login from process home", harness: HarnessCodex, process: map[string]string{"CODEX_HOME": "/opt/codex"}, wantKind: CredentialKindHostLogin},
+		{name: "codex host login from process home", harness: HarnessCodex, process: map[string]string{"CODEX_HOME": codexHome}, wantKind: CredentialKindHostLogin},
+		{name: "codex login without an account is unknown", harness: HarnessCodex, process: map[string]string{"CODEX_HOME": t.TempDir()}, wantKind: ""},
 		{name: "unknown harness", harness: "pi", env: map[string]string{"ANTHROPIC_API_KEY": "k1"}, wantKind: ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := CredentialFor(tc.harness, tc.env, getenv(tc.process), "/home/u")
+			got := CredentialFor(tc.harness, tc.env, getenv(tc.process), home)
 			if got.Kind != tc.wantKind {
 				t.Fatalf("kind = %q, want %q", got.Kind, tc.wantKind)
 			}
@@ -67,12 +72,6 @@ func TestCredentialFor(t *testing.T) {
 				t.Fatal("a different key produced the same fingerprint")
 			}
 		})
-	}
-	// Two host-login slots are two logins.
-	a := CredentialFor(HarnessCodex, nil, getenv(map[string]string{"CODEX_HOME": "/a"}), "")
-	b := CredentialFor(HarnessCodex, nil, getenv(map[string]string{"CODEX_HOME": "/b"}), "")
-	if a == b {
-		t.Fatal("different login slots produced the same identity")
 	}
 }
 
@@ -346,7 +345,8 @@ func TestDecide(t *testing.T) {
 		code     string
 	}{
 		{"all preconditions hold", good, true, LivenessEnded, Request{Mode: ModeAuto, Credential: cred}, ModeNative, false, ""},
-		{"credential deferred to runner", good, true, LivenessEnded, Request{Mode: ModeNative}, ModeNative, false, ""},
+		{"unidentified successor native", good, true, LivenessEnded, Request{Mode: ModeNative}, "", true, ReasonCredentialUnverified},
+		{"unidentified successor auto", good, true, LivenessEnded, Request{Mode: ModeAuto}, ModeLossy, false, ReasonCredentialUnverified},
 		{"lossy asked", good, true, LivenessEnded, Request{Mode: ModeLossy}, ModeLossy, false, ""},
 		{"running refuses even lossy", good, true, LivenessRunning, Request{Mode: ModeLossy}, "", true, ReasonPredecessorRunning},
 		{"unproven refuses", good, true, LivenessUnproven, Request{Mode: ModeAuto}, "", true, ReasonPredecessorLivenessUnproven},
@@ -356,7 +356,7 @@ func TestDecide(t *testing.T) {
 		{"expired", func() *Record { r := good(); r.RetainUntil = &past; return r }, true, LivenessEnded, Request{Mode: ModeNative}, "", true, ReasonStateExpired},
 		{"unsupported harness", func() *Record { r := good(); r.Harness = "pi"; return r }, true, LivenessEnded, Request{Mode: ModeNative}, "", true, ReasonUnsupportedHarness},
 		{"unqualified adapter version", func() *Record { r := good(); r.AdapterVersion = "codex/interactive/tool-lifecycle-v3"; return r }, true, LivenessEnded, Request{Mode: ModeNative}, "", true, ReasonUnsupportedHarness},
-		{"qualified adapter version", func() *Record { r := good(); r.AdapterVersion = "codex/headless/tool-lifecycle-v1"; return r }, true, LivenessEnded, Request{Mode: ModeNative}, ModeNative, false, ""},
+		{"qualified adapter version", func() *Record { r := good(); r.AdapterVersion = "codex/headless/tool-lifecycle-v1"; return r }, true, LivenessEnded, Request{Mode: ModeNative, Credential: cred}, ModeNative, false, ""},
 		{"harness mismatch", good, true, LivenessEnded, Request{Mode: ModeNative, Harness: HarnessClaude}, "", true, ReasonHarnessMismatch},
 		{"credential mismatch auto", good, true, LivenessEnded, Request{Mode: ModeAuto, Credential: Credential{Kind: CredentialKindAPIKey, Fingerprint: "bb"}}, ModeLossy, false, ReasonCredentialMismatch},
 		{"credential mismatch native", good, true, LivenessEnded, Request{Mode: ModeNative, Credential: Credential{Kind: CredentialKindHostLogin, Fingerprint: "aa"}}, "", true, ReasonCredentialMismatch},

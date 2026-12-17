@@ -62,3 +62,11 @@ type ConversationLocator interface {
 type ConversationResolver interface {
 	ResolveConversation() (conversationID string, state ConversationState, ok bool)
 }
+
+// HarnessProcess is implemented by a handle that knows its harness
+// process id without Spec.OnProcessSpawned: an interactive PTY session.
+// The id (with its OS start time) is the evidence a host later uses to
+// prove an unended session's harness dead. Zero when unknown.
+type HarnessProcess interface {
+	HarnessPID() int
+}

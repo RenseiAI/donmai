@@ -394,6 +394,17 @@ func buildResult(exit attachwire.ExitPayload) agent.Event {
 // the interactive-attach-v1 session identity, which the composing layer owns.
 func (h *Handle) SessionID() string { return h.conversationID }
 
+// HarnessPID is the PTY child's process id (agent.HarnessProcess), or 0.
+// Interactive sessions report no OnProcessSpawned, so this is how their
+// conversation capture records the harness process a host later proves
+// dead after, say, a daemon restart killed the session.
+func (h *Handle) HarnessPID() int {
+	if h == nil || h.sess == nil {
+		return 0
+	}
+	return h.sess.PID()
+}
+
 // Events returns the read-only event channel; see doc.go for the exact
 // two-event sequence (InitEvent, terminal ResultEvent).
 func (h *Handle) Events() <-chan agent.Event { return h.events }

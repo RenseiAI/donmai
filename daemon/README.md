@@ -617,8 +617,16 @@ location (`stateKind` `codex-home` with the session's private `CODEX_HOME`,
 or `claude-config` with the config directory the CLI reads), the per-session
 credential files the host must delete, `cwd`, `branch`, the account or key
 identity (`credential.kind` `host-login` or `api-key`, and a fingerprint:
-a digest of the key or of the login slot path, never the secret), and the
-harness process id. Interactive Claude sessions now launch on an explicit
+a digest of the key, or of the login's ACCOUNT identity — never the login
+folder's path and never a token), and the harness process (its pid and OS
+start identity, pinned while it runs; an interactive PTY session reports
+its child's pid this way). The account is read from the session's own
+login link when its state location holds one (a private `CODEX_HOME`'s
+`auth.json`), else from this host's login file: codex
+`<CODEX_HOME or ~/.codex>/auth.json` (its account id and the user its id
+token names), Claude `<CLAUDE_CONFIG_DIR or ~>/.claude.json`
+(`oauthAccount`). Another account logged into the same folder is another
+credential. Interactive Claude sessions now launch on an explicit
 `--session-id`, carried on the handle and the init event, so they are
 captured too. An interactive codex TUI creates its thread on its first
 turn, so its capture waits for it: the thread the named app-server reported,
@@ -632,7 +640,9 @@ bearer; the operator's own codex home declares none.
 files (the codex rollouts of that thread; the Claude transcript and its
 sidechain directory) into `~/.donmai/conversations/<id>/state/`,
 deletes the declared credential files (codex `auth.json` and the MCP gateway
-fallback bearer; a Claude config directory declares none), and keeps the
+fallback bearer; a Claude config directory declares none) — a record that
+names no account yet first records the account from its own login link,
+durably, before the file goes — and keeps the
 copy for the configured retention:
 
 ```yaml
@@ -665,8 +675,12 @@ it as part of that one admission, so a successor is never launched twice
 ```
 
 The successor's credential identity is computed from the claim's own env
-(an API key there) or this host's current login for the harness. Native
-needs: the predecessor ended (or proven dead), a retained readable copy
+(an API key there) or the account of this host's current login for the
+harness; one that cannot be identified is `credential_unverified`. Native
+needs: the predecessor ended (or proven dead: its pinned harness process is
+gone or its pid now names another process, or the session shim's tombstone
+proves it reaped the harness — how an interactive session a daemon restart
+killed is resumed), a retained readable copy
 within retention holding the expected conversation, a supported harness
 (codex and Claude, headless and interactive), the same harness on the
 successor, the same account or key, and no other successor having resumed
@@ -733,16 +747,18 @@ login fresh) and runs `codex resume <thread-id>` in its new worktree.
 
 **Sessions that ended before capture.** With no record for the
 predecessor, the daemon adopts surviving codex state: the directive's (or
-preflight's) `adopt: {codexHome, conversationId?, cwd?, branch?,
-credential?}`, or else the resume key the session shim recorded for an
+preflight's) `adopt: {codexHome, conversationId?, cwd?, branch?}`, or else the resume key the session shim recorded for an
 interactive codex session (its live record or its tombstone). Adoption
 needs `codexHome` to be an absolute, present, readable directory under the
 user's home or temp directory, holding a readable rollout of the thread; otherwise the resume reports
 `state_missing`. An adoption at claim captures and ends the session like
 any other (retaining the rollout, deleting a private home's login link). The
-credential identity is the request's statement, or this host's codex login
-when the home's login link is still that login's own file; otherwise it is
-unverified and `native` refuses.
+credential identity is the account read from a private home's login link
+(only its account identity, before anything deletes it). The operator's own
+codex home holds the host's current login rather than the account the
+session ran as, and a link that is gone or names no account proves
+nothing: those are `credential_unverified`, which `native` refuses and
+`auto` continues lossy.
 
 ## Auto-update signing
 

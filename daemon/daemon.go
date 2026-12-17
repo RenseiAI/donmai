@@ -176,6 +176,9 @@ type Options struct {
 	ConversationDir string
 	// conversationProcessGone replaces the harness liveness probe in tests.
 	conversationProcessGone func(pid int) bool
+	// conversationHostCredential replaces the host credential lookup in
+	// tests, so they never read this host's login files.
+	conversationHostCredential func(harness string, env map[string]string) conversation.Credential
 	// conversationAdoptRoots replaces the directories an adopted codex
 	// home must live under (default: the user's home and temp directories)
 	// in tests.

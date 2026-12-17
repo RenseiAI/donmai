@@ -139,10 +139,12 @@ func (s *Store) Capture(id string, c Capture, now time.Time) (Record, error) {
 	if !found {
 		rec = Record{SessionID: id, CapturedAt: now}
 	}
-	pid := rec.HarnessPID
+	prev := rec.Capture
 	rec.Capture = c
 	if rec.HarnessPID == 0 {
-		rec.HarnessPID = pid
+		// A later capture that learned no process keeps the earlier one.
+		rec.HarnessPID, rec.HarnessStartedAt = prev.HarnessPID, prev.HarnessStartedAt
+		rec.HarnessStartTicks, rec.HarnessBootID = prev.HarnessStartTicks, prev.HarnessBootID
 	}
 	return rec, s.putLocked(rec)
 }
@@ -165,6 +167,18 @@ func (s *Store) Finalize(id, status, reason string, now time.Time, retention tim
 	retained, rerr := s.retainLocked(rec)
 	rec.RetainedFiles = retained
 	rec.Retained = retained > 0
+	// A record that names no account yet (an adopted or pre-ship home)
+	// takes it from the login file in its own state location, and that is
+	// recorded durably BEFORE the file is deleted: once it is gone the
+	// account can never be proven again.
+	if !rec.Credential.Known() && len(rec.CredentialFiles) > 0 {
+		if cred := StateCredential(rec.Capture); cred.Known() {
+			rec.Credential = cred
+			if err := s.putLocked(rec); err != nil {
+				return rec, true, err
+			}
+		}
+	}
 	// Credentials go whether or not the copy succeeded: a credential is
 	// never kept for the sake of a conversation.
 	deleted, derr := deleteCredentialFiles(rec.Capture)

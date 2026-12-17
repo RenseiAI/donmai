@@ -1146,3 +1146,6 @@ func persistInteractiveMCPApplicationDenial(spec agent.Spec, applicationErr erro
 	}
 	return applicationErr
 }
+
+// The interactive handle reports its PTY harness process for capture.
+var _ agent.HarnessProcess = (*interactiveConversationHandle)(nil)

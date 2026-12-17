@@ -72,9 +72,9 @@ type Request struct {
 	Mode Mode
 	// Harness is the successor's harness; empty means the predecessor's.
 	Harness string
-	// Credential is the successor's credential identity when the caller
-	// knows it. Unknown defers the comparison to the successor's runner,
-	// which re-derives its own identity before it resumes.
+	// Credential is the successor's credential identity: an API key's
+	// digest or the host login's account identity. Unknown cannot prove the
+	// same account and reports credential_unverified.
 	Credential Credential
 }
 
@@ -143,7 +143,9 @@ func Decide(rec *Record, stateReadable bool, liveness Liveness, req Request, now
 		switch {
 		case !rec.Credential.Known():
 			reasons = append(reasons, Reason{ReasonCredentialUnverified, "the original session recorded no credential identity"})
-		case req.Credential.Known() && req.Credential != rec.Credential:
+		case !req.Credential.Known():
+			reasons = append(reasons, Reason{ReasonCredentialUnverified, "the successor's account or key cannot be identified"})
+		case req.Credential != rec.Credential:
 			reasons = append(reasons, Reason{ReasonCredentialMismatch, "the successor runs with a different account or key"})
 		}
 	}

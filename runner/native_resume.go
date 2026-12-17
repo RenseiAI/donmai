@@ -16,6 +16,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/runtime/conversation"
+	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 // ConversationReporter receives one session's harness conversation
@@ -37,6 +38,16 @@ func withHarnessPIDCapture(spec agent.Spec, pid *atomic.Int64) agent.Spec {
 		}
 	}
 	return spec
+}
+
+// loginSource is where the host-login account is read: the real process
+// environment and home directory unless a test substitutes fixtures.
+func (r *Runner) loginSource() (func(string) string, string) {
+	if r.loginLookup != nil {
+		return r.loginLookup()
+	}
+	home, _ := os.UserHomeDir()
+	return os.Getenv, home
 }
 
 // harnessNameOf returns the provider's harness identity, or "" when the
@@ -61,9 +72,12 @@ func (r *Runner) resumeNatively(ctx context.Context, provider agent.Provider, sp
 		return nil, fmt.Errorf("%w (%s): the session runs %s, the conversation is %s", ErrNativeResumeRefused, conversation.ReasonHarnessMismatch, harness, nr.Harness)
 	}
 	if nr.ExpectedCredentialFingerprint != "" {
-		home, _ := os.UserHomeDir()
-		got := conversation.CredentialFor(nr.Harness, spec.Env, os.Getenv, home)
+		getenv, home := r.loginSource()
+		got := conversation.CredentialFor(nr.Harness, spec.Env, getenv, home)
 		want := conversation.Credential{Kind: nr.ExpectedCredentialKind, Fingerprint: nr.ExpectedCredentialFingerprint}
+		if !got.Known() {
+			return nil, fmt.Errorf("%w (%s): the session's account or key cannot be identified", ErrNativeResumeRefused, conversation.ReasonCredentialUnverified)
+		}
 		if got != want {
 			return nil, fmt.Errorf("%w (%s): the session runs with a different account or key than the conversation", ErrNativeResumeRefused, conversation.ReasonCredentialMismatch)
 		}
@@ -98,9 +112,18 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 		return
 	}
 	started := qw.NativeResume != nil && resumeErr == nil
+	// The harness process, pinned NOW while it runs: its pid plus OS start
+	// identity let a later host prove an unended session dead (the pid is
+	// gone, or is another process). An interactive PTY session reports no
+	// OnProcessSpawned; its handle knows the pid (agent.HarnessProcess).
+	if pid <= 0 {
+		if hp, ok := handle.(agent.HarnessProcess); ok {
+			pid = hp.HarnessPID()
+		}
+	}
+	proc := harnessProcessIdentity(pid)
 	capture := func(id string, where agent.ConversationState) conversation.Capture {
 		harness := harnessNameOf(provider)
-		home, _ := os.UserHomeDir()
 		c := conversation.Capture{
 			Harness:         harness,
 			AdapterVersion:  qw.toolLifecycleProfileID,
@@ -111,9 +134,13 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 			Cwd:             spec.Cwd,
 			Repository:      qw.Repository,
 			Branch:          qw.Branch,
-			Credential:      conversation.CredentialFor(harness, spec.Env, os.Getenv, home),
 			HarnessPID:      pid,
 		}
+		c.HarnessStartedAt, c.HarnessStartTicks, c.HarnessBootID = proc.StartedAt, proc.StartTicks, proc.BootID
+		// The account the session itself ran with: its own state login
+		// file (a private codex home's auth.json), else the host login.
+		getenv, home := r.loginSource()
+		c.Credential = conversation.SessionCredential(c, spec.Env, getenv, home)
 		if nr := qw.NativeResume; nr != nil {
 			c.ResumedFrom, c.ResumeReasons = resumeOutcome(*nr, id, resumeErr)
 			if resumeErr == nil && len(c.ResumeReasons) > 0 {
@@ -148,6 +175,19 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 		return
 	}
 	r.conversationReporter(ctx, qw.SessionID, capture(id, where))
+}
+
+// harnessProcessIdentity reads pid's OS start identity, or the zero
+// identity when pid is unknown or no longer readable.
+func harnessProcessIdentity(pid int) sessionshim.ProcessIdentity {
+	if pid <= 0 {
+		return sessionshim.ProcessIdentity{}
+	}
+	id, err := sessionshim.ProcessIdentityFor(pid)
+	if err != nil {
+		return sessionshim.ProcessIdentity{}
+	}
+	return id
 }
 
 // resumeOutcome judges a native successor's resume from what the harness

@@ -722,6 +722,10 @@ type Runner struct {
 	quotaReporterForSession func(sessionID, harness string) *QuotaReporter
 	// conversationReporter is Options.ConversationReporter.
 	conversationReporter ConversationReporter
+	// loginLookup returns the process environment reader and home
+	// directory the host-login account is read under; nil uses the real
+	// process (os.Getenv, os.UserHomeDir). Tests point it at fixtures.
+	loginLookup func() (getenv func(string) string, home string)
 	// conversationWatches holds the sessions whose conversation is not yet
 	// resolved (watchConversation), guarded by conversationWatchMu.
 	conversationWatchMu sync.Mutex

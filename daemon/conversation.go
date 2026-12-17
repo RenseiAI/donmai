@@ -114,8 +114,9 @@ func (d *Daemon) onSessionEndedConversation(ev SessionEvent) {
 }
 
 // conversationLiveness classifies the predecessor for a resume decision.
-// An unended record whose session this host no longer runs and whose
-// harness process is proven gone is closed as failed here.
+// An unended record whose session this host no longer runs is proven dead
+// by either piece of evidence (harnessProvenGone) and is then closed as
+// failed here; without one it stays unproven.
 func (d *Daemon) conversationLiveness(id string, rec *conversation.Record) conversation.Liveness {
 	if d.sessionRunningHere(id) {
 		return conversation.LivenessRunning
@@ -123,20 +124,67 @@ func (d *Daemon) conversationLiveness(id string, rec *conversation.Record) conve
 	if rec == nil || rec.Ended() {
 		return conversation.LivenessEnded
 	}
-	if !d.processGone(rec.HarnessPID) {
+	reason, gone := d.harnessProvenGone(rec)
+	if !gone {
 		return conversation.LivenessUnproven
 	}
-	d.finalizeConversation(rec.SessionID, conversation.EndStatusFailed, "harness process gone without a recorded end")
+	d.finalizeConversation(rec.SessionID, conversation.EndStatusFailed, reason)
 	return conversation.LivenessProvenDead
 }
 
-// processGone is the liveness probe; a test seam over
-// conversation.ProcessGone.
-func (d *Daemon) processGone(pid int) bool {
-	if d.opts.conversationProcessGone != nil {
-		return d.opts.conversationProcessGone(pid)
+// harnessProvenGone reports whether an unended session's harness is
+// proven gone, and by what: the recorded harness process is gone or its
+// pid now names another process (the OS start identity no longer
+// matches), or the session shim that owned the session left a tombstone
+// proving it reaped the harness process group. An interactive session
+// killed by a daemon restart is proven dead either way.
+func (d *Daemon) harnessProvenGone(rec *conversation.Record) (string, bool) {
+	if d.harnessProcessGone(rec.Capture) {
+		return "harness process gone without a recorded end", true
 	}
-	return conversation.ProcessGone(pid)
+	if d.shimReapedSession(rec.SessionID) {
+		return "session shim reaped the harness without a recorded end", true
+	}
+	return "", false
+}
+
+// harnessProcessGone is the process half of harnessProvenGone. A recorded
+// start identity is compared to whatever the pid names now; a bare pid
+// proves death only when no process has it at all.
+func (d *Daemon) harnessProcessGone(c conversation.Capture) bool {
+	if c.HarnessPID <= 0 {
+		return false
+	}
+	if d.opts.conversationProcessGone != nil {
+		return d.opts.conversationProcessGone(c.HarnessPID)
+	}
+	if c.HarnessStartedAt != 0 || c.HarnessStartTicks != 0 {
+		alive, err := sessionshim.ProcessIdentity{
+			PID: c.HarnessPID, StartedAt: c.HarnessStartedAt,
+			StartTicks: c.HarnessStartTicks, BootID: c.HarnessBootID,
+		}.Alive()
+		return err == nil && !alive
+	}
+	return conversation.ProcessGone(c.HarnessPID)
+}
+
+// shimReapedSession reports whether a session shim tombstone for the
+// session proves its harness process group reaped.
+func (d *Daemon) shimReapedSession(sessionID string) bool {
+	registry, err := d.sessionShimRegistry()
+	if err != nil {
+		return false
+	}
+	tombs, err := registry.ScanTombstones()
+	if err != nil {
+		return false
+	}
+	for _, t := range tombs {
+		if t.SessionID == sessionID && t.GroupReaped {
+			return true
+		}
+	}
+	return false
 }
 
 // sweepConversations closes proven-dead unended records and removes
@@ -332,11 +380,6 @@ type AdoptCodexState struct {
 	ConversationID string `json:"conversationId,omitempty"`
 	Cwd            string `json:"cwd,omitempty"`
 	Branch         string `json:"branch,omitempty"`
-	// Credential is the operator's statement of the account or key the
-	// session ran with. Empty infers this host's codex login when
-	// CodexHome's login link is still that login's own file; otherwise the
-	// credential is unverified and a native resume refuses.
-	Credential *conversation.Credential `json:"credential,omitempty"`
 }
 
 // ResumeResponse answers a resume preflight.
@@ -490,8 +533,7 @@ func (d *Daemon) evaluateResume(in resumeInput) resumeEvaluation {
 	if in.credential != nil && in.credential.Known() {
 		ev.credential, ev.credentialSource = *in.credential, "request"
 	} else if ev.harness != "" {
-		home, _ := os.UserHomeDir()
-		ev.credential, ev.credentialSource = conversation.CredentialFor(ev.harness, in.env, os.Getenv, home), "host"
+		ev.credential, ev.credentialSource = d.hostCredential(ev.harness, in.env), "host"
 	}
 	if store != nil {
 		if holder, ok := store.SuccessorOf(in.predecessorID); ok && holder != in.successorID {
@@ -717,14 +759,22 @@ func (d *Daemon) adoptCodexState(store *conversation.Store, predecessorID string
 		StatePath:      home,
 		Cwd:            adopt.Cwd,
 		Branch:         adopt.Branch,
-		Credential:     adoptedCodexCredential(home, adopt.Credential),
 	}
 	// A private per-session home (the harness names them
 	// donmai-codex-home-*) still holds that session's login link and
 	// gateway bearer; adopting it ends the session the same way capture
 	// does, so they go. The operator's own codex home declares none.
+	//
+	// The account is read from that login link now — only its account
+	// identity, before anything deletes it — so a native successor must run
+	// as the same account. The operator's own codex home holds the host's
+	// CURRENT login, not proof of the account the session ran with, so an
+	// adoption of it (or of a private home whose link is gone) records no
+	// account: credential_unverified, which native refuses and auto
+	// continues lossy.
 	if strings.HasPrefix(filepath.Base(home), "donmai-codex-home-") {
-		capture.CredentialFiles = []string{filepath.Join(home, "auth.json"), filepath.Join(home, "mcp-gateway-fallback-bearer")}
+		capture.CredentialFiles = []string{filepath.Join(home, conversation.CodexLoginFile), filepath.Join(home, "mcp-gateway-fallback-bearer")}
+		capture.Credential = conversation.StateCredential(capture)
 	}
 	if err := capture.Validate(); err != nil {
 		return nil, err
@@ -774,28 +824,16 @@ func adoptableHome(home string, roots []string) (string, error) {
 	return "", errors.New("codexHome is outside the user's home and temp directories")
 }
 
-// adoptedCodexCredential is the adopted session's credential identity: the
-// caller's when given; this host's codex login when the home's auth link is
-// that login's own file; otherwise unknown.
-func adoptedCodexCredential(home string, given *conversation.Credential) conversation.Credential {
-	if given != nil && given.Known() {
-		return *given
+// hostCredential is the credential identity a successor launched here
+// with env runs as: an API key in env, else the account of this host's
+// login for harness. A test seam replaces it so tests never read the
+// host's own login files.
+func (d *Daemon) hostCredential(harness string, env map[string]string) conversation.Credential {
+	if d.opts.conversationHostCredential != nil {
+		return d.opts.conversationHostCredential(harness, env)
 	}
-	userHome, _ := os.UserHomeDir()
-	login := conversation.CredentialFor(conversation.HarnessCodex, nil, os.Getenv, userHome)
-	slot := strings.TrimSpace(os.Getenv("CODEX_HOME"))
-	if slot == "" && userHome != "" {
-		slot = filepath.Join(userHome, ".codex")
-	}
-	linked, err1 := os.Stat(filepath.Join(home, "auth.json"))
-	hostAuth, err2 := os.Stat(filepath.Join(slot, "auth.json")) //nolint:gosec // G703: stat only, of the operator's own codex login slot.
-	if err1 == nil && err2 == nil && os.SameFile(linked, hostAuth) {
-		return login
-	}
-	if filepath.Clean(home) == filepath.Clean(slot) {
-		return login
-	}
-	return conversation.Credential{}
+	home, _ := os.UserHomeDir()
+	return conversation.CredentialFor(harness, env, os.Getenv, home)
 }
 
 // cloneResumeDirective copies a directive so a spec never aliases the work

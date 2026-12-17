@@ -61,7 +61,8 @@ const DefaultRetention = 30 * 24 * time.Hour
 
 // Credential identifies which account or key a session ran with, without
 // carrying any secret: Fingerprint is a slow, salted key derivation of the
-// key or login slot (PBKDF2-SHA-256), truncated.
+// API key or of the login's account identity (PBKDF2-SHA-256), truncated.
+// A host-login fingerprint is the account identity, never the login path.
 type Credential struct {
 	Kind        string `json:"kind,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
@@ -80,12 +81,15 @@ var apiKeyEnv = map[string][]string{
 // CredentialFor derives the credential identity of a session of harness
 // running with the session environment env. getenv reads the process
 // environment and home is the user's home directory; both are parameters so
-// the derivation is testable and pure.
+// the derivation is testable.
 //
 // An API key is identified by its digest. Without one the session uses the
-// host's own login, identified by its login slot (the harness config home it
-// reads the login from): the same slot on the same host is the same login.
-// A harness this package does not know returns the zero Credential.
+// host's own login, identified by the ACCOUNT that login holds — read from
+// the harness's login file (codex: <CODEX_HOME or ~/.codex>/auth.json;
+// Claude: <CLAUDE_CONFIG_DIR>/.claude.json, else ~/.claude.json) — never
+// by the login folder's path: one folder logged into another account is
+// another credential. Unknown when the login file names no account, and
+// for a harness this package does not know.
 func CredentialFor(harness string, env map[string]string, getenv func(string) string, home string) Credential {
 	names, ok := apiKeyEnv[harness]
 	if !ok {
@@ -96,30 +100,61 @@ func CredentialFor(harness string, env map[string]string, getenv func(string) st
 			return Credential{Kind: CredentialKindAPIKey, Fingerprint: digest(harness, CredentialKindAPIKey, name, v)}
 		}
 	}
-	slot := ""
+	return LoginFileCredential(harness, hostLoginFile(harness, env, getenv, home))
+}
+
+// hostLoginFile is where the host's own login for harness records its
+// account.
+func hostLoginFile(harness string, env map[string]string, getenv func(string) string, home string) string {
+	lookup := func(name string) string {
+		if v := strings.TrimSpace(env[name]); v != "" {
+			return v
+		}
+		if getenv != nil {
+			return strings.TrimSpace(getenv(name))
+		}
+		return ""
+	}
 	switch harness {
 	case HarnessCodex:
 		// The host login source is the operator's CODEX_HOME, never the
 		// session's private home, which the adapter sets on the child only.
+		slot := ""
 		if getenv != nil {
 			slot = strings.TrimSpace(getenv("CODEX_HOME"))
 		}
 		if slot == "" && home != "" {
 			slot = filepath.Join(home, ".codex")
 		}
+		if slot != "" {
+			return filepath.Join(slot, CodexLoginFile)
+		}
 	case HarnessClaude:
-		slot = strings.TrimSpace(env["CLAUDE_CONFIG_DIR"])
-		if slot == "" && getenv != nil {
-			slot = strings.TrimSpace(getenv("CLAUDE_CONFIG_DIR"))
+		if dir := lookup("CLAUDE_CONFIG_DIR"); dir != "" {
+			return filepath.Join(dir, claudeAccountFile)
 		}
-		if slot == "" && home != "" {
-			slot = filepath.Join(home, ".claude")
+		if home != "" {
+			return filepath.Join(home, claudeAccountFile)
 		}
 	}
-	if slot == "" {
-		return Credential{}
+	return ""
+}
+
+// SessionCredential is the credential identity a capture records: an API
+// key the session runs with, else the account in the login file inside the
+// session's own state location (a private codex home's auth.json), else
+// the host's login account.
+func SessionCredential(c Capture, env map[string]string, getenv func(string) string, home string) Credential {
+	names := apiKeyEnv[c.Harness]
+	for _, name := range names {
+		if strings.TrimSpace(env[name]) != "" {
+			return CredentialFor(c.Harness, env, getenv, home)
+		}
 	}
-	return Credential{Kind: CredentialKindHostLogin, Fingerprint: digest(harness, CredentialKindHostLogin, filepath.Clean(slot))}
+	if cred := StateCredential(c); cred.Known() {
+		return cred
+	}
+	return CredentialFor(c.Harness, env, getenv, home)
 }
 
 // fingerprintSalt and fingerprintIterations make the fingerprint a
@@ -162,6 +197,12 @@ type Capture struct {
 	// HarnessPID is the harness process id, the evidence a host uses to
 	// prove the harness dead when the session never recorded an end.
 	HarnessPID int `json:"harnessPid,omitempty"`
+	// HarnessStartedAt, HarnessStartTicks and HarnessBootID are the OS
+	// start identity of HarnessPID, read while it ran: a later host proves
+	// the harness dead when the pid is gone OR is now another process.
+	HarnessStartedAt  int64  `json:"harnessStartedAt,omitempty"`
+	HarnessStartTicks int64  `json:"harnessStartTicks,omitempty"`
+	HarnessBootID     string `json:"harnessBootId,omitempty"`
 	// ResumedFrom names the predecessor session when this session resumed
 	// a retained conversation natively.
 	ResumedFrom string `json:"resumedFrom,omitempty"`

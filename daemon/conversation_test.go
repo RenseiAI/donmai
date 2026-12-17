@@ -50,7 +50,7 @@ func codexConversationFixture(t *testing.T) conversation.Capture {
 func newConversationDaemon(t *testing.T) *Daemon {
 	t.Helper()
 	// A private shim registry: a resume without a record consults it.
-	return New(Options{ConversationDir: t.TempDir(), SessionShim: SessionShimConfig{RegistryDir: t.TempDir()}})
+	return New(Options{ConversationDir: t.TempDir(), SessionShim: SessionShimConfig{RegistryDir: t.TempDir()}, conversationHostCredential: testHostCredential})
 }
 
 func postJSON(t *testing.T, url string, body any) (*http.Response, []byte) {
@@ -351,12 +351,33 @@ func TestSessionResumeRequestValidation(t *testing.T) {
 	}
 }
 
-// hostCodexCredential is the credential identity this host's codex login
-// has for a session with no key in its env.
-func hostCodexCredential() conversation.Credential {
-	home, _ := os.UserHomeDir()
-	return conversation.CredentialFor(conversation.HarnessCodex, nil, os.Getenv, home)
+// testHostAccount is the account the test host's login holds, and
+// testHostLogin its credential identity: tests never read this host's real
+// login files.
+const testHostAccount = "acct-host"
+
+var testHostLogin = conversation.AccountCredential(conversation.HarnessCodex, codexLogin(testHostAccount))
+
+// codexLogin is a codex auth.json naming account ("" names none).
+func codexLogin(account string) []byte {
+	if account == "" {
+		return []byte(`{"tokens":{"access_token":"secret"}}`)
+	}
+	return []byte(`{"tokens":{"access_token":"secret","account_id":"` + account + `"}}`)
 }
+
+// testHostCredential is the daemon's host credential seam in tests: an
+// API key in env, else testHostLogin.
+func testHostCredential(harness string, env map[string]string) conversation.Credential {
+	if c := conversation.CredentialFor(harness, env, func(string) string { return "" }, "/nonexistent"); c.Known() {
+		return c
+	}
+	return testHostLogin
+}
+
+// hostCodexCredential is the credential identity the test host's codex
+// login has for a session with no key in its env.
+func hostCodexCredential() conversation.Credential { return testHostLogin }
 
 // claimKeyEnv is a successor claim's env: its codex key decides the
 // successor's credential identity, independent of the host.
@@ -391,6 +412,7 @@ func claimResumeDaemon(t *testing.T, credential conversation.Credential) (*Daemo
 	})
 	d.opts.ConversationDir = t.TempDir()
 	d.opts.SessionShim = SessionShimConfig{RegistryDir: t.TempDir()}
+	d.opts.conversationHostCredential = testHostCredential
 	ended := sessionEnds(d.spawner)
 	c := codexConversationFixture(t)
 	c.Credential = credential
@@ -654,10 +676,18 @@ func TestPollItemCarriesTheResumeDirective(t *testing.T) {
 }
 
 // adoptableCodexHome writes a private per-session codex home that survived
-// its session: the TUI's rollout of thread and a login link.
+// its session: the TUI's rollout of thread and a login link holding the
+// test host's account.
 func adoptableCodexHome(t *testing.T, thread, cwd string) string {
 	t.Helper()
-	home := filepath.Join(t.TempDir(), "donmai-codex-home-legacy")
+	return adoptableCodexHomeAs(t, "donmai-codex-home-legacy", thread, cwd, testHostAccount)
+}
+
+// adoptableCodexHomeAs writes a surviving codex home named name whose
+// login link holds account ("" names none).
+func adoptableCodexHomeAs(t *testing.T, name, thread, cwd, account string) string {
+	t.Helper()
+	home := filepath.Join(t.TempDir(), name)
 	rollout := filepath.Join(home, "sessions", "2026", "12", "01", "rollout-2026-12-01T00-00-00-"+thread+".jsonl")
 	if err := os.MkdirAll(filepath.Dir(rollout), 0o700); err != nil {
 		t.Fatal(err)
@@ -666,7 +696,7 @@ func adoptableCodexHome(t *testing.T, thread, cwd string) string {
 	if err := os.WriteFile(rollout, []byte(meta), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "auth.json"), codexLogin(account), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return home
@@ -678,11 +708,11 @@ func adoptableCodexHome(t *testing.T, thread, cwd string) string {
 // anything else refuses with state_missing. A dry run writes nothing.
 func TestSessionResumeAdoptsSurvivingCodexState(t *testing.T) {
 	t.Parallel()
-	// The adopted state ran on this host's login, which the preflight compares.
-	host := hostCodexCredential()
-	login := &host
+	// The adopted home's login link names the account it ran as, which the
+	// preflight compares with the host's current account.
 	tests := []struct {
 		name     string
+		home     func(t *testing.T) string // nil: the host account's private home
 		adopt    func(home string) *AdoptCodexState
 		mode     string
 		wantCode int
@@ -693,35 +723,80 @@ func TestSessionResumeAdoptsSurvivingCodexState(t *testing.T) {
 		{
 			name: "recorded thread", mode: "native", wantCode: http.StatusOK, wantMode: conversation.ModeNative, wantID: "thread-legacy",
 			adopt: func(home string) *AdoptCodexState {
-				return &AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy", Credential: login}
+				return &AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy"}
 			},
 		},
 		{
 			name: "inferred thread", mode: "native", wantCode: http.StatusOK, wantMode: conversation.ModeNative, wantID: "thread-legacy",
 			adopt: func(home string) *AdoptCodexState {
-				return &AdoptCodexState{CodexHome: home, Cwd: "/w/legacy", Credential: login}
+				return &AdoptCodexState{CodexHome: home, Cwd: "/w/legacy"}
 			},
 		},
 		{
 			name: "home gone", mode: "native", wantCode: http.StatusConflict, wantWhy: conversation.ReasonStateMissing,
 			adopt: func(home string) *AdoptCodexState {
-				return &AdoptCodexState{CodexHome: filepath.Join(home, "missing"), ConversationID: "thread-legacy", Credential: login}
+				return &AdoptCodexState{CodexHome: filepath.Join(home, "missing"), ConversationID: "thread-legacy"}
 			},
 		},
 		{
 			name: "thread not in the home", mode: "native", wantCode: http.StatusConflict, wantWhy: conversation.ReasonStateMissing,
 			adopt: func(home string) *AdoptCodexState {
-				return &AdoptCodexState{CodexHome: home, ConversationID: "thread-other", Credential: login}
+				return &AdoptCodexState{CodexHome: home, ConversationID: "thread-other"}
 			},
 		},
 		{
 			name: "relative home", mode: "native", wantCode: http.StatusConflict, wantWhy: conversation.ReasonStateMissing,
 			adopt: func(string) *AdoptCodexState {
-				return &AdoptCodexState{CodexHome: "relative/home", ConversationID: "thread-legacy", Credential: login}
+				return &AdoptCodexState{CodexHome: "relative/home", ConversationID: "thread-legacy"}
 			},
 		},
 		{
-			name: "unverified login refuses native", mode: "native", wantCode: http.StatusConflict, wantWhy: conversation.ReasonCredentialUnverified,
+			name: "another account in the login link refuses native", mode: "native", wantCode: http.StatusConflict, wantWhy: conversation.ReasonCredentialMismatch,
+			home: func(t *testing.T) string {
+				return adoptableCodexHomeAs(t, "donmai-codex-home-other", "thread-legacy", "/w/legacy", "acct-other")
+			},
+			adopt: func(home string) *AdoptCodexState {
+				return &AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy"}
+			},
+		},
+		{
+			name: "another account in the login link, auto continues lossy", mode: "auto", wantCode: http.StatusOK, wantMode: conversation.ModeLossy, wantWhy: conversation.ReasonCredentialMismatch,
+			home: func(t *testing.T) string {
+				return adoptableCodexHomeAs(t, "donmai-codex-home-other", "thread-legacy", "/w/legacy", "acct-other")
+			},
+			adopt: func(home string) *AdoptCodexState {
+				return &AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy"}
+			},
+		},
+		{
+			name: "a login naming no account refuses native", mode: "native", wantCode: http.StatusConflict, wantWhy: conversation.ReasonCredentialUnverified,
+			home: func(t *testing.T) string {
+				return adoptableCodexHomeAs(t, "donmai-codex-home-anon", "thread-legacy", "/w/legacy", "")
+			},
+			adopt: func(home string) *AdoptCodexState {
+				return &AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy"}
+			},
+		},
+		{
+			name: "a deleted login link, auto continues lossy", mode: "auto", wantCode: http.StatusOK, wantMode: conversation.ModeLossy, wantWhy: conversation.ReasonCredentialUnverified,
+			home: func(t *testing.T) string {
+				home := adoptableCodexHome(t, "thread-legacy", "/w/legacy")
+				if err := os.Remove(filepath.Join(home, "auth.json")); err != nil {
+					t.Fatal(err)
+				}
+				return home
+			},
+			adopt: func(home string) *AdoptCodexState {
+				return &AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy"}
+			},
+		},
+		{
+			// The operator's own home holds the host's CURRENT login, not
+			// the account the session ran as.
+			name: "the operator's own home is unverified", mode: "native", wantCode: http.StatusConflict, wantWhy: conversation.ReasonCredentialUnverified,
+			home: func(t *testing.T) string {
+				return adoptableCodexHomeAs(t, ".codex", "thread-legacy", "/w/legacy", testHostAccount)
+			},
 			adopt: func(home string) *AdoptCodexState {
 				return &AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy"}
 			},
@@ -729,7 +804,7 @@ func TestSessionResumeAdoptsSurvivingCodexState(t *testing.T) {
 		{
 			name: "home gone, auto falls back", mode: "auto", wantCode: http.StatusOK, wantMode: conversation.ModeLossy, wantWhy: conversation.ReasonStateMissing,
 			adopt: func(home string) *AdoptCodexState {
-				return &AdoptCodexState{CodexHome: filepath.Join(home, "missing"), ConversationID: "thread-legacy", Credential: login}
+				return &AdoptCodexState{CodexHome: filepath.Join(home, "missing"), ConversationID: "thread-legacy"}
 			},
 		},
 	}
@@ -737,7 +812,13 @@ func TestSessionResumeAdoptsSurvivingCodexState(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			d := newConversationDaemon(t)
-			home := adoptableCodexHome(t, "thread-legacy", "/w/legacy")
+			home := ""
+			if tc.home != nil {
+				home = tc.home(t)
+			} else {
+				home = adoptableCodexHome(t, "thread-legacy", "/w/legacy")
+			}
+			_, loginErr := os.Stat(filepath.Join(home, "auth.json"))
 			resp, status := d.ResumeSession("legacy", ResumeRequest{Mode: tc.mode, DryRun: true, Adopt: tc.adopt(home)})
 			if status != tc.wantCode || resp.Mode != tc.wantMode {
 				t.Fatalf("status=%d mode=%q reasons=%+v; want %d %q", status, resp.Mode, resp.Reasons, tc.wantCode, tc.wantMode)
@@ -751,7 +832,7 @@ func TestSessionResumeAdoptsSurvivingCodexState(t *testing.T) {
 			if _, found, _ := d.conversationStore().Get("legacy"); found {
 				t.Error("a dry run wrote a conversation record")
 			}
-			if _, err := os.Stat(filepath.Join(home, "auth.json")); err != nil {
+			if _, err := os.Stat(filepath.Join(home, "auth.json")); (err == nil) != (loginErr == nil) {
 				t.Errorf("a dry run touched the adopted home's login: %v", err)
 			}
 		})
@@ -781,6 +862,10 @@ func TestAdoptCodexStateRetainsAndEndsTheSession(t *testing.T) {
 	}
 	if !rec.Ended() || !rec.Retained || !store.RetainedReadable("legacy") {
 		t.Fatalf("record = %+v, want an ended, retained conversation", rec)
+	}
+	// The account was read from the login link before it was deleted.
+	if rec.Credential != testHostLogin {
+		t.Errorf("adopted credential = %+v, want the login link's account %+v", rec.Credential, testHostLogin)
 	}
 	if _, err := os.Lstat(filepath.Join(home, "auth.json")); !os.IsNotExist(err) {
 		t.Errorf("the legacy home's login survived adoption: %v", err)
@@ -831,10 +916,9 @@ func TestSessionResumeAdoptsTheShimResumeKey(t *testing.T) {
 // still refused when it lies outside the directories codex homes live in.
 func TestAdoptCodexStateRefusesAHomeOutsideTheRoots(t *testing.T) {
 	t.Parallel()
-	d := New(Options{ConversationDir: t.TempDir(), SessionShim: SessionShimConfig{RegistryDir: t.TempDir()}, conversationAdoptRoots: []string{t.TempDir()}})
+	d := New(Options{ConversationDir: t.TempDir(), SessionShim: SessionShimConfig{RegistryDir: t.TempDir()}, conversationAdoptRoots: []string{t.TempDir()}, conversationHostCredential: testHostCredential})
 	home := adoptableCodexHome(t, "thread-legacy", "/w/legacy")
-	login := &conversation.Credential{Kind: conversation.CredentialKindHostLogin, Fingerprint: "login-a"}
-	resp, status := d.ResumeSession("legacy", ResumeRequest{Mode: "native", DryRun: true, Adopt: &AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy", Credential: login}})
+	resp, status := d.ResumeSession("legacy", ResumeRequest{Mode: "native", DryRun: true, Adopt: &AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy"}})
 	if status != http.StatusConflict || !hasReason(resp.Reasons, conversation.ReasonStateMissing) {
 		t.Fatalf("status=%d reasons=%+v; want a state_missing refusal", status, resp.Reasons)
 	}
@@ -889,7 +973,7 @@ func TestTargetWorkerHostAdmission(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			self := tc.self
-			d := New(Options{ConversationDir: t.TempDir(), workerHostID: func(string) string { return self }})
+			d := New(Options{ConversationDir: t.TempDir(), workerHostID: func(string) string { return self }, conversationHostCredential: testHostCredential})
 			err := d.targetHostAdmission(PollWorkItem{SessionID: "s", TargetWorkerHostID: tc.target})
 			if refused := errors.Is(err, errClaimTargetsAnotherHost); refused != tc.wantRefused {
 				t.Fatalf("err = %v, want refused %v", err, tc.wantRefused)

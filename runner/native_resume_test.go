@@ -5,6 +5,9 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +15,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/runtime/conversation"
+	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 // resumeFakeProvider is a stub that names itself a codex harness, can
@@ -109,7 +113,8 @@ func TestSpawnWithRetryNativeResume(t *testing.T) {
 			var captured []conversation.Capture
 			var mu sync.Mutex
 			r := &Runner{
-				logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+				logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+				loginLookup: noHostLogin,
 				conversationReporter: func(_ context.Context, _ string, c conversation.Capture) {
 					mu.Lock()
 					captured = append(captured, c)
@@ -183,7 +188,8 @@ func TestSpawnWithRetryReportsFreshConversation(t *testing.T) {
 	provider := &resumeFakeProvider{Provider: inner}
 	var captured []conversation.Capture
 	r := &Runner{
-		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		loginLookup: noHostLogin,
 		conversationReporter: func(_ context.Context, _ string, c conversation.Capture) {
 			captured = append(captured, c)
 		},
@@ -266,7 +272,8 @@ func TestReportConversationWaitsForALateConversation(t *testing.T) {
 	var mu sync.Mutex
 	var captured []conversation.Capture
 	r := &Runner{
-		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		loginLookup: noHostLogin,
 		conversationReporter: func(_ context.Context, _ string, c conversation.Capture) {
 			mu.Lock()
 			captured = append(captured, c)
@@ -353,5 +360,183 @@ func TestAutoFallbackDowngradesTheStatusOutcome(t *testing.T) {
 	if got == nil || got.Mode != conversation.ModeLossy || got.ConversationID != "" || len(got.Reasons) != 1 ||
 		got.Reasons[0].Code != conversation.ReasonHarnessResumeUnconfirmed {
 		t.Fatalf("status outcome = %+v, want lossy with harness_resume_unconfirmed", got)
+	}
+}
+
+// noHostLogin is a login lookup with no host login, so tests never read
+// the real host's login files.
+func noHostLogin() (func(string) string, string) {
+	return func(string) string { return "" }, "/nonexistent"
+}
+
+// codexLoginAt is a login lookup whose CODEX_HOME is home.
+func codexLoginAt(home string) func() (func(string) string, string) {
+	return func() (func(string) string, string) {
+		return func(k string) string {
+			if k == "CODEX_HOME" {
+				return home
+			}
+			return ""
+		}, "/nonexistent"
+	}
+}
+
+// TestResumeNativelyComparesTheLoginAccount pins the D11 same-account
+// rule at the successor: the host login's ACCOUNT must be the recorded
+// one. Another account logged into the same folder is refused as a
+// mismatch, and a login that names no account is refused as unverified.
+func TestResumeNativelyComparesTheLoginAccount(t *testing.T) {
+	t.Parallel()
+	recordedHome := t.TempDir()
+	writeTestCodexLogin(t, recordedHome, "acct-a")
+	getenv, home := codexLoginAt(recordedHome)()
+	recorded := conversation.CredentialFor(conversation.HarnessCodex, nil, getenv, home)
+	tests := []struct {
+		name    string
+		account string // "" writes a login that names no account
+		want    string // "" resumes
+	}{
+		{name: "same account resumes", account: "acct-a"},
+		{name: "another account in the same folder is refused", account: "acct-b", want: conversation.ReasonCredentialMismatch},
+		{name: "an unidentifiable login is refused", want: conversation.ReasonCredentialUnverified},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			writeTestCodexLogin(t, home, tc.account)
+			inner, err := stub.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider := &resumeFakeProvider{Provider: inner}
+			r := &Runner{logger: slog.New(slog.NewTextHandler(io.Discard, nil)), loginLookup: codexLoginAt(home)}
+			qw := QueuedWork{NativeResume: &agent.NativeResume{
+				PredecessorSessionID: "pred", Harness: conversation.HarnessCodex, ConversationID: "thread-1", StagedPath: "/staged",
+				Strict: true, ExpectedCredentialKind: recorded.Kind, ExpectedCredentialFingerprint: recorded.Fingerprint,
+			}}
+			handle, err := r.resumeNatively(context.Background(), provider, agent.Spec{}, qw)
+			if handle != nil {
+				defer func() { _ = handle.Stop(context.Background()) }()
+			}
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("resume refused: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrNativeResumeRefused) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want a %s refusal", err, tc.want)
+			}
+		})
+	}
+}
+
+// writeTestCodexLogin writes a codex login naming account (or no account).
+func writeTestCodexLogin(t *testing.T, home, account string) {
+	t.Helper()
+	data := `{"tokens":{"access_token":"secret"}}`
+	if account != "" {
+		data = `{"tokens":{"access_token":"secret","account_id":"` + account + `"}}`
+	}
+	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ptyHandle is an interactive handle: it reports no OnProcessSpawned but
+// knows its harness process (agent.HarnessProcess).
+type ptyHandle struct {
+	lateHandle
+	pid int
+}
+
+func (h *ptyHandle) HarnessPID() int { return h.pid }
+
+// TestInteractiveCaptureRecordsTheHarnessProcess pins the evidence a host
+// needs to prove a restart-killed interactive session dead: the capture
+// records the PTY harness's pid and the OS start identity pinned while it
+// ran, even though the conversation resolves later.
+func TestInteractiveCaptureRecordsTheHarnessProcess(t *testing.T) {
+	t.Parallel()
+	inner, err := stub.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	self, err := sessionshim.Self()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var captured []conversation.Capture
+	r := &Runner{
+		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		loginLookup: noHostLogin,
+		conversationReporter: func(_ context.Context, _ string, c conversation.Capture) {
+			mu.Lock()
+			captured = append(captured, c)
+			mu.Unlock()
+		},
+	}
+	h := &ptyHandle{pid: self.PID}
+	qw := QueuedWork{}
+	qw.SessionID = "pty"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.reportConversation(ctx, inner, agent.Spec{}, qw, h, 0, nil)
+	h.learn("thread-pty")
+	r.finishConversationCapture("pty")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 1 {
+		t.Fatalf("captures = %+v, want one", captured)
+	}
+	c := captured[0]
+	if c.HarnessPID != self.PID || c.HarnessStartedAt != self.StartedAt || c.HarnessStartTicks != self.StartTicks || c.HarnessBootID != self.BootID {
+		t.Fatalf("capture process = pid %d started %d ticks %d boot %q; want %+v",
+			c.HarnessPID, c.HarnessStartedAt, c.HarnessStartTicks, c.HarnessBootID, self)
+	}
+}
+
+// homeHandle resolves its conversation in a given codex home.
+type homeHandle struct {
+	agent.Handle
+	home string
+}
+
+func (h *homeHandle) ResolveConversation() (string, agent.ConversationState, bool) {
+	return "thread-home", agent.ConversationState{Kind: conversation.StateKindCodexHome, Path: h.home}, true
+}
+
+// TestCaptureRecordsTheSessionsOwnAccount pins the capture credential: the
+// account in the session's own login link, not the host slot's current
+// login (which another account may hold by now).
+func TestCaptureRecordsTheSessionsOwnAccount(t *testing.T) {
+	t.Parallel()
+	inner, err := stub.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionHome, hostHome := t.TempDir(), t.TempDir()
+	writeTestCodexLogin(t, sessionHome, "acct-session")
+	writeTestCodexLogin(t, hostHome, "acct-host")
+	var captured []conversation.Capture
+	r := &Runner{
+		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		loginLookup: codexLoginAt(hostHome),
+		conversationReporter: func(_ context.Context, _ string, c conversation.Capture) {
+			captured = append(captured, c)
+		},
+	}
+	qw := QueuedWork{}
+	qw.SessionID = "own"
+	provider := &resumeFakeProvider{Provider: inner} // a codex harness
+	r.reportConversation(context.Background(), provider, agent.Spec{}, qw, &homeHandle{home: sessionHome}, 0, nil)
+	if len(captured) != 1 {
+		t.Fatalf("captures = %+v, want one", captured)
+	}
+	want := conversation.LoginFileCredential(conversation.HarnessCodex, filepath.Join(sessionHome, "auth.json"))
+	if !want.Known() || captured[0].Credential != want {
+		t.Fatalf("captured credential = %+v, want the session home's account %+v", captured[0].Credential, want)
 	}
 }
