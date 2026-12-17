@@ -10,6 +10,16 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.35 — 2026-12-17
+
+### Features
+
+- Apply service speed on the claude and pi harnesses
+
+### Fixes
+
+- Drain never terminates sessions unless a deadline is requested
+
 ## v0.73.34 — 2026-12-17
 
 ### Features
