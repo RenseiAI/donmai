@@ -182,6 +182,8 @@ func (h *sessionShimSuccessorHold) options(rec sessionshim.Record) sessionshim.H
 // it was in flight — a local cancel, for one.
 func (h *sessionShimSuccessorHold) holdOne(rec sessionshim.Record, initial bool) {
 	id := rec.Identity()
+	h.d.shims.holdExchanges.Add(1)
+	defer h.d.shims.holdExchanges.Add(-1)
 	ctx, cancel := context.WithTimeout(h.d.shims.recoveryCtx, sessionshim.DefaultKeepAliveTimeout)
 	defer cancel()
 	result, err := sessionshim.HoldOrphan(ctx, rec, h.options(rec))

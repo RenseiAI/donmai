@@ -122,7 +122,11 @@ func (p *successorPlane) resolver(controller string) func() (SessionShimCarrierP
 
 // successorFixture is the released host: shims, registry, clock and plane.
 type successorFixture struct {
-	t           *testing.T
+	t *testing.T
+	// daemons are the successors under test; the driver holds the clock
+	// still while any of them has a hold exchange in flight.
+	daemonsMu   sync.Mutex
+	daemons     []*Daemon
 	clock       *fakeclock.Clock
 	plane       *successorPlane
 	dir         string
@@ -218,7 +222,22 @@ func (f *successorFixture) newDaemon(controller string) *Daemon {
 	d.shims.setSessionShimClock(f.clock.Now, f.clock.After)
 	d.shims.readinessJitter = func(delay time.Duration) time.Duration { return delay }
 	f.t.Cleanup(func() { _ = d.Stop(context.Background()) })
+	f.daemonsMu.Lock()
+	f.daemons = append(f.daemons, d)
+	f.daemonsMu.Unlock()
 	return d
+}
+
+// exchanging reports whether any successor has a hold exchange in flight.
+func (f *successorFixture) exchanging() bool {
+	f.daemonsMu.Lock()
+	defer f.daemonsMu.Unlock()
+	for _, d := range f.daemons {
+		if d.shims.holdExchanges.Load() > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // drive advances the shared clock one simulated second every few real
@@ -232,8 +251,13 @@ func (f *successorFixture) drive(stop <-chan struct{}) <-chan struct{} {
 			select {
 			case <-stop:
 				return
-			case <-time.After(4 * time.Millisecond):
-				f.clock.Advance(time.Second)
+			case <-time.After(6 * time.Millisecond):
+				// A hold exchange is a real socket round trip; simulated
+				// time stands still until it lands, as it effectively
+				// does against a real deadline.
+				if !f.exchanging() {
+					f.clock.Advance(time.Second)
+				}
 			}
 		}
 	}()

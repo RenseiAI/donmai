@@ -1606,6 +1606,10 @@ type sessionShimState struct {
 	// by mu. See session_shim_successor_hold.go.
 	pendingHolds  map[sessionshim.Identity]sessionShimPendingHold
 	successorHold *sessionShimSuccessorHold
+	// holdExchanges counts hold exchanges in flight. Production never reads
+	// it; a test driving a fake clock holds time still while one runs, so a
+	// slow socket round trip cannot age a fake deadline past it.
+	holdExchanges atomic.Int32
 	// readinessJitter, when set, replaces the random jitter on the startup
 	// readiness backoff. Nil in every production daemon.
 	readinessJitter func(time.Duration) time.Duration
