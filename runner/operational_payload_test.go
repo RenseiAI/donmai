@@ -187,8 +187,11 @@ func TestOperationalPayloadProjectionClassifiesEveryQueuedWorkField(t *testing.T
 		"DeferFailureTransition": "daemon-runtime",
 		// NativeResume is the host's own launch input for a successor (the
 		// staged copy of a predecessor's retained conversation, set by the
-		// daemon's resume route), never part of the admitted intent.
-		"NativeResume": "daemon-runtime",
+		// daemon's resume route), never part of the admitted intent;
+		// ResumeBriefing is the daemon's lossy-continuation seed from the
+		// same route.
+		"NativeResume":   "daemon-runtime",
+		"ResumeBriefing": "daemon-runtime",
 	}
 	typeOfQueuedWork := reflect.TypeOf(QueuedWork{})
 	for index := 0; index < typeOfQueuedWork.NumField(); index++ {
