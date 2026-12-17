@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/runtime/conversation"
+
 	"github.com/spf13/cobra"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -2899,5 +2901,25 @@ func TestDetailToQueuedWork_CoordinationGuidanceForwarded(t *testing.T) {
 	}
 	if qw.CoordinationGuidance != "guidance fixture" {
 		t.Errorf("CoordinationGuidance = %q", qw.CoordinationGuidance)
+	}
+}
+
+// TestPostSessionRunning_CarriesTheResumeOutcome pins the eager running
+// post of a successor: it carries the session's resumeOutcome.
+func TestPostSessionRunning_CarriesTheResumeOutcome(t *testing.T) {
+	var got struct {
+		ResumeOutcome *conversation.StatusOutcome `json:"resumeOutcome"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	conversation.SetStatusOutcome("sess-run-resumed", &conversation.StatusOutcome{Mode: conversation.ModeNative, Reasons: []conversation.Reason{}, ConversationID: "thread-1"})
+	defer conversation.SetStatusOutcome("sess-run-resumed", nil)
+	postSessionRunning(context.Background(), &http.Client{Timeout: 2 * time.Second},
+		quietLogger(), srv.URL, "sess-run-resumed", "wkr_run", "")
+	if got.ResumeOutcome == nil || got.ResumeOutcome.Mode != conversation.ModeNative || got.ResumeOutcome.ConversationID != "thread-1" {
+		t.Fatalf("resumeOutcome = %+v, want native on thread-1", got.ResumeOutcome)
 	}
 }

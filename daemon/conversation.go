@@ -85,6 +85,8 @@ func (d *Daemon) finalizeConversation(id, status, reason string) {
 	retention := d.conversationRetention()
 	if out, ok := store.ResumeOutcomeOf(id); ok && out.RetentionDays != nil {
 		retention = SessionConversationConfig{RetentionDays: out.RetentionDays}.RetentionPeriod()
+	} else if days, ok := store.RetentionDaysOf(id); ok {
+		retention = SessionConversationConfig{RetentionDays: &days}.RetentionPeriod()
 	}
 	rec, found, err := store.Finalize(id, status, reason, time.Now(), retention)
 	if err != nil {
@@ -812,4 +814,59 @@ func cloneResumeDirective(in *ResumeDirective) *ResumeDirective {
 		out.Adopt = &adopt
 	}
 	return &out
+}
+
+// cloneDays copies an optional day count.
+func cloneDays(in *int) *int {
+	if in == nil {
+		return nil
+	}
+	days := *in
+	return &days
+}
+
+// recordHarnessStateRetention keeps the work item's
+// harnessStateRetentionDays for the session, read when it ends.
+func (d *Daemon) recordHarnessStateRetention(spec SessionSpec) {
+	if spec.HarnessStateRetentionDays == nil {
+		return
+	}
+	store := d.conversationStore()
+	if store == nil {
+		return
+	}
+	if err := store.PutRetentionDays(spec.SessionID, *spec.HarnessStateRetentionDays); err != nil {
+		slog.Warn("daemon: harness state retention not recorded", "session_id", spec.SessionID, "err", err) //nolint:gosec // G706: structured slog handler escapes values.
+	}
+}
+
+// errClaimTargetsAnotherHost releases a claim pinned to another host.
+var errClaimTargetsAnotherHost = errors.New("claim targets another worker host")
+
+// targetHostAdmission refuses a work item pinned to another host, when
+// this host knows its own worker host id. A host that cannot name itself
+// leaves the pin to the control plane that applied it.
+func (d *Daemon) targetHostAdmission(item PollWorkItem) error {
+	target := strings.TrimSpace(item.TargetWorkerHostID)
+	if target == "" {
+		return nil
+	}
+	self := d.workerHostIDFor(item.OrganizationID)
+	if self == "" || self == target {
+		return nil
+	}
+	return fmt.Errorf("%w: the item targets %s, this host is %s", errClaimTargetsAnotherHost, target, self)
+}
+
+// workerHostIDFor is this host's stable worker host id for orgID, or ""
+// when it has none. A test seam overrides it.
+func (d *Daemon) workerHostIDFor(orgID string) string {
+	if d.opts.workerHostID != nil {
+		return d.opts.workerHostID(orgID)
+	}
+	id, err := d.sessionShimHostID(context.Background(), orgID)
+	if err != nil {
+		return ""
+	}
+	return id
 }

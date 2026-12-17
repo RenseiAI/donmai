@@ -180,6 +180,8 @@ type Options struct {
 	// home must live under (default: the user's home and temp directories)
 	// in tests.
 	conversationAdoptRoots []string
+	// workerHostID replaces this host's worker host id lookup in tests.
+	workerHostID func(orgID string) string
 
 	// TempJanitor reclaims the temp artefacts probes, harness sessions and
 	// the runner record under the system temp folder (tempown owner-tagged
@@ -3383,6 +3385,9 @@ func (d *Daemon) handlePollWorkItem(item PollWorkItem, orchestratorURL string) e
 	// A snapshot that turned exhausted after the request left still refuses
 	// here, before reserve or spawn, through the existing rejection/NACK
 	// branch, the sole release call.
+	if hostErr := d.targetHostAdmission(item); hostErr != nil {
+		return d.nackRejectedClaim(item, hostErr, orchestratorURL)
+	}
 	if quotaErr := d.quotaClaimAdmission(spec); quotaErr != nil {
 		return d.nackRejectedClaim(item, quotaErr, orchestratorURL)
 	}
@@ -3730,10 +3735,16 @@ func (d *Daemon) acceptWorkWithDetail(spec SessionSpec, detail *SessionDetail, p
 		handle, err := d.acceptWorkAdmitted(spec, detail, permit)
 		if err != nil {
 			rollback()
+			return nil, err
 		}
-		return handle, err
+		d.recordHarnessStateRetention(spec)
+		return handle, nil
 	}
-	return d.acceptWorkAdmitted(spec, detail, permit)
+	handle, err := d.acceptWorkAdmitted(spec, detail, permit)
+	if err == nil {
+		d.recordHarnessStateRetention(spec)
+	}
+	return handle, err
 }
 
 // acceptWorkAdmitted is the ordinary admission, after any resume directive

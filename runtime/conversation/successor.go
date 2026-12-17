@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -15,6 +16,8 @@ const (
 	successorFileName = "successor"
 	// resumeFileName holds a successor's resume outcome.
 	resumeFileName = "resume.json"
+	// retentionFileName holds a session's retention override in days.
+	retentionFileName = "retention-days"
 )
 
 // ReasonPredecessorAlreadyResumed reports a predecessor that another
@@ -149,4 +152,39 @@ func (s *Store) DiscardSession(id string) {
 	s.mu.Lock()
 	_ = os.RemoveAll(dir)
 	s.mu.Unlock()
+}
+
+// PutRetentionDays records how long the session's conversation is retained
+// after it ends, overriding the host's configured period.
+func (s *Store) PutRetentionDays(id string, days int) error {
+	dir, err := s.sessionDir(id)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.MkdirAll(dir, dirMode); err != nil {
+		return fmt.Errorf("conversation: create session dir: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, retentionFileName), []byte(strconv.Itoa(days)), fileMode); err != nil {
+		return fmt.Errorf("conversation: write retention: %w", err)
+	}
+	return nil
+}
+
+// RetentionDaysOf reads a session's retention override, if one was set.
+func (s *Store) RetentionDaysOf(id string) (int, bool) {
+	dir, err := s.sessionDir(id)
+	if err != nil {
+		return 0, false
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, retentionFileName)) //nolint:gosec // G304: this store's own root joined with a validated session id.
+	if err != nil {
+		return 0, false
+	}
+	days, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return 0, false
+	}
+	return days, true
 }

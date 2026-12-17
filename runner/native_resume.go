@@ -116,6 +116,11 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 		}
 		if nr := qw.NativeResume; nr != nil {
 			c.ResumedFrom, c.ResumeReasons = resumeOutcome(*nr, id, resumeErr)
+			if resumeErr == nil && len(c.ResumeReasons) > 0 {
+				// Started, but on another conversation: the status posts
+				// report the session as lossy from here on.
+				conversation.DowngradeStatusOutcome(qw.SessionID, c.ResumeReasons[0])
+			}
 		}
 		return c
 	}

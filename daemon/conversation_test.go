@@ -636,7 +636,7 @@ func TestHandlePollWorkItemReportsResumeRefusalTerminal(t *testing.T) {
 func TestPollItemCarriesTheResumeDirective(t *testing.T) {
 	t.Parallel()
 	var item PollWorkItem
-	raw := `{"sessionId":"s","resume":{"predecessorSessionId":"pred","mode":"native","conversationId":"thread-1","retentionDays":7,"prompt":"go on"}}`
+	raw := `{"sessionId":"s","targetWorkerHostId":"host-a","harnessStateRetentionDays":9,"resume":{"predecessorSessionId":"pred","mode":"native","conversationId":"thread-1","retentionDays":7,"prompt":"go on"}}`
 	if err := json.Unmarshal([]byte(raw), &item); err != nil {
 		t.Fatal(err)
 	}
@@ -644,6 +644,9 @@ func TestPollItemCarriesTheResumeDirective(t *testing.T) {
 	if spec.Resume == nil || spec.Resume.PredecessorSessionID != "pred" || spec.Resume.Mode != "native" ||
 		spec.Resume.ConversationID != "thread-1" || spec.Resume.RetentionDays == nil || *spec.Resume.RetentionDays != 7 || spec.Resume.Prompt != "go on" {
 		t.Fatalf("spec resume = %+v", spec.Resume)
+	}
+	if item.TargetWorkerHostID != "host-a" || spec.HarnessStateRetentionDays == nil || *spec.HarnessStateRetentionDays != 9 {
+		t.Errorf("target host %q, harness state retention %v; want host-a and 9", item.TargetWorkerHostID, spec.HarnessStateRetentionDays)
 	}
 	if spec.Resume == item.Resume || spec.Resume.RetentionDays == item.Resume.RetentionDays {
 		t.Error("the spec aliases the work item's directive")
@@ -837,5 +840,86 @@ func TestAdoptCodexStateRefusesAHomeOutsideTheRoots(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, "auth.json")); err != nil {
 		t.Errorf("a refused adoption touched the home: %v", err)
+	}
+}
+
+// TestWorkItemHarnessStateRetention pins harnessStateRetentionDays: a
+// session with no resume directive keeps its conversation for the work
+// item's period, and a directive's own retentionDays wins over it.
+func TestWorkItemHarnessStateRetention(t *testing.T) {
+	t.Parallel()
+	d := newConversationDaemon(t)
+	store := d.conversationStore()
+	five, two := 5, 2
+	d.recordHarnessStateRetention(SessionSpec{SessionID: "plain", HarnessStateRetentionDays: &five})
+	d.recordHarnessStateRetention(SessionSpec{SessionID: "directed", HarnessStateRetentionDays: &five})
+	if err := store.PutResumeOutcome("directed", conversation.ResumeOutcome{PredecessorSessionID: "pred", RetentionDays: &two}); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]time.Duration{"plain": 5 * 24 * time.Hour, "directed": 2 * 24 * time.Hour} {
+		if _, err := store.Capture(id, codexConversationFixture(t), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		d.finalizeConversation(id, conversation.EndStatusEnded, "")
+		rec, _, err := store.Get(id)
+		if err != nil || rec.RetainUntil == nil {
+			t.Fatalf("%s: record = %+v, %v", id, rec, err)
+		}
+		if got := time.Until(*rec.RetainUntil); got > want+time.Hour || got < want-time.Hour {
+			t.Errorf("%s: retained for %v, want %v", id, got, want)
+		}
+	}
+}
+
+// TestTargetWorkerHostAdmission pins targetWorkerHostId: a host that knows
+// its own id releases a claim pinned to another; a matching or unknown host
+// keeps it.
+func TestTargetWorkerHostAdmission(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, self, target string
+		wantRefused        bool
+	}{
+		{name: "pinned here", self: "host-a", target: "host-a"},
+		{name: "pinned elsewhere", self: "host-a", target: "host-b", wantRefused: true},
+		{name: "not pinned", self: "host-a"},
+		{name: "host cannot name itself", target: "host-b"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			self := tc.self
+			d := New(Options{ConversationDir: t.TempDir(), workerHostID: func(string) string { return self }})
+			err := d.targetHostAdmission(PollWorkItem{SessionID: "s", TargetWorkerHostID: tc.target})
+			if refused := errors.Is(err, errClaimTargetsAnotherHost); refused != tc.wantRefused {
+				t.Fatalf("err = %v, want refused %v", err, tc.wantRefused)
+			}
+		})
+	}
+}
+
+// TestHandlePollWorkItemReleasesAClaimPinnedElsewhere pins the poll path:
+// a work item pinned to another host is NACKed before anything starts.
+func TestHandlePollWorkItemReleasesAClaimPinnedElsewhere(t *testing.T) {
+	orchestrator := &recordingOrchestrator{}
+	server := httptest.NewServer(orchestrator.handler(t))
+	t.Cleanup(server.Close)
+	d := startClaimGateDaemon(t, &stubClaimGateProvider{})
+	d.opts.ConversationDir = t.TempDir()
+	d.opts.workerHostID = func(string) string { return "host-a" }
+	d.mu.Lock()
+	d.workerID, d.jwt = "worker-pin", "runtime-pin"
+	d.mu.Unlock()
+	item := PollWorkItem{SessionID: "pinned-elsewhere", IssueID: "issue-1", IssueIdentifier: "PN-1", Priority: 1, QueuedAt: 1, TargetWorkerHostID: "host-b"}
+	if err := d.handlePollWorkItem(item, server.URL); !errors.Is(err, errClaimTargetsAnotherHost) {
+		t.Fatalf("handlePollWorkItem err = %v, want errClaimTargetsAnotherHost", err)
+	}
+	orchestrator.mu.Lock()
+	defer orchestrator.mu.Unlock()
+	if orchestrator.nacks != 1 {
+		t.Fatalf("nacks = %d, want 1", orchestrator.nacks)
+	}
+	if len(d.ActiveSessions()) != 0 {
+		t.Fatal("a claim pinned elsewhere started a session")
 	}
 }

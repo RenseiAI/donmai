@@ -90,6 +90,14 @@ type PollWorkItem struct {
 	// Resume, when set, starts the claimed session as the successor of
 	// an ended one on this host (see ResumeDirective).
 	Resume *ResumeDirective `json:"resume,omitempty"`
+	// TargetWorkerHostID pins the claim to one host (a resume's retained
+	// state lives on one host only). A host that knows its own id and is
+	// not the target releases the claim.
+	TargetWorkerHostID string `json:"targetWorkerHostId,omitempty"`
+	// HarnessStateRetentionDays is how long the session's harness
+	// conversation state is retained after it ends. A resume directive's
+	// own retentionDays wins; absent both, the host's configured period.
+	HarnessStateRetentionDays *int `json:"harnessStateRetentionDays,omitempty"`
 	// MaxDuration is the legacy top-level session-duration cap in seconds.
 	// It is NOT enforced directly: PollItemToSessionDetail backfills it
 	// into StageBudget (the enforced cap) when no explicit nested
@@ -1501,30 +1509,31 @@ func PollItemToSessionSpec(item PollWorkItem, projects []ProjectConfig) SessionS
 	credentialRequirements, harness, servingHost := pollItemCredentialMetadata(item)
 	modelAuthor, endpointOperator, protocol, endpointSurface := pollItemDisplayAxes(item)
 	spec := SessionSpec{
-		SessionID:              item.SessionID,
-		AgentCardID:            item.AgentCardID,
-		AgentCardName:          item.AgentCardName,
-		OrganizationID:         item.OrganizationID,
-		ProjectID:              item.ProjectID,
-		RepositoryID:           item.RepositoryID,
-		Repository:             repo,
-		RepositoryDeclaration:  item.RepositoryDeclaration,
-		WorkareaMode:           item.WorkareaMode,
-		ParentWorkareaID:       item.ParentWorkareaID,
-		RepositoryFilter:       item.RepositoryFilter,
-		CacheSeedID:            item.CacheSeedID,
-		RequiresRepository:     item.RequiresRepository,
-		Ref:                    item.Ref,
-		Resources:              item.Resources,
-		Env:                    item.Env,
-		Resume:                 cloneResumeDirective(item.Resume),
-		CredentialRequirements: credentialRequirements,
-		Harness:                harness,
-		ServingHost:            servingHost,
-		EndpointSurface:        endpointSurface,
-		ModelAuthor:            modelAuthor,
-		EndpointOperator:       endpointOperator,
-		Protocol:               protocol,
+		SessionID:                 item.SessionID,
+		AgentCardID:               item.AgentCardID,
+		AgentCardName:             item.AgentCardName,
+		OrganizationID:            item.OrganizationID,
+		ProjectID:                 item.ProjectID,
+		RepositoryID:              item.RepositoryID,
+		Repository:                repo,
+		RepositoryDeclaration:     item.RepositoryDeclaration,
+		WorkareaMode:              item.WorkareaMode,
+		ParentWorkareaID:          item.ParentWorkareaID,
+		RepositoryFilter:          item.RepositoryFilter,
+		CacheSeedID:               item.CacheSeedID,
+		RequiresRepository:        item.RequiresRepository,
+		Ref:                       item.Ref,
+		Resources:                 item.Resources,
+		Env:                       item.Env,
+		Resume:                    cloneResumeDirective(item.Resume),
+		HarnessStateRetentionDays: cloneDays(item.HarnessStateRetentionDays),
+		CredentialRequirements:    credentialRequirements,
+		Harness:                   harness,
+		ServingHost:               servingHost,
+		EndpointSurface:           endpointSurface,
+		ModelAuthor:               modelAuthor,
+		EndpointOperator:          endpointOperator,
+		Protocol:                  protocol,
 		// ── P3 narrow-only gate inputs (ADR-2026-06-06 §5.3) ─────────────
 		// Copied through (NOT enforced) so the embedder's OnPreSpawn closure
 		// has everything access.ResolveMachineCell needs. WorkType + Mode are

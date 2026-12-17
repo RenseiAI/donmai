@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/RenseiAI/donmai/runtime/conversation"
+
 	"github.com/spf13/cobra"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -729,6 +731,13 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 	// discards the conflict at debug; postSessionRunning below treats a 409
 	// on its own retries as "an earlier attempt landed" for the same
 	// reason).
+	// A successor's resume outcome, as the daemon decided it at claim, rides
+	// every status post of this session from the first one on; the runner
+	// downgrades it if the harness does not confirm the resume.
+	if detail != nil && detail.Resume != nil {
+		conversation.SetStatusOutcome(sessionID, detail.Resume.Status())
+		defer conversation.SetStatusOutcome(sessionID, nil)
+	}
 	if admissionErr == nil {
 		runningToken := detail.AuthToken
 		if opts.localRuntime {
@@ -896,10 +905,16 @@ func postSessionRunning(ctx context.Context, client *http.Client, logger *slog.L
 	if logger == nil {
 		logger = slog.Default()
 	}
-	body, err := json.Marshal(map[string]string{
+	running := map[string]any{
 		"status":   "running",
 		"workerId": workerID,
-	})
+	}
+	// A successor's resume outcome rides every status post (see
+	// conversation.StatusOutcome).
+	if outcome := conversation.StatusOutcomeFor(sessionID); outcome != nil {
+		running["resumeOutcome"] = outcome
+	}
+	body, err := json.Marshal(running)
 	if err != nil {
 		logger.Debug("agent run: status=running marshal failed", "sessionId", sessionID, "err", err)
 		return

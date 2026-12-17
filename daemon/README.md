@@ -640,7 +640,9 @@ sessionConversation:
   retentionDays: 30   # default; 0 or absent = 30, negative keeps nothing past the next sweep
 ```
 
-The same period bounds how long the codex orphan sweep keeps a private
+A polled work item's `harnessStateRetentionDays` sets the period for that
+session (a resume directive's own `retentionDays` wins over it). The
+configured period bounds how long the codex orphan sweep keeps a private
 `CODEX_HOME` that holds session state. An hourly sweep removes records past
 retention, and closes as `failed` a record that never saw an end when this
 host can prove the harness process is gone. Without that proof the record
@@ -686,7 +688,14 @@ claim). For a native launch the daemon copies (never moves) the retained
 conversation into the successor's staging directory and sets
 `detail.nativeResume`; the successor's adapter copies it into its own fresh
 home and resumes the conversation by id, with the directive's `prompt` as
-the first new user turn. The outcome (`requestedMode`, `mode`, `reasons`,
+the first new user turn (it is delivered only that way; without one the
+session's ordinary prompt stands). A work item's `targetWorkerHostId` pins
+the claim to one host: a host that knows its worker host id and is not the
+target NACKs it. Every status post the session makes (the running posts
+and the terminal one) carries `resumeOutcome: {mode, reasons[{code,
+message}], conversationId?}`, so a control plane that dropped an early
+report still learns it; a harness that does not confirm the resume turns
+it into `lossy` with `harness_resume_unconfirmed`. The outcome (`requestedMode`, `mode`, `reasons`,
 `conversationId`, `predecessorSessionId`) is on the session's detail
 (`GET /api/daemon/sessions/<id>`, field `resume`) and on its conversation
 view (`resume`; the predecessor's view names `resumedBy`). The runner checks

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"sync/atomic"
 
+	"github.com/RenseiAI/donmai/runtime/conversation"
+
 	"github.com/RenseiAI/donmai/agent"
 )
 
@@ -40,6 +42,10 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 			return handle, nil
 		}
 		resumeErr = err
+		conversation.DowngradeStatusOutcome(qw.SessionID, conversation.Reason{
+			Code:    conversation.ReasonHarnessResumeUnconfirmed,
+			Message: "the harness did not start the resume; the session runs a fresh conversation",
+		})
 		if qw.NativeResume.Strict {
 			return nil, err
 		}

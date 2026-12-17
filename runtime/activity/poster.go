@@ -16,6 +16,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/RenseiAI/donmai/runtime/conversation"
+
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/agent/present"
 )
@@ -638,10 +640,16 @@ func (p *Poster) maybePostRunning(ctx context.Context) {
 		return
 	}
 	creds := p.cfg.credentials(ctx)
-	body, err := json.Marshal(map[string]string{
+	running := map[string]any{
 		"status":   "running",
 		"workerId": creds.WorkerID,
-	})
+	}
+	// A successor's resume outcome rides every status post (see
+	// conversation.StatusOutcome).
+	if outcome := conversation.StatusOutcomeFor(p.cfg.SessionID); outcome != nil {
+		running["resumeOutcome"] = outcome
+	}
+	body, err := json.Marshal(running)
 	if err != nil {
 		p.cfg.logger().Debug("status=running marshal failed",
 			"sessionId", p.cfg.SessionID, "err", err)

@@ -187,6 +187,9 @@ type SessionSpec struct {
 	// Resume, when set, starts this session as the successor of an ended
 	// one (see ResumeDirective). Applied at admission.
 	Resume *ResumeDirective `json:"resume,omitempty"`
+	// HarnessStateRetentionDays is how long the session's harness
+	// conversation state is retained after it ends (see PollWorkItem).
+	HarnessStateRetentionDays *int `json:"harnessStateRetentionDays,omitempty"`
 
 	// ServingHost is the resolved model-serving location copied opaquely for
 	// spawn-time routing and credential validation.

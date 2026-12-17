@@ -328,3 +328,30 @@ func TestNativeResumePromptIsTheFirstNewTurn(t *testing.T) {
 		})
 	}
 }
+
+// TestAutoFallbackDowngradesTheStatusOutcome pins the status posts after an
+// auto resume the harness did not start: the session reports lossy with
+// harness_resume_unconfirmed from then on.
+func TestAutoFallbackDowngradesTheStatusOutcome(t *testing.T) {
+	t.Parallel()
+	inner, err := stub.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &resumeFakeProvider{Provider: inner, resumeErr: errors.New("thread not found")}
+	r := &Runner{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	qw := QueuedWork{NativeResume: &agent.NativeResume{PredecessorSessionID: "pred", Harness: "codex", ConversationID: "thread-1", StagedPath: "/staged"}}
+	qw.SessionID = "succ-downgrade"
+	conversation.SetStatusOutcome(qw.SessionID, &conversation.StatusOutcome{Mode: conversation.ModeNative, Reasons: []conversation.Reason{}, ConversationID: "thread-1"})
+	t.Cleanup(func() { conversation.SetStatusOutcome(qw.SessionID, nil) })
+	handle, err := r.spawnWithRetry(context.Background(), provider, agent.Spec{}, qw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = handle.Stop(context.Background()) }()
+	got := conversation.StatusOutcomeFor(qw.SessionID)
+	if got == nil || got.Mode != conversation.ModeLossy || got.ConversationID != "" || len(got.Reasons) != 1 ||
+		got.Reasons[0].Code != conversation.ReasonHarnessResumeUnconfirmed {
+		t.Fatalf("status outcome = %+v, want lossy with harness_resume_unconfirmed", got)
+	}
+}
