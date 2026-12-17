@@ -7,7 +7,7 @@ import (
 	"github.com/RenseiAI/donmai/attachwire"
 )
 
-// room is the single-room state of the stub relay: a bounded seq-keyed ring of
+// room is the state of one stub-relay room: a bounded seq-keyed ring of
 // host frames, the host-leg binding (epoch CAS + jti carrier-switch), the
 // trivial single-driver pen, and a broadcast channel that wakes viewer
 // goroutines on every change. It is mechanism only — the real relay's policy
@@ -47,6 +47,27 @@ type room struct {
 	batchSeen  map[string]int64 // batchId → ack (§ 14 idempotency)
 
 	members map[string]member
+
+	// lost is set by loseRing (a restart that kept the room but not its ring)
+	// and cleared by the first accepted host gap declaration.
+	lost bool
+	// ignoreGaps makes acceptGap refuse every declaration (a persistently
+	// failing relay).
+	ignoreGaps bool
+	// withholdGapAck accepts WSS gap declarations without the
+	// snapshot_request acknowledgement.
+	withholdGapAck bool
+	// gaps records every accepted host gap declaration, in order.
+	gaps []DeclaredGap
+}
+
+// DeclaredGap is one host gap declaration a room accepted: host seqs From..To
+// (inclusive) will never be sent, and the stream continues at To+1. From > To
+// records a declaration that turned out to cover nothing (the room already
+// held everything before the host's restart point).
+type DeclaredGap struct {
+	From, To uint64
+	Lane     string // "wss" or "degraded"
 }
 
 type member struct {
@@ -203,6 +224,64 @@ func (r *room) wipe() (hostCancel context.CancelFunc) {
 
 	r.signalLocked()
 	return hostCancel
+}
+
+// loseRing drops the ring bytes but keeps the room (epoch, durable
+// high-water), marks the room as waiting for a gap declaration, and returns the
+// bound host leg's cancel (nil if none) for the caller to invoke unlocked.
+func (r *room) loseRing() (hostCancel context.CancelFunc) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	hostCancel = r.hostCancel
+	r.ring = nil
+	r.ringBase = 0
+	r.finalSnapshot = nil
+	r.lastSnapshotSeq = 0
+	r.lost = true
+	r.signalLocked()
+	return hostCancel
+}
+
+func (r *room) gapAckWithheld() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.withholdGapAck
+}
+
+func (r *room) ringLost() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lost
+}
+
+// acceptGap applies a host gap declaration from..to (see acceptGapLocked).
+func (r *room) acceptGap(from, to uint64, lane string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.acceptGapLocked(from, to, lane)
+}
+
+// acceptGapLocked treats from..to as a § 4.1 mid-epoch delivery gap: the ring
+// is truncated so no resume can replay across it, and the stream continues at
+// to+1 (head and the degraded ack move to to, never backward). It reports
+// false, changing nothing, when the room refuses gap declarations.
+func (r *room) acceptGapLocked(from, to uint64, lane string) bool {
+	if r.ignoreGaps {
+		return false
+	}
+	r.ring = nil
+	r.ringBase = 0
+	r.lastSnapshotSeq = 0
+	if to > r.head {
+		r.head = to
+	}
+	if int64(to) > r.hostAckSeq { //nolint:gosec // G115: host seq lives in the protocol varint domain
+		r.hostAckSeq = int64(to) //nolint:gosec // G115: host seq lives in the protocol varint domain
+	}
+	r.lost = false
+	r.gaps = append(r.gaps, DeclaredGap{From: from, To: to, Lane: lane})
+	r.signalLocked()
+	return true
 }
 
 // unbindHost releases the host binding if leg (identified by out) is still the

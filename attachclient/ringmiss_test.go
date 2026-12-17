@@ -12,14 +12,18 @@ import (
 	"github.com/RenseiAI/donmai/attachwire"
 )
 
-// This file pins the §13 ring-miss fix: a relay-state-loss stop (most commonly
-// a relay restart wiping its in-memory ring, § 13 "Relay restart ... every
-// viewer resume is a ring miss ... This is the designed repair path") must
-// RESET-AND-RETRY — a fresh re-attach with fromSeq 0 / no resume position —
-// and must NEVER surface as a terminal RunHost return. Before this fix, a
-// relay-sent error.code=ring-miss control (any carrier) and the degraded
-// lane's own rewind hitting an evicted local seq both produced a terminal
-// *RelayStopError, permanently blinding the session's viewers.
+// This file pins the §13 ring-miss handling: a relay-state-loss stop (most
+// commonly a relay restart wiping its in-memory ring, § 13 "Relay restart ...
+// every viewer resume is a ring miss ... This is the designed repair path")
+// must run a ring recovery — re-attach at the stream head with the missing
+// range declared and a fresh Snapshot (recovery.go) — and must NEVER surface as
+// a terminal RunHost return. Before the first fix, a relay-sent
+// error.code=ring-miss control (any carrier) and the degraded lane's own rewind
+// hitting an evicted local seq both produced a terminal *RelayStopError,
+// permanently blinding the session's viewers. Before the second, the reset
+// re-sent the whole local ring from fromSeq 0 with no gap declared, which a
+// restarted relay could not place, so it looped on ring-miss indefinitely
+// (recovery_test.go pins that).
 
 // TestDegradedPostRewindPastLocalRingIsResetNotTerminal pins the literal
 // production repro: the degraded lane's 409 rewind asks the host to resend
@@ -84,11 +88,11 @@ func TestDegradedPostRewindPastLocalRingIsResetNotTerminal(t *testing.T) {
 	}
 }
 
-// TestRingMissOnWSSResetsAndReattachesFresh proves a relay-sent
+// TestRingMissOnWSSRecoversAtHeadWithDeclaredGap proves a relay-sent
 // error.code=ring-miss control on the WSS lane never terminates RunHost: the
-// client resets its local resume position (fromSeq back to 0, i.e. no resume
-// position on the next attach) and recovers.
-func TestRingMissOnWSSResetsAndReattachesFresh(t *testing.T) {
+// client re-attaches at the current stream head (never re-sending history the
+// relay lost), declares the lost range, and recovers.
+func TestRingMissOnWSSRecoversAtHeadWithDeclaredGap(t *testing.T) {
 	h := startHost(t, attachtest.Config{}, func(c *HostConfig) {
 		c.RingMissRetryCeiling = 20 * time.Millisecond
 	})
@@ -118,24 +122,23 @@ func TestRingMissOnWSSResetsAndReattachesFresh(t *testing.T) {
 		t.Fatalf("client did not recover after WSS ring-miss reset (head=%d)", h.relay.Head())
 	}
 
-	// The reset re-attached with fromSeq 0 (no resume position) — a second
-	// fromSeq=0 subscribe call beyond the initial attach's own.
+	// The recovery re-attached at the head it held when the miss arrived
+	// (seq 1, "boot") and declared 1..1 as lost.
 	seqs := h.sess.SubscribeSeqs()
-	var zeros int
-	for _, s := range seqs {
-		if s == 0 {
-			zeros++
-		}
+	if len(seqs) < 2 || seqs[0] != 0 || seqs[1] != 1 {
+		t.Errorf("subscribeSeqs = %v, want [0 1 ...] (initial attach, then recovery at head 1)", seqs)
 	}
-	if zeros < 2 {
-		t.Errorf("subscribeSeqs = %v, want >= 2 fromSeq=0 calls (initial attach + fresh reset re-attach)", seqs)
+	gaps := h.relay.Room("room-1").DeclaredGaps()
+	if len(gaps) == 0 || gaps[0].From != 1 || gaps[0].To != 1 || gaps[0].Lane != "wss" {
+		t.Errorf("declared gaps = %+v, want first {From:1 To:1 Lane:wss}", gaps)
 	}
 }
 
-// TestRingMissOnDegradedSSEResetsWithoutResumeFrom is the degraded-lane
-// counterpart: a relay-sent ring-miss control on the host SSE-down leg must
-// reset-and-retry, re-attaching with NO resume position, never terminating.
-func TestRingMissOnDegradedSSEResetsWithoutResumeFrom(t *testing.T) {
+// TestRingMissOnDegradedSSERecoversAtHead is the degraded-lane counterpart: a
+// relay-sent ring-miss control on the host SSE-down leg must run a recovery
+// that re-attaches at the stream head with a fresh Snapshot, never
+// terminating.
+func TestRingMissOnDegradedSSERecoversAtHead(t *testing.T) {
 	h := startDegradedHost(t, attachtest.Config{}, func(c *HostConfig) {
 		c.RingMissRetryCeiling = 20 * time.Millisecond
 	})
@@ -163,23 +166,21 @@ func TestRingMissOnDegradedSSEResetsWithoutResumeFrom(t *testing.T) {
 	}
 
 	seqs := h.sess.SubscribeSeqs()
-	var zeros int
-	for _, s := range seqs {
-		if s == 0 {
-			zeros++
-		}
+	if len(seqs) < 2 || seqs[0] != 0 || seqs[1] != 1 {
+		t.Errorf("subscribeSeqs = %v, want [0 1 ...] (initial attach, then recovery at head 1)", seqs)
 	}
-	if zeros < 2 {
-		t.Errorf("subscribeSeqs = %v, want >= 2 fromSeq=0 calls (initial attach + fresh reset re-attach — NO resume_from)", seqs)
+	if h.relay.Room("room-1").LastSnapshotSeq() == 0 {
+		t.Error("the recovery never delivered a fresh Snapshot to the relay")
 	}
 }
 
-// TestRepeatedRingMissNeverTerminatesAndResubscribesFresh drives several
-// ring-miss bounces in a row (the production incident this fix targets saw
-// four relay restarts in 30 minutes) and proves RunHost survives every one of
-// them — resubscribing fresh (fromSeq 0) each time, never returning — and
-// still reaches a clean nil return on a normal session end afterward.
-func TestRepeatedRingMissNeverTerminatesAndResubscribesFresh(t *testing.T) {
+// TestRepeatedRingMissNeverTerminatesAndRecoversEachTime drives several
+// ring-miss bounces in a row (the incident this targets saw four relay
+// restarts in 30 minutes) and proves RunHost survives every one of them —
+// recovering at the stream head with a declared gap each time, never
+// returning — and still reaches a clean nil return on a normal session end
+// afterward.
+func TestRepeatedRingMissNeverTerminatesAndRecoversEachTime(t *testing.T) {
 	h := startHost(t, attachtest.Config{}, func(c *HostConfig) {
 		c.RingMissRetryCeiling = 20 * time.Millisecond
 	})
@@ -215,13 +216,20 @@ func TestRepeatedRingMissNeverTerminatesAndResubscribesFresh(t *testing.T) {
 		}
 	}
 
-	// Every subscribe in this test — the initial attach and every reset
-	// re-attach — used fromSeq 0: no output was pushed between bounces, so any
-	// call that resumed at the (nonzero, already-streamed) head instead of
-	// resetting to 0 would show up here.
-	for i, s := range h.sess.SubscribeSeqs() {
-		if s != 0 {
-			t.Errorf("subscribeSeqs[%d] = %d, want 0 (every attach here is the initial one or a §13 reset)", i, s)
+	// Every recovery re-attach subscribed at the head (never fromSeq 0, which
+	// would re-send history the relay lost) and declared a gap ending exactly
+	// there, so the declared range and the streamed range always meet.
+	seqs := h.sess.SubscribeSeqs()
+	gaps := h.relay.Room("room-1").DeclaredGaps()
+	if len(gaps) != bounces {
+		t.Fatalf("declared gaps = %+v, want %d (one per bounce)", gaps, bounces)
+	}
+	for i := 1; i < len(seqs); i++ {
+		if seqs[i] == 0 {
+			t.Errorf("subscribeSeqs[%d] = 0, want the stream head (recovery never re-sends lost history)", i)
+		}
+		if i-1 < len(gaps) && gaps[i-1].To != uint64(seqs[i]) {
+			t.Errorf("gap %d ends at %d, recovery subscribed at %d — they must meet", i-1, gaps[i-1].To, seqs[i])
 		}
 	}
 

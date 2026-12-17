@@ -14,6 +14,7 @@ func TestControlRoundTripAllTypes(t *testing.T) {
 	msgs := []ControlMessage{
 		Subscribe{Type: CtrlSubscribe, SessionID: "s1", AsRole: RoleViewer, ResumeFrom: nil, ResumeEpoch: nil, Viewport: &Viewport{Cols: 80, Rows: 24}},
 		Subscribe{Type: CtrlSubscribe, SessionID: "s1", AsRole: RoleHost, Epoch: i64(3), ResumeFrom: i64(10), ResumeEpoch: i64(3)},
+		Subscribe{Type: CtrlSubscribe, SessionID: "s1", AsRole: RoleHost, Epoch: i64(3), GapFrom: i64(1), GapTo: i64(40)},
 		ResumeFrom{Type: CtrlResumeFrom, Seq: 100, Epoch: i64(2)},
 		ResumeFrom{Type: CtrlResumeFrom, Seq: 0, Epoch: nil},
 		SnapshotRequest{Type: CtrlSnapshotRequest, Reason: ReasonBackpressure},
@@ -153,6 +154,35 @@ func TestErrorCodeRegistryComplete(t *testing.T) {
 	for i, c := range want {
 		if string(c) != wantStr[i] {
 			t.Fatalf("code[%d] = %q, want %q", i, c, wantStr[i])
+		}
+	}
+}
+
+// The host gap declaration is optional: a subscribe without one must not put
+// gapFrom/gapTo on the wire at all, so an older relay sees the exact bytes it
+// always has.
+func TestSubscribeGapFieldsOmittedWhenUnset(t *testing.T) {
+	cases := []struct {
+		name    string
+		sub     Subscribe
+		present bool
+	}{
+		{"no gap", Subscribe{SessionID: "s", AsRole: RoleHost, Epoch: i64(1)}, false},
+		{"gap", Subscribe{SessionID: "s", AsRole: RoleHost, Epoch: i64(1), GapFrom: i64(2), GapTo: i64(9)}, true},
+	}
+	for _, tc := range cases {
+		raw, err := MarshalControl(tc.sub)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		for _, key := range []string{"gapFrom", "gapTo"} {
+			if _, ok := obj[key]; ok != tc.present {
+				t.Errorf("%s: %s present = %v, want %v (%s)", tc.name, key, ok, tc.present, raw)
+			}
 		}
 	}
 }
