@@ -26,6 +26,7 @@ import (
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/rulesetsnapshot"
 	"github.com/RenseiAI/donmai/runner"
+	"github.com/RenseiAI/donmai/runtime/conversation"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 	"github.com/RenseiAI/donmai/runtime/repokeeper"
 	"github.com/RenseiAI/donmai/runtime/workarea"
@@ -168,6 +169,13 @@ type Options struct {
 	// a test — including every test that predates this field and never
 	// mentions it — never does.
 	CodexOrphanSweeper CodexOrphanSweepFunc
+
+	// ConversationDir is where the daemon keeps session conversation
+	// records and their retained copies (see conversation.go). Empty means
+	// conversations/ under the state home.
+	ConversationDir string
+	// conversationProcessGone replaces the harness liveness probe in tests.
+	conversationProcessGone func(pid int) bool
 
 	// TempJanitor reclaims the temp artefacts probes, harness sessions and
 	// the runner record under the system temp folder (tempown owner-tagged
@@ -699,6 +707,11 @@ type Daemon struct {
 	// hands out to `donmai agent run` workers via the local control
 	// HTTP API at /api/daemon/sessions/<id>.
 	sessionDetails *sessionDetailStore
+
+	// conversations is the conversation store (conversation.go), created
+	// on first use.
+	conversationsOnce sync.Once
+	conversations     *conversation.Store
 
 	// controlURL is the base URL of the local control API above, published by
 	// Server.Start once the listener has bound. Workers this daemon spawns are
@@ -2088,6 +2101,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 			d.spawner.CleanupSessionTmpDir(ev.Spec.SessionID)
 		}
 	})
+	// Retain the session's harness conversation and delete its declared
+	// credentials when it ends (conversation.go).
+	d.spawner.On(d.onSessionEndedConversation)
 	// Cleanup the per-session detail store when sessions end so
 	// stale auth tokens do not linger.
 	d.spawner.On(func(ev SessionEvent) {
@@ -2364,6 +2380,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		// end with their parent context rather than with Stop.
 		d.startCodexOrphanSweepLoop(ctx)
 		d.startTempJanitorLoop(ctx)
+		d.startConversationSweepLoop(ctx)
 
 		// Poll loop — the binding constraint that makes the daemon actually
 		// receive work. Without this the platform's heartbeat-only sidecar

@@ -15,8 +15,8 @@ import (
 // ResumeQualificationRow is one computed stop-for-resume qualification
 // record: the (harness, adapter version) tuple plus whether that exact
 // version has proven history-loaded resume. ResumeQualified is never
-// declared — it is computed by the generator (false until a passing fixture
-// run for the tuple says otherwise), and an adapter-version bump — a new
+// declared — it is computed by the generator from the native resume
+// fixtures (resume_fixtures.go), false without a passing run — and an adapter-version bump — a new
 // tool/lifecycle profile id — re-runs the fixture by producing a new row
 // that starts unqualified.
 type ResumeQualificationRow struct {
@@ -27,15 +27,18 @@ type ResumeQualificationRow struct {
 }
 
 // buildResumeQualification derives one qualification row per harvested
-// (harness, tool/lifecycle profile): the adapter version is the profile id,
-// and every row starts unqualified. A passing history-loaded resume fixture
-// run for the tuple is the only thing that may flip it — which no code path
-// does yet, so every generated row is false today. The derivation reads the
-// profile id rather than any declared resume flag, so a harness that claims
-// resume support still shows one unqualified row per adapter version, and a
-// profile bump (a renamed id) surfaces as a fresh unqualified row instead of
-// inheriting a prior qualification.
-func buildResumeQualification(harnessByName map[agent.HarnessName]HarnessRow) []ResumeQualificationRow {
+// (harness, tool/lifecycle profile): the adapter version is the profile id.
+// A row is qualified only when a registered native resume fixture for that
+// exact tuple ran and loaded its own history under its own conversation id
+// (resume_fixtures.go). The derivation never reads a declared resume flag,
+// so a harness that claims resume support with no passing fixture stays
+// unqualified, and a profile bump (a renamed id) surfaces as a fresh row the
+// old fixture no longer matches.
+func buildResumeQualification(ctx context.Context, harnessByName map[agent.HarnessName]HarnessRow, sources []ResumeFixtureSource) ([]ResumeQualificationRow, error) {
+	qualified, err := qualifiedResumeTuples(ctx, sources)
+	if err != nil {
+		return nil, err
+	}
 	var rows []ResumeQualificationRow
 	for _, h := range harnessByName {
 		for _, profile := range h.ToolLifecycle {
@@ -43,7 +46,7 @@ func buildResumeQualification(harnessByName map[agent.HarnessName]HarnessRow) []
 				Harness:         h.Name,
 				AdapterVersion:  profile.ID,
 				Mode:            profile.Mode,
-				ResumeQualified: false,
+				ResumeQualified: qualified[resumeTupleKey(h.Name, profile.ID, profile.Mode)],
 			})
 		}
 	}
@@ -56,7 +59,7 @@ func buildResumeQualification(harnessByName map[agent.HarnessName]HarnessRow) []
 		}
 		return rows[i].Mode < rows[j].Mode
 	})
-	return rows
+	return rows, nil
 }
 
 // HarnessRow is one uniquely identified harness in the generated harnesses[]
@@ -264,7 +267,10 @@ func BuildWithSubagentFixtures(
 	if err != nil {
 		return nil, err
 	}
-	resumeQualification := buildResumeQualification(harnessByName)
+	resumeQualification, err := buildResumeQualification(ctx, harnessByName, NativeResumeFixtures())
+	if err != nil {
+		return nil, err
+	}
 	subagentQualification, err := compileSubagentFixtures(ctx, subagentSources, cells, harnessByName)
 	if err != nil {
 		return nil, err

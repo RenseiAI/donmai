@@ -493,6 +493,9 @@ Localhost-only (binds 127.0.0.1). Endpoints:
 | `POST   /api/daemon/sessions`          | Accept a session (test entrypoint) |
 | `GET    /api/daemon/sessions/<id>`     | **F.2.8** — per-session detail for the spawned worker |
 | `POST   /api/daemon/sessions/<id>/stop`| Per-session kill: terminate one session + free its slot (200 on stop, 404 if unknown). Siblings unaffected — the HOL-isolation cancel path |
+| `POST   /api/daemon/sessions/<id>/conversation` | The session's runner reports its harness conversation (session credential); see "Native resume of an ended session" |
+| `GET    /api/daemon/sessions/<id>/conversation` | The durable conversation record, readable after the session ends |
+| `POST   /api/daemon/sessions/<id>/resume` | Launch a successor that continues the session's conversation natively, or briefed (lossy) |
 | `GET    /api/daemon/heartbeat`         | Most-recent heartbeat payload |
 | `GET    /api/daemon/doctor`            | Aggregated health snapshot |
 | `GET    /healthz`                      | Liveness probe |
@@ -597,6 +600,82 @@ readiness resolver on every beat and must be true. Declaring the
 `durable_carrier_proof_v2` capability is not readiness evidence. Missing,
 malformed, changed, or non-exactly-echoed readiness fails the beat closed; older
 JSON readers may ignore the additive keys.
+
+### Native resume of an ended session
+
+A session's harness conversation can be continued by a new, linked
+successor after the session has ended (ADR-2026-11-23, amendment
+2026-12-17). The successor is a new session with its own id and worktree on
+the predecessor's branch; it resumes the harness's own conversation rather
+than a summary of it.
+
+**Capture.** Right after the harness starts, the runner posts the
+conversation's locator to `POST /api/daemon/sessions/<id>/conversation`
+with the session's own credential: harness (`codex` or `claude-code`),
+`conversationId` (the codex thread id, or the Claude session id), the state
+location (`stateKind` `codex-home` with the session's private `CODEX_HOME`,
+or `claude-config` with the config directory the CLI reads), the per-session
+credential files the host must delete, `cwd`, `branch`, the account or key
+identity (`credential.kind` `host-login` or `api-key`, and a fingerprint:
+a digest of the key or of the login slot path, never the secret), and the
+harness process id. Interactive Claude sessions now launch on an explicit
+`--session-id`, carried on the handle and the init event, so they are
+captured too. Interactive codex sessions are not captured.
+
+**Retention.** When the session ends the daemon copies the conversation
+files (the codex rollouts of that thread; the Claude transcript and its
+sidechain directory) into `~/.donmai/conversations/<id>/state/`,
+deletes the declared credential files (codex `auth.json` and the MCP gateway
+fallback bearer; a Claude config directory declares none), and keeps the
+copy for the configured retention:
+
+```yaml
+sessionConversation:
+  retentionDays: 30   # default; 0 or absent = 30, negative keeps nothing past the next sweep
+```
+
+The same period bounds how long the codex orphan sweep keeps a private
+`CODEX_HOME` that holds session state. An hourly sweep removes records past
+retention, and closes as `failed` a record that never saw an end when this
+host can prove the harness process is gone. Without that proof the record
+stays open and a resume refuses.
+
+**Resume.** `POST /api/daemon/sessions/<predecessor>/resume` (control
+credential):
+
+```jsonc
+{
+  "mode": "auto",                      // auto (default) | native | lossy
+  "dryRun": false,                     // true answers the decision only
+  "credential": {"kind": "api-key", "fingerprint": "..."},   // optional
+  "successor": {
+    "spec":   { "sessionId": "<new successor id>", ... },    // SessionSpec
+    "detail": { "sessionId": "<new successor id>", ... }     // SessionDetail
+  }
+}
+```
+
+The response carries `predecessorSessionId`, `successorSessionId`,
+`requestedMode`, `mode` (`native` or `lossy`), `refused`, `reasons`
+(`[{code, message}]`), `harness`, `conversationId`, `branch`, `dryRun` and,
+on a launch, `successor` (the successor's SessionHandle). Status: 200 dry run, 202
+launched, 409 refused (nothing started), 400 malformed.
+
+Native needs: the predecessor ended (or proven dead), a retained readable
+copy within retention, a supported harness (codex headless, Claude headless
+and interactive), the same harness on the successor, and the same account or
+key. Reason codes: `state_missing`, `state_expired`, `unsupported_harness`,
+`harness_mismatch`, `credential_mismatch`, `credential_unverified`,
+`predecessor_running`, `predecessor_liveness_unproven`. `native` refuses on
+any of them; `auto` falls back to `lossy` and reports the reasons; a running
+or unproven predecessor refuses in every mode. For a native launch the
+daemon copies (never moves) the retained conversation into the successor's
+staging directory and sets `detail.nativeResume`; the successor's adapter
+copies it into its own fresh home and resumes the conversation by id. The
+runner checks the credential identity again before starting the harness: a
+mismatch, or a harness that cannot load the conversation, fails a `native`
+successor and starts an `auto` one fresh. The successor's own capture
+records `resumedFrom`.
 
 ## Auto-update signing
 

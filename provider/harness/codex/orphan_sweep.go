@@ -1065,17 +1065,16 @@ func (opts SweepOptions) ownerAlive(manifest donmaiOwnerManifest) bool {
 // without confirming that relocation work has landed and this is where it
 // wants the cleanup enforced.
 //
-// "Everything else" deliberately includes config.toml and the linked
-// auth.json. An earlier shape of this sweep deleted exactly those two and
-// kept only the rollout file, which has the causality backwards: a daemon
-// restart makes the previous daemon dead, and "owner dead" is the very
-// condition that admits a directory to reclamation — so process death was
-// simultaneously the precondition for a resume and the trigger for deleting
-// what the resume needs. The retained auth link is a real, honest cost of
-// that choice (a credential hard link living in os.TempDir() for as long as
-// the session state beside it does); it is retained on purpose, for the
-// same reason and with the same expiry as the session state itself, and the
-// relocation work above is what removes both.
+// "Everything else" deliberately includes config.toml, and no longer the
+// linked auth.json. An earlier shape of this sweep deleted exactly those two
+// and kept only the rollout file, which had the causality backwards for
+// config.toml: a daemon restart makes the previous daemon dead, and "owner
+// dead" is the very condition that admits a directory to reclamation — so
+// process death was simultaneously the precondition for a resume and the
+// trigger for deleting what the resume needs. The auth link is different: it
+// is a credential, and credentials are deleted at session end and never
+// retained (ADR-2026-11-23, 2026-12-17 amendment). A resume links the host
+// login again into its own home, so nothing a resume needs is lost.
 const codexSessionStateSubdir = "sessions"
 
 // DefaultRetainedHomeTTL bounds how long a codex-home holding resumable
@@ -1109,15 +1108,18 @@ func declaredDeletableEntries(kind string, hasSessionState bool) map[string]bool
 	case sweepKindCodexHome:
 		// The live MCP gateway fallback bearer is never resume state, so it
 		// is deletable even from a home that keeps session state.
-		deletable := map[string]bool{codexPluginCacheSubdir: true, codexMCPGatewayFallbackFile: true}
+		// The auth link is a credential, never resume state: it goes from a
+		// home that keeps session state too (ADR-2026-11-23, 2026-12-17
+		// amendment). A native resume links the host login again into its
+		// own fresh home.
+		deletable := map[string]bool{codexPluginCacheSubdir: true, codexMCPGatewayFallbackFile: true, codexAuthFileName: true}
 		if hasSessionState {
-			// A resume key is present: keep config.toml, the auth link, and
-			// the manifest that proves who owns this directory. See
+			// A resume key is present: keep config.toml and the manifest
+			// that proves who owns this directory. See
 			// codexSessionStateSubdir above.
 			return deletable
 		}
 		deletable[codexConfigFileName] = true
-		deletable[codexAuthFileName] = true
 		deletable[donmaiOwnerManifestName] = true
 		return deletable
 	case sweepKindAppSocket:

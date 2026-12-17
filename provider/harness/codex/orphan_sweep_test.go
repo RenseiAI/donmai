@@ -840,8 +840,11 @@ func TestSweepOrphans_PreservesRestartAdoptionKeysAlongsideSessionState(t *testi
 	if string(body) != configBody {
 		t.Fatalf("config.toml content changed: %q", body)
 	}
-	if _, err := os.Stat(filepath.Join(home, codexAuthFileName)); err != nil {
-		t.Fatalf("the auth link — a restart-adoption key — was destroyed: %v", err)
+	// The auth link is a credential, not resume state: it is deleted even
+	// from a home that keeps session state (ADR-2026-11-23, 2026-12-17
+	// amendment). A resume links the host login again.
+	if _, err := os.Lstat(filepath.Join(home, codexAuthFileName)); !os.IsNotExist(err) {
+		t.Fatalf("the auth link survived beside retained session state: err=%v", err)
 	}
 	if _, err := os.Stat(rolloutPath); err != nil {
 		t.Fatalf("resumable session state was destroyed: %v", err)
@@ -1177,10 +1180,14 @@ func TestSweepOrphans_LegacyHomeKeepsUndeclaredStateAndResumeKeys(t *testing.T) 
 
 	SweepOrphans(context.Background(), SweepOptions{Root: root, PluginCacheDir: t.TempDir()})
 
-	for _, keep := range []string{rollout, sqlite, filepath.Join(home, codexConfigFileName), filepath.Join(home, codexAuthFileName)} {
+	for _, keep := range []string{rollout, sqlite, filepath.Join(home, codexConfigFileName)} {
 		if _, err := os.Stat(keep); err != nil {
 			t.Fatalf("widening reclamation to manifest-less homes deleted %s: %v", filepath.Base(keep), err)
 		}
+	}
+	// The credential link is the one declared entry a stateful home loses.
+	if _, err := os.Lstat(filepath.Join(home, codexAuthFileName)); !os.IsNotExist(err) {
+		t.Fatalf("a stateful legacy home kept its credential link: err=%v", err)
 	}
 }
 

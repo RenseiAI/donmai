@@ -23,6 +23,11 @@ import (
 type QueuedWork struct {
 	prompt.QueuedWork
 
+	// NativeResume, when set, continues a prior session's harness
+	// conversation natively from the staged copy the host prepared
+	// (ADR-2026-11-23, 2026-12-17 amendment). Nil is an ordinary spawn.
+	NativeResume *agent.NativeResume `json:"nativeResume,omitempty"`
+
 	// toolLifecycleProfileID is trusted process selection. It is absent from
 	// every session and operational-payload wire representation.
 	toolLifecycleProfileID string

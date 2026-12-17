@@ -70,7 +70,7 @@ func (d *Daemon) sweepCodexOrphans(ctx context.Context) providercodex.SweepRepor
 	var merged providercodex.SweepReport
 	for _, root := range providercodex.DedupeCodexHomeRoots(providercodex.DefaultCodexHomeRoots()) {
 		sweepCtx, cancel := context.WithTimeout(ctx, codexOrphanSweepTimeout)
-		report := sweep(sweepCtx, providercodex.SweepOptions{Root: root, ProtectedHomes: protected})
+		report := sweep(sweepCtx, providercodex.SweepOptions{Root: root, ProtectedHomes: protected, RetainedHomeTTL: d.conversationRetention()})
 		cancel()
 		merged.Scanned += report.Scanned
 		merged.Reclaimed += report.Reclaimed

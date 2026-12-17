@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 
 	"github.com/RenseiAI/donmai/agent"
 )
@@ -29,6 +30,22 @@ import (
 // failed Spawn returns no handle, so the last attempt's answer is returned
 // as it came.
 func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, spec agent.Spec, qw QueuedWork) (agent.Handle, error) {
+	var harnessPID atomic.Int64
+	spec = withHarnessPIDCapture(spec, &harnessPID)
+	if qw.NativeResume != nil {
+		handle, err := r.resumeNatively(ctx, provider, spec, qw)
+		if err == nil {
+			r.reportConversation(ctx, provider, spec, qw, handle, int(harnessPID.Load()), true)
+			return handle, nil
+		}
+		if qw.NativeResume.Strict {
+			return nil, err
+		}
+		// auto: a native resume that cannot start downgrades to a fresh
+		// conversation; the caller's briefing in the prompt carries the work.
+		r.logger.Warn("native resume did not start; starting a fresh conversation instead (lossy)",
+			"sessionId", qw.SessionID, "predecessorSessionId", qw.NativeResume.PredecessorSessionID, "err", err)
+	}
 	handle, err := provider.Spawn(ctx, spec)
 	for attempt := 1; spawnRetryAllowed(qw, attempt, err); attempt++ {
 		r.logger.Warn("provider spawn failed; retrying under the stage retry policy",
@@ -42,6 +59,9 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 			break
 		}
 		handle, err = provider.Spawn(ctx, spec)
+	}
+	if err == nil {
+		r.reportConversation(ctx, provider, spec, qw, handle, int(harnessPID.Load()), false)
 	}
 	return handle, err
 }

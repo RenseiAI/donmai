@@ -145,6 +145,10 @@ type Config struct {
 	// Harness holds per-harness host settings (see HarnessConfig and
 	// daemon/README.md). Optional; the zero value changes nothing.
 	Harness HarnessConfig `yaml:"harness,omitempty" json:"harness,omitempty"`
+	// SessionConversation holds the retention of ended sessions' harness
+	// conversations (see SessionConversationConfig). Optional; absent
+	// keeps them for DefaultSessionConversationRetentionDays.
+	SessionConversation SessionConversationConfig `yaml:"sessionConversation,omitempty" json:"sessionConversation,omitempty"`
 	// unknownFields holds top-level daemon.yaml keys the Config struct
 	// does not declare, captured verbatim at load time and merged back
 	// at write time so embedding binaries can share the file without
@@ -163,6 +167,33 @@ type Config struct {
 	// can mark an explicit "stable", which is otherwise indistinguishable
 	// from the compiled default.
 	autoUpdateChannelAuthored bool
+}
+
+// DefaultSessionConversationRetentionDays is the retention of an ended
+// session's harness conversation when daemon.yaml sets none.
+const DefaultSessionConversationRetentionDays = 30
+
+// SessionConversationConfig is how long the daemon keeps an ended
+// session's harness conversation (the conversation files only; credentials
+// are deleted at the end) so a successor can resume it natively
+// (ADR-2026-11-23, 2026-12-17 amendment).
+type SessionConversationConfig struct {
+	// RetentionDays is the retention period in days. Absent or zero means
+	// DefaultSessionConversationRetentionDays; a negative value keeps
+	// nothing past the next sweep.
+	RetentionDays *int `yaml:"retentionDays,omitempty" json:"retentionDays,omitempty"`
+}
+
+// RetentionPeriod is the effective retention.
+func (c SessionConversationConfig) RetentionPeriod() time.Duration {
+	days := DefaultSessionConversationRetentionDays
+	if c.RetentionDays != nil && *c.RetentionDays != 0 {
+		days = *c.RetentionDays
+	}
+	if days < 0 {
+		return 0
+	}
+	return time.Duration(days) * 24 * time.Hour
 }
 
 // SessionScratchDeriveKey is the dotted daemon.yaml key that turns the

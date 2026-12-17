@@ -1,0 +1,399 @@
+package daemon
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/runtime/conversation"
+)
+
+// codexConversationFixture builds a per-session codex home holding one
+// rollout of thread-1 and the per-session auth link, and returns the
+// capture a runner would post for it.
+func codexConversationFixture(t *testing.T) conversation.Capture {
+	t.Helper()
+	home := filepath.Join(t.TempDir(), "donmai-codex-home-test")
+	for path, body := range map[string]string{
+		"sessions/2026/12/17/rollout-2026-12-17T00-00-00-thread-1.jsonl": "turn\n",
+		"auth.json":   `{"tokens":{}}`,
+		"config.toml": "",
+	} {
+		full := filepath.Join(home, path)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return conversation.Capture{
+		Harness: conversation.HarnessCodex, ConversationID: "thread-1",
+		StateKind: conversation.StateKindCodexHome, StatePath: home,
+		CredentialFiles: []string{filepath.Join(home, "auth.json")},
+		Branch:          "feature/x",
+		Credential:      conversation.Credential{Kind: conversation.CredentialKindHostLogin, Fingerprint: "login-a"},
+		HarnessPID:      424242,
+	}
+}
+
+func newConversationDaemon(t *testing.T) *Daemon {
+	t.Helper()
+	return New(Options{ConversationDir: t.TempDir()})
+}
+
+func postJSON(t *testing.T, url string, body any) (*http.Response, []byte) {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post(url, "application/json", bytes.NewReader(raw)) //nolint:gosec,noctx // test server URL.
+	if err != nil {
+		t.Fatalf("post %s: %v", url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	return resp, buf.Bytes()
+}
+
+// TestConversationCaptureRoute pins the capture leaf: a running session's
+// capture is stored and readable after the session's detail is gone; an
+// unknown session 404s; an invalid capture 400s.
+func TestConversationCaptureRoute(t *testing.T) {
+	t.Parallel()
+	d := newConversationDaemon(t)
+	d.sessionDetails.Set(&SessionDetail{SessionID: "sess-a"})
+	srv := newQuotaTestServer(t, d)
+	capture := codexConversationFixture(t)
+
+	tests := []struct {
+		name    string
+		session string
+		body    any
+		want    int
+	}{
+		{"running session", "sess-a", capture, http.StatusOK},
+		{"unknown session", "sess-missing", capture, http.StatusNotFound},
+		{"invalid capture", "sess-a", conversation.Capture{Harness: "codex"}, http.StatusBadRequest},
+		{"undeclarable credential", "sess-a", func() conversation.Capture {
+			c := capture
+			c.CredentialFiles = []string{filepath.Join(c.StatePath, "config.toml")}
+			return c
+		}(), http.StatusBadRequest},
+	}
+	for _, tc := range tests {
+		resp, body := postJSON(t, srv.URL+"/api/daemon/sessions/"+tc.session+"/conversation", tc.body)
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s: status = %d (%s), want %d", tc.name, resp.StatusCode, body, tc.want)
+		}
+	}
+
+	d.sessionDetails.Delete("sess-a")
+	resp, err := http.Get(srv.URL + "/api/daemon/sessions/sess-a/conversation") //nolint:noctx // test server URL.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var view ConversationView
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || view.ConversationID != "thread-1" || view.Branch != "feature/x" || view.Running {
+		t.Fatalf("GET conversation = %d %+v, want the stored capture of a session no longer running", resp.StatusCode, view)
+	}
+}
+
+// TestConversationEndHookRetainsAndDeletesCredentials pins the end of a
+// session: the conversation is copied into retention for the configured
+// period, the declared credential is deleted, and a failed exit is
+// recorded as failed.
+func TestConversationEndHookRetainsAndDeletesCredentials(t *testing.T) {
+	t.Parallel()
+	days := 7
+	tests := []struct {
+		name       string
+		exitErr    error
+		wantStatus string
+	}{
+		{"clean exit", nil, conversation.EndStatusEnded},
+		{"failed exit", errors.New("exit status 1"), conversation.EndStatusFailed},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := newConversationDaemon(t)
+			d.config = &Config{SessionConversation: SessionConversationConfig{RetentionDays: &days}}
+			capture := codexConversationFixture(t)
+			if _, err := d.conversationStore().Capture("sess-end", capture, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			d.onSessionEndedConversation(SessionEvent{Kind: SessionEventEnded, Spec: SessionSpec{SessionID: "sess-end"}, ExitErr: tc.exitErr})
+
+			rec, found, err := d.conversationStore().Get("sess-end")
+			if err != nil || !found {
+				t.Fatalf("record after end: found=%v err=%v", found, err)
+			}
+			if rec.EndStatus != tc.wantStatus || !rec.Retained || rec.RetainedFiles == 0 {
+				t.Fatalf("record = %+v, want %s with the conversation retained", rec, tc.wantStatus)
+			}
+			if rec.RetainUntil == nil || rec.EndedAt == nil || rec.RetainUntil.Sub(*rec.EndedAt) != 7*24*time.Hour {
+				t.Errorf("retention %v..%v, want the configured 7 days", rec.EndedAt, rec.RetainUntil)
+			}
+			if _, err := os.Lstat(capture.CredentialFiles[0]); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("credential survived the session end: %v", err)
+			}
+			if !d.conversationStore().RetainedReadable("sess-end") {
+				t.Error("retained conversation is not readable")
+			}
+		})
+	}
+}
+
+// TestSessionConversationRetentionPeriod pins the configured retention.
+func TestSessionConversationRetentionPeriod(t *testing.T) {
+	t.Parallel()
+	intp := func(v int) *int { return &v }
+	tests := []struct {
+		name string
+		days *int
+		want time.Duration
+	}{
+		{"absent", nil, 30 * 24 * time.Hour},
+		{"zero means default", intp(0), 30 * 24 * time.Hour},
+		{"configured", intp(3), 3 * 24 * time.Hour},
+		{"negative keeps nothing", intp(-1), 0},
+	}
+	for _, tc := range tests {
+		if got := (SessionConversationConfig{RetentionDays: tc.days}).RetentionPeriod(); got != tc.want {
+			t.Errorf("%s: RetentionPeriod() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestConversationSweepClosesProvenDeadAndExpires pins the periodic sweep:
+// an unended record whose harness process is proven gone is closed as
+// failed and retained; one whose process may be alive is left open; a
+// record past retention is removed.
+func TestConversationSweepClosesProvenDeadAndExpires(t *testing.T) {
+	t.Parallel()
+	d := newConversationDaemon(t)
+	d.opts.conversationProcessGone = func(pid int) bool { return pid == 424242 }
+	store := d.conversationStore()
+	dead := codexConversationFixture(t)
+	alive := codexConversationFixture(t)
+	alive.HarnessPID = 7
+	if _, err := store.Capture("sess-dead", dead, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Capture("sess-alive", alive, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	d.sweepConversations(time.Now())
+	rec, _, _ := store.Get("sess-dead")
+	if rec.EndStatus != conversation.EndStatusFailed || !rec.Retained {
+		t.Errorf("proven-dead record = %+v, want closed as failed and retained", rec)
+	}
+	rec, _, _ = store.Get("sess-alive")
+	if rec.Ended() {
+		t.Errorf("record with a possibly live harness was closed: %+v", rec)
+	}
+	d.sweepConversations(time.Now().Add(31 * 24 * time.Hour))
+	if _, found, _ := store.Get("sess-dead"); found {
+		t.Error("record past retention survived the sweep")
+	}
+}
+
+// TestSessionResumeDecisions pins every refusal and downgrade of the
+// resume route against a dry run, so nothing launches.
+func TestSessionResumeDecisions(t *testing.T) {
+	t.Parallel()
+	type setup func(t *testing.T, d *Daemon)
+	ended := func(mutate func(*conversation.Capture)) setup {
+		return func(t *testing.T, d *Daemon) {
+			c := codexConversationFixture(t)
+			if mutate != nil {
+				mutate(&c)
+			}
+			if _, err := d.conversationStore().Capture("pred", c, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := d.conversationStore().Finalize("pred", conversation.EndStatusEnded, "", time.Now(), 24*time.Hour); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	unended := func(gone bool) setup {
+		return func(t *testing.T, d *Daemon) {
+			d.opts.conversationProcessGone = func(int) bool { return gone }
+			if _, err := d.conversationStore().Capture("pred", codexConversationFixture(t), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	running := func(t *testing.T, d *Daemon) {
+		ended(nil)(t, d)
+		d.sessionDetails.Set(&SessionDetail{SessionID: "pred"})
+	}
+	otherKey := &conversation.Credential{Kind: conversation.CredentialKindAPIKey, Fingerprint: "other"}
+	sameLogin := &conversation.Credential{Kind: conversation.CredentialKindHostLogin, Fingerprint: "login-a"}
+	tests := []struct {
+		name       string
+		setup      setup
+		mode       string
+		harness    string
+		credential *conversation.Credential
+		later      time.Duration
+		wantStatus int
+		wantMode   conversation.Mode
+		wantCode   string
+	}{
+		{"native ok", ended(nil), "native", "codex", sameLogin, 0, http.StatusOK, conversation.ModeNative, ""},
+		{"auto prefers native", ended(nil), "", "", nil, 0, http.StatusOK, conversation.ModeNative, ""},
+		{"lossy on request", ended(nil), "lossy", "", nil, 0, http.StatusOK, conversation.ModeLossy, ""},
+		{"no record native", func(*testing.T, *Daemon) {}, "native", "", nil, 0, http.StatusConflict, "", conversation.ReasonStateMissing},
+		{"no record auto", func(*testing.T, *Daemon) {}, "auto", "", nil, 0, http.StatusOK, conversation.ModeLossy, conversation.ReasonStateMissing},
+		{"unsupported harness", ended(func(c *conversation.Capture) { c.Harness = "pi" }), "native", "", nil, 0, http.StatusConflict, "", conversation.ReasonUnsupportedHarness},
+		{"other harness", ended(nil), "native", "claude-code", nil, 0, http.StatusConflict, "", conversation.ReasonHarnessMismatch},
+		{"other key native", ended(nil), "native", "", otherKey, 0, http.StatusConflict, "", conversation.ReasonCredentialMismatch},
+		{"other key auto", ended(nil), "auto", "", otherKey, 0, http.StatusOK, conversation.ModeLossy, conversation.ReasonCredentialMismatch},
+		{"no credential recorded", ended(func(c *conversation.Capture) { c.Credential = conversation.Credential{} }), "native", "", nil, 0, http.StatusConflict, "", conversation.ReasonCredentialUnverified},
+		{"running", running, "lossy", "", nil, 0, http.StatusConflict, "", conversation.ReasonPredecessorRunning},
+		{"liveness unproven", unended(false), "auto", "", nil, 0, http.StatusConflict, "", conversation.ReasonPredecessorLivenessUnproven},
+		{"proven dead closes", unended(true), "native", "", nil, 0, http.StatusOK, conversation.ModeNative, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := newConversationDaemon(t)
+			tc.setup(t, d)
+			req := ResumeRequest{Mode: tc.mode, DryRun: true, Credential: tc.credential, Successor: &ResumeSuccessor{Spec: &SessionSpec{SessionID: "succ", Harness: tc.harness}}}
+			resp, status := d.ResumeSession("pred", req)
+			if status != tc.wantStatus || resp.Mode != tc.wantMode {
+				t.Fatalf("status=%d mode=%q reasons=%+v; want %d %q", status, resp.Mode, resp.Reasons, tc.wantStatus, tc.wantMode)
+			}
+			if tc.wantCode != "" {
+				found := false
+				for _, r := range resp.Reasons {
+					found = found || r.Code == tc.wantCode
+				}
+				if !found {
+					t.Fatalf("reasons = %+v, want %s", resp.Reasons, tc.wantCode)
+				}
+			}
+		})
+	}
+}
+
+// TestSessionResumeExpiredState pins retention expiry: past the period a
+// native resume is refused and auto falls back to lossy.
+func TestSessionResumeExpiredState(t *testing.T) {
+	t.Parallel()
+	d := newConversationDaemon(t)
+	if _, err := d.conversationStore().Capture("pred", codexConversationFixture(t), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.conversationStore().Finalize("pred", conversation.EndStatusEnded, "", time.Now().Add(-48*time.Hour), 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	for mode, want := range map[string]int{"native": http.StatusConflict, "auto": http.StatusOK} {
+		resp, status := d.ResumeSession("pred", ResumeRequest{Mode: mode, DryRun: true})
+		if status != want || len(resp.Reasons) == 0 || resp.Reasons[0].Code != conversation.ReasonStateExpired {
+			t.Errorf("%s: status=%d reasons=%+v; want %d state_expired", mode, status, resp.Reasons, want)
+		}
+	}
+}
+
+// TestSessionResumeRequestValidation pins the 400 legs over HTTP.
+func TestSessionResumeRequestValidation(t *testing.T) {
+	t.Parallel()
+	d := newConversationDaemon(t)
+	srv := newQuotaTestServer(t, d)
+	tests := []struct {
+		name string
+		body ResumeRequest
+	}{
+		{"unknown mode", ResumeRequest{Mode: "teleport", DryRun: true}},
+		{"launch without spec", ResumeRequest{Mode: "auto"}},
+		{"successor reuses the id", ResumeRequest{Mode: "auto", Successor: &ResumeSuccessor{Spec: &SessionSpec{SessionID: "pred"}, Detail: &SessionDetail{}}}},
+	}
+	for _, tc := range tests {
+		resp, body := postJSON(t, srv.URL+"/api/daemon/sessions/pred/resume", tc.body)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status = %d (%s), want 400", tc.name, resp.StatusCode, body)
+		}
+	}
+}
+
+// TestSessionResumeLaunchesNativeSuccessor pins the launch: the successor
+// is admitted with a NativeResume block naming the predecessor's
+// conversation and a staged copy of it, on the predecessor's branch, while
+// the retained copy stays in place.
+func TestSessionResumeLaunchesNativeSuccessor(t *testing.T) {
+	t.Parallel()
+	var (
+		mu   sync.Mutex
+		seen *agent.NativeResume
+		br   string
+	)
+	var d *Daemon
+	d = newSessionDetailLifecycleDaemon(SpawnerOptions{
+		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
+		MaxConcurrentSessions: 1,
+		WorkerCommand:         []string{"/bin/sh", "-c", "exit 0"},
+		StdoutPrefixWriter:    discardPrefixWriter{},
+		StderrPrefixWriter:    discardPrefixWriter{},
+		OnPreSpawn: func(spec SessionSpec, env []string) ([]string, error) {
+			if stored, ok := d.SessionDetail(spec.SessionID); ok {
+				mu.Lock()
+				seen, br = stored.NativeResume, stored.Branch
+				mu.Unlock()
+			}
+			return env, nil
+		},
+	})
+	d.opts.ConversationDir = t.TempDir()
+	ended := sessionEnds(d.spawner)
+	if _, err := d.conversationStore().Capture("pred", codexConversationFixture(t), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.conversationStore().Finalize("pred", conversation.EndStatusEnded, "", time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, status := d.ResumeSession("pred", ResumeRequest{
+		Mode: "native",
+		Successor: &ResumeSuccessor{
+			Spec:   &SessionSpec{SessionID: "succ", Repository: "github.com/a/b"},
+			Detail: &SessionDetail{SessionID: "succ"},
+		},
+	})
+	if status != http.StatusAccepted || resp.Mode != conversation.ModeNative || resp.Successor == nil {
+		t.Fatalf("resume = %d %+v, want 202 native with a session", status, resp)
+	}
+	waitSessionEnd(t, ended)
+	mu.Lock()
+	defer mu.Unlock()
+	if seen == nil || seen.ConversationID != "thread-1" || seen.PredecessorSessionID != "pred" || !seen.Strict ||
+		seen.ExpectedCredentialFingerprint != "login-a" {
+		t.Fatalf("successor native resume = %+v, want the predecessor's thread, strict, with its credential identity", seen)
+	}
+	if br != "feature/x" {
+		t.Errorf("successor branch = %q, want the predecessor's feature/x", br)
+	}
+	if _, err := os.Stat(seen.StagedPath); err != nil {
+		t.Errorf("staged copy missing: %v", err)
+	}
+	if !d.conversationStore().RetainedReadable("pred") {
+		t.Error("staging moved the retained copy; it must copy")
+	}
+}

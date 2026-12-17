@@ -93,6 +93,12 @@ func TestCodexConfigBoundaryRemovalRetainsHomesWithRollouts(t *testing.T) {
 			if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 				t.Fatalf("create plugin cache: %v", err)
 			}
+			// The per-session auth link is a credential: it goes at session
+			// end even from a home kept for resume.
+			authFile := filepath.Join(boundary.home, codexAuthFileName)
+			if err := os.WriteFile(authFile, []byte(`{"tokens":{}}`), 0o600); err != nil {
+				t.Fatalf("write auth link: %v", err)
+			}
 			if err := boundary.remove(); err != nil {
 				t.Fatalf("boundary remove: %v", err)
 			}
@@ -105,8 +111,8 @@ func TestCodexConfigBoundaryRemovalRetainsHomesWithRollouts(t *testing.T) {
 			}
 			// A retained home keeps everything a resume needs — the session
 			// state AND the config.toml that names the store it was written
-			// under — and gives up only the one entry the sweep declares
-			// deletable.
+			// under — and gives up the entries the sweep declares
+			// deletable: the plugin cache and the auth link.
 			for _, keep := range []string{
 				filepath.Join(codexSessionStateSubdir, "2026", "09", "06", tc.stateName),
 				codexConfigFileName,
@@ -117,6 +123,9 @@ func TestCodexConfigBoundaryRemovalRetainsHomesWithRollouts(t *testing.T) {
 			}
 			if _, err := os.Stat(cacheDir); !os.IsNotExist(err) {
 				t.Fatalf("retained home kept the reclaimable plugin cache: err=%v", err)
+			}
+			if _, err := os.Lstat(authFile); !os.IsNotExist(err) {
+				t.Fatalf("retained home kept the session's auth link: err=%v", err)
 			}
 		})
 	}

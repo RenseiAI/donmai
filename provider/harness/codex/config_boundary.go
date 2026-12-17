@@ -573,6 +573,14 @@ func (b *codexConfigBoundary) remove() error {
 			if err := os.RemoveAll(filepath.Join(clean, codexPluginCacheSubdir)); err != nil {
 				b.cleanupErr = fmt.Errorf("remove isolated Codex plugin cache: %w", err)
 			}
+			// Credentials are deleted at session end and never retained
+			// (ADR-2026-11-23, 2026-12-17 amendment): the auth link is the
+			// host login's own file, so removing this directory entry costs
+			// the host nothing, and a later native resume links the login
+			// again into its own fresh home.
+			if err := os.Remove(filepath.Join(clean, codexAuthFileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				b.cleanupErr = errors.Join(b.cleanupErr, fmt.Errorf("remove isolated Codex auth link: %w", err))
+			}
 			return
 		}
 		// Harvest whatever this session's own cache/ subtree fetched that the

@@ -594,6 +594,14 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 	if sessionID == "" {
 		return nil, agent.ErrSessionNotFound
 	}
+	// A successor resuming an ended session's thread brings the rollout in
+	// from its staged copy first; without it this fresh home has no record
+	// of the thread and thread/resume would answer not-found.
+	if spec.NativeResume != nil {
+		if err := stageNativeResume(p.privateHome(), spec.NativeResume, sessionID); err != nil {
+			return nil, fmt.Errorf("%w: codex native resume: %w", agent.ErrSpawnFailed, err)
+		}
+	}
 	// A resumed thread keeps the developer instructions it started with, so
 	// a skill that falls back here rides the first turn's input instead.
 	spec, err = p.deliverSkills(ctx, spec, skills, true)

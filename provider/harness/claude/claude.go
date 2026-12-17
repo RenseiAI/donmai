@@ -297,6 +297,14 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 	}
 	spec.Env = withAutoMemoryDisabledEnv(spec.Env)
 	spec, unsetEnv := applyAuthMode(spec)
+	if spec.NativeResume != nil {
+		if err := stageNativeResume(spec, sessionID); err != nil {
+			return nil, fmt.Errorf("%w: claude native resume: %w", agent.ErrSpawnFailed, err)
+		}
+		if spec.Interactive != nil && p.Manifest().Caps.SupportsInteractivePTY {
+			return p.spawnInteractive(ctx, spec)
+		}
+	}
 	return p.spawn(ctx, spec, sessionID, "", unsetEnv)
 }
 

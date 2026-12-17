@@ -1,15 +1,46 @@
 package matrix
 
 import (
+	"context"
+	"maps"
 	"strings"
 	"testing"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/runtime/conversation"
 )
 
-// TestResumeQualificationIsComputedPerAdapterVersion pins the slice's three
-// matrix rules: one row per harvested (harness, adapter version), computed
-// (never declared — no manifest field feeds it), and all false today.
+// wantResumeQualified is the set of adapter versions a shipped native resume
+// fixture qualifies (ADR-2026-11-23, 2026-12-17 amendment).
+var wantResumeQualified = map[string]bool{
+	"claude-code/headless/tool-lifecycle-v1":    true,
+	"claude-code/interactive/tool-lifecycle-v2": true,
+	"codex/headless/tool-lifecycle-v1":          true,
+}
+
+// TestResumeCapableAdapterVersionsMatchTheMatrix keeps the daemon's
+// resume-capable list equal to what the fixtures qualify.
+func TestResumeCapableAdapterVersionsMatchTheMatrix(t *testing.T) {
+	t.Parallel()
+	built, err := Build()
+	if err != nil {
+		t.Fatalf("Build(): %v", err)
+	}
+	qualified := map[string]bool{}
+	for _, row := range built.Matrix.ResumeQualification {
+		if row.ResumeQualified {
+			qualified[row.AdapterVersion] = true
+		}
+	}
+	if !maps.Equal(qualified, conversation.ResumeCapableAdapterVersions) {
+		t.Fatalf("matrix qualifies %v; conversation.ResumeCapableAdapterVersions = %v", qualified, conversation.ResumeCapableAdapterVersions)
+	}
+}
+
+// TestResumeQualificationIsComputedPerAdapterVersion pins the matrix rules:
+// one row per harvested (harness, adapter version), computed (never declared
+// — no manifest field feeds it), and qualified exactly where a shipped native
+// resume fixture passes.
 func TestResumeQualificationIsComputedPerAdapterVersion(t *testing.T) {
 	t.Parallel()
 	built, err := Build()
@@ -39,10 +70,9 @@ func TestResumeQualificationIsComputedPerAdapterVersion(t *testing.T) {
 		if row.Harness == "" || row.AdapterVersion == "" || row.Mode == "" {
 			t.Errorf("row %d is missing its tuple identity: %+v", i, row)
 		}
-		// Computed, never declared: nothing may flip this until a passing
-		// fixture run does, so every generated row is false today.
-		if row.ResumeQualified {
-			t.Errorf("row %d (%s/%s) is qualified with no passing fixture run behind it", i, row.Harness, row.AdapterVersion)
+		// Computed, never declared: only a passing fixture run flips a row.
+		if want := wantResumeQualified[row.AdapterVersion]; row.ResumeQualified != want {
+			t.Errorf("row %d (%s/%s) resumeQualified = %v; want %v", i, row.Harness, row.AdapterVersion, row.ResumeQualified, want)
 		}
 		if i > 0 {
 			prev := rows[i-1]
@@ -101,7 +131,10 @@ func TestResumeQualificationFollowsAdapterVersionBumps(t *testing.T) {
 		t.Fatalf("buildHarnessesFrom(): %v", err)
 	}
 	_ = harnesses
-	after := buildResumeQualification(byName)
+	after, err := buildResumeQualification(context.Background(), byName, NativeResumeFixtures())
+	if err != nil {
+		t.Fatalf("buildResumeQualification(): %v", err)
+	}
 	var sawOld, sawNew bool
 	for _, row := range after {
 		if row.Harness != agent.HarnessStub || row.Mode != agent.PromptModeAutonomous {
@@ -152,7 +185,10 @@ func TestResumeQualificationIsNeverDeclared(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildHarnessesFrom(): %v", err)
 	}
-	after := buildResumeQualification(byName)
+	after, err := buildResumeQualification(context.Background(), byName, NativeResumeFixtures())
+	if err != nil {
+		t.Fatalf("buildResumeQualification(): %v", err)
+	}
 	beforeRows := map[string]bool{}
 	for _, row := range before.Matrix.ResumeQualification {
 		beforeRows[string(row.Harness)+"\x00"+row.AdapterVersion] = row.ResumeQualified
@@ -177,5 +213,63 @@ func TestResumeQualificationIsNeverDeclared(t *testing.T) {
 	}
 	if !found {
 		t.Error("flipping the declared resume claim deleted the computed rows; qualification is per adapter version, not per claim")
+	}
+}
+
+// TestResumeQualificationNeedsAPassingFixture proves the evidence rule: with
+// no fixtures nothing qualifies, and a fixture that errors, launches another
+// conversation, or loads other history qualifies nothing.
+func TestResumeQualificationNeedsAPassingFixture(t *testing.T) {
+	t.Parallel()
+	_, byName, err := buildHarnessesFrom(HarnessHarvestList())
+	if err != nil {
+		t.Fatalf("buildHarnessesFrom(): %v", err)
+	}
+	shipped := NativeResumeFixtures()
+	broken := func(mutate func(*ResumeFixtureSource)) []ResumeFixtureSource {
+		out := make([]ResumeFixtureSource, len(shipped))
+		copy(out, shipped)
+		for i := range out {
+			mutate(&out[i])
+		}
+		return out
+	}
+	tests := []struct {
+		name    string
+		sources []ResumeFixtureSource
+		want    int
+	}{
+		{name: "shipped fixtures", sources: shipped, want: len(wantResumeQualified)},
+		{name: "no fixtures", sources: nil, want: 0},
+		{name: "fixture errors", sources: broken(func(s *ResumeFixtureSource) {
+			s.Execute = func(context.Context, string) (ResumeFixtureExecution, error) {
+				return ResumeFixtureExecution{}, context.Canceled
+			}
+		}), want: 0},
+		{name: "other conversation", sources: broken(func(s *ResumeFixtureSource) { s.ConversationID += "-other" }), want: 0},
+		{name: "other history", sources: broken(func(s *ResumeFixtureSource) {
+			s.History = append(append([]byte{}, s.History...), 'x')
+		}), want: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rows, err := buildResumeQualification(context.Background(), byName, tc.sources)
+			if err != nil {
+				t.Fatalf("buildResumeQualification(): %v", err)
+			}
+			got := 0
+			for _, row := range rows {
+				if row.ResumeQualified {
+					got++
+					if !wantResumeQualified[row.AdapterVersion] {
+						t.Errorf("unexpected qualified row %+v", row)
+					}
+				}
+			}
+			if got != tc.want {
+				t.Errorf("qualified rows = %d; want %d", got, tc.want)
+			}
+		})
 	}
 }
