@@ -116,8 +116,7 @@ func (d *Daemon) restoreAdoptedSessionDetail(registry *sessionshim.Registry, cfg
 		return
 	}
 	if !found {
-		slog.Warn("session shim: adopted session has no detail sidecar (launched by an older daemon); its runner cannot refresh credentials from this daemon",
-			"session", id.String())
+		d.restoreLegacyAdoptedSessionDetail(cfg, id)
 		return
 	}
 	var detail SessionDetail
@@ -222,4 +221,35 @@ func (s *sessionDetailStore) deleteRestored(id string) bool {
 	delete(s.readTokenDigests, id)
 	delete(s.restored, id)
 	return true
+}
+
+// legacyReadTokenDigest is the digest a restored entry carries when no
+// sidecar recorded the runner's read token. No bearer hashes to it, so every
+// credentialed read of such an entry is refused, while the redacted operator
+// reads (list, detail) and credential stamping work as for any adopted entry.
+var legacyReadTokenDigest [sha256.Size]byte
+
+// restoreLegacyAdoptedSessionDetail rebuilds the detail entry of an adopted
+// session launched by a daemon that wrote no detail sidecar. The entry holds
+// only what adoption proves — the session and its organization — and this
+// daemon's worker identity, so the session is listed, its detail renders, a
+// duplicate accept of the same id is refused, and runtime-credential refresh
+// keeps it current. Its runner's read token was never persisted, so the
+// credentialed read stays refused rather than trusting the first bearer.
+func (d *Daemon) restoreLegacyAdoptedSessionDetail(cfg SessionShimConfig, id sessionshim.Identity) {
+	detail := SessionDetail{SessionID: id.SessionID, OrganizationID: id.OrgID}
+	awaiting := false
+	if !cfg.servesAdditionalScope(id.OrgID) {
+		if workerID, token := d.RuntimeCredentials(); workerID != "" {
+			detail.WorkerID, detail.AuthToken = workerID, token
+		} else {
+			awaiting = true
+		}
+	}
+	if !d.sessionDetails.restoreAdopted(&detail, legacyReadTokenDigest, awaiting) {
+		return
+	}
+	slog.Warn("session shim: adopted session has no detail sidecar (launched by an older daemon); "+
+		"restored its listing and detail without a runner read credential",
+		"session", id.String(), "awaitingRegistration", awaiting)
 }

@@ -1,0 +1,560 @@
+package daemon
+
+// session_shim_successor_hold.go — a successor daemon protects the sessions
+// its predecessor released BEFORE it waits on its control plane.
+//
+// The orphan deadline of every released shim starts when the old controller
+// disconnects. Launching the successor spends part of it, and the successor
+// then needs its control plane (readiness, registration, adoption
+// preparation) before it may adopt. When that control plane was slow, the one
+// readiness call failed, Start returned, and every shim reaped its harness at
+// its deadline although the successor could see all of them.
+//
+// So Start now runs in this order:
+//
+//  1. Scan the discovery registry and place a successor hold on every
+//     orphaned shim over the existing authenticated local handshake. The
+//     hold grants nothing: no generation, credential or controller
+//     authority. Held sessions count toward capacity and show in the
+//     session list, so nothing is dispatched on top of them.
+//  2. Resolve readiness with bounded retries inside the remaining orphan
+//     budget (a five-second cap per attempt, jittered backoff from 250 ms to
+//     five seconds, a ten-second reserve kept for adoption, Retry-After
+//     honoured, one call in flight per authority). Past the budget the
+//     successor stays visibly pending and retries at a slower capped
+//     cadence while the holds keep the harnesses alive. Cancellation,
+//     supersession by a newer successor, and a decisive refusal stop it; a
+//     timeout is always an unknown, never a refusal.
+//  3. The normal fenced adoption then runs once. Its own handshake rereads
+//     each shim's generation and proposes a strictly greater one, so a hold
+//     never substitutes for the fence.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"sync"
+	"time"
+
+	"github.com/RenseiAI/donmai/sessionshim"
+	"github.com/RenseiAI/donmai/shimwire"
+)
+
+const (
+	// sessionShimStartupReadinessAttemptCap bounds one readiness attempt.
+	sessionShimStartupReadinessAttemptCap = 5 * time.Second
+	// The fast retry backoff: 250 ms doubling to 5 s, jittered.
+	sessionShimStartupReadinessBackoffBase = 250 * time.Millisecond
+	sessionShimStartupReadinessBackoffMax  = 5 * time.Second
+	// sessionShimStartupAdoptionReserve is the part of the orphan budget the
+	// fast loop never spends: adoption itself needs it.
+	sessionShimStartupAdoptionReserve = 10 * time.Second
+	// sessionShimStartupSlowCadence is the capped retry cadence once the fast
+	// budget is spent and the successor is pending on its holds.
+	sessionShimStartupSlowCadence = 30 * time.Second
+	// sessionShimHoldRenewMax caps the interval between hold renewals. The
+	// renewal runs at a third of the shortest remaining deadline, so two
+	// renewals can be lost before any hold lapses.
+	sessionShimHoldRenewMax = 30 * time.Second
+	sessionShimHoldRenewMin = time.Second
+)
+
+// ErrSessionShimSuccessorSuperseded reports that a newer successor daemon
+// holds this host's released sessions. This daemon stops its startup and
+// adopts nothing, so each session keeps exactly one controller.
+var ErrSessionShimSuccessorSuperseded = errors.New("session shim: superseded by a newer successor daemon")
+
+// SessionShimReadinessRetryAfter is implemented by a readiness resolver error
+// that carries the control plane's requested retry delay (Retry-After). The
+// startup retry waits at least that long before its next attempt.
+type SessionShimReadinessRetryAfter interface {
+	RetryAfter() time.Duration
+}
+
+type sessionShimRetryAfterError struct {
+	err   error
+	after time.Duration
+}
+
+func (e *sessionShimRetryAfterError) Error() string             { return e.err.Error() }
+func (e *sessionShimRetryAfterError) Unwrap() error             { return e.err }
+func (e *sessionShimRetryAfterError) RetryAfter() time.Duration { return e.after }
+
+// NewSessionShimReadinessRetryAfterError wraps a resolver error with the
+// control plane's Retry-After delay.
+func NewSessionShimReadinessRetryAfterError(err error, after time.Duration) error {
+	if err == nil {
+		return nil
+	}
+	return &sessionShimRetryAfterError{err: err, after: after}
+}
+
+// sessionShimPendingHold is one released session this successor holds but has
+// not adopted.
+type sessionShimPendingHold struct {
+	record    sessionshim.Record
+	hello     shimwire.Hello
+	deadline  time.Time
+	heldSince time.Time
+	// legacy marks a shim that predates holds: it is kept alive with plain
+	// orphan keepalives, which extend its deadline but cannot defer expiry.
+	legacy bool
+}
+
+// sessionShimSuccessorHold is the startup hold over every released session.
+type sessionShimSuccessorHold struct {
+	d        *Daemon
+	registry *sessionshim.Registry
+	holder   string
+	epoch    int64
+
+	stopOnce sync.Once
+	stop     chan struct{}
+	done     chan struct{}
+
+	supersedeOnce sync.Once
+	superseded    chan struct{}
+}
+
+// beginSessionShimSuccessorHold scans the registry and holds every orphaned
+// shim. It returns nil when shim adoption is off or nothing is held, and never
+// fails Start: a hold that cannot be placed leaves the shim on its ordinary
+// deadline, exactly as before holds existed.
+func (d *Daemon) beginSessionShimSuccessorHold() *sessionShimSuccessorHold {
+	if d.shims == nil || !d.sessionShimEnabled() || !d.sessionShimConfig().EnableAdoption {
+		return nil
+	}
+	registry, err := d.sessionShimRegistry()
+	if err != nil {
+		slog.Warn("session shim: successor hold could not open the registry", "error", err)
+		return nil
+	}
+	entries, err := registry.Scan()
+	if err != nil {
+		slog.Warn("session shim: successor hold could not scan the registry", "error", err)
+		return nil
+	}
+	h := &sessionShimSuccessorHold{
+		d: d, registry: registry,
+		holder: d.shimIdentity().controllerID,
+		// Competing successors are separate processes; the wall clock is the
+		// one order they share.
+		epoch:      time.Now().UnixNano(),
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
+		superseded: make(chan struct{}),
+	}
+	for _, entry := range entries {
+		if entry.Err != nil {
+			continue
+		}
+		h.holdOne(entry.Record, true)
+	}
+	d.shims.mu.Lock()
+	held := len(d.shims.pendingHolds)
+	d.shims.successorHold = h
+	d.shims.mu.Unlock()
+	if held == 0 && !h.isSuperseded() {
+		d.shims.mu.Lock()
+		d.shims.successorHold = nil
+		d.shims.mu.Unlock()
+		return nil
+	}
+	slog.Info("session shim: successor holds released sessions while it waits for authority",
+		"held", held, "holder", h.holder)
+	go h.renewLoop()
+	return h
+}
+
+func (h *sessionShimSuccessorHold) options(rec sessionshim.Record) sessionshim.HoldOptions {
+	return sessionshim.HoldOptions{
+		KeepAliveOptions: sessionshim.KeepAliveOptions{
+			ExpectedShimID: rec.ShimID, ExpectedProcessEpoch: rec.ProcessEpoch,
+		},
+		HolderID: h.holder, HolderEpoch: h.epoch,
+	}
+}
+
+// holdOne places (initial) or renews the hold on one shim and records the
+// outcome. A renewal never re-adds a session that left the pending set while
+// it was in flight — a local cancel, for one.
+func (h *sessionShimSuccessorHold) holdOne(rec sessionshim.Record, initial bool) {
+	id := rec.Identity()
+	ctx, cancel := context.WithTimeout(h.d.shims.recoveryCtx, sessionshim.DefaultKeepAliveTimeout)
+	defer cancel()
+	result, err := sessionshim.HoldOrphan(ctx, rec, h.options(rec))
+	pending := sessionShimPendingHold{record: rec, hello: result.Hello, deadline: result.Deadline, heldSince: result.HeldSince}
+	switch {
+	case err == nil:
+	case errors.Is(err, sessionshim.ErrHoldUnsupported):
+		deadline, kerr := sessionshim.KeepAlive(ctx, rec, h.options(rec).KeepAliveOptions)
+		if kerr != nil {
+			h.drop(id, kerr)
+			return
+		}
+		pending.deadline, pending.legacy = deadline, true
+	case errors.Is(err, sessionshim.ErrHoldSuperseded):
+		h.markSuperseded(id, err)
+		return
+	default:
+		h.d.shims.mu.RLock()
+		prev, held := h.d.shims.pendingHolds[id]
+		h.d.shims.mu.RUnlock()
+		if held && result.Hello.SessionID == id.SessionID && result.Hello.Generation > prev.hello.Generation {
+			// Generation recheck: a controller committed a newer generation
+			// while this successor held the session. Another successor adopted
+			// it; adopting here would displace that controller.
+			h.markSuperseded(id, fmt.Errorf("generation advanced from %d to %d: %w",
+				prev.hello.Generation, result.Hello.Generation, err))
+			return
+		}
+		// Not orphaned (a controller is attached or its deadline fired) or
+		// unobservable: there is nothing to hold, and the adoption pass
+		// classifies it as before.
+		h.drop(id, err)
+		return
+	}
+	h.d.shims.mu.Lock()
+	prev, ok := h.d.shims.pendingHolds[id]
+	if ok || initial {
+		if ok && pending.heldSince.IsZero() {
+			pending.heldSince = prev.heldSince
+		}
+		h.d.shims.pendingHolds[id] = pending
+	}
+	h.d.shims.mu.Unlock()
+}
+
+func (h *sessionShimSuccessorHold) drop(id sessionshim.Identity, err error) {
+	h.d.shims.mu.Lock()
+	_, was := h.d.shims.pendingHolds[id]
+	delete(h.d.shims.pendingHolds, id)
+	h.d.shims.mu.Unlock()
+	if was {
+		slog.Warn("session shim: successor hold ended for a session", "session", id.String(), "error", err)
+	}
+}
+
+func (h *sessionShimSuccessorHold) markSuperseded(id sessionshim.Identity, err error) {
+	h.supersedeOnce.Do(func() {
+		slog.Warn("session shim: a newer successor daemon holds this host's sessions; standing down",
+			"session", id.String(), "error", err)
+		close(h.superseded)
+	})
+}
+
+func (h *sessionShimSuccessorHold) isSuperseded() bool {
+	if h == nil {
+		return false
+	}
+	select {
+	case <-h.superseded:
+		return true
+	default:
+		return false
+	}
+}
+
+// supersededC is nil-safe: a nil hold is never superseded.
+func (h *sessionShimSuccessorHold) supersededC() <-chan struct{} {
+	if h == nil {
+		return nil
+	}
+	return h.superseded
+}
+
+// budgetEnd is the earliest instant a held shim's deadline falls due, or zero
+// when nothing is held.
+func (h *sessionShimSuccessorHold) budgetEnd() time.Time {
+	h.d.shims.mu.RLock()
+	defer h.d.shims.mu.RUnlock()
+	var end time.Time
+	for _, p := range h.d.shims.pendingHolds {
+		if end.IsZero() || p.deadline.Before(end) {
+			end = p.deadline
+		}
+	}
+	return end
+}
+
+func (h *sessionShimSuccessorHold) renewInterval() time.Duration {
+	end := h.budgetEnd()
+	if end.IsZero() {
+		return sessionShimHoldRenewMax
+	}
+	interval := end.Sub(h.d.shimNow()) / 3
+	return min(max(interval, sessionShimHoldRenewMin), sessionShimHoldRenewMax)
+}
+
+// renewLoop renews every pending hold until release, supersession or the
+// daemon's recovery lifetime ends.
+func (h *sessionShimSuccessorHold) renewLoop() {
+	defer close(h.done)
+	for {
+		select {
+		case <-h.d.shimAfter(h.renewInterval()):
+		case <-h.stop:
+			return
+		case <-h.superseded:
+			return
+		case <-h.d.shims.recoveryCtx.Done():
+			return
+		}
+		h.d.shims.mu.RLock()
+		records := make([]sessionshim.Record, 0, len(h.d.shims.pendingHolds))
+		for _, p := range h.d.shims.pendingHolds {
+			records = append(records, p.record)
+		}
+		h.d.shims.mu.RUnlock()
+		for _, rec := range records {
+			select {
+			case <-h.stop:
+				return
+			default:
+			}
+			h.holdOne(rec, false)
+		}
+	}
+}
+
+// stopRenewing ends the renewal loop. Idempotent and nil-safe.
+func (h *sessionShimSuccessorHold) stopRenewing() {
+	if h == nil {
+		return
+	}
+	h.stopOnce.Do(func() {
+		close(h.stop)
+		<-h.done
+	})
+}
+
+// recheckBeforeAdoption stops the renewal loop and renews every hold once,
+// synchronously, immediately before the adoption pass. That final exchange is
+// the generation recheck: a session another successor adopted meanwhile
+// supersedes this one, and the pass adopts nothing. Stopping the loop first
+// keeps this successor's own adoption from being misread as a competitor's.
+// Every hold was just renewed, so each shim has a full deadline for the pass.
+func (h *sessionShimSuccessorHold) recheckBeforeAdoption() {
+	if h == nil {
+		return
+	}
+	h.stopRenewing()
+	h.d.shims.mu.RLock()
+	records := make([]sessionshim.Record, 0, len(h.d.shims.pendingHolds))
+	for _, p := range h.d.shims.pendingHolds {
+		records = append(records, p.record)
+	}
+	h.d.shims.mu.RUnlock()
+	for _, rec := range records {
+		h.holdOne(rec, false)
+	}
+}
+
+// release stops renewing and forgets every pending hold. Adopted sessions
+// are now controlled; anything left lapses one deadline after its last
+// renewal. Idempotent and nil-safe.
+func (h *sessionShimSuccessorHold) release() {
+	if h == nil {
+		return
+	}
+	h.stopRenewing()
+	h.d.shims.mu.Lock()
+	clear(h.d.shims.pendingHolds)
+	if h.d.shims.successorHold == h {
+		h.d.shims.successorHold = nil
+	}
+	h.d.shims.mu.Unlock()
+}
+
+// cancelPendingSessionShim is the local cancel for a held session nobody has
+// adopted yet. It reports whether the session was pending here.
+func (d *Daemon) cancelPendingSessionShim(sessionID string) (bool, error) {
+	if d.shims == nil {
+		return false, nil
+	}
+	d.shims.mu.RLock()
+	h := d.shims.successorHold
+	var matches []sessionShimPendingHold
+	for id, p := range d.shims.pendingHolds {
+		if id.SessionID == sessionID {
+			matches = append(matches, p)
+		}
+	}
+	d.shims.mu.RUnlock()
+	if len(matches) == 0 || h == nil {
+		return false, nil
+	}
+	if len(matches) != 1 {
+		return true, errors.New("bare session id is ambiguous across organizations")
+	}
+	rec := matches[0].record
+	ctx, cancel := context.WithTimeout(d.shims.recoveryCtx, sessionshim.DefaultKeepAliveTimeout)
+	defer cancel()
+	if _, err := sessionshim.CancelHeldOrphan(ctx, rec, h.options(rec)); err != nil {
+		return true, fmt.Errorf("cancel held session: %w", err)
+	}
+	d.shims.mu.Lock()
+	delete(d.shims.pendingHolds, rec.Identity())
+	d.shims.mu.Unlock()
+	return true, nil
+}
+
+// pendingSessionShimHoldsNotAdoptedLocked lists held sessions not yet adopted
+// or quarantined, so a session is never counted twice. d.shims.mu must be held.
+func (d *Daemon) pendingSessionShimHoldsNotAdoptedLocked() []sessionshim.Identity {
+	out := make([]sessionshim.Identity, 0, len(d.shims.pendingHolds))
+	for id := range d.shims.pendingHolds {
+		if _, adopted := d.shims.adopted[id]; adopted {
+			continue
+		}
+		quarantined := false
+		for _, q := range d.shims.quarantined {
+			if q.Identity() == id {
+				quarantined = true
+				break
+			}
+		}
+		if !quarantined {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// awaitSessionShimStartupReadiness is the startup readiness gate. With no held
+// session it is the single resolution it always was. With held sessions it
+// retries as the file comment describes.
+func (d *Daemon) awaitSessionShimStartupReadiness(ctx context.Context, hold *sessionShimSuccessorHold) error {
+	if hold == nil {
+		return d.sessionShimReadinessGate(sessionShimReadinessResolveNow)
+	}
+	pendingLogged := false
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("session shim readiness: %w", err)
+		}
+		if hold.isSuperseded() {
+			return ErrSessionShimSuccessorSuperseded
+		}
+		sample := d.resolveSessionShimReadinessAttempt(ctx, sessionShimStartupReadinessAttemptCap)
+		if sample.blocking == nil {
+			if pendingLogged {
+				slog.Info("session shim: readiness recovered; adopting held sessions", "attempts", attempt)
+			}
+			return nil
+		}
+		err := sample.blocking
+		if errors.Is(err, ErrSessionShimReadinessRejected) || errors.Is(err, ErrSessionShimReadinessMisconfigured) {
+			// A decisive answer, not an outage: stop, and let the holds lapse.
+			return err
+		}
+		wait := d.sessionShimStartupReadinessBackoff(attempt)
+		var retryAfter SessionShimReadinessRetryAfter
+		if errors.As(err, &retryAfter) && retryAfter.RetryAfter() > wait {
+			wait = retryAfter.RetryAfter()
+		}
+		fastEnd := hold.budgetEnd().Add(-sessionShimStartupAdoptionReserve)
+		if d.shimNow().Add(wait).Add(sessionShimStartupReadinessAttemptCap).After(fastEnd) {
+			// The fast budget is spent. Stay pending on the holds and retry at
+			// the slower capped cadence instead of giving up.
+			wait = max(wait, sessionShimStartupSlowCadence)
+			if !pendingLogged {
+				pendingLogged = true
+				slog.Warn("session shim: control plane readiness is still unavailable; held sessions stay pending",
+					"attempts", attempt, "retryEvery", wait, "error", err)
+			}
+		}
+		select {
+		case <-d.shimAfter(wait):
+		case <-ctx.Done():
+			return fmt.Errorf("session shim readiness: %w", ctx.Err())
+		case <-hold.supersededC():
+			return ErrSessionShimSuccessorSuperseded
+		}
+	}
+}
+
+// sessionShimStartupReadinessBackoff is the jittered delay after attempt n:
+// 250 ms doubling to a 5 s cap, each drawn from [delay/2, delay].
+func (d *Daemon) sessionShimStartupReadinessBackoff(attempt int) time.Duration {
+	delay := sessionShimStartupReadinessBackoffBase
+	for i := 1; i < attempt && delay < sessionShimStartupReadinessBackoffMax; i++ {
+		delay *= 2
+	}
+	delay = min(delay, sessionShimStartupReadinessBackoffMax)
+	if d.shims != nil && d.shims.readinessJitter != nil {
+		return d.shims.readinessJitter(delay)
+	}
+	half := delay / 2
+	return half + rand.N(half+1) //nolint:gosec // G404: retry jitter, not security
+}
+
+// resolveSessionShimReadinessAttempt is one capped readiness attempt that
+// stores its answer in the shared cache. The cap runs on the session-shim
+// clock. An attempt that hits the cap is an unknown, never a refusal.
+func (d *Daemon) resolveSessionShimReadinessAttempt(ctx context.Context, limit time.Duration) sessionShimReadinessSample {
+	attemptCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	timedOut := make(chan struct{})
+	go func() {
+		select {
+		case <-d.shimAfter(limit):
+			close(timedOut)
+			cancel()
+		case <-attemptCtx.Done():
+		}
+	}()
+	d.readinessResolveMu.Lock()
+	defer d.readinessResolveMu.Unlock()
+	readiness, err := d.resolveSessionShimCarrierProofV2ReadinessContext(attemptCtx)
+	if err != nil {
+		select {
+		case <-timedOut:
+			err = fmt.Errorf("%w: readiness attempt exceeded %s: %w",
+				ErrSessionShimReadinessUnavailable, limit, context.DeadlineExceeded)
+		default:
+		}
+	}
+	return d.storeSessionShimReadiness(readiness, err)
+}
+
+// sessionShimReadinessCall is one resolver invocation shared by every caller
+// for the same authority. A caller that stops waiting leaves it running; the
+// next caller joins it instead of starting a second call.
+type sessionShimReadinessCall struct {
+	done      chan struct{}
+	readiness SessionShimCarrierProofV2Readiness
+	err       error
+}
+
+func (d *Daemon) sessionShimReadinessAuthority() string {
+	return d.sessionShimConfig().orgID() + "\x00" + d.shimIdentity().controllerID
+}
+
+// joinSessionShimReadinessCall returns the in-flight call for this authority,
+// starting one when none is outstanding.
+func (d *Daemon) joinSessionShimReadinessCall(resolve func() (SessionShimCarrierProofV2Readiness, error)) *sessionShimReadinessCall {
+	key := d.sessionShimReadinessAuthority()
+	d.readinessCallMu.Lock()
+	defer d.readinessCallMu.Unlock()
+	if call := d.readinessCalls[key]; call != nil {
+		return call
+	}
+	if d.readinessCalls == nil {
+		d.readinessCalls = make(map[string]*sessionShimReadinessCall)
+	}
+	call := &sessionShimReadinessCall{done: make(chan struct{})}
+	d.readinessCalls[key] = call
+	go func() {
+		call.readiness, call.err = resolve()
+		d.readinessCallMu.Lock()
+		if d.readinessCalls[key] == call {
+			delete(d.readinessCalls, key)
+		}
+		d.readinessCallMu.Unlock()
+		close(call.done)
+	}()
+	return call
+}

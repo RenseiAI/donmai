@@ -75,34 +75,66 @@ func (o KeepAliveOptions) timeout() time.Duration {
 // is an observation, not a claim — which is why it is safe to send it from a
 // daemon whose adoption is still failing.
 func KeepAlive(ctx context.Context, rec Record, opts KeepAliveOptions) (time.Time, error) {
+	answer, _, err := exchangeOrphanBeat(ctx, rec, opts, shimwire.HeartbeatMsg{Phase: shimwire.PhaseOrphaned})
+	if err != nil {
+		return time.Time{}, err
+	}
+	if answer.Phase != shimwire.PhaseOrphaned {
+		return time.Time{}, fmt.Errorf("%w: shim answered phase %q", ErrKeepAliveRefused, answer.Phase)
+	}
+	if answer.OrphanDeadlineAt == 0 {
+		return time.Time{}, fmt.Errorf("%w: shim answered without a re-armed deadline", ErrKeepAliveRefused)
+	}
+	return time.Unix(0, answer.OrphanDeadlineAt), nil
+}
+
+// orphanBeatRefusal is a shim's Error answer to an orphan beat, kept typed so
+// a caller can tell a superseded hold or a shim that predates holds from any
+// other refusal. It wraps ErrKeepAliveRefused.
+type orphanBeatRefusal struct {
+	code   shimwire.ErrorCode
+	detail string
+}
+
+func (e *orphanBeatRefusal) Error() string {
+	return fmt.Sprintf("%s: %s: %s", ErrKeepAliveRefused, e.code, e.detail)
+}
+
+func (e *orphanBeatRefusal) Unwrap() error { return ErrKeepAliveRefused }
+
+// exchangeOrphanBeat dials one shim, authenticates it, sends beat where a
+// Welcome belongs, and returns the shim's Heartbeat answer with the Hello it
+// presented. It never adopts.
+func exchangeOrphanBeat(ctx context.Context, rec Record, opts KeepAliveOptions, beat shimwire.HeartbeatMsg) (shimwire.HeartbeatMsg, shimwire.Hello, error) {
+	var none shimwire.HeartbeatMsg
 	if err := rec.Validate(); err != nil {
-		return time.Time{}, fmt.Errorf("%w: %w", ErrKeepAliveUnobservable, err)
+		return none, shimwire.Hello{}, fmt.Errorf("%w: %w", ErrKeepAliveUnobservable, err)
 	}
 	if !peerCredSupported() {
-		return time.Time{}, ErrShimUnsupported
+		return none, shimwire.Hello{}, ErrShimUnsupported
 	}
 	if err := verifySocketIdentity(rec); err != nil {
-		return time.Time{}, fmt.Errorf("%w: %w", ErrKeepAliveUnobservable, err)
+		return none, shimwire.Hello{}, fmt.Errorf("%w: %w", ErrKeepAliveUnobservable, err)
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, opts.timeout())
 	defer cancel()
 	var dialer net.Dialer
 	raw, err := dialer.DialContext(dialCtx, "unix", rec.SocketPath)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("%w: dial keepalive socket: %w", ErrKeepAliveUnobservable, err)
+		return none, shimwire.Hello{}, fmt.Errorf("%w: dial keepalive socket: %w", ErrKeepAliveUnobservable, err)
 	}
 	conn, ok := raw.(*net.UnixConn)
 	if !ok {
 		_ = raw.Close()
-		return time.Time{}, fmt.Errorf("%w: keepalive socket is not a unix connection", ErrKeepAliveUnobservable)
+		return none, shimwire.Hello{}, fmt.Errorf("%w: keepalive socket is not a unix connection", ErrKeepAliveUnobservable)
 	}
 	defer func() { _ = conn.Close() }()
 	uid, err := peerUID(conn)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("%w: verify keepalive peer: %w", ErrKeepAliveUnobservable, err)
+		return none, shimwire.Hello{}, fmt.Errorf("%w: verify keepalive peer: %w", ErrKeepAliveUnobservable, err)
 	}
 	if uid != os.Getuid() {
-		return time.Time{}, fmt.Errorf("%w: keepalive peer uid %d is not %d", ErrKeepAliveUnobservable, uid, os.Getuid())
+		return none, shimwire.Hello{}, fmt.Errorf("%w: keepalive peer uid %d is not %d", ErrKeepAliveUnobservable, uid, os.Getuid())
 	}
 	if deadline, ok := dialCtx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
@@ -112,59 +144,53 @@ func KeepAlive(ctx context.Context, rec Record, opts KeepAliveOptions) (time.Tim
 
 	msg, err := r.Read()
 	if err != nil {
-		return time.Time{}, fmt.Errorf("%w: read keepalive hello: %w", ErrKeepAliveUnobservable, err)
+		return none, shimwire.Hello{}, fmt.Errorf("%w: read keepalive hello: %w", ErrKeepAliveUnobservable, err)
 	}
 	if msg.Type != shimwire.TypeHello {
-		return time.Time{}, fmt.Errorf("%w: expected Hello, got %s", ErrKeepAliveRefused, msg.Type)
+		return none, shimwire.Hello{}, fmt.Errorf("%w: expected Hello, got %s", ErrKeepAliveRefused, msg.Type)
 	}
 	hello, err := shimwire.DecodeHello(msg.Body)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("%w: %w", ErrKeepAliveRefused, err)
+		return none, shimwire.Hello{}, fmt.Errorf("%w: %w", ErrKeepAliveRefused, err)
 	}
 	if hello.OrgID != rec.OrgID || hello.SessionID != rec.SessionID {
-		return time.Time{}, fmt.Errorf("%w: keepalive reached %s/%s, expected %s/%s",
+		return none, hello, fmt.Errorf("%w: keepalive reached %s/%s, expected %s/%s",
 			ErrKeepAliveRefused, hello.OrgID, hello.SessionID, rec.OrgID, rec.SessionID)
 	}
 	if opts.ExpectedShimID != "" && hello.ShimID != opts.ExpectedShimID {
-		return time.Time{}, fmt.Errorf("%w: keepalive reached shim %q, expected %q",
+		return none, hello, fmt.Errorf("%w: keepalive reached shim %q, expected %q",
 			ErrKeepAliveRefused, hello.ShimID, opts.ExpectedShimID)
 	}
 	if opts.ExpectedProcessEpoch != 0 && hello.ProcessEpoch != opts.ExpectedProcessEpoch {
-		return time.Time{}, fmt.Errorf("%w: keepalive reached process epoch %d, expected %d",
+		return none, hello, fmt.Errorf("%w: keepalive reached process epoch %d, expected %d",
 			ErrKeepAliveRefused, hello.ProcessEpoch, opts.ExpectedProcessEpoch)
 	}
-	body, err := shimwire.EncodeHeartbeat(shimwire.HeartbeatMsg{Phase: shimwire.PhaseOrphaned})
+	body, err := shimwire.EncodeHeartbeat(beat)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("%w: encode keepalive: %w", ErrKeepAliveRefused, err)
+		return none, hello, fmt.Errorf("%w: encode keepalive: %w", ErrKeepAliveRefused, err)
 	}
 	if err := w.Write(shimwire.TypeHeartbeat, body); err != nil {
-		return time.Time{}, fmt.Errorf("%w: write keepalive: %w", ErrKeepAliveUnobservable, err)
+		return none, hello, fmt.Errorf("%w: write keepalive: %w", ErrKeepAliveUnobservable, err)
 	}
 	answer, err := r.Read()
 	if err != nil {
-		return time.Time{}, fmt.Errorf("%w: read keepalive answer: %w", ErrKeepAliveUnobservable, err)
+		return none, hello, fmt.Errorf("%w: read keepalive answer: %w", ErrKeepAliveUnobservable, err)
 	}
 	switch answer.Type {
 	case shimwire.TypeHeartbeat:
-		beat, err := shimwire.DecodeHeartbeat(answer.Body)
+		got, err := shimwire.DecodeHeartbeat(answer.Body)
 		if err != nil {
-			return time.Time{}, fmt.Errorf("%w: %w", ErrKeepAliveRefused, err)
+			return none, hello, fmt.Errorf("%w: %w", ErrKeepAliveRefused, err)
 		}
-		if beat.Phase != shimwire.PhaseOrphaned {
-			return time.Time{}, fmt.Errorf("%w: shim answered phase %q", ErrKeepAliveRefused, beat.Phase)
-		}
-		if beat.OrphanDeadlineAt == 0 {
-			return time.Time{}, fmt.Errorf("%w: shim answered without a re-armed deadline", ErrKeepAliveRefused)
-		}
-		return time.Unix(0, beat.OrphanDeadlineAt), nil
+		return got, hello, nil
 	case shimwire.TypeError:
 		e, decErr := shimwire.DecodeError(answer.Body)
 		if decErr != nil {
-			return time.Time{}, fmt.Errorf("%w: %w", ErrKeepAliveRefused, decErr)
+			return none, hello, fmt.Errorf("%w: %w", ErrKeepAliveRefused, decErr)
 		}
-		return time.Time{}, fmt.Errorf("%w: %s: %s", ErrKeepAliveRefused, e.Code, e.Detail)
+		return none, hello, &orphanBeatRefusal{code: e.Code, detail: e.Detail}
 	default:
-		return time.Time{}, fmt.Errorf("%w: shim answered %s", ErrKeepAliveRefused, answer.Type)
+		return none, hello, fmt.Errorf("%w: shim answered %s", ErrKeepAliveRefused, answer.Type)
 	}
 }
 
@@ -181,9 +207,13 @@ var errOrphanKeepaliveServed = errors.New("sessionshim: orphan keepalive served"
 // and it must never quietly become a second liveness rule for a shim that has
 // a controller attached.
 func (s *Shim) serveOrphanKeepalive(w *shimwire.Writer, msg shimwire.Message) error {
-	if _, err := shimwire.DecodeHeartbeat(msg.Body); err != nil {
+	beat, err := shimwire.DecodeHeartbeat(msg.Body)
+	if err != nil {
 		_ = sendError(w, shimwire.CodeMalformed, "keepalive did not decode")
 		return fmt.Errorf("sessionshim: decode orphan keepalive: %w", err)
+	}
+	if beat.Hold != nil {
+		return s.serveOrphanHold(w, *beat.Hold)
 	}
 	deadline, rearmed := s.refreshOrphanDeadline()
 	if !rearmed {

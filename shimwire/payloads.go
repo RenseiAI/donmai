@@ -398,6 +398,37 @@ type HeartbeatMsg struct {
 	// that reads a value it did not expect learns the truth rather than
 	// imposing one. Absent on every ordinary heartbeat.
 	OrphanDeadlineAt int64 `json:"orphanDeadlineAt,omitempty"`
+	// Hold is set only on an orphan keepalive a SUCCESSOR daemon sends before
+	// it has authority to adopt, and on the shim's answer to it. See
+	// OrphanHold. A shim that predates holds decodes this strictly, answers
+	// malformed, and the successor falls back to a plain keepalive.
+	Hold *OrphanHold `json:"hold,omitempty"`
+}
+
+// OrphanHold asks an orphaned shim to keep its harness alive while a local
+// successor daemon waits for authority to adopt it.
+//
+// A hold is NOT a claim. It carries no generation, no credential and no
+// controller authority, and it never lets anything write to the harness. It
+// only changes what the orphan deadline does: while a hold is renewed, an
+// expiring deadline re-arms instead of reaping, so a successor whose control
+// plane is slow does not cost a live harness its work. A hold that stops being
+// renewed lapses one orphan deadline after its last renewal and the ordinary
+// reap runs.
+//
+// HolderEpoch orders competing successors: a shim refuses a hold, with
+// stale_generation, from a holder whose epoch is lower than the one it already
+// honours, and that refusal is how the older successor learns it has been
+// superseded. Cancel ends the orphan episode and reaps the harness at once —
+// the local cancellation path for a session nobody can adopt yet.
+//
+// On the shim's answer HolderID/HolderEpoch name the holder now honoured and
+// HeldSinceUnixNano is when that holder's hold began.
+type OrphanHold struct {
+	HolderID          string `json:"holderId"`
+	HolderEpoch       int64  `json:"holderEpoch"`
+	Cancel            bool   `json:"cancel,omitempty"`
+	HeldSinceUnixNano int64  `json:"heldSince,omitempty"`
 }
 
 // ExitMsg is the immutable terminal observation. Once emitted it never changes,

@@ -70,6 +70,11 @@ type Options struct {
 	// Now lets tests drive deterministic timestamps.
 	Now func() time.Time
 
+	// AfterFunc replaces time.AfterFunc for the orphan deadline. Nil uses the
+	// real clock; tests pair it with Now to drive the §D8 deadline, successor
+	// holds and their expiry on one fake clock.
+	AfterFunc func(time.Duration, func()) OrphanTimer
+
 	// onTerminalCourtesy is the unexported test seam described on Shim's field
 	// of the same name. It is set HERE rather than on the returned Shim because
 	// Start launches watchHarness before it returns: a harness that exits on
@@ -87,6 +92,19 @@ func (o Options) logger() *slog.Logger {
 		return o.Logger
 	}
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// OrphanTimer is the subset of *time.Timer the orphan deadline uses.
+type OrphanTimer interface {
+	Stop() bool
+	Reset(time.Duration) bool
+}
+
+func (o Options) afterFunc() func(time.Duration, func()) OrphanTimer {
+	if o.AfterFunc != nil {
+		return o.AfterFunc
+	}
+	return func(d time.Duration, f func()) OrphanTimer { return time.AfterFunc(d, f) }
 }
 
 func (o Options) now() func() time.Time {
@@ -115,6 +133,7 @@ type Shim struct {
 	ln                *net.UnixListener
 	logger            *slog.Logger
 	now               func() time.Time
+	afterFunc         func(time.Duration, func()) OrphanTimer
 	orphan            OrphanPolicy
 	finalScreenWindow time.Duration
 
@@ -179,7 +198,11 @@ type Shim struct {
 	// ctrl is the CURRENT controller connection. Exactly one may hold authority;
 	// adopting a new one closes this.
 	ctrl        *controllerConn
-	orphanTimer *time.Timer
+	orphanTimer OrphanTimer
+	// hold is the successor hold honoured in the current orphan episode, or
+	// nil. It is cleared by controller installation and by a new episode. See
+	// successor_hold.go.
+	hold *orphanHold
 	// orphanEpisode fences callbacks from timers that were cancelled by a later
 	// adoption or replaced by a later controller-loss episode. orphanExpiring
 	// records that a matching deadline already won the lifecycle race, before
@@ -576,6 +599,7 @@ func serve(opts Options) (core *Shim, opened servedSocket, err error) {
 		workload:                 workload,
 		logger:                   opts.logger(),
 		now:                      opts.now(),
+		afterFunc:                opts.afterFunc(),
 		finalScreenWindow:        finalScreenWindow,
 		terminalDone:             make(chan struct{}),
 		finalScreenWindowStarted: make(chan struct{}),
@@ -991,7 +1015,8 @@ func (s *Shim) armOrphanLocked() (time.Time, uint64, bool) {
 	episode := s.orphanEpisode
 	deadline := s.now().Add(s.orphan.Deadline)
 	s.phase = shimwire.PhaseOrphaned
-	s.orphanTimer = time.AfterFunc(s.orphan.Deadline, func() { s.onOrphanDeadline(episode) })
+	s.hold = nil
+	s.orphanTimer = s.afterFunc(s.orphan.Deadline, func() { s.onOrphanDeadline(episode) })
 	return deadline, episode, true
 }
 
@@ -1009,6 +1034,7 @@ func (s *Shim) disarmOrphan() {
 // exposed. s.mu must be held by the caller.
 func (s *Shim) disarmOrphanLocked() {
 	s.orphanEpisode++
+	s.hold = nil
 	if s.orphanTimer != nil {
 		s.orphanTimer.Stop()
 		s.orphanTimer = nil
@@ -1077,6 +1103,13 @@ func (s *Shim) onOrphanDeadline(episode uint64) {
 func (s *Shim) beginOrphanTermination(episode uint64) bool {
 	s.mu.Lock()
 	if episode != s.orphanEpisode || s.orphanTimer == nil || s.phase != shimwire.PhaseOrphaned {
+		s.mu.Unlock()
+		return false
+	}
+	if s.deferExpiryForHoldLocked() {
+		// A renewed successor hold outlives this firing: the deadline re-armed
+		// to the hold's own expiry instead of reaping. Decided under s.mu, so
+		// a renewal and an expiry can never both win.
 		s.mu.Unlock()
 		return false
 	}
