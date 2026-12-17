@@ -82,7 +82,11 @@ func (d *Daemon) finalizeConversation(id, status, reason string) {
 	if store == nil || id == "" {
 		return
 	}
-	rec, found, err := store.Finalize(id, status, reason, time.Now(), d.conversationRetention())
+	retention := d.conversationRetention()
+	if out, ok := store.ResumeOutcomeOf(id); ok && out.RetentionDays != nil {
+		retention = SessionConversationConfig{RetentionDays: out.RetentionDays}.RetentionPeriod()
+	}
+	rec, found, err := store.Finalize(id, status, reason, time.Now(), retention)
 	if err != nil {
 		slog.Warn( //nolint:gosec // G706: structured slog handler escapes values; the id is a daemon-validated session id
 			"daemon: conversation retention incomplete", "session_id", id, "err", err)
@@ -237,7 +241,8 @@ func (s *Server) handleConversationRecord(w http.ResponseWriter, _ *http.Request
 		return
 	}
 	rec, found, err := store.Get(id)
-	if errors.Is(err, conversation.ErrInvalidSessionID) || (err == nil && !found) {
+	outcome, hasOutcome := store.ResumeOutcomeOf(id)
+	if errors.Is(err, conversation.ErrInvalidSessionID) || (err == nil && !found && !hasOutcome) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation not found", "sessionId": id})
 		return
 	}
@@ -245,7 +250,12 @@ func (s *Server) handleConversationRecord(w http.ResponseWriter, _ *http.Request
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, ConversationView{Record: rec, RetainedReadable: store.RetainedReadable(id), Running: s.daemon.sessionRunningHere(id)})
+	view := ConversationView{Record: rec, RetainedReadable: store.RetainedReadable(id), Running: s.daemon.sessionRunningHere(id)}
+	if hasOutcome {
+		view.Resume = &outcome
+	}
+	view.ResumedBy, _ = store.SuccessorOf(id)
+	writeJSON(w, http.StatusOK, view)
 }
 
 // ConversationView is the GET answer: the record plus what this host
@@ -256,25 +266,57 @@ type ConversationView struct {
 	RetainedReadable bool `json:"retainedReadable"`
 	// Running reports whether this host still runs the session.
 	Running bool `json:"running"`
+	// Resume is this session's own resume outcome, when it was started as
+	// a successor.
+	Resume *conversation.ResumeOutcome `json:"resume,omitempty"`
+	// ResumedBy names the successor that resumed this session's
+	// conversation.
+	ResumedBy string `json:"resumedBy,omitempty"`
 }
 
-// ResumeRequest is the body of POST /api/daemon/sessions/<id>/resume.
+// ResumeDirective asks the host to start a claimed session as the
+// successor of an ended one (ADR-2026-11-23 D11). It rides the claimed work
+// item or session spec, so the successor is launched by the ordinary claim
+// path and exactly once.
+type ResumeDirective struct {
+	// PredecessorSessionID is the ended session to continue.
+	PredecessorSessionID string `json:"predecessorSessionId"`
+	// Mode is auto (default), native or lossy.
+	Mode string `json:"mode,omitempty"`
+	// ConversationID, when set, is the conversation the caller expects the
+	// predecessor's retained state to hold; another one is state_missing.
+	ConversationID string `json:"conversationId,omitempty"`
+	// RetentionDays overrides how long this successor's own conversation
+	// is retained after it ends. Absent keeps the host's configured period.
+	RetentionDays *int `json:"retentionDays,omitempty"`
+	// Prompt is passed to a natively resumed conversation as its first new
+	// user turn. Absent keeps the session's ordinary prompt.
+	Prompt string `json:"prompt,omitempty"`
+	// Adopt names surviving codex state for a predecessor this host holds
+	// no conversation record for. See AdoptCodexState.
+	Adopt *AdoptCodexState `json:"adopt,omitempty"`
+}
+
+// ResumeRequest is the body of POST /api/daemon/sessions/<id>/resume, a
+// read-only preflight: it answers what a successor claimed now would get
+// and starts nothing. Successors are launched by claiming a session that
+// carries a ResumeDirective.
 type ResumeRequest struct {
 	// Mode is auto (default), native or lossy.
 	Mode string `json:"mode,omitempty"`
-	// DryRun answers the decision without launching anything.
-	DryRun bool `json:"dryRun,omitempty"`
-	// Credential is the successor's account or key identity, when the
-	// caller knows it. Absent defers the comparison to the successor's
-	// runner, which refuses (native) or starts fresh (auto) on a mismatch.
+	// DryRun must be true: the route launches nothing.
+	DryRun bool `json:"dryRun"`
+	// Harness is the successor's harness. Absent assumes the predecessor's.
+	Harness string `json:"harness,omitempty"`
+	// ConversationID is the conversation the caller expects; see
+	// ResumeDirective.ConversationID.
+	ConversationID string `json:"conversationId,omitempty"`
+	// Credential is the successor's account or key identity. Absent
+	// compares this host's current credential for the harness.
 	Credential *conversation.Credential `json:"credential,omitempty"`
-	// Adopt names an ended session's surviving codex state when this host
-	// holds no conversation record for it: a session that ended before
-	// capture existed. Ignored when a record exists.
+	// Adopt names surviving codex state; see AdoptCodexState. A preflight
+	// validates it without writing anything.
 	Adopt *AdoptCodexState `json:"adopt,omitempty"`
-	// Successor is the successor's launch spec. Required unless DryRun;
-	// on a dry run its spec's harness, when set, is checked.
-	Successor *ResumeSuccessor `json:"successor,omitempty"`
 }
 
 // AdoptCodexState names a codex conversation that survives on disk without
@@ -295,17 +337,9 @@ type AdoptCodexState struct {
 	Credential *conversation.Credential `json:"credential,omitempty"`
 }
 
-// ResumeSuccessor is the successor's launch request, exactly as the
-// ordinary accept path takes it. Spec.SessionID is the successor's new id.
-type ResumeSuccessor struct {
-	Spec   *SessionSpec   `json:"spec,omitempty"`
-	Detail *SessionDetail `json:"detail,omitempty"`
-}
-
-// ResumeResponse answers a resume request.
+// ResumeResponse answers a resume preflight.
 type ResumeResponse struct {
 	PredecessorSessionID string                `json:"predecessorSessionId"`
-	SuccessorSessionID   string                `json:"successorSessionId,omitempty"`
 	RequestedMode        conversation.Mode     `json:"requestedMode"`
 	Mode                 conversation.Mode     `json:"mode,omitempty"`
 	Refused              bool                  `json:"refused"`
@@ -313,22 +347,24 @@ type ResumeResponse struct {
 	Harness              string                `json:"harness,omitempty"`
 	ConversationID       string                `json:"conversationId,omitempty"`
 	Branch               string                `json:"branch,omitempty"`
-	DryRun               bool                  `json:"dryRun,omitempty"`
-	Successor            *SessionHandle        `json:"successor,omitempty"`
+	DryRun               bool                  `json:"dryRun"`
+	// CredentialSource says what the credential comparison used: the
+	// request's credential, or this host's current one for the harness.
+	CredentialSource string `json:"credentialSource,omitempty"`
+	// ResumedBy names the successor that already resumed the predecessor.
+	ResumedBy string `json:"resumedBy,omitempty"`
 }
 
-// handleSessionResume is POST /api/daemon/sessions/<id>/resume. It decides
-// native or lossy against the predecessor's record, stages a copy of the
-// retained conversation for a native successor, and admits the successor
-// through the ordinary accept path. 200 answers a dry run, 202 a launch,
-// 409 a refusal (nothing started), 400 a malformed request.
+// handleSessionResume is POST /api/daemon/sessions/<id>/resume, the
+// read-only preflight. 200 answers, 409 a native refusal, 400 a malformed
+// request or one asking to launch.
 func (s *Server) handleSessionResume(w http.ResponseWriter, r *http.Request, id string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	var req ResumeRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		http.Error(w, "invalid body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -336,134 +372,285 @@ func (s *Server) handleSessionResume(w http.ResponseWriter, r *http.Request, id 
 	writeJSON(w, status, resp)
 }
 
-// ResumeSession is the resume route's body, callable by an embedder
-// directly. It returns the answer and its HTTP status.
+// ResumeSession is the resume preflight, callable by an embedder directly.
+// It returns the answer and its HTTP status and changes nothing.
 func (d *Daemon) ResumeSession(predecessorID string, req ResumeRequest) (*ResumeResponse, int) {
-	var reqSpec *SessionSpec
-	var reqDetail *SessionDetail
-	if req.Successor != nil {
-		reqSpec, reqDetail = req.Successor.Spec, req.Successor.Detail
-	}
 	mode, ok := conversation.ParseMode(req.Mode)
 	resp := &ResumeResponse{PredecessorSessionID: predecessorID, RequestedMode: mode, DryRun: req.DryRun}
-	if !ok {
+	switch {
+	case !ok:
 		resp.Refused = true
-		resp.Reasons = []conversation.Reason{{Code: "invalid_request", Message: fmt.Sprintf("unknown mode %q", req.Mode)}}
+		resp.Reasons = []conversation.Reason{{Code: reasonInvalidRequest, Message: fmt.Sprintf("unknown mode %q", req.Mode)}}
+		return resp, http.StatusBadRequest
+	case !req.DryRun:
+		resp.Refused = true
+		resp.Reasons = []conversation.Reason{{Code: reasonInvalidRequest, Message: "this route is a preflight and needs dryRun: true; launch a successor by claiming a session that carries a resume directive"}}
 		return resp, http.StatusBadRequest
 	}
-	if !req.DryRun && (reqSpec == nil || reqSpec.SessionID == "" || reqDetail == nil) {
-		resp.Refused = true
-		resp.Reasons = []conversation.Reason{{Code: "invalid_request", Message: "successor.spec (with the successor's new sessionId) and successor.detail are required unless dryRun"}}
-		return resp, http.StatusBadRequest
+	ev := d.evaluateResume(resumeInput{
+		predecessorID: predecessorID, mode: mode, harness: req.Harness,
+		conversationID: req.ConversationID, credential: req.Credential, adopt: req.Adopt,
+	})
+	resp.Mode, resp.Refused, resp.Reasons = ev.mode, ev.refused, ev.reasons
+	resp.Harness, resp.ConversationID, resp.Branch = ev.harness, ev.conversationID, ev.branch
+	resp.CredentialSource, resp.ResumedBy = ev.credentialSource, ev.resumedBy
+	if ev.refused {
+		return resp, http.StatusConflict
 	}
-	if reqSpec != nil {
-		resp.SuccessorSessionID = reqSpec.SessionID
-		if reqSpec.SessionID == predecessorID {
-			resp.Refused = true
-			resp.Reasons = []conversation.Reason{{Code: "invalid_request", Message: "a successor is a new session and needs its own id"}}
-			return resp, http.StatusBadRequest
-		}
-	}
+	return resp, http.StatusOK
+}
+
+// reasonInvalidRequest marks a malformed resume request or directive. It is
+// a request error, not one of the D11.7 precondition reasons.
+const reasonInvalidRequest = "invalid_request"
+
+// resumeInput is one resume evaluation's question.
+type resumeInput struct {
+	predecessorID  string
+	successorID    string // empty for a preflight
+	mode           conversation.Mode
+	harness        string
+	conversationID string
+	// credential is the caller's statement; nil compares this host's
+	// current credential for the harness, under env.
+	credential *conversation.Credential
+	env        map[string]string
+	adopt      *AdoptCodexState
+	orgID      string
+	// persist adopts surviving state for real (a claim); a preflight only
+	// validates it.
+	persist bool
+}
+
+// resumeEvaluation is the answer: the mode to use (native or lossy), or a
+// refusal, with every failed precondition.
+type resumeEvaluation struct {
+	mode             conversation.Mode
+	refused          bool
+	reasons          []conversation.Reason
+	rec              *conversation.Record
+	harness          string
+	conversationID   string
+	branch           string
+	credential       conversation.Credential
+	credentialSource string
+	resumedBy        string
+}
+
+// evaluateResume applies D11's preconditions to the predecessor: liveness,
+// retained state (adopting surviving codex state when there is no
+// record), expected conversation, harness, credential, and the
+// at-most-once successor claim. Shared by the preflight and the claim path.
+func (d *Daemon) evaluateResume(in resumeInput) resumeEvaluation {
 	store := d.conversationStore()
 	var rec *conversation.Record
-	readable := false
 	if store != nil {
-		if got, found, err := store.Get(predecessorID); err == nil && found {
+		if got, found, err := store.Get(in.predecessorID); err == nil && found {
 			rec = &got
 		}
 	}
-	liveness := d.conversationLiveness(predecessorID, rec)
+	liveness := d.conversationLiveness(in.predecessorID, rec)
 	if rec != nil && liveness == conversation.LivenessProvenDead {
 		// Re-read: the liveness probe just closed it as failed.
-		if got, found, err := store.Get(predecessorID); err == nil && found {
+		if got, found, err := store.Get(in.predecessorID); err == nil && found {
 			rec = &got
 		}
 		liveness = conversation.LivenessEnded
 	}
-	var adoptReason *conversation.Reason
-	adopt := req.Adopt
+	var pre []conversation.Reason
+	adopt := in.adopt
 	if rec == nil && adopt == nil && liveness == conversation.LivenessEnded {
-		orgID := ""
-		if reqSpec != nil {
-			orgID = reqSpec.OrganizationID
-		}
-		adopt = d.shimResumeKeyAdoption(predecessorID, orgID)
+		adopt = d.shimResumeKeyAdoption(in.predecessorID, in.orgID)
 	}
 	if rec == nil && adopt != nil && liveness == conversation.LivenessEnded && store != nil {
-		adopted, err := d.adoptCodexState(store, predecessorID, *adopt, req.DryRun)
+		adopted, err := d.adoptCodexState(store, in.predecessorID, *adopt, !in.persist)
 		if err != nil {
-			adoptReason = &conversation.Reason{Code: conversation.ReasonStateMissing, Message: "the named codex state cannot be adopted: " + err.Error()}
+			pre = append(pre, conversation.Reason{Code: conversation.ReasonStateMissing, Message: "the named codex state cannot be adopted: " + err.Error()})
 		} else {
 			rec = adopted
 		}
 	}
+	ev := resumeEvaluation{rec: rec, harness: in.harness}
+	readable := false
 	if rec != nil {
-		readable = store.RetainedReadable(predecessorID) || (req.DryRun && adopt != nil && rec.Retained)
-		resp.Harness, resp.ConversationID, resp.Branch = rec.Harness, rec.ConversationID, rec.Branch
-	}
-	creq := conversation.Request{Mode: mode}
-	if req.Credential != nil {
-		creq.Credential = *req.Credential
-	}
-	if reqSpec != nil {
-		creq.Harness = reqSpec.Harness
-	}
-	decision := conversation.Decide(rec, readable, liveness, creq, time.Now())
-	resp.Mode, resp.Refused, resp.Reasons = decision.Mode, decision.Refused, decision.Reasons
-	if adoptReason != nil {
-		resp.Reasons = append([]conversation.Reason{*adoptReason}, resp.Reasons...)
-	}
-	if decision.Refused {
-		return resp, http.StatusConflict
-	}
-	if req.DryRun {
-		return resp, http.StatusOK
-	}
-	spec, detail := *reqSpec, *reqDetail
-	detail.SessionID = spec.SessionID
-	// The successor works in a new worktree on the predecessor's branch.
-	if rec != nil && rec.Branch != "" {
-		if detail.Branch == "" {
-			detail.Branch = rec.Branch
+		readable = store.RetainedReadable(in.predecessorID) || (!in.persist && adopt != nil && rec.Retained)
+		ev.conversationID, ev.branch = rec.ConversationID, rec.Branch
+		if ev.harness == "" {
+			ev.harness = rec.Harness
+		}
+		if in.conversationID != "" && in.conversationID != rec.ConversationID {
+			pre = append(pre, conversation.Reason{
+				Code:    conversation.ReasonStateMissing,
+				Message: fmt.Sprintf("the retained conversation is %s, not the expected %s", rec.ConversationID, in.conversationID),
+			})
 		}
 	}
-	if decision.Mode == conversation.ModeNative {
-		staged, err := store.Stage(predecessorID, spec.SessionID)
-		if err != nil {
-			if mode == conversation.ModeNative {
-				resp.Mode, resp.Refused = "", true
-				resp.Reasons = append(resp.Reasons, conversation.Reason{Code: conversation.ReasonStateMissing, Message: "staging the retained conversation failed: " + err.Error()})
-				return resp, http.StatusConflict
-			}
-			resp.Mode = conversation.ModeLossy
-			resp.Reasons = append(resp.Reasons, conversation.Reason{Code: conversation.ReasonStateMissing, Message: "staging the retained conversation failed: " + err.Error()})
+	if in.credential != nil && in.credential.Known() {
+		ev.credential, ev.credentialSource = *in.credential, "request"
+	} else if ev.harness != "" {
+		home, _ := os.UserHomeDir()
+		ev.credential, ev.credentialSource = conversation.CredentialFor(ev.harness, in.env, os.Getenv, home), "host"
+	}
+	if store != nil {
+		if holder, ok := store.SuccessorOf(in.predecessorID); ok && holder != in.successorID {
+			ev.resumedBy = holder
+			pre = append(pre, conversation.Reason{
+				Code:    conversation.ReasonPredecessorAlreadyResumed,
+				Message: "session " + holder + " already resumed this conversation; a predecessor resumes at most once",
+			})
+		}
+	}
+	decision := conversation.Decide(rec, readable, liveness, conversation.Request{Mode: in.mode, Harness: in.harness, Credential: ev.credential}, time.Now())
+	ev.mode, ev.refused, ev.reasons = decision.Mode, decision.Refused, decision.Reasons
+	if len(pre) > 0 && !decision.Refused && in.mode != conversation.ModeLossy {
+		ev.reasons = append(pre, ev.reasons...)
+		if in.mode == conversation.ModeNative {
+			ev.mode, ev.refused = "", true
 		} else {
+			ev.mode = conversation.ModeLossy
+		}
+	} else if len(pre) > 0 && decision.Refused {
+		ev.reasons = append(pre, ev.reasons...)
+	}
+	return ev
+}
+
+// ResumeRefusal is a claim refused because its resume directive asked for
+// a native resume whose preconditions failed. It is permanent for this
+// claim: the retained state lives on this host only.
+type ResumeRefusal struct {
+	PredecessorSessionID string
+	Reasons              []conversation.Reason
+}
+
+func (e *ResumeRefusal) Error() string {
+	parts := make([]string, 0, len(e.Reasons))
+	for _, r := range e.Reasons {
+		parts = append(parts, r.Code+": "+r.Message)
+	}
+	return "native resume of " + e.PredecessorSessionID + " refused: " + strings.Join(parts, "; ")
+}
+
+// admitResume applies a claimed session's resume directive before the
+// ordinary admission: it decides native or lossy, claims the predecessor
+// for this successor (at most once), stages a copy of the retained
+// conversation, and records the outcome on the session's detail and in the
+// conversation store. A refused native directive returns *ResumeRefusal.
+// The returned rollback undoes what this call created when the admission
+// that follows fails.
+func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), error) {
+	dir := spec.Resume
+	noop := func() {}
+	mode, ok := conversation.ParseMode(dir.Mode)
+	refuse := func(reasons ...conversation.Reason) (func(), error) {
+		return noop, &ResumeRefusal{PredecessorSessionID: dir.PredecessorSessionID, Reasons: reasons}
+	}
+	switch {
+	case !ok:
+		return refuse(conversation.Reason{Code: reasonInvalidRequest, Message: fmt.Sprintf("unknown resume mode %q", dir.Mode)})
+	case dir.PredecessorSessionID == "" || spec.SessionID == "":
+		return refuse(conversation.Reason{Code: reasonInvalidRequest, Message: "a resume directive needs the predecessor's and the successor's session ids"})
+	case dir.PredecessorSessionID == spec.SessionID:
+		return refuse(conversation.Reason{Code: reasonInvalidRequest, Message: "a successor is a new session and needs its own id"})
+	}
+	store := d.conversationStore()
+	if store == nil {
+		if mode == conversation.ModeNative {
+			return refuse(conversation.Reason{Code: conversation.ReasonStateMissing, Message: "this host keeps no conversation state"})
+		}
+		return noop, nil
+	}
+	orgID := spec.OrganizationID
+	if detail != nil && detail.OrganizationID != "" {
+		orgID = detail.OrganizationID
+	}
+	ev := d.evaluateResume(resumeInput{
+		predecessorID: dir.PredecessorSessionID, successorID: spec.SessionID, mode: mode,
+		harness: spec.Harness, conversationID: dir.ConversationID, env: spec.Env,
+		adopt: dir.Adopt, orgID: orgID, persist: true,
+	})
+	if ev.refused {
+		return refuse(ev.reasons...)
+	}
+	degrade := func(reason conversation.Reason) (func(), error) {
+		if mode == conversation.ModeNative {
+			return refuse(append(ev.reasons, reason)...)
+		}
+		ev.mode = conversation.ModeLossy
+		ev.reasons = append(ev.reasons, reason)
+		return nil, nil
+	}
+	created := false
+	var staged string
+	if ev.mode == conversation.ModeNative && detail == nil {
+		if r, err := degrade(conversation.Reason{Code: reasonInvalidRequest, Message: "a native resume needs the claim's session detail to carry the conversation"}); err != nil {
+			return r, err
+		}
+	}
+	if ev.mode == conversation.ModeNative {
+		prior, _ := store.SuccessorOf(dir.PredecessorSessionID)
+		holder, won, err := store.ClaimSuccessor(dir.PredecessorSessionID, spec.SessionID)
+		switch {
+		case err != nil:
+			if r, err := degrade(conversation.Reason{Code: conversation.ReasonStateMissing, Message: "claiming the predecessor failed: " + err.Error()}); err != nil {
+				return r, err
+			}
+		case !won:
+			if r, err := degrade(conversation.Reason{Code: conversation.ReasonPredecessorAlreadyResumed, Message: "session " + holder + " already resumed this conversation"}); err != nil {
+				return r, err
+			}
+		default:
+			// A re-delivered claim of the same successor wins again but did
+			// not create the claim, so its failure must not withdraw it.
+			created = prior != spec.SessionID
+		}
+	}
+	if ev.mode == conversation.ModeNative {
+		path, err := store.Stage(dir.PredecessorSessionID, spec.SessionID)
+		if err != nil {
+			store.ReleaseSuccessor(dir.PredecessorSessionID, spec.SessionID)
+			created = false
+			if r, err := degrade(conversation.Reason{Code: conversation.ReasonStateMissing, Message: "staging the retained conversation failed: " + err.Error()}); err != nil {
+				return r, err
+			}
+		} else {
+			staged = path
+		}
+	}
+	outcome := conversation.ResumeOutcome{
+		PredecessorSessionID: dir.PredecessorSessionID, RequestedMode: mode, Mode: ev.mode,
+		Reasons: ev.reasons, Harness: ev.harness, ConversationID: ev.conversationID,
+		RetentionDays: dir.RetentionDays,
+	}
+	if detail != nil {
+		if detail.Branch == "" && ev.branch != "" {
+			// The successor works in a new worktree on the predecessor's branch.
+			detail.Branch = ev.branch
+		}
+		if staged != "" {
 			detail.NativeResume = &agent.NativeResume{
-				PredecessorSessionID:          predecessorID,
-				Harness:                       rec.Harness,
-				ConversationID:                rec.ConversationID,
+				PredecessorSessionID:          dir.PredecessorSessionID,
+				Harness:                       ev.rec.Harness,
+				ConversationID:                ev.rec.ConversationID,
 				StagedPath:                    staged,
 				Strict:                        mode == conversation.ModeNative,
-				ExpectedCredentialKind:        rec.Credential.Kind,
-				ExpectedCredentialFingerprint: rec.Credential.Fingerprint,
+				ExpectedCredentialKind:        ev.rec.Credential.Kind,
+				ExpectedCredentialFingerprint: ev.rec.Credential.Fingerprint,
+				Prompt:                        dir.Prompt,
 			}
 		}
+		out := outcome
+		detail.Resume = &out
 	}
-	handle, err := d.AcceptWorkWithDetail(spec, &detail)
-	if err != nil {
-		if detail.NativeResume != nil {
-			// The staged copy belongs to a successor that never started.
-			if dir, derr := store.RetainedPath(spec.SessionID); derr == nil {
-				_ = os.RemoveAll(filepath.Dir(dir))
-			}
+	if err := store.PutResumeOutcome(spec.SessionID, outcome); err != nil {
+		slog.Warn("daemon: resume outcome not recorded", "session_id", spec.SessionID, "err", err) //nolint:gosec // G706: structured slog handler escapes values.
+	}
+	return func() {
+		if created {
+			store.ReleaseSuccessor(dir.PredecessorSessionID, spec.SessionID)
+			store.DiscardSession(spec.SessionID)
 		}
-		resp.Refused = true
-		resp.Mode = ""
-		resp.Reasons = append(resp.Reasons, conversation.Reason{Code: "accept_failed", Message: err.Error()})
-		return resp, http.StatusConflict
-	}
-	resp.Successor = handle
-	return resp, http.StatusAccepted
+	}, nil
 }
 
 // shimResumeKeyAdoption reads the codex resume locator the session shim
@@ -604,4 +791,22 @@ func adoptedCodexCredential(home string, given *conversation.Credential) convers
 		return login
 	}
 	return conversation.Credential{}
+}
+
+// cloneResumeDirective copies a directive so a spec never aliases the work
+// item it came from.
+func cloneResumeDirective(in *ResumeDirective) *ResumeDirective {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if in.RetentionDays != nil {
+		days := *in.RetentionDays
+		out.RetentionDays = &days
+	}
+	if in.Adopt != nil {
+		adopt := *in.Adopt
+		out.Adopt = &adopt
+	}
+	return &out
 }

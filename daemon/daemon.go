@@ -3441,6 +3441,21 @@ func (d *Daemon) handlePollWorkItem(item PollWorkItem, orchestratorURL string) e
 			slog.Warn("daemon poll: terminal execution-security refusal not delivered; falling back to nack",
 				"sessionId", item.SessionID, "code", refusal.Code, "postErr", postErr.Error())
 		}
+		// A refused native resume is permanent for this claim: the
+		// retained conversation lives on this host only, so a requeue
+		// would only bounce it. Report it terminal with its reason codes;
+		// only an undelivered report falls back to the NACK below.
+		var resumeRefusal *ResumeRefusal
+		if errors.As(err, &resumeRefusal) {
+			postErr := d.reportResumeRefusal(orchestratorURL, item.SessionID, resumeRefusal)
+			if postErr == nil {
+				slog.Warn("daemon poll: refused session for its native resume directive; reported terminal",
+					"sessionId", item.SessionID, "predecessorSessionId", resumeRefusal.PredecessorSessionID)
+				return fmt.Errorf("accept work %s: %w", item.SessionID, err)
+			}
+			slog.Warn("daemon poll: terminal resume refusal not delivered; falling back to nack",
+				"sessionId", item.SessionID, "postErr", postErr.Error())
+		}
 		// Local accept-work failure means the orchestrator's claim of this
 		// session is stale on first contact — the session is in `claimed`
 		// state with this worker, but no `donmai agent run` subprocess will
@@ -3509,6 +3524,32 @@ func (d *Daemon) reportExecutionSecurityRefusal(orchestratorURL, sessionID strin
 	outcome := poster.PostWithOptionsOutcome(ctx, sessionID, agent.Result{
 		Status: "failed", FailureMode: runner.FailureExecutionSecurity, Error: cause.Error(),
 		ExecutionSecurityRefusal: refusal,
+	}, result.PostOptions{})
+	return outcome.StatusErr
+}
+
+// FailureNativeResumeRefused is the failure mode of a session refused at
+// claim for a native resume whose preconditions failed.
+const FailureNativeResumeRefused = "native-resume-refused"
+
+// reportResumeRefusal posts the terminal status of a session refused at
+// claim for its native resume directive: failed, with the reason codes in
+// the error text. Same endpoint and credentials as a runner's report.
+func (d *Daemon) reportResumeRefusal(orchestratorURL, sessionID string, refusal *ResumeRefusal) error {
+	workerID, runtimeJWT := d.WorkerID(), d.runtimeJWT()
+	if strings.TrimSpace(orchestratorURL) == "" || workerID == "" {
+		return errors.New("resume refusal report requires the orchestrator URL and worker identity")
+	}
+	poster, err := result.NewPoster(result.Options{
+		PlatformURL: orchestratorURL, WorkerID: workerID, AuthToken: runtimeJWT, MaxAttempts: 3,
+	})
+	if err != nil {
+		return fmt.Errorf("resume refusal poster: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), executionSecurityRefusalReportTimeout)
+	defer cancel()
+	outcome := poster.PostWithOptionsOutcome(ctx, sessionID, agent.Result{
+		Status: "failed", FailureMode: FailureNativeResumeRefused, Error: refusal.Error(),
 	}, result.PostOptions{})
 	return outcome.StatusErr
 }
@@ -3677,6 +3718,27 @@ func (d *Daemon) AcceptWorkWithDetail(spec SessionSpec, detail *SessionDetail) (
 }
 
 func (d *Daemon) acceptWorkWithDetail(spec SessionSpec, detail *SessionDetail, permit *localLaunchPermit) (*SessionHandle, error) {
+	// A resume directive is applied first, as part of this one admission:
+	// the successor is launched by the claim, never by a separate call.
+	// A session this host already runs skips it, so a re-delivered claim
+	// cannot restage or withdraw a running successor's resume.
+	if spec.Resume != nil && !d.sessionRunningHere(spec.SessionID) {
+		rollback, err := d.admitResume(spec, detail)
+		if err != nil {
+			return nil, err
+		}
+		handle, err := d.acceptWorkAdmitted(spec, detail, permit)
+		if err != nil {
+			rollback()
+		}
+		return handle, err
+	}
+	return d.acceptWorkAdmitted(spec, detail, permit)
+}
+
+// acceptWorkAdmitted is the ordinary admission, after any resume directive
+// was applied.
+func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, permit *localLaunchPermit) (*SessionHandle, error) {
 	if local := d.localRuntime.Load(); local != nil {
 		if err := local.allowAccept(spec, detail, permit); err != nil {
 			return nil, err

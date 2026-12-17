@@ -6,13 +6,14 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/runtime/conversation"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
@@ -246,6 +247,14 @@ func TestSessionResumeDecisions(t *testing.T) {
 		ended(nil)(t, d)
 		d.sessionDetails.Set(&SessionDetail{SessionID: "pred"})
 	}
+	resumedBy := func(holder string) setup {
+		return func(t *testing.T, d *Daemon) {
+			ended(nil)(t, d)
+			if _, _, err := d.conversationStore().ClaimSuccessor("pred", holder); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	otherKey := &conversation.Credential{Kind: conversation.CredentialKindAPIKey, Fingerprint: "other"}
 	sameLogin := &conversation.Credential{Kind: conversation.CredentialKindHostLogin, Fingerprint: "login-a"}
 	tests := []struct {
@@ -260,7 +269,13 @@ func TestSessionResumeDecisions(t *testing.T) {
 		wantCode   string
 	}{
 		{"native ok", ended(nil), "native", "codex", sameLogin, 0, http.StatusOK, conversation.ModeNative, ""},
-		{"auto prefers native", ended(nil), "", "", nil, 0, http.StatusOK, conversation.ModeNative, ""},
+		{"auto prefers native", ended(nil), "", "", sameLogin, 0, http.StatusOK, conversation.ModeNative, ""},
+		// No credential from the client: the host's own current credential
+		// for the harness is compared, here one the predecessor never used.
+		{"host credential compared without the client", ended(nil), "auto", "", nil, 0, http.StatusOK, conversation.ModeLossy, conversation.ReasonCredentialMismatch},
+		{"host credential matches without the client", ended(func(c *conversation.Capture) { c.Credential = hostCodexCredential() }), "native", "", nil, 0, http.StatusOK, conversation.ModeNative, ""},
+		{"already resumed native", resumedBy("other-succ"), "native", "", sameLogin, 0, http.StatusConflict, "", conversation.ReasonPredecessorAlreadyResumed},
+		{"already resumed auto", resumedBy("other-succ"), "auto", "", sameLogin, 0, http.StatusOK, conversation.ModeLossy, conversation.ReasonPredecessorAlreadyResumed},
 		{"lossy on request", ended(nil), "lossy", "", nil, 0, http.StatusOK, conversation.ModeLossy, ""},
 		{"no record native", func(*testing.T, *Daemon) {}, "native", "", nil, 0, http.StatusConflict, "", conversation.ReasonStateMissing},
 		{"no record auto", func(*testing.T, *Daemon) {}, "auto", "", nil, 0, http.StatusOK, conversation.ModeLossy, conversation.ReasonStateMissing},
@@ -271,14 +286,14 @@ func TestSessionResumeDecisions(t *testing.T) {
 		{"no credential recorded", ended(func(c *conversation.Capture) { c.Credential = conversation.Credential{} }), "native", "", nil, 0, http.StatusConflict, "", conversation.ReasonCredentialUnverified},
 		{"running", running, "lossy", "", nil, 0, http.StatusConflict, "", conversation.ReasonPredecessorRunning},
 		{"liveness unproven", unended(false), "auto", "", nil, 0, http.StatusConflict, "", conversation.ReasonPredecessorLivenessUnproven},
-		{"proven dead closes", unended(true), "native", "", nil, 0, http.StatusOK, conversation.ModeNative, ""},
+		{"proven dead closes", unended(true), "native", "", sameLogin, 0, http.StatusOK, conversation.ModeNative, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			d := newConversationDaemon(t)
 			tc.setup(t, d)
-			req := ResumeRequest{Mode: tc.mode, DryRun: true, Credential: tc.credential, Successor: &ResumeSuccessor{Spec: &SessionSpec{SessionID: "succ", Harness: tc.harness}}}
+			req := ResumeRequest{Mode: tc.mode, DryRun: true, Credential: tc.credential, Harness: tc.harness}
 			resp, status := d.ResumeSession("pred", req)
 			if status != tc.wantStatus || resp.Mode != tc.wantMode {
 				t.Fatalf("status=%d mode=%q reasons=%+v; want %d %q", status, resp.Mode, resp.Reasons, tc.wantStatus, tc.wantMode)
@@ -325,8 +340,8 @@ func TestSessionResumeRequestValidation(t *testing.T) {
 		body ResumeRequest
 	}{
 		{"unknown mode", ResumeRequest{Mode: "teleport", DryRun: true}},
-		{"launch without spec", ResumeRequest{Mode: "auto"}},
-		{"successor reuses the id", ResumeRequest{Mode: "auto", Successor: &ResumeSuccessor{Spec: &SessionSpec{SessionID: "pred"}, Detail: &SessionDetail{}}}},
+		// The route is a preflight: a launch goes through the claim path.
+		{"launch", ResumeRequest{Mode: "auto"}},
 	}
 	for _, tc := range tests {
 		resp, body := postJSON(t, srv.URL+"/api/daemon/sessions/pred/resume", tc.body)
@@ -336,67 +351,302 @@ func TestSessionResumeRequestValidation(t *testing.T) {
 	}
 }
 
-// TestSessionResumeLaunchesNativeSuccessor pins the launch: the successor
-// is admitted with a NativeResume block naming the predecessor's
-// conversation and a staged copy of it, on the predecessor's branch, while
-// the retained copy stays in place.
-func TestSessionResumeLaunchesNativeSuccessor(t *testing.T) {
-	t.Parallel()
-	var (
-		mu   sync.Mutex
-		seen *agent.NativeResume
-		br   string
-	)
+// hostCodexCredential is the credential identity this host's codex login
+// has for a session with no key in its env.
+func hostCodexCredential() conversation.Credential {
+	home, _ := os.UserHomeDir()
+	return conversation.CredentialFor(conversation.HarnessCodex, nil, os.Getenv, home)
+}
+
+// claimKeyEnv is a successor claim's env: its codex key decides the
+// successor's credential identity, independent of the host.
+var claimKeyEnv = map[string]string{"CODEX_API_KEY": "key-a"}
+
+func claimKeyCredential() conversation.Credential {
+	return conversation.CredentialFor(conversation.HarnessCodex, claimKeyEnv, func(string) string { return "" }, "/nonexistent")
+}
+
+// claimResumeDaemon is a running daemon whose spawner runs a no-op worker
+// and records each admitted session's detail; "pred" ended with a retained
+// codex conversation recorded under credential.
+func claimResumeDaemon(t *testing.T, credential conversation.Credential) (*Daemon, func(string) *SessionDetail, <-chan struct{}) {
+	t.Helper()
+	var mu sync.Mutex
+	seen := map[string]SessionDetail{}
 	var d *Daemon
 	d = newSessionDetailLifecycleDaemon(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
-		MaxConcurrentSessions: 1,
+		MaxConcurrentSessions: 4,
 		WorkerCommand:         []string{"/bin/sh", "-c", "exit 0"},
 		StdoutPrefixWriter:    discardPrefixWriter{},
 		StderrPrefixWriter:    discardPrefixWriter{},
 		OnPreSpawn: func(spec SessionSpec, env []string) ([]string, error) {
 			if stored, ok := d.SessionDetail(spec.SessionID); ok {
 				mu.Lock()
-				seen, br = stored.NativeResume, stored.Branch
+				seen[spec.SessionID] = *stored
 				mu.Unlock()
 			}
 			return env, nil
 		},
 	})
 	d.opts.ConversationDir = t.TempDir()
+	d.opts.SessionShim = SessionShimConfig{RegistryDir: t.TempDir()}
 	ended := sessionEnds(d.spawner)
-	if _, err := d.conversationStore().Capture("pred", codexConversationFixture(t), time.Now()); err != nil {
+	c := codexConversationFixture(t)
+	c.Credential = credential
+	if _, err := d.conversationStore().Capture("pred", c, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := d.conversationStore().Finalize("pred", conversation.EndStatusEnded, "", time.Now(), time.Hour); err != nil {
 		t.Fatal(err)
 	}
+	get := func(id string) *SessionDetail {
+		mu.Lock()
+		defer mu.Unlock()
+		if got, ok := seen[id]; ok {
+			return &got
+		}
+		return nil
+	}
+	return d, get, ended
+}
 
-	resp, status := d.ResumeSession("pred", ResumeRequest{
-		Mode: "native",
-		Successor: &ResumeSuccessor{
-			Spec:   &SessionSpec{SessionID: "succ", Repository: "github.com/a/b"},
-			Detail: &SessionDetail{SessionID: "succ"},
+func resumeClaim(successor, mode string) (SessionSpec, *SessionDetail) {
+	return SessionSpec{
+			SessionID: successor, Repository: "github.com/a/b", Harness: conversation.HarnessCodex, Env: claimKeyEnv,
+			Resume: &ResumeDirective{PredecessorSessionID: "pred", Mode: mode, ConversationID: "thread-1", Prompt: "continue from where you stopped"},
 		},
-	})
-	if status != http.StatusAccepted || resp.Mode != conversation.ModeNative || resp.Successor == nil {
-		t.Fatalf("resume = %d %+v, want 202 native with a session", status, resp)
+		&SessionDetail{SessionID: successor}
+}
+
+// TestClaimResumeDirective pins the claim path: a claimed session carrying
+// a resume directive is launched by the ordinary admission, resuming the
+// predecessor natively when every precondition holds. auto degrades a
+// failed precondition to a fresh launch and records why; native refuses
+// the claim with the reason code and starts nothing. The outcome is on the
+// session's detail and in the conversation store.
+func TestClaimResumeDirective(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		recorded    conversation.Credential
+		mode        string
+		mutate      func(*SessionSpec)
+		wantRefused string
+		wantMode    conversation.Mode
+		wantReason  string
+	}{
+		{name: "native resumes", recorded: claimKeyCredential(), mode: "native", wantMode: conversation.ModeNative},
+		{name: "auto resumes", recorded: claimKeyCredential(), mode: "auto", wantMode: conversation.ModeNative},
+		{name: "native refuses another key", recorded: hostCodexCredential(), mode: "native", wantRefused: conversation.ReasonCredentialMismatch},
+		{name: "auto degrades on another key", recorded: hostCodexCredential(), mode: "auto", wantMode: conversation.ModeLossy, wantReason: conversation.ReasonCredentialMismatch},
+		{
+			name: "native refuses another harness", recorded: claimKeyCredential(), mode: "native", wantRefused: conversation.ReasonHarnessMismatch,
+			mutate: func(s *SessionSpec) { s.Harness = conversation.HarnessClaude },
+		},
+		{
+			name: "native refuses an unexpected conversation", recorded: claimKeyCredential(), mode: "native", wantRefused: conversation.ReasonStateMissing,
+			mutate: func(s *SessionSpec) { s.Resume.ConversationID = "thread-9" },
+		},
+		{
+			name: "native refuses an unknown predecessor", recorded: claimKeyCredential(), mode: "native", wantRefused: conversation.ReasonStateMissing,
+			mutate: func(s *SessionSpec) { s.Resume.PredecessorSessionID = "nobody" },
+		},
+		{name: "lossy on request", recorded: claimKeyCredential(), mode: "lossy", wantMode: conversation.ModeLossy},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d, seen, ended := claimResumeDaemon(t, tc.recorded)
+			spec, detail := resumeClaim("succ", tc.mode)
+			if tc.mutate != nil {
+				tc.mutate(&spec)
+			}
+			handle, err := d.AcceptWorkWithDetail(spec, detail)
+			if tc.wantRefused != "" {
+				var refusal *ResumeRefusal
+				if !errors.As(err, &refusal) || !hasReason(refusal.Reasons, tc.wantRefused) {
+					t.Fatalf("err = %v, want a resume refusal with %s", err, tc.wantRefused)
+				}
+				if handle != nil || len(d.ActiveSessions()) != 0 {
+					t.Fatal("a refused claim started a session")
+				}
+				if holder, ok := d.conversationStore().SuccessorOf("pred"); ok {
+					t.Errorf("a refused claim holds the predecessor for %s", holder)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("claim: %v", err)
+			}
+			waitSessionEnd(t, ended)
+			got := seen("succ")
+			if got == nil || got.Resume == nil || got.Resume.Mode != tc.wantMode || got.Resume.PredecessorSessionID != "pred" {
+				t.Fatalf("successor detail = %+v, want resume outcome %s", got, tc.wantMode)
+			}
+			if tc.wantReason != "" && !hasReason(got.Resume.Reasons, tc.wantReason) {
+				t.Errorf("outcome reasons = %+v, want %s", got.Resume.Reasons, tc.wantReason)
+			}
+			stored, ok := d.conversationStore().ResumeOutcomeOf("succ")
+			if !ok || stored.Mode != tc.wantMode {
+				t.Errorf("stored outcome = %+v, %v; want mode %s", stored, ok, tc.wantMode)
+			}
+			holder, claimed := d.conversationStore().SuccessorOf("pred")
+			if tc.wantMode != conversation.ModeNative {
+				if got.NativeResume != nil || claimed {
+					t.Errorf("a fresh successor carries a native resume (%+v) or holds the predecessor (%v)", got.NativeResume, claimed)
+				}
+				return
+			}
+			nr := got.NativeResume
+			if nr == nil || nr.ConversationID != "thread-1" || nr.Strict != (tc.mode == "native") || nr.Prompt != "continue from where you stopped" {
+				t.Fatalf("native resume = %+v, want thread-1 with the directive's prompt", nr)
+			}
+			if _, err := os.Stat(nr.StagedPath); err != nil {
+				t.Errorf("staged copy missing: %v", err)
+			}
+			if got.Branch != "feature/x" {
+				t.Errorf("successor branch = %q, want the predecessor's feature/x", got.Branch)
+			}
+			if !claimed || holder != "succ" {
+				t.Errorf("predecessor claimed by %q (%v), want succ", holder, claimed)
+			}
+			if !d.conversationStore().RetainedReadable("pred") {
+				t.Error("staging moved the retained copy; it must copy")
+			}
+		})
+	}
+}
+
+// TestClaimResumeAtMostOnce pins the idempotency key on the predecessor:
+// a second successor cannot resume it natively (native refuses, auto
+// starts fresh), and a failed admission releases its own claim.
+func TestClaimResumeAtMostOnce(t *testing.T) {
+	t.Parallel()
+	d, seen, ended := claimResumeDaemon(t, claimKeyCredential())
+	spec, detail := resumeClaim("succ-1", "native")
+	if _, err := d.AcceptWorkWithDetail(spec, detail); err != nil {
+		t.Fatal(err)
 	}
 	waitSessionEnd(t, ended)
-	mu.Lock()
-	defer mu.Unlock()
-	if seen == nil || seen.ConversationID != "thread-1" || seen.PredecessorSessionID != "pred" || !seen.Strict ||
-		seen.ExpectedCredentialFingerprint != "login-a" {
-		t.Fatalf("successor native resume = %+v, want the predecessor's thread, strict, with its credential identity", seen)
+
+	spec, detail = resumeClaim("succ-2", "native")
+	var refusal *ResumeRefusal
+	if _, err := d.AcceptWorkWithDetail(spec, detail); !errors.As(err, &refusal) || !hasReason(refusal.Reasons, conversation.ReasonPredecessorAlreadyResumed) {
+		t.Fatalf("second native successor err = %v, want predecessor_already_resumed", err)
 	}
-	if br != "feature/x" {
-		t.Errorf("successor branch = %q, want the predecessor's feature/x", br)
+	spec, detail = resumeClaim("succ-3", "auto")
+	if _, err := d.AcceptWorkWithDetail(spec, detail); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(seen.StagedPath); err != nil {
-		t.Errorf("staged copy missing: %v", err)
+	waitSessionEnd(t, ended)
+	if got := seen("succ-3"); got == nil || got.NativeResume != nil || got.Resume == nil || got.Resume.Mode != conversation.ModeLossy ||
+		!hasReason(got.Resume.Reasons, conversation.ReasonPredecessorAlreadyResumed) {
+		t.Fatalf("second auto successor = %+v, want a fresh launch with predecessor_already_resumed", got)
 	}
-	if !d.conversationStore().RetainedReadable("pred") {
-		t.Error("staging moved the retained copy; it must copy")
+	if holder, _ := d.conversationStore().SuccessorOf("pred"); holder != "succ-1" {
+		t.Fatalf("predecessor held by %q, want succ-1", holder)
+	}
+
+	// A failed admission withdraws only the claim it created.
+	other, _, _ := claimResumeDaemon(t, claimKeyCredential())
+	spec, detail = resumeClaim("succ-x", "native")
+	detail.SessionID = "mismatch"
+	if _, err := other.AcceptWorkWithDetail(spec, detail); err == nil {
+		t.Fatal("a mismatched detail was admitted")
+	}
+	if holder, ok := other.conversationStore().SuccessorOf("pred"); ok {
+		t.Fatalf("a failed admission left the predecessor held by %s", holder)
+	}
+	if _, ok := other.conversationStore().ResumeOutcomeOf("succ-x"); ok {
+		t.Error("a failed admission left its resume outcome behind")
+	}
+}
+
+// TestResumeDirectiveRetentionOverride pins retentionDays: the successor's
+// own conversation is retained for the directive's period, not the host's.
+func TestResumeDirectiveRetentionOverride(t *testing.T) {
+	t.Parallel()
+	d := newConversationDaemon(t)
+	days := 2
+	if err := d.conversationStore().PutResumeOutcome("succ", conversation.ResumeOutcome{PredecessorSessionID: "pred", RetentionDays: &days}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.conversationStore().Capture("succ", codexConversationFixture(t), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	d.finalizeConversation("succ", conversation.EndStatusEnded, "")
+	rec, _, err := d.conversationStore().Get("succ")
+	if err != nil || rec.RetainUntil == nil {
+		t.Fatalf("record = %+v, %v", rec, err)
+	}
+	if got := time.Until(*rec.RetainUntil); got > 49*time.Hour || got < 47*time.Hour {
+		t.Fatalf("retained for %v, want the directive's 2 days", got)
+	}
+}
+
+// TestHandlePollWorkItemReportsResumeRefusalTerminal pins the poll path: a
+// claimed work item whose native resume is refused is reported as a
+// terminal failure carrying the reason code, not NACKed back onto the
+// queue (the retained state lives on this host only).
+func TestHandlePollWorkItemReportsResumeRefusalTerminal(t *testing.T) {
+	orchestrator := &recordingOrchestrator{}
+	server := httptest.NewServer(orchestrator.handler(t))
+	t.Cleanup(server.Close)
+	d := startClaimGateDaemon(t, &stubClaimGateProvider{})
+	d.opts.ConversationDir = t.TempDir()
+	d.mu.Lock()
+	d.workerID, d.jwt = "worker-rs", "runtime-rs"
+	d.mu.Unlock()
+	c := codexConversationFixture(t)
+	c.Credential = hostCodexCredential()
+	if _, err := d.conversationStore().Capture("pred", c, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.conversationStore().Finalize("pred", conversation.EndStatusEnded, "", time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	item := PollWorkItem{
+		SessionID: "rs-poll-refusal", IssueID: "issue-1", IssueIdentifier: "RS-1", Priority: 1, QueuedAt: 1,
+		Env:    claimKeyEnv,
+		Resume: &ResumeDirective{PredecessorSessionID: "pred", Mode: "native"},
+	}
+	err := d.handlePollWorkItem(item, server.URL)
+	var refusal *ResumeRefusal
+	if !errors.As(err, &refusal) {
+		t.Fatalf("handlePollWorkItem err = %v, want a resume refusal", err)
+	}
+	orchestrator.mu.Lock()
+	defer orchestrator.mu.Unlock()
+	if len(orchestrator.statusBodies) == 0 {
+		t.Fatal("no terminal status was reported for the refused session")
+	}
+	body := orchestrator.statusBodies[0]
+	if string(body["status"]) != `"failed"` || string(body["failureMode"]) != `"`+FailureNativeResumeRefused+`"` ||
+		!strings.Contains(string(body["error"]), conversation.ReasonCredentialMismatch) {
+		t.Fatalf("status body status=%s failureMode=%s error=%s", body["status"], body["failureMode"], body["error"])
+	}
+	if orchestrator.nacks != 0 {
+		t.Fatalf("nacks = %d, want 0", orchestrator.nacks)
+	}
+}
+
+// TestPollItemCarriesTheResumeDirective pins the wire: a work item's
+// resume directive reaches the session spec the claim admits, as a copy.
+func TestPollItemCarriesTheResumeDirective(t *testing.T) {
+	t.Parallel()
+	var item PollWorkItem
+	raw := `{"sessionId":"s","resume":{"predecessorSessionId":"pred","mode":"native","conversationId":"thread-1","retentionDays":7,"prompt":"go on"}}`
+	if err := json.Unmarshal([]byte(raw), &item); err != nil {
+		t.Fatal(err)
+	}
+	spec := PollItemToSessionSpec(item, nil)
+	if spec.Resume == nil || spec.Resume.PredecessorSessionID != "pred" || spec.Resume.Mode != "native" ||
+		spec.Resume.ConversationID != "thread-1" || spec.Resume.RetentionDays == nil || *spec.Resume.RetentionDays != 7 || spec.Resume.Prompt != "go on" {
+		t.Fatalf("spec resume = %+v", spec.Resume)
+	}
+	if spec.Resume == item.Resume || spec.Resume.RetentionDays == item.Resume.RetentionDays {
+		t.Error("the spec aliases the work item's directive")
 	}
 }
 
@@ -425,7 +675,9 @@ func adoptableCodexHome(t *testing.T, thread, cwd string) string {
 // anything else refuses with state_missing. A dry run writes nothing.
 func TestSessionResumeAdoptsSurvivingCodexState(t *testing.T) {
 	t.Parallel()
-	login := &conversation.Credential{Kind: conversation.CredentialKindHostLogin, Fingerprint: "login-a"}
+	// The adopted state ran on this host's login, which the preflight compares.
+	host := hostCodexCredential()
+	login := &host
 	tests := []struct {
 		name     string
 		adopt    func(home string) *AdoptCodexState

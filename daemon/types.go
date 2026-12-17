@@ -184,6 +184,9 @@ type SessionSpec struct {
 	// Harness is the resolved loop-driver identity copied from the poll item or
 	// resolved profile for spawn-time routing and validation.
 	Harness string `json:"harness,omitempty"`
+	// Resume, when set, starts this session as the successor of an ended
+	// one (see ResumeDirective). Applied at admission.
+	Resume *ResumeDirective `json:"resume,omitempty"`
 
 	// ServingHost is the resolved model-serving location copied opaquely for
 	// spawn-time routing and credential validation.

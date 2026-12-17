@@ -69,6 +69,11 @@ func (r *Runner) resumeNatively(ctx context.Context, provider agent.Provider, sp
 		}
 	}
 	spec.NativeResume = &nr
+	if strings.TrimSpace(nr.Prompt) != "" {
+		// The directive's prompt is the resumed conversation's first new
+		// user turn, in place of the session's ordinary (briefing) prompt.
+		spec.Prompt = nr.Prompt
+	}
 	handle, err := provider.Resume(ctx, nr.ConversationID, spec)
 	if err != nil {
 		return nil, fmt.Errorf("native resume of conversation %s: %w", nr.ConversationID, err)

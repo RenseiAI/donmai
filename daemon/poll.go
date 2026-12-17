@@ -87,6 +87,9 @@ type PollWorkItem struct {
 	BaseRef               string                            `json:"baseRef,omitempty"`
 	Priority              int                               `json:"priority,omitempty"`
 	Env                   map[string]string                 `json:"env,omitempty"`
+	// Resume, when set, starts the claimed session as the successor of
+	// an ended one on this host (see ResumeDirective).
+	Resume *ResumeDirective `json:"resume,omitempty"`
 	// MaxDuration is the legacy top-level session-duration cap in seconds.
 	// It is NOT enforced directly: PollItemToSessionDetail backfills it
 	// into StageBudget (the enforced cap) when no explicit nested
@@ -1514,6 +1517,7 @@ func PollItemToSessionSpec(item PollWorkItem, projects []ProjectConfig) SessionS
 		Ref:                    item.Ref,
 		Resources:              item.Resources,
 		Env:                    item.Env,
+		Resume:                 cloneResumeDirective(item.Resume),
 		CredentialRequirements: credentialRequirements,
 		Harness:                harness,
 		ServingHost:            servingHost,

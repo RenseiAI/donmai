@@ -294,3 +294,37 @@ func TestReportConversationWaitsForALateConversation(t *testing.T) {
 		t.Fatalf("captures = %+v, want one capture of thread-late", captured)
 	}
 }
+
+// TestNativeResumePromptIsTheFirstNewTurn pins the directive's prompt: a
+// native resume hands it to the harness as the resumed conversation's first
+// new user turn, in place of the session's ordinary prompt; without one the
+// ordinary prompt stands.
+func TestNativeResumePromptIsTheFirstNewTurn(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, prompt, want string }{
+		{name: "directive prompt", prompt: "continue from where you stopped", want: "continue from where you stopped"},
+		{name: "no directive prompt", want: "the ordinary briefing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			inner, err := stub.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider := &resumeFakeProvider{Provider: inner}
+			r := &Runner{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+			qw := QueuedWork{NativeResume: &agent.NativeResume{PredecessorSessionID: "pred", Harness: "codex", ConversationID: "thread-1", StagedPath: "/staged", Prompt: tc.prompt}}
+			qw.SessionID = "succ"
+			handle, err := r.spawnWithRetry(context.Background(), provider, agent.Spec{Prompt: "the ordinary briefing"}, qw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = handle.Stop(context.Background()) }()
+			provider.mu.Lock()
+			defer provider.mu.Unlock()
+			if provider.spec.Prompt != tc.want {
+				t.Fatalf("resume prompt = %q, want %q", provider.spec.Prompt, tc.want)
+			}
+		})
+	}
+}

@@ -26,6 +26,9 @@ type NativeResume struct {
 	// own identity before it resumes; a mismatch never resumes.
 	ExpectedCredentialKind        string `json:"expectedCredentialKind,omitempty"`
 	ExpectedCredentialFingerprint string `json:"expectedCredentialFingerprint,omitempty"`
+	// Prompt, when set, is the first new user turn of the resumed
+	// conversation, in place of the session's ordinary prompt.
+	Prompt string `json:"prompt,omitempty"`
 }
 
 // ConversationState locates a running session's harness conversation on the

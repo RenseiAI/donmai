@@ -9,6 +9,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/kit"
 	"github.com/RenseiAI/donmai/runner/access"
+	"github.com/RenseiAI/donmai/runtime/conversation"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/stagewire"
@@ -53,6 +54,10 @@ type SessionDetail struct {
 	// predecessor's conversation id and the staged copy of its retained
 	// state. Nil on every other session.
 	NativeResume *agent.NativeResume `json:"nativeResume,omitempty"`
+	// Resume is the outcome of the session's resume directive: the mode
+	// asked for, the mode used, and why they differ. Nil for a session
+	// that carried no directive.
+	Resume *conversation.ResumeOutcome `json:"resume,omitempty"`
 
 	// AdmissionReceipt is the opaque, immutable execution-cell admission
 	// evidence produced before enqueue. The runner owns strict decoding.
