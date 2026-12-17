@@ -106,6 +106,7 @@ var linearMCPDisallowList = []string{
 //	                      (endpoint.go): serving-host env knobs + binding
 //	                      env/model are projected onto Spec.Env / Spec.Model
 //	Effort              → --effort <level>
+//	Speed/SpeedParam    → "fastMode": true on the --settings string (speed.go)
 //	BaseInstructions    → no flag (Codex-only); silently dropped
 //	SystemPromptAppend  → --append-system-prompt <text>
 //	PermissionConfig    → no flag (Codex-only); silently dropped
@@ -135,13 +136,10 @@ func buildArgsWithSkills(spec agent.Spec, mcpConfigPath, resumeSessionID, ownedS
 	// whenever the session carries routing of its own, on this lane exactly
 	// as on the interactive lane (see spawnInteractive). Host-login sessions
 	// pin nothing and skip the flag entirely.
-	if pin := pinnedRoutingEnv(spec); len(pin) > 0 {
-		if pinJSON, err := marshalRoutingPin(pin); err == nil && pinJSON != "" {
-			argv = append(argv, "--settings", pinJSON)
-		}
-		// A pin that cannot be marshalled (string maps never fail in
-		// practice) still spawns: the process environment the pin mirrors
-		// remains, and failing the spawn would lie about what happened.
+	// The same --settings string carries fastMode when the session asks
+	// for fast mode (speed.go).
+	if settings := headlessSettingsJSON(spec); settings != "" {
+		argv = append(argv, "--settings", settings)
 	}
 	if spec.SessionName != "" && resumeSessionID == "" {
 		argv = append(argv, "--name", spec.SessionName)
@@ -242,22 +240,19 @@ func buildArgsWithSkills(spec agent.Spec, mcpConfigPath, resumeSessionID, ownedS
 	return argv, stdinPrompt
 }
 
-// resumePinArgs renders the session's routing pin as the --resume argv
-// fragment handed to the driver (see spawn): --settings <pin JSON> when
-// the session carries routing of its own, nil otherwise. It reuses the
-// headless pin rendering verbatim, so every --resume in the session cwd
-// resolves on the same pinned layer as the initial spawn. The pin holds
-// only destinations — the driver's syntactic guard admits nothing else.
+// resumePinArgs renders the session's --settings string as the --resume
+// argv fragment handed to the driver (see spawn): --settings <JSON> when the
+// session carries routing of its own or asks for fast mode, nil otherwise.
+// It reuses the headless rendering verbatim, so every --resume in the
+// session cwd resolves on the same pinned layer as the initial spawn and
+// keeps the session's speed. The JSON holds only routing destinations and
+// fastMode: true — the driver's syntactic guard admits nothing else.
 func resumePinArgs(spec agent.Spec) []string {
-	pin := pinnedRoutingEnv(spec)
-	if len(pin) == 0 {
+	settings := headlessSettingsJSON(spec)
+	if settings == "" {
 		return nil
 	}
-	pinJSON, err := marshalRoutingPin(pin)
-	if err != nil || pinJSON == "" {
-		return nil
-	}
-	return []string{"--settings", pinJSON}
+	return []string{"--settings", settings}
 }
 
 // marshalRoutingPin renders the routing pin as the --settings JSON string

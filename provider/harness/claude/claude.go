@@ -103,6 +103,7 @@ func (*Provider) Capabilities() agent.Capabilities {
 		SupportsCodeIntelligenceEnforcement: false, // v0.5.0; flips in F.5 wrapper
 		EmitsSubagentEvents:                 true,
 		SupportsReasoningEffort:             true,
+		SupportsServiceSpeed:                true, // "fastMode": true on --settings (speed.go)
 		ToolPermissionFormat:                "claude",
 		// Tool-use surface (002 v2): both wired through the CLI.
 		// Spec.AllowedTools → --allowedTools; Spec.MCPServers →
@@ -131,6 +132,11 @@ func (p *Provider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, er
 	var err error
 	spec, err = agent.PrepareHarness(spec, p.Manifest())
 	if err != nil {
+		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+	}
+	// A speed this harness cannot select is refused before anything
+	// starts, never run at the standard speed (speed.go).
+	if _, err := resolveFastMode(spec); err != nil {
 		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	// Project the resolved model-endpoint binding (when set) onto the spec
@@ -230,7 +236,11 @@ func (p *Provider) spawn(ctx context.Context, spec agent.Spec, resumeSessionID, 
 	// driver admits exactly that pair beside the pin), and is removed when
 	// the handle stops.
 	resumeExtra := append(resumePinArgs(spec), skills.Args...)
-	handle, err := clijsonl.SpawnBinaryWithOwnedSessionID(ctx, p.binary, argv, stdinPrompt, mcpPath, resumeExtra, spec.Cwd, spec.Env, spec.OnProcessSpawned, ownedSessionIDForHandle(resumeSessionID, ownedSessionID), unsetEnv...)
+	// Fast mode falls back to the standard speed without failing the turn
+	// (speed.go): the requested speed is seeded into the handle before its
+	// reader starts, so each result line is preceded by an echo of the speed
+	// the API served and a fallback is visible.
+	handle, err := clijsonl.SpawnBinaryWithRequestedSpeed(ctx, p.binary, argv, stdinPrompt, mcpPath, resumeExtra, spec.Cwd, spec.Env, spec.OnProcessSpawned, ownedSessionIDForHandle(resumeSessionID, ownedSessionID), requestedClaudeSpeed(spec), unsetEnv...)
 	if err != nil {
 		releaseSkills()
 		return nil, err
@@ -268,6 +278,11 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 	var err error
 	spec, err = agent.PrepareHarness(spec, p.Manifest())
 	if err != nil {
+		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+	}
+	// A speed this harness cannot select is refused before anything
+	// starts, never run at the standard speed (speed.go).
+	if _, err := resolveFastMode(spec); err != nil {
 		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	spec, err = applyEndpoint(spec)

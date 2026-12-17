@@ -140,6 +140,18 @@ func (p *Provider) spawnInteractive(ctx context.Context, spec agent.Spec) (agent
 		return errors.Join(errs...)
 	}
 
+	// Fast mode rides the same --settings string (speed.go). Spawn refused
+	// an unresolvable speed already; a merge that cannot parse the string
+	// would mean the string is not ours, so the spawn fails rather than
+	// running at the standard speed.
+	if settings, err = withFastModeSetting(settings, spec); err != nil {
+		_ = cleanup()
+		if relay != nil {
+			_ = relay.Close()
+		}
+		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+	}
+
 	argv := append([]string{"--session-id", sessionID}, interactiveArgsWith(spec, mcpPath, settings)...)
 	h, err := ptycli.SpawnWithCleanup(ctx, p.binary, argv, spec, p.Manifest(), cleanup)
 	if err != nil {

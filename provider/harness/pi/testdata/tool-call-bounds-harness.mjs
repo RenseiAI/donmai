@@ -627,7 +627,78 @@ async function overflowReport() {
   return { cases, notAnError, notAssistant, hook: { registered: typeof hook === "function", hooked } };
 }
 
+// --- Service-speed pin ---
+//
+// parseSpeedParam accepts exactly one non-empty string field; withSpeedParam
+// merges it into a payload. Through the real activation, the one
+// before_provider_request hook adds the field for the donmai provider only,
+// with and without a registered context window (in which case it also fits
+// the output limit), and registers no hook at all with neither.
+
+async function speedLaneHook(extraEnv) {
+  const env = {
+    DONMAI_PI_BASE_URL: "http://127.0.0.1:9/v1",
+    DONMAI_PI_MODEL: "fixture-model",
+    DONMAI_PI_API: "anthropic-messages",
+    ...extraEnv,
+  };
+  for (const [k, v] of Object.entries(env)) process.env[k] = v;
+  try {
+    const lane = await activateLane(mod, "fixture-handshake-token");
+    return lane.handlers["before_provider_request"];
+  } finally {
+    for (const k of Object.keys(env)) delete process.env[k];
+  }
+}
+
+async function speedReport() {
+  if (typeof mod.parseSpeedParam !== "function" || typeof mod.withSpeedParam !== "function") return null;
+  const parse = (raw) => mod.parseSpeedParam(raw) ?? null;
+  const parseCases = {
+    anthropic: parse('{"speed":"fast"}'),
+    openai: parse('{"service_tier":"priority"}'),
+    empty: parse(""),
+    unset: parse(undefined),
+    notJSON: parse("fast"),
+    twoFields: parse('{"speed":"fast","service_tier":"priority"}'),
+    nonString: parse('{"speed":true}'),
+    blankValue: parse('{"speed":" "}'),
+    array: parse('["fast"]'),
+  };
+  const base = { model: "fixture-model", max_tokens: 100 };
+  const merged = mod.withSpeedParam(base, { speed: "fast" });
+  const mergeCases = {
+    merged: merged ?? null,
+    originalUntouched: base.speed === undefined,
+    noPin: mod.withSpeedParam(base, undefined) ?? null,
+    notObject: mod.withSpeedParam("x", { speed: "fast" }) ?? null,
+  };
+  const call = async (hook, provider, payload) =>
+    typeof hook === "function" ? (await hook({ type: "before_provider_request", payload }, { model: { provider, id: "fixture-model" } })) ?? "unchanged" : "no-hook";
+  const pinOnly = await speedLaneHook({ DONMAI_PI_SPEED_PARAM: '{"speed":"fast"}' });
+  const pinAndWindow = await speedLaneHook({
+    DONMAI_PI_SPEED_PARAM: '{"speed":"fast"}',
+    DONMAI_PI_CONTEXT_WINDOW: String(FIT_WINDOW),
+    DONMAI_PI_MAX_TOKENS: String(FIT_WINDOW),
+  });
+  const neither = await speedLaneHook({});
+  const fittedPayload = await call(pinAndWindow, "donmai", incidentPayload("max_tokens"));
+  return {
+    parseCases,
+    mergeCases,
+    hook: {
+      pinOnly: await call(pinOnly, "donmai", { ...base }),
+      pinOnlyForeign: await call(pinOnly, "other", { ...base }),
+      pinAndWindowSpeed: fittedPayload?.speed ?? null,
+      pinAndWindowFitted: typeof fittedPayload === "object" ? fittedPayload.max_tokens < PI_REQUESTED_OUTPUT : false,
+      pinAndWindowFitsNothing: await call(pinAndWindow, "donmai", { ...base }),
+      neitherRegistered: typeof neither === "function",
+    },
+  };
+}
+
 const providerFit = await fitReport();
 const contextOverflow = await overflowReport();
+const speedPin = await speedReport();
 
-console.log(JSON.stringify({ ok: true, timeoutCases, preludeCases, sequential, providerFit, contextOverflow }));
+console.log(JSON.stringify({ ok: true, timeoutCases, preludeCases, sequential, providerFit, contextOverflow, speedPin }));

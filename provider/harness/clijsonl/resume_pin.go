@@ -49,19 +49,36 @@ var resumePinEnvNames = map[string]struct{}{
 	"all_proxy":                              {},
 }
 
+// resumeFastModeKey is the one non-routing settings key a resume pin may
+// carry: the claude CLI's fastMode opt-in, and only with the value true, so
+// a resumed turn keeps the fast mode the session spawned with.
+const resumeFastModeKey = "fastMode"
+
 // isRoutingPinJSON reports whether raw is a routing-pin envelope: a JSON
-// object with exactly one key ("env") whose value is a non-empty object
-// mapping only resumePinEnvNames members to strings. Fallback routing names
-// (proxies, alternate serving-host switches and base URLs) may be blank:
-// a blank states the ambient default on the winning layer. The session's
-// own routing names must be non-empty — the driver cannot tell a session
-// value from a caller smuggling an empty override. Anything else — hooks,
-// extra top-level keys, unknown env names — is not the pin and must not
-// ride the winning layer.
+// object whose keys are "env" and, optionally, "fastMode". "env", when
+// present, is a non-empty object mapping only resumePinEnvNames members to
+// strings; "fastMode", when present, is exactly true; at least one of the
+// two is present. Fallback routing names (proxies, alternate serving-host
+// switches and base URLs) may be blank: a blank states the ambient default
+// on the winning layer. The session's own routing names must be non-empty —
+// the driver cannot tell a session value from a caller smuggling an empty
+// override. Anything else — hooks, other top-level keys, unknown env names,
+// a fastMode that is not true — is not the pin and must not ride the
+// winning layer.
 func isRoutingPinJSON(raw string) bool {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &envelope); err != nil {
 		return false
+	}
+	if fastRaw, ok := envelope[resumeFastModeKey]; ok {
+		var fast bool
+		if err := json.Unmarshal(fastRaw, &fast); err != nil || !fast {
+			return false
+		}
+		delete(envelope, resumeFastModeKey)
+		if len(envelope) == 0 {
+			return true
+		}
 	}
 	if len(envelope) != 1 {
 		return false

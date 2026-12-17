@@ -594,6 +594,9 @@ func providerPinEnv(spec agent.Spec) []string {
 	// Always exported — empty when no effort is configured — so a value
 	// inherited from the spawning environment can never stand in for one.
 	out = append(out, piThinkingLevelEnvVar+"="+thinkingLevelForEffort(spec.Effort))
+	// The service-speed pin (speed.go): the provider's own request field,
+	// merged into each request by the extension. Always exported.
+	out = append(out, speedPinEnv(spec))
 	out = append(out, unitPricePinEnv(spec)...)
 	out = append(out, routingPreferencePinEnv(spec)...)
 	if providerHeadersPin(spec) != nil {
