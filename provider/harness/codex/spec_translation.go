@@ -162,6 +162,11 @@ func threadStartParams(spec agent.Spec, deny denyPlan) map[string]any {
 	} else if mode := resolveSandboxMode(spec); mode != "" {
 		params["sandbox"] = mode
 	}
+	// Spec.Speed rides as serviceTier on thread/start, thread/resume and
+	// turn/start (speed.go): the thread's tier and every turn's override
+	// agree, so neither a resumed thread nor a later turn falls back to the
+	// standard tier.
+	serviceTierParam(params, spec)
 	return params
 }
 
@@ -229,6 +234,7 @@ func turnStartParamsFor(threadID string, spec agent.Spec, input []map[string]any
 	if spec.Effort != "" {
 		params["effort"] = string(spec.Effort)
 	}
+	serviceTierParam(params, spec)
 	// A per-turn sandboxPolicy would replace the read-only shell's profile.
 	if deny.usesProfile() {
 		params["permissions"] = codexReadShellProfileID
@@ -415,6 +421,7 @@ func newSpawnPlanOn(spec agent.Spec, goos string) SpawnPlan {
 		ExecPolicyRules: deny.execPolicyRules(),
 		denyNotice:      deny.notice(),
 	}
+	serviceTierParam(plan.ThreadResume, spec)
 	plan.TurnStart = turnStartParamsFor("", spec, plan.PromptInput, deny)
 
 	plan.IgnoredFields = ignoredSpecFields(spec)

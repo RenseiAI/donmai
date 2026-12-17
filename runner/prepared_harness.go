@@ -307,6 +307,7 @@ func applyPreparedSourceAuthority(target, source agent.Spec, plan *agent.Prepare
 	target.DisallowedTools = append([]string(nil), source.DisallowedTools...)
 	target.MCPToolNames = append([]string(nil), source.MCPToolNames...)
 	target.Model, target.Effort = source.Model, source.Effort
+	target.Speed, target.SpeedParam = source.Speed, source.SpeedParam
 	target.BaseInstructions, target.SystemPromptAppend, target.InitialContext = source.BaseInstructions, source.SystemPromptAppend, source.InitialContext
 	target.PermissionConfig = source.PermissionConfig
 	target.ProviderConfig = source.ProviderConfig

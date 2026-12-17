@@ -52,6 +52,7 @@ func (*Provider) Manifest() agent.HarnessManifest {
 			EmitsSubagentEvents:              false,
 			SetsParentToolUseID:              false, // the app-server protocol exposes no parent delegation id; the field stays empty by contract
 			SupportsReasoningEffort:          true,
+			SupportsServiceSpeed:             true,
 			SupportsOneShot:                  true,
 			NativeJSONMode:                   true, // turn/start outputSchema (app-server v2; see turnStartParams)
 			ToolPermissionFormat:             "codex",

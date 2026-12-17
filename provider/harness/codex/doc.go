@@ -42,6 +42,8 @@
 //   - SupportsCodeIntelligenceEnforcement : false (no canUseTool callback)
 //   - EmitsSubagentEvents      : false (Codex has no Anthropic Task tool)
 //   - SupportsReasoningEffort  : true (turn/start.effort)
+//   - SupportsServiceSpeed     : true (serviceTier on thread/start,
+//     thread/resume and turn/start; --config service_tier interactive)
 //   - ToolPermissionFormat     : "codex"
 //   - SupportsTurnInputContext : true. Codex re-includes session-level
 //     developer/base instructions in the model prompt on every turn,

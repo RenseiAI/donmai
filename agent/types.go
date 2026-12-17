@@ -80,6 +80,9 @@ const (
 	CapSubagentEvents             Capability = "subagent_events"
 	CapReasoningEffort            Capability = "reasoning_effort"
 	CapToolPermissionFormatClaude Capability = "tool_perm_format_claude"
+	// CapServiceSpeed reports whether the provider honors a requested
+	// Spec.Speed / Spec.SpeedParam (a non-standard serving tier).
+	CapServiceSpeed Capability = "service_speed"
 	// CapAcceptsAllowedToolsList reports whether the provider honors
 	// Spec.AllowedTools end-to-end (translation into upstream API).
 	// Tracks the v2 contract's `acceptsAllowedToolsList` flag from
@@ -156,6 +159,13 @@ type Capabilities struct {
 	// treated as not supporting reasoning effort.
 	SupportsReasoningEffort bool `json:"supportsReasoningEffort,omitempty"`
 
+	// SupportsServiceSpeed reports whether the provider honors a requested
+	// Spec.Speed (fast | ultrafast) by selecting the provider's serving
+	// tier. Standard or empty speed needs no support. Optional for
+	// backwards compatibility — a zero value is treated as not supporting
+	// service speed, and admission refuses a requested speed.
+	SupportsServiceSpeed bool `json:"supportsServiceSpeed,omitempty"`
+
 	// ToolPermissionFormat names the tool-permission grammar this
 	// provider uses ("claude" | "codex"). When empty callers should
 	// default to "claude".
@@ -221,6 +231,8 @@ func IsSupported(caps Capabilities, c Capability) bool {
 		return caps.EmitsSubagentEvents
 	case CapReasoningEffort:
 		return caps.SupportsReasoningEffort
+	case CapServiceSpeed:
+		return caps.SupportsServiceSpeed
 	case CapToolPermissionFormatClaude:
 		return caps.ToolPermissionFormat == "" || caps.ToolPermissionFormat == "claude"
 	case CapAcceptsAllowedToolsList:
@@ -568,6 +580,20 @@ type Spec struct {
 	// when Capabilities.SupportsReasoningEffort is true.
 	Effort EffortLevel `json:"effort,omitempty"`
 
+	// Speed is the normalized service-speed tier (standard | fast |
+	// ultrafast). Empty or standard sends nothing. A requested speed is
+	// admitted only when the harness manifest declares service speed
+	// support, and the harness refuses a value it cannot apply rather than
+	// running at the standard tier.
+	Speed SpeedLevel `json:"speed,omitempty"`
+
+	// SpeedParam is the control plane's provider wire mapping for Speed
+	// (e.g. {"service_tier":"priority"}). When present it overrides the
+	// harness's default mapping for the neutral value; when absent the
+	// harness applies its own default mapping. Ignored when Speed is empty
+	// or standard.
+	SpeedParam map[string]any `json:"speedParam,omitempty"`
+
 	// ResponseSchema is the native structured-output JSON Schema for the
 	// one-shot/structured lane (P4b). Honored ONLY by harnesses that
 	// declare HarnessCaps.NativeJSONMode (the direct Gemini/Ollama harnesses over
@@ -647,8 +673,10 @@ type Spec struct {
 	CodeIntelEnforcement *CodeIntelEnforcement `json:"codeIntelligenceEnforcement,omitempty"`
 
 	// ProviderConfig is provider-specific settings from the matched
-	// model profile (e.g. {"serviceTier":"fast"} for OpenAI,
-	// {"speed":"fast"} for Anthropic).
+	// model profile, read only by the harness that names a key (e.g.
+	// codex's cyberAccessProgram). It is not a speed control: a serving
+	// tier rides Speed / SpeedParam, and no harness reads a speed or
+	// service-tier key from here.
 	ProviderConfig map[string]any `json:"providerConfig,omitempty"`
 
 	// SubAgentProvider names the provider for spawned sub-agents when

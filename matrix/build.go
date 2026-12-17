@@ -691,6 +691,9 @@ func validateNarrowing(key CellKey, o *CapsOverride, h agent.HarnessCaps) error 
 	if err := check("reasoningEffort", o.SupportsReasoningEffort, h.SupportsReasoningEffort); err != nil {
 		return err
 	}
+	if err := check("serviceSpeed", o.SupportsServiceSpeed, h.SupportsServiceSpeed); err != nil {
+		return err
+	}
 	return nil
 }
 

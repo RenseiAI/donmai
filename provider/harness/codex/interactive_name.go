@@ -495,9 +495,9 @@ func resumeExistingNamedThreadWithRequest(
 	if !codexThreadIDPattern.MatchString(spec.SessionName) {
 		return fmt.Errorf("%w: %q", ErrResumeRequiresThreadID, spec.SessionName)
 	}
-	if _, err := request(ctx, "thread/resume", map[string]any{
-		"threadId": spec.SessionName,
-	}, timeout); err != nil {
+	params := map[string]any{"threadId": spec.SessionName}
+	serviceTierParam(params, spec)
+	if _, err := request(ctx, "thread/resume", params, timeout); err != nil {
 		return fmt.Errorf("%w: codex interactive session %q does not exist or has no resumable history: %w", agent.ErrSessionNotFound, spec.SessionName, err)
 	}
 	return nil

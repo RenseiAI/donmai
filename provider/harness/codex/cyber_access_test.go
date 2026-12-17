@@ -19,7 +19,7 @@ func TestResolveCyberAccessProgram(t *testing.T) {
 		wantErr string
 	}{
 		{name: "no provider config", config: nil},
-		{name: "other keys only", config: map[string]any{"serviceTier": "fast"}},
+		{name: "other keys only", config: map[string]any{"contextWindow": 1000000}},
 		{name: "explicit null", config: map[string]any{"cyberAccessProgram": nil}},
 		{name: "standard", config: map[string]any{"cyberAccessProgram": "standard"}, want: "standard"},
 		{name: "daybreak blue", config: map[string]any{"cyberAccessProgram": "daybreakBlue"}, want: "daybreakBlue"},

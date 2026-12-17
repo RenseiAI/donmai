@@ -39,6 +39,10 @@ func TestSpecFieldCoverage(t *testing.T) {
 		"MCPServers",
 		"Model",
 		"Effort",
+		// Speed / SpeedParam ride serviceTier on thread/start,
+		// thread/resume and turn/start (speed.go).
+		"Speed",
+		"SpeedParam",
 		"BaseInstructions",
 		"SystemPromptAppend",
 		"InitialContext",

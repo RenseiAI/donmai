@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -83,6 +84,12 @@ type HarnessCaps struct {
 	NativeJSONMode          bool   `json:"nativeJsonMode"` // strict structured-out vs spawn-collect-validate
 	ToolPermissionFormat    string `json:"toolPermissionFormat"`
 	StreamingTransport      string `json:"streamingTransport"` // "sse"|"ndjson"|"websocket"|"none"
+
+	// SupportsServiceSpeed declares that the harness applies a requested
+	// Spec.Speed (fast | ultrafast) to the provider's serving tier, through
+	// Spec.SpeedParam or its own default mapping. Standard or empty speed
+	// needs no support.
+	SupportsServiceSpeed bool `json:"serviceSpeed"`
 
 	// SupportsInteractivePTY declares an ADDITIONAL spawn mode (W4,
 	// interactive-attach-v1): this harness can be spawned under a PTY
@@ -289,6 +296,20 @@ func ValidateSpecCapabilities(spec Spec, manifest HarnessManifest) error {
 			Code:   SpecDenialCapabilityUnsupported,
 			Field:  "effort",
 			Detail: "the exact selected harness does not support reasoning effort",
+		}
+	}
+	if spec.Speed != "" && !spec.Speed.Known() {
+		return &SpecAdmissionError{
+			Code:   SpecDenialCapabilityUnsupported,
+			Field:  "speed",
+			Detail: "speed " + strconv.Quote(string(spec.Speed)) + " is not one of standard, fast, ultrafast",
+		}
+	}
+	if spec.Speed.Requested() && !manifest.Caps.SupportsServiceSpeed {
+		return &SpecAdmissionError{
+			Code:   SpecDenialCapabilityUnsupported,
+			Field:  "speed",
+			Detail: "the exact selected harness does not support service speed",
 		}
 	}
 	if spec.Interactive != nil && !manifest.Caps.SupportsInteractivePTY {

@@ -477,6 +477,7 @@ func (p *Provider) Capabilities() agent.Capabilities {
 		SupportsCodeIntelligenceEnforcement: false,
 		EmitsSubagentEvents:                 false,
 		SupportsReasoningEffort:             true,
+		SupportsServiceSpeed:                true, // serviceTier on thread/start, thread/resume, turn/start; --config service_tier interactive
 		ToolPermissionFormat:                "codex",
 		// Tool-use surface (002 v2):
 		//   - MCPServers IS wired via `config/batchWrite` mcp_servers
@@ -506,6 +507,11 @@ func (p *Provider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, er
 	var err error
 	spec, err = agent.PrepareHarness(spec, p.Manifest())
 	if err != nil {
+		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+	}
+	// A speed this harness cannot apply is refused before anything starts,
+	// never run at the standard tier (speed.go).
+	if _, err := resolveServiceTier(spec); err != nil {
 		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	// Interactive spawn mode (W4): independent of this Provider's shared
@@ -567,6 +573,9 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 	spec, err = agent.PrepareHarness(spec, p.Manifest())
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", agent.ErrSpawnFailed, err)
+	}
+	if _, err := resolveServiceTier(spec); err != nil {
+		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
 	ready, skills, live, err := p.ensureHeadlessReady(spec)
 	if err != nil {

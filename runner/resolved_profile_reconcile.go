@@ -19,6 +19,8 @@ type resolvedProfileWire struct {
 	Runner          string                 `json:"runner,omitempty"`
 	Model           string                 `json:"model,omitempty"`
 	Effort          string                 `json:"effort,omitempty"`
+	Speed           string                 `json:"speed,omitempty"`
+	SpeedParam      map[string]any         `json:"speedParam,omitempty"`
 	CredentialID    string                 `json:"credentialId,omitempty"`
 	ProviderConfig  map[string]any         `json:"providerConfig,omitempty"`
 	ContextWindow   int                    `json:"contextWindow,omitempty"`
@@ -75,6 +77,10 @@ func ReconcileResolvedProfile(qw QueuedWork, modelProfileJSON, resolvedProfileJS
 		if qw.ResolvedProfile.Effort == "" && rp.Effort != "" {
 			qw.ResolvedProfile.Effort = agent.EffortLevel(rp.Effort)
 		}
+		// Speed: the model profile carries no speed, so the resolved
+		// profile's value is the configured one.
+		qw.ResolvedProfile.Speed = agent.SpeedLevel(rp.Speed)
+		qw.ResolvedProfile.SpeedParam = rp.SpeedParam
 		if rp.ProviderConfig != nil {
 			qw.ResolvedProfile.ProviderConfig = rp.ProviderConfig
 		}
@@ -104,6 +110,8 @@ func ReconcileResolvedProfile(qw QueuedWork, modelProfileJSON, resolvedProfileJS
 		Runner:         rp.Runner,
 		Model:          rp.Model,
 		Effort:         agent.EffortLevel(rp.Effort),
+		Speed:          agent.SpeedLevel(rp.Speed),
+		SpeedParam:     rp.SpeedParam,
 		CredentialID:   rp.CredentialID,
 		ProviderConfig: rp.foldLimits(rp.ProviderConfig, 0),
 		Endpoint:       endpoint,
