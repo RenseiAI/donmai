@@ -3,6 +3,7 @@ package conversation
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -153,15 +154,68 @@ func LoginFileCredential(harness, path string) Credential {
 	return AccountCredential(harness, data)
 }
 
+// AccountRecordFile is written into a retained codex home by a cleanup that
+// deletes the home's login before any conversation record exists (the
+// harness's orphan sweep). It holds only the login's credential identity
+// (kind and fingerprint, no secret), so a later adoption still knows the
+// account the session ran as.
+const AccountRecordFile = "donmai-account.json"
+
+// RecordHomeAccount writes the account of the codex login in home to
+// home/AccountRecordFile, before a cleanup deletes that login. It reports
+// whether an account was recorded: false with no error when the login is
+// absent or names no account, so there is nothing to keep. An error means
+// the account could not be recorded and the login must not be deleted yet.
+func RecordHomeAccount(home string) (bool, error) {
+	cred := LoginFileCredential(HarnessCodex, filepath.Join(home, CodexLoginFile))
+	if !cred.Known() {
+		return false, nil
+	}
+	data, err := json.Marshal(cred)
+	if err != nil {
+		return false, fmt.Errorf("conversation: encode account record: %w", err)
+	}
+	tmp := filepath.Join(home, "."+AccountRecordFile+".tmp")
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return false, fmt.Errorf("conversation: write account record: %w", err)
+	}
+	if err := os.Rename(tmp, filepath.Join(home, AccountRecordFile)); err != nil {
+		_ = os.Remove(tmp)
+		return false, fmt.Errorf("conversation: write account record: %w", err)
+	}
+	return true, nil
+}
+
+// recordedHomeAccount reads home/AccountRecordFile; unknown when absent or
+// malformed.
+func recordedHomeAccount(home string) Credential {
+	data, err := os.ReadFile(filepath.Join(filepath.Clean(home), AccountRecordFile)) //nolint:gosec // G304: a record this host wrote; only kind and fingerprint are read.
+	if err != nil || len(data) > maxLoginFileBytes {
+		return Credential{}
+	}
+	var cred Credential
+	if json.Unmarshal(data, &cred) != nil || !cred.Known() {
+		return Credential{}
+	}
+	if cred.Kind != CredentialKindHostLogin && cred.Kind != CredentialKindAPIKey {
+		return Credential{}
+	}
+	return cred
+}
+
 // StateCredential reads the account identity from the login file inside a
-// capture's own state location: a private codex home's auth.json, or the
-// .claude.json of a Claude config directory. It is how a capture records
-// the account the session itself ran with, and how an ended or adopted
-// session's account is recorded before its credential files are deleted.
+// capture's own state location: a private codex home's auth.json (or, once
+// a cleanup deleted it, the account it recorded first), or the .claude.json
+// of a Claude config directory. It is how a capture records the account the
+// session itself ran with, and how an ended or adopted session's account is
+// recorded before its credential files are deleted.
 func StateCredential(c Capture) Credential {
 	switch c.StateKind {
 	case StateKindCodexHome:
-		return LoginFileCredential(HarnessCodex, filepath.Join(c.StatePath, CodexLoginFile))
+		if cred := LoginFileCredential(HarnessCodex, filepath.Join(c.StatePath, CodexLoginFile)); cred.Known() {
+			return cred
+		}
+		return recordedHomeAccount(c.StatePath)
 	case StateKindClaudeConfig:
 		return LoginFileCredential(HarnessClaude, filepath.Join(c.StatePath, claudeAccountFile))
 	}

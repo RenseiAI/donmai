@@ -48,6 +48,8 @@ func (p *resumeFakeProvider) Spawn(ctx context.Context, spec agent.Spec) (agent.
 	p.mu.Lock()
 	p.spawnSpec = spec
 	p.mu.Unlock()
+	// The stub stands in for the harness: it never runs a PTY.
+	spec.Interactive = nil
 	return p.Provider.Spawn(ctx, spec)
 }
 

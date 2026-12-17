@@ -9,13 +9,16 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/runtime/conversation"
+	"github.com/RenseiAI/donmai/runtime/state"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -48,6 +51,59 @@ func (r *Runner) loginSource() (func(string) string, string) {
 	}
 	home, _ := os.UserHomeDir()
 	return os.Getenv, home
+}
+
+// resumeBriefingFile is where a briefing too large for the harness's
+// launch arguments is written, inside the session's checkout-resident
+// runner state directory (never committed, never untracked noise).
+const resumeBriefingFile = "resume-briefing.md"
+
+// briefingTruncatedMarker ends a briefing cut to fit when it could not be
+// written to its file.
+const briefingTruncatedMarker = "\n\n[briefing truncated: the rest did not fit the launch input]"
+
+// briefingSeed returns the first user turn that delivers briefing to an
+// interactive harness whose launch input holds at most limit bytes. A
+// briefing that fits is returned as is. A larger one is written to
+// <cwd>/.agent/resume-briefing.md and the seed points to that file (with as
+// much of the briefing's opening as fits), so its size never fails the
+// spawn. When the file cannot be written the briefing is truncated to fit,
+// with a marker that says so.
+func briefingSeed(cwd, briefing string, limit int) string {
+	if len(briefing) <= limit || limit <= 0 {
+		return briefing
+	}
+	if cwd != "" {
+		dir := filepath.Join(cwd, state.AgentDirName)
+		path := filepath.Join(dir, resumeBriefingFile)
+		if err := os.MkdirAll(dir, 0o700); err == nil {
+			if err := os.WriteFile(path, []byte(briefing), 0o600); err == nil {
+				pointer := fmt.Sprintf("Your briefing from the session you continue (%d bytes) is in %s. Read the whole file before you do anything else.", len(briefing), path)
+				const opening = "\n\nIt begins:\n"
+				if room := limit - len(pointer) - len(opening); room > 0 {
+					return pointer + opening + truncateUTF8(briefing, room)
+				}
+				if len(pointer) <= limit {
+					return pointer
+				}
+			}
+		}
+	}
+	if limit <= len(briefingTruncatedMarker) {
+		return truncateUTF8(briefing, limit)
+	}
+	return truncateUTF8(briefing, limit-len(briefingTruncatedMarker)) + briefingTruncatedMarker
+}
+
+// truncateUTF8 cuts s to at most n bytes without splitting a rune.
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // withUserPrompt returns spec with text as its user prompt, in both the

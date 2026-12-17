@@ -121,3 +121,102 @@ func TestRestartKilledInteractiveSessionIsProvenDead(t *testing.T) {
 		})
 	}
 }
+
+// TestPreflightStatesPredecessorLiveness pins the preflight's positive
+// liveness statement: only evidence this host holds makes a predecessor
+// "ended" (a recorded end, the harness process gone or its pid reused, or a
+// reaped shim tombstone). A session this host never saw, an unended record
+// without proof, and a record adopted from surviving state are "unknown",
+// whatever the mode and status say.
+func TestPreflightStatesPredecessorLiveness(t *testing.T) {
+	t.Parallel()
+	self, err := sessionshim.Self()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reused := self
+	reused.StartedAt--
+	if reused.StartTicks > 0 {
+		reused.StartTicks--
+	}
+	capture := func(mutate func(*conversation.Capture)) func(*testing.T, *Daemon) {
+		return func(t *testing.T, d *Daemon) {
+			c := codexConversationFixture(t)
+			c.HarnessPID = 0
+			if mutate != nil {
+				mutate(&c)
+			}
+			if _, err := d.conversationStore().Capture("pred", c, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	tests := []struct {
+		name         string
+		setup        func(*testing.T, *Daemon)
+		wantClass    string
+		wantEvidence string
+	}{
+		{name: "never seen", wantClass: PredecessorUnknown, wantEvidence: EvidenceNoRecord},
+		{name: "recorded end", setup: func(t *testing.T, d *Daemon) {
+			capture(nil)(t, d)
+			d.finalizeConversation("pred", conversation.EndStatusEnded, "session ended")
+		}, wantClass: PredecessorEnded, wantEvidence: EvidenceRecordedEnd},
+		{name: "running here", setup: func(t *testing.T, d *Daemon) {
+			capture(nil)(t, d)
+			d.sessionDetails.Set(&SessionDetail{SessionID: "pred"})
+		}, wantClass: PredecessorRunning, wantEvidence: EvidenceRunningHere},
+		{name: "unended without proof", setup: capture(nil), wantClass: PredecessorUnknown, wantEvidence: EvidenceNoProof},
+		{name: "live harness", setup: capture(func(c *conversation.Capture) {
+			c.HarnessPID, c.HarnessStartedAt, c.HarnessStartTicks, c.HarnessBootID = self.PID, self.StartedAt, self.StartTicks, self.BootID
+		}), wantClass: PredecessorUnknown, wantEvidence: EvidenceNoProof},
+		{name: "harness process gone", setup: capture(func(c *conversation.Capture) {
+			id := exitedProcessIdentity(t)
+			c.HarnessPID, c.HarnessStartedAt, c.HarnessStartTicks, c.HarnessBootID = id.PID, id.StartedAt, id.StartTicks, id.BootID
+		}), wantClass: PredecessorEnded, wantEvidence: EvidenceProcessGone},
+		{name: "harness pid reused", setup: capture(func(c *conversation.Capture) {
+			c.HarnessPID, c.HarnessStartedAt, c.HarnessStartTicks, c.HarnessBootID = reused.PID, reused.StartedAt, reused.StartTicks, reused.BootID
+		}), wantClass: PredecessorEnded, wantEvidence: EvidencePIDReused},
+		{name: "reaped tombstone without a record", setup: func(t *testing.T, d *Daemon) {
+			putTestTombstone(t, d, true)
+		}, wantClass: PredecessorEnded, wantEvidence: EvidenceShimReaped},
+		{name: "unreaped tombstone without a record", setup: func(t *testing.T, d *Daemon) {
+			putTestTombstone(t, d, false)
+		}, wantClass: PredecessorUnknown, wantEvidence: EvidenceNoRecord},
+		{name: "adopted state", setup: func(t *testing.T, d *Daemon) {
+			home := adoptableCodexHome(t, "thread-legacy", "/w/legacy")
+			if _, err := d.adoptCodexState(d.conversationStore(), "pred", AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy"}, false); err != nil {
+				t.Fatal(err)
+			}
+		}, wantClass: PredecessorUnknown, wantEvidence: EvidenceAdoptedState},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := newConversationDaemon(t)
+			if tc.setup != nil {
+				tc.setup(t, d)
+			}
+			resp, _ := d.ResumeSession("pred", ResumeRequest{Mode: "auto", DryRun: true})
+			if resp.Predecessor != tc.wantClass || resp.PredecessorEvidence != tc.wantEvidence {
+				t.Fatalf("predecessor = %q (%q), want %q (%q); response %+v", resp.Predecessor, resp.PredecessorEvidence, tc.wantClass, tc.wantEvidence, resp)
+			}
+		})
+	}
+}
+
+// putTestTombstone writes the session shim's tombstone for "pred".
+func putTestTombstone(t *testing.T, d *Daemon, reaped bool) {
+	t.Helper()
+	registry, err := d.sessionShimRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.PutTombstone(sessionshim.Tombstone{
+		SchemaVersion: sessionshim.RecordSchemaVersion,
+		OrgID:         d.sessionShimConfig().orgID(), SessionID: "pred",
+		ShimID: "shim-pred", ProcessEpoch: 1, ObservedAtUnixNano: time.Now().UnixNano(), GroupReaped: reaped,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -36,3 +36,17 @@ func TestDetailToQueuedWorkCarriesNativeResume(t *testing.T) {
 		}
 	}
 }
+
+// TestDetailToQueuedWorkCarriesTheResumeBriefing pins the worker half of a
+// lossy successor's briefing: the detail's resumeBriefing reaches the
+// runner's QueuedWork.
+func TestDetailToQueuedWorkCarriesTheResumeBriefing(t *testing.T) {
+	t.Parallel()
+	queued, err := detailToQueuedWork(&daemon.SessionDetail{SessionID: "succ", Mode: "interactive", ResumeBriefing: "carry-over"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queued.ResumeBriefing != "carry-over" {
+		t.Fatalf("resume briefing = %q, want carry-over", queued.ResumeBriefing)
+	}
+}

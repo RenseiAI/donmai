@@ -1176,6 +1176,11 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 			res.Error = err.Error()
 			return res, err
 		}
+		if userPrompt == "" && qw.ResumeBriefing != "" {
+			// A lossy successor's briefing: never limited by the launch
+			// arguments, a large one is read from a file instead.
+			userPrompt = briefingSeed(wpath, qw.ResumeBriefing, interactiveInitialPromptLimitForProvider(provider))
+		}
 	}
 	promptPlan := &agent.PromptPlan{
 		ContractVersion:  agent.PromptContractVersion,

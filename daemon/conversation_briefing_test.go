@@ -12,7 +12,8 @@ const testBriefing = "Carry-over: you were fixing the flaky retry test; the nonc
 
 // TestClaimFallbackCarriesTheBriefing pins the directive's briefing: a
 // successor this host runs lossy starts from it (the initial prompt of an
-// interactive session, the user prompt of a headless one), whether auto
+// interactive session, delivered by the runner without the launch-argument
+// limit; the user prompt of a headless one), whether auto
 // degraded a failed native precondition or lossy was asked. A native
 // resume never receives it as a prompt; it rides the native block for the
 // runner's own fallback. A prompt the claim already carries is kept.
@@ -26,12 +27,13 @@ func TestClaimFallbackCarriesTheBriefing(t *testing.T) {
 		claimPrompt     string
 		wantMode        conversation.Mode
 		wantInitial     string
+		wantBriefing    string
 		wantStage       string
 		wantNativeBrief bool
 	}{
-		{name: "auto degraded interactive starts from the briefing", recorded: hostCodexCredential(), mode: "auto", interactive: true, wantMode: conversation.ModeLossy, wantInitial: testBriefing},
+		{name: "auto degraded interactive starts from the briefing", recorded: hostCodexCredential(), mode: "auto", interactive: true, wantMode: conversation.ModeLossy, wantBriefing: testBriefing},
 		{name: "auto degraded headless starts from the briefing", recorded: hostCodexCredential(), mode: "auto", wantMode: conversation.ModeLossy, wantStage: testBriefing},
-		{name: "lossy on request starts from the briefing", recorded: claimKeyCredential(), mode: "lossy", interactive: true, wantMode: conversation.ModeLossy, wantInitial: testBriefing},
+		{name: "lossy on request starts from the briefing", recorded: claimKeyCredential(), mode: "lossy", interactive: true, wantMode: conversation.ModeLossy, wantBriefing: testBriefing},
 		{name: "a claim prompt is kept", recorded: hostCodexCredential(), mode: "auto", interactive: true, claimPrompt: "operator prompt", wantMode: conversation.ModeLossy, wantInitial: "operator prompt"},
 		{name: "native never prompts with the briefing", recorded: claimKeyCredential(), mode: "auto", interactive: true, wantMode: conversation.ModeNative, wantNativeBrief: true},
 	}
@@ -53,8 +55,9 @@ func TestClaimFallbackCarriesTheBriefing(t *testing.T) {
 			if got == nil || got.Resume == nil || got.Resume.Mode != tc.wantMode {
 				t.Fatalf("successor detail = %+v, want mode %s", got, tc.wantMode)
 			}
-			if got.InitialPrompt != tc.wantInitial || got.StagePrompt != tc.wantStage {
-				t.Errorf("initialPrompt=%q stagePrompt=%q; want %q and %q", got.InitialPrompt, got.StagePrompt, tc.wantInitial, tc.wantStage)
+			if got.InitialPrompt != tc.wantInitial || got.ResumeBriefing != tc.wantBriefing || got.StagePrompt != tc.wantStage {
+				t.Errorf("initialPrompt=%q resumeBriefing=%q stagePrompt=%q; want %q, %q and %q",
+					got.InitialPrompt, got.ResumeBriefing, got.StagePrompt, tc.wantInitial, tc.wantBriefing, tc.wantStage)
 			}
 			if gotBrief := got.NativeResume != nil && got.NativeResume.Briefing == testBriefing; gotBrief != tc.wantNativeBrief {
 				t.Errorf("native block %+v; want the briefing on it %v", got.NativeResume, tc.wantNativeBrief)

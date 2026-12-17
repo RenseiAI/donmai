@@ -54,6 +54,11 @@ type SessionDetail struct {
 	// predecessor's conversation id and the staged copy of its retained
 	// state. Nil on every other session.
 	NativeResume *agent.NativeResume `json:"nativeResume,omitempty"`
+	// ResumeBriefing is the resume directive's briefing for an interactive
+	// successor this host runs lossy whose claim carries no initial prompt.
+	// The runner delivers it as the first user turn (from a file when it is
+	// too large for the harness's launch arguments).
+	ResumeBriefing string `json:"resumeBriefing,omitempty"`
 	// Resume is the outcome of the session's resume directive: the mode
 	// asked for, the mode used, and why they differ. Nil for a session
 	// that carried no directive.

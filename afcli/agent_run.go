@@ -1864,6 +1864,7 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 		CacheSeedID:             d.CacheSeedID,
 		PullRequest:             d.PullRequest,
 		NativeResume:            cloneNativeResume(d.NativeResume),
+		ResumeBriefing:          d.ResumeBriefing,
 		QueuedWork: prompt.QueuedWork{
 			SessionID:            d.SessionID,
 			SessionName:          d.SessionName,

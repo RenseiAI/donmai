@@ -55,7 +55,13 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 			"sessionId", qw.SessionID, "predecessorSessionId", qw.NativeResume.PredecessorSessionID, "err", err)
 		// The fresh conversation starts from the directive's briefing, so
 		// the fallback carries the predecessor's context forward.
-		spec = withUserPrompt(spec, qw.NativeResume.Briefing)
+		briefing := qw.NativeResume.Briefing
+		if spec.Interactive != nil {
+			// The launch arguments carry an interactive seed; a briefing
+			// larger than they allow is read from a file instead.
+			briefing = briefingSeed(spec.Cwd, briefing, interactiveInitialPromptLimitForProvider(provider))
+		}
+		spec = withUserPrompt(spec, briefing)
 	}
 	handle, err := provider.Spawn(ctx, spec)
 	for attempt := 1; spawnRetryAllowed(qw, attempt, err); attempt++ {

@@ -113,59 +113,152 @@ func (d *Daemon) onSessionEndedConversation(ev SessionEvent) {
 	d.finalizeConversation(ev.Spec.SessionID, status, reason)
 }
 
-// conversationLiveness classifies the predecessor for a resume decision.
-// An unended record whose session this host no longer runs is proven dead
-// by either piece of evidence (harnessProvenGone) and is then closed as
-// failed here; without one it stays unproven.
-func (d *Daemon) conversationLiveness(id string, rec *conversation.Record) conversation.Liveness {
+// Predecessor liveness as the resume preflight states it, with the kind of
+// evidence behind it (ResumeResponse.Predecessor, PredecessorEvidence).
+// Only positive evidence is "ended": a session this host never saw, holds
+// no record of, or cannot prove gone is "unknown", never ended.
+const (
+	PredecessorRunning = "running"
+	PredecessorEnded   = "ended"
+	PredecessorUnknown = "unknown"
+)
+
+// Evidence kinds behind a predecessor's liveness.
+const (
+	// EvidenceRunningHere: this host runs the session now.
+	EvidenceRunningHere = "running_here"
+	// EvidenceRecordedEnd: this host observed the session end.
+	EvidenceRecordedEnd = "recorded_end"
+	// EvidenceProcessGone: no process has the recorded harness pid.
+	EvidenceProcessGone = "process_gone"
+	// EvidencePIDReused: the recorded harness pid now names another process
+	// (its OS start identity differs).
+	EvidencePIDReused = "pid_reused"
+	// EvidenceShimReaped: the session shim's tombstone proves it reaped the
+	// harness process group.
+	EvidenceShimReaped = "shim_reaped"
+	// EvidenceAdoptedState: the record was adopted from surviving state,
+	// which proves nothing about the session's process.
+	EvidenceAdoptedState = "adopted_state"
+	// EvidenceNoProof: an unended record whose harness is not proven gone.
+	EvidenceNoProof = "no_proof"
+	// EvidenceNoRecord: this host holds no record of the session.
+	EvidenceNoRecord = "no_record"
+)
+
+// adoptedEndReason ends a record adopted from surviving codex state.
+const adoptedEndReason = "adopted from surviving codex state"
+
+// provenGoneEndReasons are the end reasons a proven-dead record is closed
+// with, by evidence kind; a later read maps the reason back.
+var provenGoneEndReasons = map[string]string{
+	EvidenceProcessGone: "harness process gone without a recorded end",
+	EvidencePIDReused:   "harness pid names another process without a recorded end",
+	EvidenceShimReaped:  "session shim reaped the harness without a recorded end",
+}
+
+// predecessorClass maps a decision liveness and its evidence to the
+// preflight's statement.
+func predecessorClass(evidence string) string {
+	switch evidence {
+	case EvidenceRunningHere:
+		return PredecessorRunning
+	case EvidenceRecordedEnd, EvidenceProcessGone, EvidencePIDReused, EvidenceShimReaped:
+		return PredecessorEnded
+	}
+	return PredecessorUnknown
+}
+
+// conversationLiveness classifies the predecessor for a resume decision,
+// with the evidence behind it. An unended record whose session this host
+// no longer runs is proven dead by either piece of evidence
+// (harnessProvenGone) and is then closed as failed here; without one it
+// stays unproven. A session with no record is Ended for the decision (it
+// has no state to resume natively) but its evidence is no_record unless a
+// shim tombstone proves the harness reaped.
+func (d *Daemon) conversationLiveness(id string, rec *conversation.Record) (conversation.Liveness, string) {
 	if d.sessionRunningHere(id) {
-		return conversation.LivenessRunning
+		return conversation.LivenessRunning, EvidenceRunningHere
 	}
-	if rec == nil || rec.Ended() {
-		return conversation.LivenessEnded
+	if rec == nil {
+		if d.shimReapedSession(id) {
+			return conversation.LivenessEnded, EvidenceShimReaped
+		}
+		return conversation.LivenessEnded, EvidenceNoRecord
 	}
-	reason, gone := d.harnessProvenGone(rec)
-	if !gone {
-		return conversation.LivenessUnproven
+	if rec.Ended() {
+		return conversation.LivenessEnded, endedEvidence(rec.EndReason)
 	}
-	d.finalizeConversation(rec.SessionID, conversation.EndStatusFailed, reason)
-	return conversation.LivenessProvenDead
+	evidence := d.harnessProvenGone(rec)
+	if evidence == "" {
+		return conversation.LivenessUnproven, EvidenceNoProof
+	}
+	d.finalizeConversation(rec.SessionID, conversation.EndStatusFailed, provenGoneEndReasons[evidence])
+	return conversation.LivenessProvenDead, evidence
+}
+
+// endedEvidence is the evidence behind an ended record, read back from the
+// reason it was closed with.
+func endedEvidence(reason string) string {
+	if reason == adoptedEndReason {
+		return EvidenceAdoptedState
+	}
+	for evidence, r := range provenGoneEndReasons {
+		if reason == r {
+			return evidence
+		}
+	}
+	return EvidenceRecordedEnd
 }
 
 // harnessProvenGone reports whether an unended session's harness is
-// proven gone, and by what: the recorded harness process is gone or its
-// pid now names another process (the OS start identity no longer
-// matches), or the session shim that owned the session left a tombstone
-// proving it reaped the harness process group. An interactive session
-// killed by a daemon restart is proven dead either way.
-func (d *Daemon) harnessProvenGone(rec *conversation.Record) (string, bool) {
-	if d.harnessProcessGone(rec.Capture) {
-		return "harness process gone without a recorded end", true
+// proven gone, and by what evidence ("" when it is not): the recorded
+// harness process is gone or its pid now names another process (the OS
+// start identity no longer matches), or the session shim that owned the
+// session left a tombstone proving it reaped the harness process group.
+// An interactive session killed by a daemon restart is proven dead either
+// way.
+func (d *Daemon) harnessProvenGone(rec *conversation.Record) string {
+	if evidence := d.harnessProcessGone(rec.Capture); evidence != "" {
+		return evidence
 	}
 	if d.shimReapedSession(rec.SessionID) {
-		return "session shim reaped the harness without a recorded end", true
+		return EvidenceShimReaped
 	}
-	return "", false
+	return ""
 }
 
 // harnessProcessGone is the process half of harnessProvenGone. A recorded
 // start identity is compared to whatever the pid names now; a bare pid
 // proves death only when no process has it at all.
-func (d *Daemon) harnessProcessGone(c conversation.Capture) bool {
+func (d *Daemon) harnessProcessGone(c conversation.Capture) string {
 	if c.HarnessPID <= 0 {
-		return false
+		return ""
 	}
 	if d.opts.conversationProcessGone != nil {
-		return d.opts.conversationProcessGone(c.HarnessPID)
+		if d.opts.conversationProcessGone(c.HarnessPID) {
+			return EvidenceProcessGone
+		}
+		return ""
 	}
 	if c.HarnessStartedAt != 0 || c.HarnessStartTicks != 0 {
 		alive, err := sessionshim.ProcessIdentity{
 			PID: c.HarnessPID, StartedAt: c.HarnessStartedAt,
 			StartTicks: c.HarnessStartTicks, BootID: c.HarnessBootID,
 		}.Alive()
-		return err == nil && !alive
+		switch {
+		case err != nil || alive:
+			return ""
+		case conversation.ProcessGone(c.HarnessPID):
+			return EvidenceProcessGone
+		default:
+			return EvidencePIDReused
+		}
 	}
-	return conversation.ProcessGone(c.HarnessPID)
+	if conversation.ProcessGone(c.HarnessPID) {
+		return EvidenceProcessGone
+	}
+	return ""
 }
 
 // shimReapedSession reports whether a session shim tombstone for the
@@ -199,7 +292,7 @@ func (d *Daemon) sweepConversations(now time.Time) {
 		slog.Warn("daemon: conversation sweep could not list records", "err", err)
 	}
 	for i := range unended {
-		d.conversationLiveness(unended[i].SessionID, &unended[i])
+		_, _ = d.conversationLiveness(unended[i].SessionID, &unended[i])
 	}
 	removed, err := store.Sweep(now, d.conversationRetention())
 	if err != nil {
@@ -413,6 +506,16 @@ type ResumeResponse struct {
 	CredentialSource string `json:"credentialSource,omitempty"`
 	// ResumedBy names the successor that already resumed the predecessor.
 	ResumedBy string `json:"resumedBy,omitempty"`
+	// Predecessor is the predecessor's liveness as this host can prove it:
+	// "running", "ended" or "unknown". Only positive evidence is "ended"
+	// (PredecessorEvidence recorded_end, process_gone, pid_reused or
+	// shim_reaped). A session this host never saw or holds no record of,
+	// one adopted from surviving state, or one whose harness is not proven
+	// gone is "unknown", and a caller must treat it as unproven, whatever
+	// the mode and status say.
+	Predecessor string `json:"predecessor"`
+	// PredecessorEvidence names the evidence behind Predecessor.
+	PredecessorEvidence string `json:"predecessorEvidence"`
 }
 
 // handleSessionResume is POST /api/daemon/sessions/<id>/resume, the
@@ -455,6 +558,7 @@ func (d *Daemon) ResumeSession(predecessorID string, req ResumeRequest) (*Resume
 	resp.Mode, resp.Refused, resp.Reasons = ev.mode, ev.refused, ev.reasons
 	resp.Harness, resp.ConversationID, resp.Branch = ev.harness, ev.conversationID, ev.branch
 	resp.CredentialSource, resp.ResumedBy = ev.credentialSource, ev.resumedBy
+	resp.Predecessor, resp.PredecessorEvidence = ev.predecessor, ev.evidence
 	if ev.refused {
 		return resp, http.StatusConflict
 	}
@@ -499,6 +603,10 @@ type resumeEvaluation struct {
 	credential       conversation.Credential
 	credentialSource string
 	resumedBy        string
+	// predecessor and evidence state the predecessor's liveness as the
+	// host can prove it (PredecessorRunning/Ended/Unknown, Evidence*).
+	predecessor string
+	evidence    string
 }
 
 // evaluateResume applies D11's preconditions to the predecessor: liveness,
@@ -513,7 +621,7 @@ func (d *Daemon) evaluateResume(in resumeInput) resumeEvaluation {
 			rec = &got
 		}
 	}
-	liveness := d.conversationLiveness(in.predecessorID, rec)
+	liveness, evidence := d.conversationLiveness(in.predecessorID, rec)
 	if rec != nil && liveness == conversation.LivenessProvenDead {
 		// Re-read: the liveness probe just closed it as failed.
 		if got, found, err := store.Get(in.predecessorID); err == nil && found {
@@ -534,7 +642,7 @@ func (d *Daemon) evaluateResume(in resumeInput) resumeEvaluation {
 			rec = adopted
 		}
 	}
-	ev := resumeEvaluation{rec: rec, harness: in.harness}
+	ev := resumeEvaluation{rec: rec, harness: in.harness, predecessor: predecessorClass(evidence), evidence: evidence}
 	readable := false
 	if rec != nil {
 		readable = store.RetainedReadable(in.predecessorID) || (!in.persist && adopt != nil && rec.Retained)
@@ -752,16 +860,17 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 }
 
 // briefLossySuccessor makes the directive's briefing the initial prompt
-// of a successor this host runs lossy: the first terminal input of an
-// interactive session, or the user prompt of a headless one. A prompt the
-// claim already carries is kept.
+// of a successor this host runs lossy: the first user turn of an
+// interactive session (ResumeBriefing, which the runner delivers without
+// the launch-argument size limit), or the user prompt of a headless one.
+// A prompt the claim already carries is kept.
 func briefLossySuccessor(detail *SessionDetail, briefing string) {
 	if strings.TrimSpace(briefing) == "" {
 		return
 	}
 	if detail.Mode == "interactive" {
 		if detail.InitialPrompt == "" {
-			detail.InitialPrompt = briefing
+			detail.ResumeBriefing = briefing
 		}
 		return
 	}
@@ -860,7 +969,7 @@ func (d *Daemon) adoptCodexState(store *conversation.Store, predecessorID string
 	if _, err := store.Capture(predecessorID, capture, now); err != nil {
 		return nil, err
 	}
-	rec, _, err := store.Finalize(predecessorID, conversation.EndStatusEnded, "adopted from surviving codex state", now, d.conversationRetention())
+	rec, _, err := store.Finalize(predecessorID, conversation.EndStatusEnded, adoptedEndReason, now, d.conversationRetention())
 	if err != nil {
 		return nil, err
 	}

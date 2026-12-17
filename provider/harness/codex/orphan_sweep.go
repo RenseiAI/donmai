@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/RenseiAI/donmai/runtime/conversation"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -1196,6 +1197,21 @@ func (opts SweepOptions) reclaim(path, kind string, info os.FileInfo, report *Sw
 		opts.Logger.Debug("codex: orphan sweep left an artifact directory holding only state donmai never created",
 			"path", path, "kind", kind, "preserved", entryNames(entries))
 		return false
+	}
+	if hasSessionState && kind == sweepKindCodexHome && deletable[codexAuthFileName] {
+		// The login goes, but a later adoption of this home's resumable
+		// state must still know the account the session ran as: record it
+		// first (only its identity), and keep the login when that fails.
+		if _, err := conversation.RecordHomeAccount(path); err != nil {
+			report.Errors++
+			opts.Logger.Warn("codex: orphan sweep kept a retained home's login: its account could not be recorded first",
+				"path", path, "kind", kind, "err", err)
+			kept := make(map[string]bool, len(deletable))
+			for name, ok := range deletable {
+				kept[name] = ok && name != codexAuthFileName
+			}
+			deletable = kept
+		}
 	}
 	opts.harvestOrphanedPluginCache(path)
 	if err := removeDeclaredDeletables(path, deletable); err != nil {

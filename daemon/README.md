@@ -653,7 +653,10 @@ sessionConversation:
 A polled work item's `harnessStateRetentionDays` sets the period for that
 session (a resume directive's own `retentionDays` wins over it). The
 configured period bounds how long the codex orphan sweep keeps a private
-`CODEX_HOME` that holds session state. An hourly sweep removes records past
+`CODEX_HOME` that holds session state; when that sweep deletes such a
+home's login link it first records the login's account identity (kind and
+fingerprint only) in the home's `donmai-account.json`, and keeps the link if
+it cannot, so a later adoption still knows the account. An hourly sweep removes records past
 retention, and closes as `failed` a record that never saw an end when this
 host can prove the harness process is gone. Without that proof the record
 stays open and a resume refuses.
@@ -677,8 +680,10 @@ it as part of that one admission, so a successor is never launched twice
 ```
 
 `briefing` is the initial prompt of a successor this host runs lossy: the
-first terminal input of an interactive session (or the user prompt of a
-headless one) when the claim carries none, whether `auto` degraded a failed
+first user turn of an interactive session (or the user prompt of a headless
+one) when the claim carries none — a briefing larger than the harness's
+launch input is written to `<worktree>/.agent/resume-briefing.md` and the
+first turn points to it, so its size never fails the spawn — whether `auto` degraded a failed
 native precondition at the claim or the harness did not start the native
 resume afterwards. A native resume never receives it. `requireSameAccount`
 is set by a control plane where a provider's terms forbid carrying a
@@ -752,8 +757,18 @@ nothing; it requires `dryRun: true` (anything else is a 400):
 
 The response carries `predecessorSessionId`, `requestedMode`, `mode`,
 `refused`, `reasons`, `harness`, `conversationId`, `branch`, `dryRun`,
-`credentialSource` (`request` or `host`) and `resumedBy`. Status: 200, 409
-for a native refusal, 400 malformed.
+`credentialSource` (`request` or `host`), `resumedBy`, and the predecessor's
+liveness as this host can prove it: `predecessor` (`running`, `ended` or
+`unknown`) with `predecessorEvidence`. Only positive evidence is `ended`:
+`recorded_end` (this host observed the session end), `process_gone` (no
+process has the recorded harness pid), `pid_reused` (the pid now names
+another process) or `shim_reaped` (the session shim's tombstone proves it
+reaped the harness). `running_here` is `running`. A session this host never
+saw or holds no record of (`no_record`), an unended record without proof
+(`no_proof`) and a record adopted from surviving state (`adopted_state`) are
+`unknown`; a caller must treat them as unproven whatever `mode` and the
+status say (a lossy answer for an unknown predecessor is not proof that it
+ended). Status: 200, 409 for a native refusal, 400 malformed.
 
 An interactive codex successor stages the rollout into its own private
 `CODEX_HOME` (never the predecessor's `auth.json`; it gets this host's
