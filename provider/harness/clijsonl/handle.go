@@ -251,7 +251,7 @@ func SpawnBinary(
 	env map[string]string,
 	onProcessSpawned func(pid int),
 ) (*Handle, error) {
-	return spawnRaw(ctx, binary, argv, stdinPrompt, mcpConfigPath, resumeExtraArgs, cwd, env, onProcessSpawned, "")
+	return spawnRaw(ctx, binary, argv, stdinPrompt, mcpConfigPath, resumeExtraArgs, cwd, env, onProcessSpawned, "", "")
 }
 
 // SpawnBinaryWithOwnedSessionID is SpawnBinary for a harness that owns its
@@ -283,7 +283,31 @@ func SpawnBinaryWithOwnedSessionID(
 	ownedSessionID string,
 	unsetEnv ...string,
 ) (*Handle, error) {
-	return spawnRaw(ctx, binary, argv, stdinPrompt, mcpConfigPath, resumeExtraArgs, cwd, env, onProcessSpawned, ownedSessionID, unsetEnv...)
+	return spawnRaw(ctx, binary, argv, stdinPrompt, mcpConfigPath, resumeExtraArgs, cwd, env, onProcessSpawned, ownedSessionID, "", unsetEnv...)
+}
+
+// SpawnBinaryWithRequestedSpeed is SpawnBinaryWithOwnedSessionID for a
+// session that asked the CLI for a service speed: requestedSpeed (for
+// example "fast") is seeded into the line mapper BEFORE the reader
+// goroutines start, so every result line — the first turn's included, however
+// fast it arrives — is preceded by an effective-settings echo of the speed
+// the API served (LineMapper.RecordRequestedSpeed). An empty requestedSpeed
+// is exactly SpawnBinaryWithOwnedSessionID.
+func SpawnBinaryWithRequestedSpeed(
+	ctx context.Context,
+	binary string,
+	argv []string,
+	stdinPrompt string,
+	mcpConfigPath string,
+	resumeExtraArgs []string,
+	cwd string,
+	env map[string]string,
+	onProcessSpawned func(pid int),
+	ownedSessionID string,
+	requestedSpeed string,
+	unsetEnv ...string,
+) (*Handle, error) {
+	return spawnRaw(ctx, binary, argv, stdinPrompt, mcpConfigPath, resumeExtraArgs, cwd, env, onProcessSpawned, ownedSessionID, requestedSpeed, unsetEnv...)
 }
 
 // spawnRaw is the low-level subprocess spawn shared by the claude
@@ -305,6 +329,7 @@ func spawnRaw(
 	env map[string]string,
 	onProcessSpawned func(pid int),
 	ownedSessionID string,
+	requestedSpeed string,
 	unsetEnv ...string,
 ) (*Handle, error) {
 	// nolint:gosec // binary is resolved at provider construction
@@ -390,6 +415,9 @@ func spawnRaw(
 	if owned != nil {
 		h.sessionID.Store(owned)
 	}
+	// Seed the requested speed before the stdout reader starts: a result
+	// line mapped first would otherwise lose its served-speed echo.
+	h.mapper.RecordRequestedSpeed(requestedSpeed)
 
 	// Launch the prompt-writer in a goroutine. The CLI consumes the
 	// prompt then waits for stdin EOF before producing the result
@@ -977,15 +1005,6 @@ const skillPluginDirPrefix = "donmai-skills-"
 func isSkillPluginDir(dir string) bool {
 	return filepath.IsAbs(dir) && filepath.Clean(dir) == dir &&
 		strings.HasPrefix(filepath.Base(dir), skillPluginDirPrefix)
-}
-
-// RecordRequestedSpeed records the wire speed the harness asked the CLI to
-// serve, so every later result line — the first turn's and each Inject
-// turn's — also yields an effective-settings echo of the speed the API
-// served (LineMapper.RecordRequestedSpeed). Call it right after spawn: a
-// result line needs a full model round trip, so none can be mapped first.
-func (h *Handle) RecordRequestedSpeed(speed string) {
-	h.mapper.RecordRequestedSpeed(speed)
 }
 
 // AddCleanup registers fn to run when the handle stops, after the

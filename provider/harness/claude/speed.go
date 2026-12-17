@@ -25,7 +25,7 @@ import (
 // turn, when the model has no fast mode, the account cannot pay for it, the
 // organization disabled it, or the fast rate limit is hit. That is why the
 // headless lane echoes usage.speed as an effective setting (see
-// clijsonl.Handle.RecordRequestedSpeed): a fallback shows as a mismatch
+// clijsonl.SpawnBinaryWithRequestedSpeed): a fallback shows as a mismatch
 // instead of passing for a fast session.
 //
 // There is no faster tier than fast, so ultrafast is refused.

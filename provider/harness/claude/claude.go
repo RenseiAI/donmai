@@ -236,16 +236,16 @@ func (p *Provider) spawn(ctx context.Context, spec agent.Spec, resumeSessionID, 
 	// driver admits exactly that pair beside the pin), and is removed when
 	// the handle stops.
 	resumeExtra := append(resumePinArgs(spec), skills.Args...)
-	handle, err := clijsonl.SpawnBinaryWithOwnedSessionID(ctx, p.binary, argv, stdinPrompt, mcpPath, resumeExtra, spec.Cwd, spec.Env, spec.OnProcessSpawned, ownedSessionIDForHandle(resumeSessionID, ownedSessionID), unsetEnv...)
+	// Fast mode falls back to the standard speed without failing the turn
+	// (speed.go): the requested speed is seeded into the handle before its
+	// reader starts, so each result line is preceded by an echo of the speed
+	// the API served and a fallback is visible.
+	handle, err := clijsonl.SpawnBinaryWithRequestedSpeed(ctx, p.binary, argv, stdinPrompt, mcpPath, resumeExtra, spec.Cwd, spec.Env, spec.OnProcessSpawned, ownedSessionIDForHandle(resumeSessionID, ownedSessionID), requestedClaudeSpeed(spec), unsetEnv...)
 	if err != nil {
 		releaseSkills()
 		return nil, err
 	}
 	handle.AddCleanup(skills.Cleanup)
-	// Fast mode falls back to the standard speed without failing the turn
-	// (speed.go): echo the speed each result reports against the one asked
-	// for, so a fallback is visible.
-	handle.RecordRequestedSpeed(requestedClaudeSpeed(spec))
 	return handle, nil
 }
 
