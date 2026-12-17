@@ -518,6 +518,27 @@ type lifecycleLease struct {
 	done chan struct{}
 }
 
+// manualDrainGeneration is one operator drain's wait. Cancelling ctx ends the
+// wait and withdraws any pending terminate-after deadline; the cause explains
+// why to the waiting caller.
+type manualDrainGeneration struct {
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+}
+
+// Reasons an operator drain stopped waiting without terminating work.
+var (
+	errDrainSuperseded       = errors.New("drain superseded by a newer lifecycle request; no session was terminated")
+	errDrainCanceledByPause  = errors.New("drain canceled by pause; no session was terminated")
+	errDrainCanceledByResume = errors.New("drain canceled by resume; no session was terminated")
+	errDrainFinished         = errors.New("drain finished")
+)
+
+// errDrainTerminateDeadline marks the only cause that may terminate sessions:
+// an explicitly requested terminate-after deadline elapsing. It wraps
+// context.DeadlineExceeded so callers matching on it keep working.
+var errDrainTerminateDeadline = fmt.Errorf("explicit drain terminate deadline elapsed: %w", context.DeadlineExceeded)
+
 // stopGeneration persists from the first Stop attempt until terminal
 // completion. Incomplete attempt errors deliberately do not belong here: a
 // later bounded Stop call may finish the same generation successfully.
@@ -712,6 +733,11 @@ type Daemon struct {
 	stopGen         *stopGeneration
 	doneCh          chan struct{}
 	doneOnce        sync.Once
+
+	// manualDrain is the operator drain currently waiting for sessions to
+	// finish, guarded by lifecycleMu. It does not hold the lifecycle lease
+	// while it waits, so Pause, Resume, and a newer drain can cancel it.
+	manualDrain *manualDrainGeneration
 
 	// stopAttemptBeforeRelease is a package-private test seam. Production leaves
 	// it nil; tests use it to prove a completed incomplete attempt cannot race a
@@ -2938,7 +2964,9 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	}
 	gen := d.stopGen
 	// Reassert draining on retries. Nothing may reopen admission once this
-	// generation exists, even if a previous attempt was incomplete.
+	// generation exists, even if a previous attempt was incomplete. Stop owns
+	// termination from here; an operator drain wait ends without terminating.
+	d.cancelManualDrainLocked(errDrainSuperseded)
 	d.setState(StateDraining)
 	// Recovery attempts are daemon-owned work. Stop cancels them at drain start
 	// rather than leaving an admitted network prepare to outlive the daemon.
@@ -3151,16 +3179,80 @@ func waitCompletionContext(ctx context.Context, done <-chan struct{}) error {
 	}
 }
 
-// Drain manually closes admission while retaining a resumable daemon. Unlike
-// Stop it does not cancel poll/landing infrastructure or make the lifecycle
-// terminal; Resume reopens the exact spawner once the requested drain completes.
+// Drain manually closes admission while retaining a resumable daemon and waits
+// for in-flight sessions to finish on their own. It never terminates a session:
+// ctx bounds only how long the caller waits, and ending it leaves the daemon
+// draining with every session still running. Unlike Stop it does not cancel
+// poll/landing infrastructure or make the lifecycle terminal.
 func (d *Daemon) Drain(ctx context.Context) error {
+	return d.DrainTerminateAfter(ctx, 0)
+}
+
+// DrainTerminateAfter is Drain with an optional, explicitly requested
+// terminate-after deadline. Only when terminateAfter > 0 and it elapses while
+// this drain is still the active one are the remaining directly-owned sessions
+// asked to stop (SIGTERM, then SIGKILL after the cooperative window). A zero or
+// negative value never terminates anything.
+//
+// The drain holds the lifecycle lease only while it closes admission, not while
+// it waits. Lifecycle transitions while it waits:
+//
+//	running|paused|draining --Drain-->  draining  (a newer drain supersedes an older wait)
+//	draining --Pause-->  paused   (cancels the wait and any pending termination)
+//	draining --Resume--> running  (cancels the wait and any pending termination)
+//	draining --Stop-->   stopped  (Stop owns termination; the drain wait ends, its deadline never fires)
+//	draining --restart prepare/update--> draining (that operation owns draining; the drain wait ends)
+//
+// ctx ending (for example a disconnected client) ends only this caller's wait;
+// it never terminates a session.
+func (d *Daemon) DrainTerminateAfter(ctx context.Context, terminateAfter time.Duration) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	lease, err := d.claimLifecycle(ctx, lifecycleDrain)
+	gen, spawner, err := d.beginManualDrain(ctx)
 	if err != nil {
 		return err
+	}
+	defer d.endManualDrain(gen)
+	if spawner == nil {
+		return nil
+	}
+
+	waitCtx, cancelWait := context.WithCancelCause(gen.ctx)
+	defer cancelWait(errDrainFinished)
+	stopCallerWatch := context.AfterFunc(ctx, func() { cancelWait(context.Cause(ctx)) })
+	defer stopCallerWatch()
+	if terminateAfter > 0 {
+		timer := time.AfterFunc(terminateAfter, func() { cancelWait(errDrainTerminateDeadline) })
+		defer timer.Stop()
+	}
+
+	err = spawner.awaitDrained(waitCtx)
+	var incomplete *DrainIncompleteError
+	if !errors.As(err, &incomplete) || !errors.Is(incomplete.Cause, errDrainTerminateDeadline) {
+		return err
+	}
+	if !d.commitDrainTermination(gen) {
+		// Pause, Resume, a newer drain, or another lifecycle operation won the
+		// race with the deadline: the termination is withdrawn.
+		if cause := context.Cause(gen.ctx); cause != nil {
+			incomplete.Cause = cause
+		} else {
+			incomplete.Cause = errors.New("drain terminate deadline elapsed during another lifecycle operation; no session was terminated")
+		}
+		return incomplete
+	}
+	spawner.stopAllSessions()
+	return incomplete
+}
+
+// beginManualDrain validates the transition, publishes StateDraining, installs
+// a fresh drain generation (superseding any earlier wait), and closes admission,
+// all under the lifecycle lease. The lease is released before the caller waits.
+func (d *Daemon) beginManualDrain(ctx context.Context) (*manualDrainGeneration, *WorkerSpawner, error) {
+	lease, err := d.claimLifecycle(ctx, lifecycleDrain)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer d.releaseLifecycle(lease)
 
@@ -3168,20 +3260,59 @@ func (d *Daemon) Drain(ctx context.Context) error {
 	if d.stopGen != nil {
 		state := d.State()
 		d.lifecycleMu.Unlock()
-		return fmt.Errorf("cannot drain — terminal stop has begun (state %q)", state)
+		return nil, nil, fmt.Errorf("cannot drain — terminal stop has begun (state %q)", state)
 	}
 	if d.State() != StateRunning && d.State() != StatePaused && d.State() != StateDraining {
 		state := d.State()
 		d.lifecycleMu.Unlock()
-		return fmt.Errorf("cannot drain — current state %q", state)
+		return nil, nil, fmt.Errorf("cannot drain — current state %q", state)
 	}
+	d.cancelManualDrainLocked(errDrainSuperseded)
+	genCtx, cancel := context.WithCancelCause(context.Background())
+	gen := &manualDrainGeneration{ctx: genCtx, cancel: cancel}
+	d.manualDrain = gen
 	spawner := d.spawner
 	d.setState(StateDraining)
 	d.lifecycleMu.Unlock()
-	if spawner == nil {
-		return nil
+	if spawner != nil {
+		spawner.Pause()
 	}
-	return spawner.DrainContext(ctx)
+	return gen, spawner, nil
+}
+
+// endManualDrain retires gen once its waiter returns.
+func (d *Daemon) endManualDrain(gen *manualDrainGeneration) {
+	d.lifecycleMu.Lock()
+	if d.manualDrain == gen {
+		d.manualDrain = nil
+	}
+	d.lifecycleMu.Unlock()
+	gen.cancel(errDrainFinished)
+}
+
+// cancelManualDrainLocked ends the active drain wait, withdrawing any pending
+// termination. Callers hold lifecycleMu.
+func (d *Daemon) cancelManualDrainLocked(cause error) {
+	if d.manualDrain == nil {
+		return
+	}
+	d.manualDrain.cancel(cause)
+	d.manualDrain = nil
+}
+
+// commitDrainTermination is the single linearization point between an elapsed
+// terminate-after deadline and Pause/Resume/Drain/Stop. Termination commits
+// only while gen is still the active, uncancelled drain, the daemon is still
+// draining, and no other lifecycle operation is in progress.
+func (d *Daemon) commitDrainTermination(gen *manualDrainGeneration) bool {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+	if d.manualDrain != gen || gen.ctx.Err() != nil || d.stopGen != nil ||
+		d.lifecycleOwner != nil || d.State() != StateDraining {
+		return false
+	}
+	d.manualDrain = nil
+	return true
 }
 
 // handlePollWorkItem is the body of the primary poll loop's OnWork callback,
@@ -3397,6 +3528,10 @@ func (d *Daemon) Done() <-chan struct{} {
 // Pause stops accepting new work without draining. It reports whether it
 // performed a transition, allowing control endpoints to avoid claiming a stale
 // pause request succeeded.
+//
+// Pause is allowed from running, and from draining while an operator drain is
+// waiting: that drain stops waiting and any pending terminate-after deadline
+// is withdrawn, so no session is terminated.
 func (d *Daemon) Pause() bool {
 	lease, ok := d.tryClaimLifecycle(lifecyclePause)
 	if !ok {
@@ -3405,10 +3540,14 @@ func (d *Daemon) Pause() bool {
 	defer d.releaseLifecycle(lease)
 
 	d.lifecycleMu.Lock()
-	if d.stopGen != nil || d.State() != StateRunning {
+	if d.stopGen != nil || !d.pausableLocked() {
 		d.lifecycleMu.Unlock()
 		return false
 	}
+	// Withdraw a pending termination first: if the transition below fails the
+	// daemon stays draining with every session still running.
+	fromDrain := d.State() == StateDraining
+	d.cancelManualDrainLocked(errDrainCanceledByPause)
 	spawner := d.spawner
 	d.lifecycleMu.Unlock()
 	if spawner != nil {
@@ -3416,14 +3555,35 @@ func (d *Daemon) Pause() bool {
 	}
 	d.lifecycleMu.Lock()
 	defer d.lifecycleMu.Unlock()
-	if !d.ownsLifecycleLocked(lease) || d.stopGen != nil || d.State() != StateRunning {
+	want := StateRunning
+	if fromDrain {
+		want = StateDraining
+	}
+	if !d.ownsLifecycleLocked(lease) || d.stopGen != nil || d.State() != want {
 		return false
 	}
 	d.setState(StatePaused)
 	return true
 }
 
-// Resume re-enables accepting work after a completed manual pause or drain. It
+// pausableLocked reports whether Pause may transition from the current state:
+// running, or draining while an operator drain is waiting. Draining entered by
+// restart preparation, an update, or Stop is not pausable. Callers hold
+// lifecycleMu.
+func (d *Daemon) pausableLocked() bool {
+	switch d.State() {
+	case StateRunning:
+		return true
+	case StateDraining:
+		return d.manualDrain != nil
+	default:
+		return false
+	}
+}
+
+// Resume re-enables accepting work after a manual pause or drain, including
+// while an operator drain is still waiting (which cancels that wait and any
+// pending terminate-after deadline). It
 // is retained for source compatibility; callers that need the durable
 // restart-preparation abandonment error use ResumeContext.
 func (d *Daemon) Resume() bool {
@@ -3454,6 +3614,9 @@ func (d *Daemon) ResumeContext(ctx context.Context) error {
 		d.lifecycleMu.Unlock()
 		return errors.New("cannot resume after an applied update swap — restart required")
 	}
+	// Withdraw a pending drain termination before anything that can fail: a
+	// failed Resume leaves the daemon draining with every session running.
+	d.cancelManualDrainLocked(errDrainCanceledByResume)
 	spawner := d.spawner
 	d.lifecycleMu.Unlock()
 	if err := d.abandonRestartPreparation(ctx); err != nil {

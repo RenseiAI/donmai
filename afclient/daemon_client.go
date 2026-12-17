@@ -482,8 +482,10 @@ func (e *DaemonRestartPreflightRefusalError) Unwrap() []error {
 
 // DaemonDrainRequest is the optional body for POST /api/daemon/drain.
 type DaemonDrainRequest struct {
-	// TimeoutSeconds is the max time to wait for in-flight work to drain.
-	// 0 means use the daemon's configured default.
+	// TimeoutSeconds is an explicit terminate-after deadline: when > 0, the
+	// sessions still running once it elapses are stopped. 0 (or omitted)
+	// means no deadline: the daemon waits for sessions to finish on their own
+	// and never terminates them.
 	TimeoutSeconds int `json:"timeoutSeconds,omitempty"`
 }
 
@@ -778,13 +780,15 @@ func (c *DaemonClient) Stop() (*DaemonActionResponse, error) {
 	return &resp, nil
 }
 
-// Drain initiates a graceful drain. timeoutSeconds=0 uses the daemon default.
+// Drain initiates a graceful drain. timeoutSeconds > 0 terminates the sessions
+// still running once it elapses; timeoutSeconds=0 waits without terminating.
 func (c *DaemonClient) Drain(timeoutSeconds int) (*DaemonActionResponse, error) {
 	return c.DrainContext(context.Background(), timeoutSeconds)
 }
 
 // DrainContext initiates a graceful drain using ctx to bound transport waiting.
-// timeoutSeconds=0 uses the daemon's configured default.
+// timeoutSeconds has the same meaning as for Drain. Ending ctx (a disconnect)
+// never terminates sessions; the daemon stays draining.
 func (c *DaemonClient) DrainContext(ctx context.Context, timeoutSeconds int) (*DaemonActionResponse, error) {
 	httpClient := *c.httpClient
 	httpClient.Timeout = 0

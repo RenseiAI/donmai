@@ -96,6 +96,9 @@ func (d *Daemon) prepareRestartWithLease(ctx context.Context, lease *lifecycleLe
 		d.lifecycleMu.Unlock()
 		return afclient.DaemonRestartPreflightResponse{}, restartPreflightError("current state %q", state)
 	}
+	// Restart preparation now owns the draining state; an operator drain wait
+	// ends here and can no longer terminate sessions or be paused away.
+	d.cancelManualDrainLocked(errDrainSuperseded)
 	d.setState(StateDraining)
 	spawner := d.spawner
 	d.lifecycleMu.Unlock()

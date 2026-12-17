@@ -2061,7 +2061,23 @@ func (s *WorkerSpawner) Drain(timeout time.Duration) error {
 // for all in-flight sessions to exit. When ctx ends, registered sessions are
 // cancelled outside the spawner lock, while pre-start reservations remain owned
 // by their spawn path until hooks and synchronous abort cleanup finish.
+//
+// This is the terminal-stop form: ending ctx terminates work. A resumable
+// operator drain uses awaitDrained, which never signals a session.
 func (s *WorkerSpawner) DrainContext(ctx context.Context) error {
+	err := s.awaitDrained(ctx)
+	var incomplete *DrainIncompleteError
+	if errors.As(err, &incomplete) {
+		s.stopAllSessions()
+	}
+	return err
+}
+
+// awaitDrained closes admission and waits for every admitted spawn to either
+// register or abort and for all in-flight sessions to exit. When ctx ends
+// first it returns a *DrainIncompleteError carrying context.Cause(ctx) and
+// leaves every session running: waiting is never a reason to terminate work.
+func (s *WorkerSpawner) awaitDrained(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2096,31 +2112,35 @@ func (s *WorkerSpawner) DrainContext(ctx context.Context) error {
 				s.drainBeforeContextSnapshot()
 			}
 			s.mu.Lock()
-			stragglers := make([]*spawnedSession, 0, len(s.sessions))
-			for _, ss := range s.sessions {
-				stragglers = append(stragglers, ss)
-			}
-			reservations := len(s.spawnReservations)
-			if len(stragglers) == 0 && reservations == 0 {
-				s.mu.Unlock()
+			sessions, reservations := len(s.sessions), len(s.spawnReservations)
+			s.mu.Unlock()
+			if sessions == 0 && reservations == 0 {
 				return nil
 			}
-			incomplete := &DrainIncompleteError{
-				Cause:             ctx.Err(),
-				ActiveSessions:    len(stragglers),
+			return &DrainIncompleteError{
+				Cause:             context.Cause(ctx),
+				ActiveSessions:    sessions,
 				SpawnReservations: reservations,
 			}
-			s.mu.Unlock()
-
-			// Request TERM outside the snapshot lock. StopSession serializes each
-			// signal with the exact live generation, then the reaper grants the
-			// bounded cooperative window before SIGKILL escalation.
-			for _, ss := range stragglers {
-				s.StopSession(ss.spec.SessionID)
-			}
-			return incomplete
 		case <-ticker.C:
 		}
+	}
+}
+
+// stopAllSessions requests termination of every registered session. The
+// snapshot is taken under the spawner lock and TERM is requested outside it:
+// StopSession serializes each signal with the exact live generation, then the
+// reaper grants the bounded cooperative window before SIGKILL escalation.
+// Pre-start reservations remain owned by their spawn path.
+func (s *WorkerSpawner) stopAllSessions() {
+	s.mu.Lock()
+	ids := make([]string, 0, len(s.sessions))
+	for id := range s.sessions {
+		ids = append(ids, id)
+	}
+	s.mu.Unlock()
+	for _, id := range ids {
+		s.StopSession(id)
 	}
 }
 
