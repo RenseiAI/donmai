@@ -134,10 +134,12 @@ type successorFixture struct {
 	t *testing.T
 	// daemons are the successors under test; the driver holds the clock
 	// still while any of them has a hold exchange in flight.
-	daemonsMu   sync.Mutex
-	daemons     []*Daemon
-	clock       *fakeclock.Clock
-	plane       *successorPlane
+	daemonsMu sync.Mutex
+	daemons   []*Daemon
+	clock     *fakeclock.Clock
+	plane     *successorPlane
+	// resolving counts resolver calls in flight for tests without a plane.
+	resolving   atomic.Int32
 	dir         string
 	registryDir string
 	shims       []*sessionshim.Shim
@@ -148,7 +150,11 @@ const successorOrg = "org-successor"
 
 func newSuccessorFixture(t *testing.T, harnesses int) *successorFixture {
 	t.Helper()
-	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	// Real registration is the default; the scenarios run in parallel, so
+	// they refuse an environment that forces stub mode instead of setting it.
+	if stubModeRequested() {
+		t.Skip("the environment forces stub registration")
+	}
 	dir, err := os.MkdirTemp("/tmp", "dsh")
 	if err != nil {
 		t.Fatal(err)
@@ -249,7 +255,7 @@ func (f *successorFixture) newDaemonWith(controller string, adjust func(*Session
 
 // exchanging reports whether any successor has a hold exchange in flight.
 func (f *successorFixture) exchanging() bool {
-	if f.plane != nil && f.plane.inflight.Load() > 0 {
+	if (f.plane != nil && f.plane.inflight.Load() > 0) || f.resolving.Load() > 0 {
 		return true
 	}
 	f.daemonsMu.Lock()
@@ -444,6 +450,7 @@ func (f *successorFixture) assertServingAdopted(d *Daemon, live []int) {
 }
 
 func TestSuccessorHoldsReleasedSessionsThroughSlowReadiness(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name        string
 		launchDelay time.Duration
@@ -497,6 +504,7 @@ func TestSuccessorHoldsReleasedSessionsThroughSlowReadiness(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newSuccessorFixture(t, 3)
 			f.clock.Advance(tc.launchDelay)
 			start := f.clock.Now()
@@ -533,6 +541,7 @@ func TestSuccessorHoldsReleasedSessionsThroughSlowReadiness(t *testing.T) {
 }
 
 func TestCompetingSuccessorsLeaveOneControllerPerSession(t *testing.T) {
+	t.Parallel()
 	f := newSuccessorFixture(t, 3)
 	f.plane.setReady(func(controller string, _ time.Time, _ int) (int, string) {
 		if controller == "controller-older" {
@@ -572,6 +581,7 @@ func TestCompetingSuccessorsLeaveOneControllerPerSession(t *testing.T) {
 }
 
 func TestCancelDuringSuccessorHold(t *testing.T) {
+	t.Parallel()
 	f := newSuccessorFixture(t, 3)
 	var recovered atomic.Bool
 	f.plane.setReady(func(string, time.Time, int) (int, string) {
@@ -642,12 +652,16 @@ func TestStartupReadinessRetryPolicy(t *testing.T) {
 	cases := []struct {
 		name    string
 		resolve func(e env) func() (SessionShimCarrierProofV2Readiness, error)
+		// hangs marks a resolver that blocks on purpose: the clock must keep
+		// moving so the attempt cap can fire.
+		hangs   bool
 		during  func(t *testing.T, e env, d *Daemon, h *sessionShimSuccessorHold, cancel context.CancelFunc)
 		wantErr error
 		check   func(t *testing.T, e env, elapsed time.Duration)
 	}{
 		{
-			name: "hung call is capped at 5s, never duplicated, and counts as unknown",
+			name:  "hung call is capped at 5s, never duplicated, and counts as unknown",
+			hangs: true,
 			resolve: func(e env) func() (SessionShimCarrierProofV2Readiness, error) {
 				return func() (SessionShimCarrierProofV2Readiness, error) {
 					if e.calls.Add(1) == 1 {
@@ -777,11 +791,22 @@ func TestStartupReadinessRetryPolicy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			e := env{clock: fakeclock.New(time.Unix(1_800_000_000, 0)), calls: new(atomic.Int64), release: make(chan struct{})}
-			d, h := newRetryPolicyDaemon(t, e.clock, tc.resolve(e))
+			f := &successorFixture{clock: e.clock}
+			resolve := tc.resolve(e)
+			if !tc.hangs {
+				// Simulated time stands still while an answering resolver
+				// runs, so the attempt cap cannot fire before it answers.
+				inner := resolve
+				resolve = func() (SessionShimCarrierProofV2Readiness, error) {
+					f.resolving.Add(1)
+					defer f.resolving.Add(-1)
+					return inner()
+				}
+			}
+			d, h := newRetryPolicyDaemon(t, e.clock, resolve)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			stop := make(chan struct{})
-			f := &successorFixture{clock: e.clock}
 			driven := f.drive(stop)
 			start := e.clock.Now()
 			result := make(chan error, 1)

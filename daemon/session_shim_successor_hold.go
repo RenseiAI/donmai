@@ -916,7 +916,9 @@ func (d *Daemon) resolveSessionShimReadinessAttempt(ctx context.Context, limit t
 	d.readinessResolveMu.Lock()
 	defer d.readinessResolveMu.Unlock()
 	readiness, err := d.resolveSessionShimCarrierProofV2ReadinessContext(attemptCtx)
-	if err != nil {
+	// Only an abandoned wait is a capped attempt. An answer that arrived
+	// keeps its own error even if the cap fired just after it.
+	if err != nil && errors.Is(err, context.Canceled) {
 		select {
 		case <-timedOut:
 			err = fmt.Errorf("%w: readiness attempt exceeded %s: %w",

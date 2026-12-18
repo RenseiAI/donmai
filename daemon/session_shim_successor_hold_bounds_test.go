@@ -55,6 +55,7 @@ func awaitSimulated(t *testing.T, clock interface{ Now() time.Time }, at time.Ti
 }
 
 func TestSuccessorHoldStopsAtTheHoldCeiling(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		adjust func(*SessionShimConfig)
@@ -80,6 +81,7 @@ func TestSuccessorHoldStopsAtTheHoldCeiling(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newSuccessorFixture(t, 3)
 			var recovered atomic.Bool
 			f.plane.setReady(func(string, time.Time, int) (int, string) {
@@ -216,6 +218,7 @@ func TestHoldCeilingByWorkload(t *testing.T) {
 // one shim keeps that session held and retries it; it is not reaped while the
 // successor is alive and holding.
 func TestSuccessorHoldSurvivesAnUnreachableRenewal(t *testing.T) {
+	t.Parallel()
 	f := newSuccessorFixture(t, 3)
 	var recovered atomic.Bool
 	f.plane.setReady(func(string, time.Time, int) (int, string) {
@@ -267,6 +270,7 @@ func TestSuccessorHoldSurvivesAnUnreachableRenewal(t *testing.T) {
 // TestSuccessorHoldStopsAtOnceOnRefusedCredentials: a 401 from the control
 // plane ends the readiness wait at once.
 func TestSuccessorHoldStopsAtOnceOnRefusedCredentials(t *testing.T) {
+	t.Parallel()
 	f := newSuccessorFixture(t, 3)
 	f.plane.setReady(func(string, time.Time, int) (int, string) { return http.StatusUnauthorized, "" })
 	d := f.newDaemon("controller-successor")
@@ -286,6 +290,7 @@ func TestSuccessorHoldStopsAtOnceOnRefusedCredentials(t *testing.T) {
 // TestHeldSessionsListAndStopOverHTTPDuringStartup drives the control API a
 // starting successor serves while it holds sessions.
 func TestHeldSessionsListAndStopOverHTTPDuringStartup(t *testing.T) {
+	t.Parallel()
 	f := newSuccessorFixture(t, 3)
 	var recovered atomic.Bool
 	f.plane.setReady(func(string, time.Time, int) (int, string) {
@@ -429,6 +434,7 @@ func TestInteractiveLineageEndRequiresConfirmation(t *testing.T) {
 // failure — stays held and is adopted; one whose lineage really ended is
 // reaped.
 func TestSuccessorHoldSurvivesAFalseLineageAnswer(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		persistent bool
@@ -438,6 +444,7 @@ func TestSuccessorHoldSurvivesAFalseLineageAnswer(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := newSuccessorFixture(t, 3)
 			var recovered, flipped atomic.Bool
 			var falses atomic.Int32
@@ -494,6 +501,7 @@ func TestSuccessorHoldSurvivesAFalseLineageAnswer(t *testing.T) {
 // successors shares one ceiling for a shim that predates holds, so the chain
 // cannot keep it past the release threshold.
 func TestLegacyShimCeilingSurvivesSuccessorRestarts(t *testing.T) {
+	t.Parallel()
 	f := newSuccessorFixture(t, 1)
 	reg, err := sessionshim.NewRegistry(f.registryDir)
 	if err != nil {
