@@ -10,6 +10,14 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.36 — 2026-12-18
+
+### Chores
+
+- Resume an ended session's harness conversation as a successor
+- Keep shim-held sessions alive while the successor waits for readiness
+- Make successor-hold tests deterministic under load
+
 ## v0.73.35 — 2026-12-17
 
 ### Features
