@@ -4518,6 +4518,11 @@ func (d *Daemon) sessionShimHandles() []SessionHandle {
 		})
 		out = append(out, SessionHandle{SessionID: q.SessionID, State: SessionRunning})
 	}
+	// Sessions a successor holds while it waits for authority are running
+	// harnesses too: listing them keeps a pending host from reading as idle.
+	for _, id := range d.pendingSessionShimHoldsNotAdoptedLocked() {
+		out = append(out, d.heldSessionHandleLocked(id))
+	}
 	d.shims.mu.RUnlock()
 
 	live := make(map[shimSeatReportKey]struct{}, len(pending))

@@ -1082,6 +1082,14 @@ func (c SessionShimConfig) validateSnapshotCarrier() error {
 }
 
 func (d *Daemon) resolveSessionShimCarrierProofV2Readiness() (SessionShimCarrierProofV2Readiness, error) {
+	return d.resolveSessionShimCarrierProofV2ReadinessContext(context.Background())
+}
+
+// resolveSessionShimCarrierProofV2ReadinessContext resolves readiness through
+// the one in-flight call for this authority, and stops waiting — leaving the
+// call to finish for the next caller to join — when ctx ends. Abandoning a
+// wait is an unknown readiness, never a refusal.
+func (d *Daemon) resolveSessionShimCarrierProofV2ReadinessContext(ctx context.Context) (SessionShimCarrierProofV2Readiness, error) {
 	if !d.sessionShimEnabled() {
 		return SessionShimCarrierProofV2Readiness{}, nil
 	}
@@ -1091,7 +1099,15 @@ func (d *Daemon) resolveSessionShimCarrierProofV2Readiness() (SessionShimCarrier
 			"%w: proof-v2 readiness resolver is required", ErrSessionShimReadinessMisconfigured,
 		)
 	}
-	readiness, err := resolve()
+	call := d.joinSessionShimReadinessCall(resolve)
+	select {
+	case <-call.done:
+	case <-ctx.Done():
+		return SessionShimCarrierProofV2Readiness{}, fmt.Errorf(
+			"%w: proof-v2 readiness wait abandoned: %w", ErrSessionShimReadinessUnavailable, ctx.Err(),
+		)
+	}
+	readiness, err := call.readiness, call.err
 	if err != nil {
 		return SessionShimCarrierProofV2Readiness{}, fmt.Errorf(
 			"%w: resolve proof-v2 readiness: %w", ErrSessionShimReadinessUnavailable, err,
@@ -1585,6 +1601,22 @@ type sessionShimState struct {
 	// instantly or never — which is why nothing about the window could be
 	// tested at all.
 	clock atomic.Pointer[sessionShimClock]
+	// pendingHolds are released sessions this successor holds but has not
+	// adopted; successorHold is the startup hold renewing them. Both guarded
+	// by mu. See session_shim_successor_hold.go.
+	pendingHolds  map[sessionshim.Identity]sessionShimPendingHold
+	successorHold *sessionShimSuccessorHold
+	// holdExchanges counts hold exchanges in flight. Production never reads
+	// it; a test driving a fake clock holds time still while one runs, so a
+	// slow socket round trip cannot age a fake deadline past it.
+	holdExchanges atomic.Int32
+	// adoptingHeld is set from the final hold recheck until the hold is
+	// released — the adoption pass over held sessions. Like holdExchanges it
+	// is read only by tests driving a fake clock.
+	adoptingHeld atomic.Bool
+	// readinessJitter, when set, replaces the random jitter on the startup
+	// readiness backoff. Nil in every production daemon.
+	readinessJitter func(time.Duration) time.Duration
 	// keepalives counts the orphan-clock extensions this daemon has had
 	// honoured per lineage during a re-adoption window. It is bookkeeping the
 	// window itself does not read: without it, "the daemon extended the shim's
@@ -1744,6 +1776,7 @@ func newSessionShimState() *sessionShimState {
 	return &sessionShimState{
 		adopted:              make(map[sessionshim.Identity]adoptedShim),
 		keepalives:           make(map[sessionshim.Identity]sessionShimKeepaliveState),
+		pendingHolds:         make(map[sessionshim.Identity]sessionShimPendingHold),
 		forwarded:            make(map[sessionshim.Identity]uint64),
 		correlations:         make(map[shimIncarnation]sessionShimAdoptionCorrelation),
 		reportingTerminal:    make(map[shimIncarnation]sessionShimTerminalReport),
@@ -2697,6 +2730,20 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 	}
 	preparedByID := preparations.prepared
 	hostByID := preparations.hosts
+	d.shims.mu.RLock()
+	hold := d.shims.successorHold
+	d.shims.mu.RUnlock()
+	if hold != nil {
+		// A successor adopts nothing a newer one took over, and nothing at all
+		// once it is superseded: each session keeps exactly one controller.
+		filter := opts.Filter
+		opts.Filter = func(id sessionshim.Identity) bool {
+			if hold.isSuperseded() || hold.lostSession(id) {
+				return false
+			}
+			return filter == nil || filter(id)
+		}
+	}
 
 	result, err := sessionshim.Adopt(ctx, opts)
 	if err != nil {

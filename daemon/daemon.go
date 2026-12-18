@@ -605,6 +605,10 @@ type Daemon struct {
 	readinessMu        sync.Mutex
 	readinessResolveMu sync.Mutex
 	readinessCache     sessionShimReadinessCache
+	// readinessCalls holds the one outstanding resolver call per authority;
+	// guarded by readinessCallMu. See joinSessionShimReadinessCall.
+	readinessCallMu sync.Mutex
+	readinessCalls  map[string]*sessionShimReadinessCall
 	// readinessEstablished records that a readiness resolution has produced a
 	// definite answer — ready or not-ready — at least once in this process. It
 	// is set under readinessMu and never cleared. The non-withdrawal rule is
@@ -1480,6 +1484,9 @@ func (d *Daemon) claimGateOccupancy() int {
 	if d.shims != nil {
 		d.shims.mu.RLock()
 		active += len(d.shims.adopted) + len(d.shims.quarantined)
+		// Held sessions a successor has not adopted yet occupy this host too;
+		// one adopted or quarantined is already counted above.
+		active += len(d.pendingSessionShimHoldsNotAdoptedLocked())
 		d.shims.mu.RUnlock()
 	}
 	return active
@@ -1578,6 +1585,15 @@ func (d *Daemon) StopSession(id string) bool {
 	case sessionShimStopRefused:
 		return false
 	}
+	// A session held by this successor but not adopted yet has no controller
+	// to stop through; the local cancel ends its orphan episode instead.
+	if pending, err := d.cancelPendingSessionShim(id); pending {
+		if err != nil {
+			slog.Error("session shim: cancel held session", "error", err)
+			return false
+		}
+		return true
+	}
 	if d.spawner == nil {
 		return false
 	}
@@ -1666,7 +1682,13 @@ func (d *Daemon) Start(ctx context.Context) error {
 	// is a no-op and startup continues as a host that does not do durable
 	// sessions. A host that never established readiness any other way still
 	// fails closed here.
-	if err := d.sessionShimReadinessGate(sessionShimReadinessResolveNow); err != nil {
+	// Hold every session the predecessor released BEFORE the first control
+	// plane call, then wait for readiness inside the orphan budget the holds
+	// protect (session_shim_successor_hold.go). The holds end once the
+	// adoption pass below has run, or with any earlier return.
+	successorHold := d.beginSessionShimSuccessorHold()
+	defer successorHold.release()
+	if err := d.awaitSessionShimStartupReadiness(ctx, successorHold); err != nil {
 		return fmt.Errorf("session shim readiness gate: %w", err)
 	}
 
@@ -1868,6 +1890,10 @@ func (d *Daemon) Start(ctx context.Context) error {
 	// and the pass requires one. The daemon proceeds as a host that does not
 	// do durable sessions; a later deferred install with another composed
 	// configuration runs its own adoption when it founds the composition.
+	successorHold.recheckBeforeAdoption()
+	if successorHold.isSuperseded() {
+		return fmt.Errorf("session shim: %w", ErrSessionShimSuccessorSuperseded)
+	}
 	if !startupFoundingRefused {
 		if err := d.adoptSessionShims(ctx); err != nil {
 			return err

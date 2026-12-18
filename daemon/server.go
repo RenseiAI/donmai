@@ -224,11 +224,10 @@ func (s *Server) DaemonStarted() {
 func (s *Server) gateHandler(mux http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.daemonStarted.Load() {
-			w.Header().Set("Retry-After", "1")
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-				"error":  "daemon is still starting",
-				"status": "starting",
-			})
+			if s.serveHeldSessionsDuringStartup(w, r) {
+				return
+			}
+			writeStillStarting(w)
 			return
 		}
 		if local := s.daemon.localRuntime.Load(); local != nil {
@@ -250,6 +249,51 @@ func (s *Server) gateHandler(mux http.Handler) http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+func writeStillStarting(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error":  "daemon is still starting",
+		"status": "starting",
+	})
+}
+
+// serveHeldSessionsDuringStartup answers the two routes an operator needs while
+// a starting successor holds the sessions its predecessor released and waits
+// for its control plane: the session list, which shows the held sessions
+// (held: true), and stop for one held session, which cancels it locally. Both
+// read only the hold's own state, never anything Start is still building; a
+// stop keeps the ordinary control-token gate. Everything else still answers
+// "starting".
+func (s *Server) serveHeldSessionsDuringStartup(w http.ResponseWriter, r *http.Request) bool {
+	if s.daemon == nil || !s.daemon.sessionShimHoldPending() {
+		return false
+	}
+	const prefix = "/api/daemon/sessions/"
+	switch {
+	case r.URL.Path == "/api/daemon/sessions" && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, s.daemon.heldSessionHandles())
+		return true
+	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, prefix) && strings.HasSuffix(r.URL.Path, "/stop"):
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, prefix), "/stop")
+		if id == "" || strings.Contains(id, "/") {
+			return false
+		}
+		s.requireControlAuth(func(w http.ResponseWriter, _ *http.Request) {
+			pending, err := s.daemon.cancelPendingSessionShim(id)
+			switch {
+			case !pending:
+				writeStillStarting(w)
+			case err != nil:
+				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "sessionId": id})
+			default:
+				writeJSON(w, http.StatusOK, &afclient.DaemonActionResponse{OK: true, Message: "held session cancelled"})
+			}
+		})(w, r)
+		return true
+	}
+	return false
 }
 
 // Shutdown gracefully shuts down the HTTP server.
