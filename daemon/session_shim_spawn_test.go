@@ -843,8 +843,14 @@ func TestMain(m *testing.M) {
 	if os.Getenv(interactiveHarnessEchoEnv) == "1" {
 		os.Exit(runDaemonShimEcho())
 	}
+	if os.Getenv(headlessRunnerSleeperEnv) == "1" {
+		os.Exit(runHeadlessRunnerSleeper())
+	}
 	if os.Getenv(envDaemonShimHelper) == "1" {
 		os.Exit(runDaemonShimHelper())
+	}
+	if dir := os.Getenv(headlessLauncherEnv); dir != "" {
+		os.Exit(runHeadlessLauncherDaemon(dir))
 	}
 	if os.Getenv(sessionTmpCrashHelperEnv) != "" {
 		os.Exit(runSessionTmpCrashHelper())
@@ -894,6 +900,9 @@ func runDaemonShimHelper() int {
 			time.Sleep(time.Duration(ms) * time.Millisecond)
 			return 0
 		}
+	}
+	if launch.Headless() {
+		return runDaemonShimHeadlessHelper(launch)
 	}
 	// The worker resolves the same <parent>/<sessionID> leaf the daemon
 	// publishes, which is what makes the adoption-time workarea comparison a real

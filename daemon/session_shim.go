@@ -622,6 +622,17 @@ type SessionShimConfig struct {
 	// shims no daemon in the fleet knows how to adopt.
 	EnableOwnership bool
 
+	// EnableHeadlessOwnership is the per-host switch that extends ownership to
+	// headless (dispatched, non-interactive) sessions. It is OFF by default and
+	// has no effect unless EnableOwnership is also on. When on, a headless
+	// session whose kill scope this host can provide (see
+	// headlessShimKillScopeReady) launches detached under a headless shim, in
+	// its own session, and survives a daemon restart; its discovery record
+	// carries the headless workload, so restart and orphan handling apply the
+	// bounded headless hold rather than the interactive one. When off, headless
+	// sessions stay direct-owned children, exactly as before.
+	EnableHeadlessOwnership bool
+
 	// ControllerID optionally overrides the opaque process-scoped controller
 	// correlation. Empty generates one high-entropy id once in daemon.New.
 	ControllerID string
@@ -2606,6 +2617,7 @@ func (d *Daemon) sessionShimAdoptOptions(
 		DurableAckAmbiguityBound:  cfg.durableAckAmbiguityBound(),
 		EventBacklogDropBound:     cfg.EventBacklogDropBound,
 		RequireFullHostFrames:     cfg.RequireAuthoritativeSnapshot && d.sessionShimEnabled(),
+		AdoptHeadless:             cfg.EnableHeadlessOwnership,
 		Logger:                    slog.Default(),
 	}
 	preparations := &sessionShimAdoptionPreparations{

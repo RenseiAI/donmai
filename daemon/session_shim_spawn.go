@@ -165,7 +165,46 @@ func (d *Daemon) shimOwnsSession(spec SessionSpec) bool {
 	if !identity.config.EnableOwnership {
 		return false
 	}
-	return spec.Mode == interactiveRunMode
+	if spec.Mode == interactiveRunMode {
+		return true
+	}
+	// Headless sessions are owned only behind the per-host switch, and only
+	// where the host can give the shim a kill scope of its own. Anything else
+	// stays a direct-owned child: a headless worker that dies with its daemon
+	// is re-dispatched, so declining here is always safe.
+	return identity.config.EnableHeadlessOwnership &&
+		spec.Mode == headlessRunMode &&
+		d.headlessShimKillScopeReady()
+}
+
+// headlessRunMode is the SessionSpec.Mode value of a dispatched headless
+// session (the empty discriminant).
+const headlessRunMode = ""
+
+// headlessShimKillScopeReady reports whether this host can place a headless
+// shim outside the daemon's kill scope. On Linux that needs the transient
+// scope the launch wraps every shim in (a service manager stopping the daemon
+// unit otherwise reaps the whole cgroup, setsid or not); elsewhere the new
+// session the launch always creates is the escape. A host that cannot give the
+// shim a scope declines headless ownership up front, so the session runs
+// direct instead of failing its accept at the launch gate.
+func (d *Daemon) headlessShimKillScopeReady() bool {
+	switch d.shimScope.hostGOOS() {
+	case "linux":
+		return d.shimScope.hostPlacement() == seatbudget.PlacementSystemd
+	case "darwin":
+		return true
+	default:
+		return false
+	}
+}
+
+// shimWorkloadForSpec is the profile a shim launched for spec serves.
+func shimWorkloadForSpec(spec SessionSpec) sessionshim.Workload {
+	if spec.Mode == interactiveRunMode {
+		return sessionshim.WorkloadInteractive
+	}
+	return sessionshim.WorkloadHeadless
 }
 
 // nextShimProcessEpoch resolves the launch contract's process epoch for one
@@ -314,6 +353,12 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 		// path instead of missing it by two orders of magnitude.
 		RingBytes: acceptanceLaunchRingBytes(),
 	}
+	workload := shimWorkloadForSpec(spec)
+	if workload == sessionshim.WorkloadHeadless {
+		launch.Workload = workload
+		launch.WorkareaPath = workarea
+		launch.WorkareaRoot = layout.Root.String()
+	}
 
 	started, err := d.startShimProcess(spec, launch, env)
 	if err != nil {
@@ -442,6 +487,10 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 		preparedHostID string
 	)
 	baseControllerOpts := d.sessionShimLaunchControllerOptions(cfg, workarea, layout.Root.String())
+	if workload == sessionshim.WorkloadHeadless {
+		baseControllerOpts.Workload = workload
+		baseControllerOpts.RequireFullHostFrames = false
+	}
 	// One options value per dial attempt: the preparation carries the attempt
 	// number, and it runs on that attempt's own context rather than on a launch
 	// clock an earlier unanswered ask may already have spent. See
@@ -694,8 +743,8 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 	}
 	publicationSucceeded = true
 	ringPostActivationHeartbeat = heartbeatBarrier
-	slog.Info("session shim: launched and adopted an interactive session",
-		"session", id.String(), "shimId", ctrl.Hello().ShimID,
+	slog.Info("session shim: launched and adopted a session",
+		"session", id.String(), "workload", string(workload), "shimId", ctrl.Hello().ShimID,
 		"generation", ctrl.Generation(), "harnessPid", ctrl.HarnessIdentity().PID)
 	return &handle, nil
 }
@@ -2704,6 +2753,25 @@ func (d *Daemon) consumeShimEventsGated(ctrl *sessionshim.Controller, gate *shim
 					return
 				}
 				d.finishAdoptedShim(id, ev.Exit)
+			case sessionshim.EventHeadlessExit:
+				// A headless shim's sole terminal observation. Its tombstone is
+				// already durable; record the outcome, then acknowledge so the
+				// shim can exit inside its finalize bound. A lost acknowledgement
+				// only leaves the tombstone for the next adoption pass.
+				exit := ev.HeadlessExit
+				slog.Info("session shim: headless terminal observation received",
+					"session", id.String(), "exitCode", exit.ExitCode, "signal", exit.Signal,
+					"cause", string(exit.Cause), "groupReaped", exit.GroupReaped)
+				if !gate.await() {
+					return
+				}
+				d.finishAdoptedShim(id, shimwire.ExitMsg{Seq: exit.Seq, ExitCode: exit.ExitCode, Signal: exit.Signal})
+				ackCtx, cancelAck := d.sessionShimCallbackContext(context.Background())
+				if err := ctrl.AcknowledgeHeadlessExit(ackCtx); err != nil {
+					slog.Warn("session shim: headless terminal acknowledgement was not delivered; the tombstone stays for the next adoption",
+						"session", id.String(), "error", err)
+				}
+				cancelAck()
 			case sessionshim.EventError:
 				slog.Warn("session shim: error frame",
 					"session", id.String(), "code", ev.Err.Code, "detail", ev.Err.Detail)

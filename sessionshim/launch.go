@@ -60,6 +60,25 @@ const (
 	EnvCodexResumeRegistry = "DONMAI_SESSION_SHIM_CODEX_RESUME_REGISTRY_DIR"
 	EnvCodexResumeOrg      = "DONMAI_SESSION_SHIM_CODEX_RESUME_ORG_ID"
 	EnvCodexResumeSession  = "DONMAI_SESSION_SHIM_CODEX_RESUME_SESSION_ID"
+	// EnvWorkload optionally selects the headless profile. Absent means the
+	// interactive profile, which keeps every interactive launch byte-for-byte
+	// the released contract. "headless" asks the worker to supervise its run
+	// under StartHeadless instead of hosting a PTY; any other value is refused.
+	EnvWorkload = "DONMAI_SESSION_SHIM_WORKLOAD"
+	// EnvWorkareaPath and EnvWorkareaRoot carry the workarea a headless worker
+	// records. They are present only beside EnvWorkload=headless: a headless
+	// supervisor starts before its runner has resolved any workarea, so it
+	// records the controller's own layout. The launching controller's
+	// adoption check therefore compares its own value; the independent check
+	// is the successor daemon's, which re-derives the layout from the session
+	// spec when it re-adopts the shim.
+	EnvWorkareaPath = "DONMAI_SESSION_SHIM_WORKAREA"
+	EnvWorkareaRoot = "DONMAI_SESSION_SHIM_WORKAREA_ROOT"
+	// EnvHeadlessSeat marks the runner process a headless supervisor starts.
+	// It is not part of the launch contract: the runner is an ordinary worker
+	// that is told only that its seat is shim-owned, so it persists its
+	// terminal body before sending it (see runner.ShimSeatConfig).
+	EnvHeadlessSeat = "DONMAI_SESSION_SHIM_HEADLESS_SEAT"
 )
 
 // ErrNoLaunch reports that the environment does not select shim ownership.
@@ -76,7 +95,18 @@ type Launch struct {
 	// payload bytes. Zero means the worker's own spec decides, which is the
 	// released behaviour.
 	RingBytes int
+	// Workload selects the profile the worker serves. Empty and
+	// WorkloadInteractive are the interactive profile; Env renders nothing
+	// for them, so an interactive launch keeps its released bytes.
+	Workload Workload
+	// WorkareaPath and WorkareaRoot are the workarea a headless worker
+	// records. They ride the environment only for a headless launch.
+	WorkareaPath string
+	WorkareaRoot string
 }
+
+// Headless reports whether the launch selects the headless profile.
+func (l Launch) Headless() bool { return l.Workload == WorkloadHeadless }
 
 // Env renders the launch as the environment overlay a controller adds to the
 // worker's spawn environment.
@@ -99,6 +129,13 @@ func (l Launch) Env() map[string]string {
 	}
 	if l.RingBytes > 0 {
 		env[EnvRingBytes] = strconv.Itoa(l.RingBytes)
+	}
+	if l.Headless() {
+		env[EnvWorkload] = string(WorkloadHeadless)
+		env[EnvWorkareaPath] = l.WorkareaPath
+		if l.WorkareaRoot != "" {
+			env[EnvWorkareaRoot] = l.WorkareaRoot
+		}
 	}
 	env[EnvCodexResumeRegistry] = l.RegistryDir
 	env[EnvCodexResumeOrg] = l.Identity.OrgID
@@ -204,6 +241,21 @@ func LaunchFromEnv(lookup func(string) string) (Launch, error) {
 		}
 		l.RingBytes = int(ring) //nolint:gosec // G115: bounded above by maxLaunchRingBytes
 	}
+	// The workload is the second OPTIONAL key: absent is the interactive
+	// profile. A value this build does not know fails closed — a worker that
+	// served the wrong profile would publish a record its controller refuses.
+	switch w := lookup(EnvWorkload); w {
+	case "", string(WorkloadInteractive):
+	case string(WorkloadHeadless):
+		l.Workload = WorkloadHeadless
+		l.WorkareaPath = lookup(EnvWorkareaPath)
+		l.WorkareaRoot = lookup(EnvWorkareaRoot)
+		if l.WorkareaPath == "" {
+			return Launch{}, fmt.Errorf("sessionshim: %s is empty for a headless launch", EnvWorkareaPath)
+		}
+	default:
+		return Launch{}, fmt.Errorf("sessionshim: %s is %q, want %q or absent", EnvWorkload, w, WorkloadHeadless)
+	}
 	// Re-validate rather than trust. The launcher already checked this at its own
 	// startup, but the two processes are separately configurable and §D8 makes
 	// the inequality a precondition for ADMITTING a session, not a courtesy the
@@ -239,6 +291,9 @@ func StartFromEnv(l Launch, spec ptyhost.Spec, workareaPath string) (*Shim, erro
 // StartFromEnvWithRoot is the additive session-root-v1 launch path. The legacy
 // helper above keeps old call sites and discovery bytes unchanged.
 func StartFromEnvWithRoot(l Launch, spec ptyhost.Spec, workareaPath, workareaRoot string) (*Shim, error) {
+	if l.Headless() {
+		return nil, errors.New("sessionshim: a headless launch starts through StartHeadlessFromEnv, not a PTY")
+	}
 	registry, err := NewRegistry(l.RegistryDir)
 	if err != nil {
 		return nil, err
@@ -272,3 +327,34 @@ func StartFromEnvWithRoot(l Launch, spec ptyhost.Spec, workareaPath, workareaRoo
 		Logger: slog.Default(),
 	})
 }
+
+// StartHeadlessFromEnv is the worker-side half of a headless launch: it takes
+// ownership of runner, an already-started run, and serves it under the
+// headless profile with the workarea the launch carries.
+func StartHeadlessFromEnv(l Launch, runner RunnerProcess) (*Shim, error) {
+	if !l.Headless() {
+		return nil, errors.New("sessionshim: StartHeadlessFromEnv needs a headless launch")
+	}
+	registry, err := NewRegistry(l.RegistryDir)
+	if err != nil {
+		return nil, err
+	}
+	return StartHeadless(HeadlessOptions{
+		Identity:     l.Identity,
+		Registry:     registry,
+		Runner:       runner,
+		WorkareaPath: l.WorkareaPath,
+		WorkareaRoot: l.WorkareaRoot,
+		Orphan:       l.Orphan,
+		ProcessEpoch: l.ProcessEpoch,
+		// A headless run has no final screen. The window only keeps the
+		// post-terminal answers available to an attached controller; once it
+		// closes, the stream ends and the tombstone is the authority.
+		FinalScreenWindow: HeadlessLaunchFinalWindow,
+		Logger:            slog.Default(),
+	})
+}
+
+// HeadlessLaunchFinalWindow is how long a launched headless worker keeps
+// serving an attached controller after its terminal observation.
+const HeadlessLaunchFinalWindow = 5 * time.Second

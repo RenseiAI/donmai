@@ -132,6 +132,11 @@ const shimTerminalAttempt = 1
 // a var so tests can drive the shim-owned runner path without mutating the
 // process environment.
 var shimSeatFromEnv = func() *runner.ShimSeatConfig {
+	// A headless supervisor's runner child carries the seat marker instead of
+	// the launch contract: the supervisor, not the runner, is the shim.
+	if os.Getenv(sessionshim.EnvHeadlessSeat) == "1" {
+		return &runner.ShimSeatConfig{Attempt: shimTerminalAttempt}
+	}
 	if _, err := sessionshim.LaunchFromEnv(os.Getenv); err != nil {
 		return nil
 	}
@@ -203,6 +208,16 @@ func newAgentRunCmd(cfg Config) *cobra.Command {
 			"daemon.",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			// A headless launch makes this process the session's shim: it
+			// supervises the ordinary worker as its child instead of running
+			// it. Absent the headless workload key this is a no-op.
+			launch, headless, err := headlessShimLaunchFromEnv(os.Getenv)
+			if err != nil {
+				return preflightErr(err.Error())
+			}
+			if headless {
+				return runHeadlessShimSupervisor(cmd.Context(), launch)
+			}
 			return runAgentRun(cmd.Context(), cmd, opts)
 		},
 	}

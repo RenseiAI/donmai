@@ -97,6 +97,12 @@ type HeadlessOptions struct {
 	// ProcessEpoch is the monotonic per-session value for this shim incarnation.
 	ProcessEpoch uint64
 
+	// FinalScreenWindow bounds how long an attached controller is still served
+	// after the terminal observation. Zero uses the interactive default; a
+	// headless run has no screen, so a launched headless worker sets a short
+	// window (see StartHeadlessFromEnv).
+	FinalScreenWindow time.Duration
+
 	// There is deliberately no protocol-range option: a headless shim
 	// advertises exactly [shimwire.HeadlessMin, shimwire.HeadlessMax], the
 	// contract's [6,6], and refuses every lower selection.
@@ -133,15 +139,16 @@ func StartHeadless(opts HeadlessOptions) (*Shim, error) {
 		return nil, errors.New("sessionshim: StartHeadless requires a Runner")
 	}
 	serveOpts := Options{
-		Identity:     opts.Identity,
-		Registry:     opts.Registry,
-		Workload:     WorkloadHeadless,
-		WorkareaPath: opts.WorkareaPath,
-		WorkareaRoot: opts.WorkareaRoot,
-		Orphan:       opts.Orphan,
-		ProcessEpoch: opts.ProcessEpoch,
-		Now:          opts.Now,
-		AfterFunc:    opts.AfterFunc,
+		Identity:          opts.Identity,
+		Registry:          opts.Registry,
+		Workload:          WorkloadHeadless,
+		WorkareaPath:      opts.WorkareaPath,
+		WorkareaRoot:      opts.WorkareaRoot,
+		Orphan:            opts.Orphan,
+		ProcessEpoch:      opts.ProcessEpoch,
+		FinalScreenWindow: opts.FinalScreenWindow,
+		Now:               opts.Now,
+		AfterFunc:         opts.AfterFunc,
 	}
 	if opts.Logger != nil {
 		serveOpts.Logger = opts.Logger
