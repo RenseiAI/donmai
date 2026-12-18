@@ -306,6 +306,12 @@ type SessionHandle struct {
 	AcceptedAt string       `json:"acceptedAt"`
 	State      SessionState `json:"state"`
 
+	// Held marks a released session a starting successor daemon is keeping
+	// alive while it waits for authority to adopt it. A held session has no
+	// controller yet: it is listed and counted toward capacity, and a local
+	// stop cancels it, but nothing writes to it until adoption.
+	Held bool `json:"held,omitempty"`
+
 	// WorktreePath is the absolute on-disk path of the per-session
 	// worktree the spawned worker operates in
 	// (<WorktreeParentDir>/<sessionID>). A local reader joins this with

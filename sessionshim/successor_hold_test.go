@@ -20,6 +20,11 @@ const incidentOrphanDeadline = 90 * time.Second
 // shim is in while its successor launches — whose orphan deadline runs on clock.
 func startHeldShim(t *testing.T, clock *fakeclock.Clock) (*Registry, *Shim, Identity) {
 	t.Helper()
+	return startHeldShimWith(t, clock, false)
+}
+
+func startHeldShimWith(t *testing.T, clock *fakeclock.Clock, refuseHolds bool) (*Registry, *Shim, Identity) {
+	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "shd")
 	if err != nil {
 		t.Fatal(err)
@@ -37,6 +42,7 @@ func startHeldShim(t *testing.T, clock *fakeclock.Clock) (*Registry, *Shim, Iden
 		Orphan:       OrphanPolicy{Deadline: incidentOrphanDeadline, TerminationGrace: 200 * time.Millisecond},
 		Now:          clock.Now,
 		AfterFunc:    func(d time.Duration, f func()) OrphanTimer { return clock.AfterFunc(d, f) },
+		refuseHolds:  refuseHolds,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -49,13 +55,13 @@ func startHeldShim(t *testing.T, clock *fakeclock.Clock) (*Registry, *Shim, Iden
 	return reg, shim, id
 }
 
-func holdOnce(t *testing.T, reg *Registry, id Identity, holder string, epoch int64, cancel bool) (HoldResult, error) {
+func holdOnce(t *testing.T, reg *Registry, id Identity, holder string, generation uint64, cancel bool) (HoldResult, error) {
 	t.Helper()
 	rec, err := reg.Get(id)
 	if err != nil {
 		t.Fatalf("registry get: %v", err)
 	}
-	opts := HoldOptions{HolderID: holder, HolderEpoch: epoch}
+	opts := HoldOptions{HolderID: holder, HolderGeneration: generation}
 	if cancel {
 		return CancelHeldOrphan(context.Background(), rec, opts)
 	}
@@ -98,7 +104,7 @@ func TestSuccessorHoldKeepsHarnessPastOrphanDeadline(t *testing.T) {
 			t.Parallel()
 			clock := fakeclock.New(time.Unix(1_800_000_000, 0))
 			reg, shim, id := startHeldShim(t, clock)
-			first, err := holdOnce(t, reg, id, "successor-a", 10, false)
+			first, err := holdOnce(t, reg, id, "successor-a", 0, false)
 			if err != nil {
 				t.Fatalf("first hold: %v", err)
 			}
@@ -111,7 +117,7 @@ func TestSuccessorHoldKeepsHarnessPastOrphanDeadline(t *testing.T) {
 				if harnessReaped(shim) {
 					t.Fatalf("harness reaped %s into a held outage", elapsed+tc.renewal)
 				}
-				if _, err := holdOnce(t, reg, id, "successor-a", 10, false); err != nil {
+				if _, err := holdOnce(t, reg, id, "successor-a", first.Generation, false); err != nil {
 					t.Fatalf("renew at %s: %v", elapsed+tc.renewal, err)
 				}
 			}
@@ -144,7 +150,7 @@ func TestSuccessorHoldSerializesExpiryRenewalAndAdoption(t *testing.T) {
 				shim.mu.Lock()
 				stale := shim.orphanEpisode
 				shim.mu.Unlock()
-				if _, err := holdOnce(t, reg, id, "successor-a", 1, false); err != nil {
+				if _, err := holdOnce(t, reg, id, "successor-a", 0, false); err != nil {
 					t.Fatal(err)
 				}
 				shim.onOrphanDeadline(stale)
@@ -153,7 +159,7 @@ func TestSuccessorHoldSerializesExpiryRenewalAndAdoption(t *testing.T) {
 		{
 			name: "current firing while the hold is live defers",
 			run: func(t *testing.T, clock *fakeclock.Clock, reg *Registry, shim *Shim, id Identity) {
-				if _, err := holdOnce(t, reg, id, "successor-a", 1, false); err != nil {
+				if _, err := holdOnce(t, reg, id, "successor-a", 0, false); err != nil {
 					t.Fatal(err)
 				}
 				clock.Advance(30 * time.Second)
@@ -166,7 +172,7 @@ func TestSuccessorHoldSerializesExpiryRenewalAndAdoption(t *testing.T) {
 		{
 			name: "stale firing after adoption cannot kill the adopted harness",
 			run: func(t *testing.T, clock *fakeclock.Clock, reg *Registry, shim *Shim, id Identity) {
-				if _, err := holdOnce(t, reg, id, "successor-a", 1, false); err != nil {
+				if _, err := holdOnce(t, reg, id, "successor-a", 0, false); err != nil {
 					t.Fatal(err)
 				}
 				shim.mu.Lock()
@@ -179,7 +185,7 @@ func TestSuccessorHoldSerializesExpiryRenewalAndAdoption(t *testing.T) {
 				t.Cleanup(func() { result.Close() })
 				clock.Advance(10 * incidentOrphanDeadline)
 				shim.onOrphanDeadline(stale)
-				if _, err := holdOnce(t, reg, id, "successor-b", 2, false); !errors.Is(err, ErrKeepAliveRefused) {
+				if _, err := holdOnce(t, reg, id, "successor-b", 0, false); !errors.Is(err, ErrKeepAliveRefused) {
 					t.Fatalf("hold on an adopted shim = %v, want refused", err)
 				}
 			},
@@ -205,16 +211,21 @@ func TestSuccessorHoldCompetingSuccessorsAndCancel(t *testing.T) {
 	t.Parallel()
 	clock := fakeclock.New(time.Unix(1_800_000_000, 0))
 	reg, shim, id := startHeldShim(t, clock)
-	if _, err := holdOnce(t, reg, id, "successor-old", 100, false); err != nil {
+	older, err := holdOnce(t, reg, id, "successor-old", 0, false)
+	if err != nil {
 		t.Fatalf("old successor hold: %v", err)
 	}
-	if _, err := holdOnce(t, reg, id, "successor-new", 200, false); err != nil {
+	newer, err := holdOnce(t, reg, id, "successor-new", 0, false)
+	if err != nil {
 		t.Fatalf("newer successor hold: %v", err)
 	}
-	if _, err := holdOnce(t, reg, id, "successor-old", 100, false); !errors.Is(err, ErrHoldSuperseded) {
+	if newer.Generation <= older.Generation {
+		t.Fatalf("holder generations %d then %d, want strictly increasing", older.Generation, newer.Generation)
+	}
+	if _, err := holdOnce(t, reg, id, "successor-old", older.Generation, false); !errors.Is(err, ErrHoldSuperseded) {
 		t.Fatalf("older successor renewal = %v, want ErrHoldSuperseded", err)
 	}
-	if _, err := holdOnce(t, reg, id, "successor-old", 100, true); !errors.Is(err, ErrHoldSuperseded) {
+	if _, err := holdOnce(t, reg, id, "successor-old", older.Generation, true); !errors.Is(err, ErrHoldSuperseded) {
 		t.Fatalf("older successor cancel = %v, want ErrHoldSuperseded", err)
 	}
 	for i := 0; i < 4; i++ {
@@ -223,11 +234,11 @@ func TestSuccessorHoldCompetingSuccessorsAndCancel(t *testing.T) {
 		if harnessReaped(shim) {
 			t.Fatal("harness reaped while the newer successor's hold was renewed")
 		}
-		if _, err := holdOnce(t, reg, id, "successor-new", 200, false); err != nil {
+		if _, err := holdOnce(t, reg, id, "successor-new", newer.Generation, false); err != nil {
 			t.Fatalf("newer successor renewal: %v", err)
 		}
 	}
-	result, err := holdOnce(t, reg, id, "successor-new", 200, true)
+	result, err := holdOnce(t, reg, id, "successor-new", newer.Generation, true)
 	if err != nil || !result.Cancelled {
 		t.Fatalf("local cancel during hold = %+v, %v", result, err)
 	}
@@ -238,5 +249,110 @@ func TestSuccessorHoldCompetingSuccessorsAndCancel(t *testing.T) {
 	}
 	if _, err := reg.GetTombstone(id); err != nil {
 		t.Fatalf("cancel left no terminal tombstone: %v", err)
+	}
+}
+
+// TestSuccessorHoldOrdersHoldersWithoutAWallClock covers holder ordering: a
+// live successor arriving after a crashed one wins whatever either clock
+// read, and two holders are never both honoured.
+func TestSuccessorHoldOrdersHoldersWithoutAWallClock(t *testing.T) {
+	t.Parallel()
+	clock := fakeclock.New(time.Unix(1_800_000_000, 0))
+	reg, shim, id := startHeldShim(t, clock)
+	crashed, err := holdOnce(t, reg, id, "successor-crashed", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(30 * time.Second)
+	live, err := holdOnce(t, reg, id, "successor-live", 0, false)
+	if err != nil {
+		t.Fatalf("the only live successor was refused: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		clock.Advance(30 * time.Second)
+		settle()
+		if _, err := holdOnce(t, reg, id, "successor-live", live.Generation, false); err != nil {
+			t.Fatalf("live successor renewal %d: %v", i, err)
+		}
+	}
+	if harnessReaped(shim) {
+		t.Fatal("harness reaped although the live successor kept renewing")
+	}
+	if _, err := holdOnce(t, reg, id, "successor-crashed", crashed.Generation, false); !errors.Is(err, ErrHoldSuperseded) {
+		t.Fatalf("stale holder renewal = %v, want ErrHoldSuperseded", err)
+	}
+	if !live.OrphanedSince.Equal(time.Unix(1_800_000_000, 0)) {
+		t.Fatalf("orphanedSince = %v, want the controller-loss instant", live.OrphanedSince)
+	}
+}
+
+// TestSuccessorHoldAgainstAShimThatPredatesHolds pins compatibility with an
+// older shim: the hold is refused as malformed (ErrHoldUnsupported) and the
+// plain keepalive still extends the deadline.
+func TestSuccessorHoldAgainstAShimThatPredatesHolds(t *testing.T) {
+	t.Parallel()
+	clock := fakeclock.New(time.Unix(1_800_000_000, 0))
+	reg, shim, id := startHeldShimWith(t, clock, true)
+	if _, err := holdOnce(t, reg, id, "successor", 0, false); !errors.Is(err, ErrHoldUnsupported) {
+		t.Fatalf("hold against an old shim = %v, want ErrHoldUnsupported", err)
+	}
+	rec, err := reg.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		clock.Advance(60 * time.Second)
+		settle()
+		if _, err := KeepAlive(context.Background(), rec, KeepAliveOptions{}); err != nil {
+			t.Fatalf("plain keepalive fallback %d: %v", i, err)
+		}
+	}
+	if harnessReaped(shim) {
+		t.Fatal("old shim reaped although the fallback keepalive renewed it")
+	}
+}
+
+// TestSuccessorHoldCeilingBoundsTheHarness pins the hold ceiling: no holder,
+// renewing or new, extends the harness once the ceiling has passed since the
+// shim lost its controller, and the last honoured hold then lapses as usual.
+func TestSuccessorHoldCeilingBoundsTheHarness(t *testing.T) {
+	t.Parallel()
+	clock := fakeclock.New(time.Unix(1_800_000_000, 0))
+	reg, shim, id := startHeldShim(t, clock)
+	rec, err := reg.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ceiling = 200 * time.Second
+	hold := func(holder string, generation uint64) (HoldResult, error) {
+		return HoldOrphan(context.Background(), rec, HoldOptions{HolderID: holder, HolderGeneration: generation, Ceiling: ceiling})
+	}
+	first, err := hold("successor", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []time.Duration{60 * time.Second, 120 * time.Second, 180 * time.Second} {
+		clock.Advance(at - clock.Now().Sub(time.Unix(1_800_000_000, 0)))
+		settle()
+		if _, err := hold("successor", first.Generation); err != nil {
+			t.Fatalf("renewal at %s: %v", at, err)
+		}
+	}
+	clock.Advance(60 * time.Second) // 240 s after controller loss
+	settle()
+	if _, err := hold("successor", first.Generation); !errors.Is(err, ErrHoldCeilingReached) {
+		t.Fatalf("renewal past the ceiling = %v, want ErrHoldCeilingReached", err)
+	}
+	if _, err := hold("late-successor", 0); !errors.Is(err, ErrHoldCeilingReached) {
+		t.Fatalf("new hold past the ceiling = %v, want ErrHoldCeilingReached", err)
+	}
+	if harnessReaped(shim) {
+		t.Fatal("harness reaped before the last honoured hold lapsed")
+	}
+	clock.Advance(31 * time.Second) // 271 s: one deadline after the 180 s renewal
+	select {
+	case <-shim.TerminalDone():
+	case <-time.After(5 * time.Second):
+		t.Fatal("harness still running after the last hold before the ceiling lapsed")
 	}
 }

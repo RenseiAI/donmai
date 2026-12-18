@@ -408,27 +408,37 @@ type HeartbeatMsg struct {
 // OrphanHold asks an orphaned shim to keep its harness alive while a local
 // successor daemon waits for authority to adopt it.
 //
-// A hold is NOT a claim. It carries no generation, no credential and no
-// controller authority, and it never lets anything write to the harness. It
-// only changes what the orphan deadline does: while a hold is renewed, an
-// expiring deadline re-arms instead of reaping, so a successor whose control
-// plane is slow does not cost a live harness its work. A hold that stops being
-// renewed lapses one orphan deadline after its last renewal and the ordinary
-// reap runs.
+// A hold is NOT a claim. It carries no controller generation, credential or
+// authority, and it never lets anything write to the harness. It only changes
+// what the orphan deadline does: while a hold is renewed, an expiring deadline
+// re-arms instead of reaping. A hold that stops being renewed lapses one
+// orphan deadline after its last renewal and the ordinary reap runs.
 //
-// HolderEpoch orders competing successors: a shim refuses a hold, with
-// stale_generation, from a holder whose epoch is lower than the one it already
-// honours, and that refusal is how the older successor learns it has been
-// superseded. Cancel ends the orphan episode and reaps the harness at once —
-// the local cancellation path for a session nobody can adopt yet.
+// HolderGeneration orders competing successors without a wall clock. A new
+// holder sends zero; the shim assigns the next value of its own monotonic
+// counter, and the newest holder wins. A renewal or cancel presenting a lower
+// generation than the one honoured is refused with stale_generation, which is
+// how an older successor learns it has been superseded. Cancel ends the orphan
+// episode and reaps at once, the local cancellation path for a session nobody
+// can adopt yet; Reason is logged by the shim.
 //
-// On the shim's answer HolderID/HolderEpoch name the holder now honoured and
-// HeldSinceUnixNano is when that holder's hold began.
+// CeilingNanos bounds a hold in time: the shim refuses to place or renew it
+// (with the timeout code) once that long has passed since it lost its controller. It is
+// measured on the shim's own clock, so no successor can extend a harness past
+// it, however many successors come and go. Zero places no ceiling.
+//
+// On the shim's answer, HolderID/HolderGeneration name the holder now
+// honoured, HeldSinceUnixNano is when that holder's hold began, and
+// OrphanedSinceUnixNano is when the shim lost its controller — the instant a
+// holder measures its hold ceiling from, whichever successor holds.
 type OrphanHold struct {
-	HolderID          string `json:"holderId"`
-	HolderEpoch       int64  `json:"holderEpoch"`
-	Cancel            bool   `json:"cancel,omitempty"`
-	HeldSinceUnixNano int64  `json:"heldSince,omitempty"`
+	HolderID              string `json:"holderId"`
+	HolderGeneration      uint64 `json:"holderGeneration,omitempty"`
+	Cancel                bool   `json:"cancel,omitempty"`
+	Reason                string `json:"reason,omitempty"`
+	CeilingNanos          int64  `json:"ceiling,omitempty"`
+	HeldSinceUnixNano     int64  `json:"heldSince,omitempty"`
+	OrphanedSinceUnixNano int64  `json:"orphanedSince,omitempty"`
 }
 
 // ExitMsg is the immutable terminal observation. Once emitted it never changes,

@@ -4521,12 +4521,7 @@ func (d *Daemon) sessionShimHandles() []SessionHandle {
 	// Sessions a successor holds while it waits for authority are running
 	// harnesses too: listing them keeps a pending host from reading as idle.
 	for _, id := range d.pendingSessionShimHoldsNotAdoptedLocked() {
-		hold := d.shims.pendingHolds[id]
-		handle := SessionHandle{SessionID: id.SessionID, State: SessionRunning, WorktreePath: hold.hello.WorkareaPath}
-		if !hold.heldSince.IsZero() {
-			handle.AcceptedAt = hold.heldSince.UTC().Format(time.RFC3339)
-		}
-		out = append(out, handle)
+		out = append(out, d.heldSessionHandleLocked(id))
 	}
 	d.shims.mu.RUnlock()
 

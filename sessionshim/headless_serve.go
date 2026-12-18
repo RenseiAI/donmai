@@ -105,6 +105,10 @@ type HeadlessOptions struct {
 
 	// Now lets tests drive deterministic timestamps.
 	Now func() time.Time
+
+	// AfterFunc replaces time.AfterFunc for the orphan deadline; see
+	// Options.AfterFunc.
+	AfterFunc func(time.Duration, func()) OrphanTimer
 }
 
 // StartHeadless starts the headless profile: it takes ownership of an
@@ -137,6 +141,7 @@ func StartHeadless(opts HeadlessOptions) (*Shim, error) {
 		Orphan:       opts.Orphan,
 		ProcessEpoch: opts.ProcessEpoch,
 		Now:          opts.Now,
+		AfterFunc:    opts.AfterFunc,
 	}
 	if opts.Logger != nil {
 		serveOpts.Logger = opts.Logger

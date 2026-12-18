@@ -2730,11 +2730,11 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 	hold := d.shims.successorHold
 	d.shims.mu.RUnlock()
 	if hold != nil {
-		// A successor that a newer one superseded mid-pass adopts nothing
-		// further: each session keeps exactly one controller.
+		// A successor adopts nothing a newer one took over, and nothing at all
+		// once it is superseded: each session keeps exactly one controller.
 		filter := opts.Filter
 		opts.Filter = func(id sessionshim.Identity) bool {
-			if hold.isSuperseded() {
+			if hold.isSuperseded() || hold.lostSession(id) {
 				return false
 			}
 			return filter == nil || filter(id)

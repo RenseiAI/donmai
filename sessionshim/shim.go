@@ -85,6 +85,8 @@ type Options struct {
 	// postInstallFailure is a nil-default same-package test seam. It is called
 	// only after controller installation and before loop ownership transfers.
 	postInstallFailure func(string) error
+	// refuseHolds is the same-package test seam on Shim of the same name.
+	refuseHolds bool
 }
 
 func (o Options) logger() *slog.Logger {
@@ -203,6 +205,16 @@ type Shim struct {
 	// nil. It is cleared by controller installation and by a new episode. See
 	// successor_hold.go.
 	hold *orphanHold
+	// holdGeneration is the last holder generation this shim assigned; it
+	// only grows, so the newest successor wins without a wall clock.
+	holdGeneration uint64
+	// orphanedAt is when the shim last lost its controller (or started
+	// without one). Renewals never move it; it is what a successor's hold
+	// ceiling is measured from.
+	orphanedAt time.Time
+	// refuseHolds is a same-package test seam that answers holds exactly as
+	// a shim that predates them.
+	refuseHolds bool
 	// orphanEpisode fences callbacks from timers that were cancelled by a later
 	// adoption or replaced by a later controller-loss episode. orphanExpiring
 	// records that a matching deadline already won the lifecycle race, before
@@ -621,6 +633,7 @@ func serve(opts Options) (core *Shim, opened servedSocket, err error) {
 
 		onTerminalCourtesy: opts.onTerminalCourtesy,
 		postInstallFailure: opts.postInstallFailure,
+		refuseHolds:        opts.refuseHolds,
 	}
 	opened = servedSocket{ln: ln, path: socketPath}
 	return core, opened, nil
@@ -1013,7 +1026,8 @@ func (s *Shim) armOrphanLocked() (time.Time, uint64, bool) {
 	}
 	s.orphanEpisode++
 	episode := s.orphanEpisode
-	deadline := s.now().Add(s.orphan.Deadline)
+	s.orphanedAt = s.now()
+	deadline := s.orphanedAt.Add(s.orphan.Deadline)
 	s.phase = shimwire.PhaseOrphaned
 	s.hold = nil
 	s.orphanTimer = s.afterFunc(s.orphan.Deadline, func() { s.onOrphanDeadline(episode) })

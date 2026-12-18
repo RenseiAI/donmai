@@ -16,13 +16,17 @@ package sessionshim
 // re-arms instead of reaping. The hold carries no generation, credential or
 // controller authority: it cannot write input, it cannot adopt, and it ends
 // the moment a controller is installed. When the successor stops renewing —
-// it exited, crashed or gave up — the hold lapses one deadline after its last
-// renewal and the ordinary reap runs, so an abandoned session is still bounded.
+// it exited, crashed, gave up, or reached its hold ceiling — the hold lapses
+// one deadline after its last renewal and the ordinary reap runs.
 //
-// Expiry, renewal and controller installation are decided under s.mu, so
-// exactly one of them wins each race: a renewal that loses to an expiry is
+// How long a successor may keep renewing is the successor's decision (the
+// hold ceiling, measured from OrphanedSince). The shim reports the instant it
+// lost its controller so every successor measures the same ceiling.
+//
+// Expiry, renewal, cancel and controller installation are decided under s.mu,
+// so exactly one of them wins each race: a renewal that loses to an expiry is
 // refused, an expiry that loses to a renewal is fenced by the episode the
-// renewal advanced, and a controller installation revokes both.
+// renewal advanced, and a controller installation revokes all of them.
 
 import (
 	"context"
@@ -34,23 +38,29 @@ import (
 )
 
 var (
-	// ErrHoldSuperseded reports that the shim honours a hold from a successor
-	// with a higher epoch. The caller is no longer the successor for this
-	// lineage and must stop holding and not adopt it.
+	// ErrHoldSuperseded reports that the shim honours a newer successor's
+	// hold. The caller is no longer the successor for this lineage and must
+	// stop holding and not adopt it.
 	ErrHoldSuperseded = errors.New("sessionshim: successor hold superseded")
 
 	// ErrHoldUnsupported reports a shim that predates successor holds: it
 	// refused the hold field as malformed. The caller falls back to a plain
 	// orphan keepalive, which extends the deadline but cannot defer expiry.
 	ErrHoldUnsupported = errors.New("sessionshim: shim does not support successor holds")
+
+	// ErrHoldCeilingReached reports that the shim refused a hold because its
+	// ceiling has passed since the shim lost its controller. Nothing extends
+	// the harness further; the current deadline (or an earlier hold's) runs
+	// out as usual.
+	ErrHoldCeilingReached = errors.New("sessionshim: successor hold ceiling reached")
 )
 
 // orphanHold is the hold a shim honours in its current orphan episode.
 type orphanHold struct {
-	holderID string
-	epoch    int64
-	since    time.Time
-	until    time.Time
+	holderID   string
+	generation uint64
+	since      time.Time
+	until      time.Time
 	// warned records that the prolonged-hold warning was logged once.
 	warned bool
 }
@@ -58,24 +68,34 @@ type orphanHold struct {
 // HoldOptions identifies the successor placing a hold.
 type HoldOptions struct {
 	KeepAliveOptions
-	// HolderID is the successor's controller id, for diagnostics and to keep
-	// one holder's since-instant across renewals.
+	// HolderID is the successor's controller id, for diagnostics.
 	HolderID string
-	// HolderEpoch orders competing successors; higher wins. A daemon uses its
-	// start instant in Unix nanoseconds.
-	HolderEpoch int64
+	// HolderGeneration is the generation this shim assigned the caller on an
+	// earlier exchange, or zero to place a new hold. The newest holder wins.
+	HolderGeneration uint64
+	// Reason is logged by the shim on a cancel.
+	Reason string
+	// Ceiling, when positive, is how long after losing its controller the
+	// shim may still place or renew this hold. Zero places no ceiling.
+	Ceiling time.Duration
 }
 
 // HoldResult is what the shim reported for one hold exchange.
 type HoldResult struct {
 	// Hello is the shim's authenticated Hello on this exchange: session,
-	// process epoch and the controller generation it last committed.
+	// workload, process epoch and the controller generation it last committed.
 	Hello shimwire.Hello
+	// Generation is the holder generation the shim honours for the caller;
+	// present it on every later renewal or cancel.
+	Generation uint64
 	// Deadline is the instant the shim re-armed its deadline to. Zero after a
 	// cancel.
 	Deadline time.Time
 	// HeldSince is when this holder's hold began.
 	HeldSince time.Time
+	// OrphanedSince is when the shim lost its controller. Zero from a shim
+	// that does not report it.
+	OrphanedSince time.Time
 	// Cancelled reports that the shim accepted a cancel and is reaping.
 	Cancelled bool
 }
@@ -93,18 +113,22 @@ func HoldOrphan(ctx context.Context, rec Record, opts HoldOptions) (HoldResult, 
 // CancelHeldOrphan ends one orphaned shim's episode and reaps its harness at
 // once. It is the local cancellation path for a session no daemon can adopt
 // yet: a cancel only ever narrows, so it needs no authority beyond the
-// same-uid local socket every orphan exchange already authenticates.
+// same-uid local socket every orphan exchange already authenticates. A cancel
+// presenting a generation older than the honoured hold is refused.
 func CancelHeldOrphan(ctx context.Context, rec Record, opts HoldOptions) (HoldResult, error) {
 	return exchangeHold(ctx, rec, opts, true)
 }
 
 func exchangeHold(ctx context.Context, rec Record, opts HoldOptions, cancel bool) (HoldResult, error) {
-	if opts.HolderID == "" || opts.HolderEpoch <= 0 {
-		return HoldResult{}, fmt.Errorf("%w: hold needs a holder id and a positive epoch", ErrKeepAliveRefused)
+	if opts.HolderID == "" || opts.Ceiling < 0 {
+		return HoldResult{}, fmt.Errorf("%w: hold needs a holder id and a non-negative ceiling", ErrKeepAliveRefused)
 	}
 	answer, hello, err := exchangeOrphanBeat(ctx, rec, opts.KeepAliveOptions, shimwire.HeartbeatMsg{
 		Phase: shimwire.PhaseOrphaned,
-		Hold:  &shimwire.OrphanHold{HolderID: opts.HolderID, HolderEpoch: opts.HolderEpoch, Cancel: cancel},
+		Hold: &shimwire.OrphanHold{
+			HolderID: opts.HolderID, HolderGeneration: opts.HolderGeneration,
+			Cancel: cancel, Reason: opts.Reason, CeilingNanos: int64(opts.Ceiling),
+		},
 	})
 	result := HoldResult{Hello: hello}
 	if err != nil {
@@ -115,6 +139,8 @@ func exchangeHold(ctx context.Context, rec Record, opts HoldOptions, cancel bool
 				return result, fmt.Errorf("%w: %s", ErrHoldSuperseded, refusal.detail)
 			case shimwire.CodeMalformed:
 				return result, fmt.Errorf("%w: %w", ErrHoldUnsupported, err)
+			case shimwire.CodeTimeout:
+				return result, fmt.Errorf("%w: %s", ErrHoldCeilingReached, refusal.detail)
 			}
 		}
 		return result, err
@@ -122,12 +148,17 @@ func exchangeHold(ctx context.Context, rec Record, opts HoldOptions, cancel bool
 	if answer.Hold == nil {
 		return result, fmt.Errorf("%w: shim answered a hold without echoing it", ErrKeepAliveRefused)
 	}
-	if answer.Hold.HolderID != opts.HolderID || answer.Hold.HolderEpoch != opts.HolderEpoch {
-		return result, fmt.Errorf("%w: shim honours holder %q epoch %d", ErrHoldSuperseded,
-			answer.Hold.HolderID, answer.Hold.HolderEpoch)
+	if answer.Hold.HolderID != opts.HolderID ||
+		(opts.HolderGeneration != 0 && answer.Hold.HolderGeneration != opts.HolderGeneration) {
+		return result, fmt.Errorf("%w: shim honours holder %q generation %d", ErrHoldSuperseded,
+			answer.Hold.HolderID, answer.Hold.HolderGeneration)
 	}
+	result.Generation = answer.Hold.HolderGeneration
 	if answer.Hold.HeldSinceUnixNano != 0 {
 		result.HeldSince = time.Unix(0, answer.Hold.HeldSinceUnixNano)
+	}
+	if answer.Hold.OrphanedSinceUnixNano != 0 {
+		result.OrphanedSince = time.Unix(0, answer.Hold.OrphanedSinceUnixNano)
 	}
 	if cancel {
 		if answer.Phase != shimwire.PhaseExited {
@@ -146,14 +177,19 @@ func exchangeHold(ctx context.Context, rec Record, opts HoldOptions, cancel bool
 // serveOrphanHold answers one hold or cancel on a connection that offered a
 // Heartbeat carrying a hold where a Welcome belongs.
 func (s *Shim) serveOrphanHold(w *shimwire.Writer, req shimwire.OrphanHold) error {
-	if req.HolderID == "" || req.HolderEpoch <= 0 || req.HeldSinceUnixNano != 0 {
-		_ = sendError(w, shimwire.CodeMalformed, "hold needs a holder id and a positive epoch")
+	if s.refuseHolds {
+		// Test seam: answer exactly as a shim that predates holds does.
+		_ = sendError(w, shimwire.CodeMalformed, "keepalive did not decode")
+		return errOrphanKeepaliveServed
+	}
+	if req.HolderID == "" || req.CeilingNanos < 0 || req.HeldSinceUnixNano != 0 || req.OrphanedSinceUnixNano != 0 {
+		_ = sendError(w, shimwire.CodeMalformed, "hold needs a holder id, a non-negative ceiling and no answer fields")
 		return errOrphanKeepaliveServed
 	}
 	if req.Cancel {
 		return s.serveHoldCancel(w, req)
 	}
-	deadline, since, code, detail := s.renewHold(req)
+	answer, deadline, code, detail := s.renewHold(req)
 	if code != "" {
 		_ = sendError(w, code, detail)
 		return errOrphanKeepaliveServed
@@ -162,10 +198,7 @@ func (s *Shim) serveOrphanHold(w *shimwire.Writer, req shimwire.OrphanHold) erro
 		return shimwire.EncodeHeartbeat(shimwire.HeartbeatMsg{
 			Phase:            shimwire.PhaseOrphaned,
 			OrphanDeadlineAt: deadline.UnixNano(),
-			Hold: &shimwire.OrphanHold{
-				HolderID: req.HolderID, HolderEpoch: req.HolderEpoch,
-				HeldSinceUnixNano: since.UnixNano(),
-			},
+			Hold:             &answer,
 		})
 	}); err != nil {
 		return fmt.Errorf("sessionshim: answer successor hold: %w", err)
@@ -173,34 +206,60 @@ func (s *Shim) serveOrphanHold(w *shimwire.Writer, req shimwire.OrphanHold) erro
 	return errOrphanKeepaliveServed
 }
 
-// holdEligibleLocked reports why this shim cannot honour a hold from req, or
-// "" when it can. s.mu must be held.
+// holdEligibleLocked reports why this shim cannot honour req, or "" when it
+// can. s.mu must be held.
 func (s *Shim) holdEligibleLocked(req shimwire.OrphanHold) (shimwire.ErrorCode, string) {
 	if s.ctrl != nil || s.phase != shimwire.PhaseOrphaned || s.orphanTimer == nil || s.orphanExpiring {
 		return shimwire.CodePhaseUnknown, "hold outside an armed orphan deadline"
 	}
-	if s.hold != nil && req.HolderEpoch < s.hold.epoch {
+	if req.HolderGeneration == 0 || s.hold == nil {
+		// A new holder always wins: successors start one after another, so
+		// the one arriving now is the newest.
+		return "", ""
+	}
+	if req.HolderGeneration != s.hold.generation {
 		return shimwire.CodeStaleGeneration, "a newer successor holds this session"
 	}
 	return "", ""
 }
 
+// holdAnswerLocked renders the honoured hold for an answer. s.mu must be held.
+func (s *Shim) holdAnswerLocked() shimwire.OrphanHold {
+	answer := shimwire.OrphanHold{}
+	if s.hold != nil {
+		answer.HolderID = s.hold.holderID
+		answer.HolderGeneration = s.hold.generation
+		answer.HeldSinceUnixNano = s.hold.since.UnixNano()
+	}
+	if !s.orphanedAt.IsZero() {
+		answer.OrphanedSinceUnixNano = s.orphanedAt.UnixNano()
+	}
+	return answer
+}
+
 // renewHold places or renews req's hold and re-arms the deadline in a fresh
 // episode, so a firing of the previous timer that is already waiting on s.mu
 // is fenced out rather than reaping a harness that is still held.
-func (s *Shim) renewHold(req shimwire.OrphanHold) (time.Time, time.Time, shimwire.ErrorCode, string) {
+func (s *Shim) renewHold(req shimwire.OrphanHold) (shimwire.OrphanHold, time.Time, shimwire.ErrorCode, string) {
 	s.mu.Lock()
 	if code, detail := s.holdEligibleLocked(req); code != "" {
 		s.mu.Unlock()
-		return time.Time{}, time.Time{}, code, detail
+		return shimwire.OrphanHold{}, time.Time{}, code, detail
 	}
 	now := s.now()
-	if s.hold == nil || s.hold.holderID != req.HolderID || s.hold.epoch != req.HolderEpoch {
-		s.hold = &orphanHold{holderID: req.HolderID, epoch: req.HolderEpoch, since: now}
+	if req.CeilingNanos > 0 && !now.Before(s.orphanedAt.Add(time.Duration(req.CeilingNanos))) {
+		// The ceiling is checked here, under s.mu and on the shim's clock, so
+		// no successor — however late it starts — extends a harness past it.
+		s.mu.Unlock()
+		return shimwire.OrphanHold{}, time.Time{}, shimwire.CodeTimeout, "hold ceiling reached"
+	}
+	if req.HolderGeneration == 0 || s.hold == nil {
+		s.holdGeneration++
+		s.hold = &orphanHold{holderID: req.HolderID, generation: s.holdGeneration, since: now}
 	}
 	hold := s.hold
 	hold.until = now.Add(s.orphan.Deadline)
-	prolonged := !hold.warned && now.Sub(hold.since) >= s.orphan.Deadline
+	prolonged := !hold.warned && now.Sub(s.orphanedAt) >= s.orphan.Deadline
 	if prolonged {
 		hold.warned = true
 	}
@@ -208,24 +267,26 @@ func (s *Shim) renewHold(req shimwire.OrphanHold) (time.Time, time.Time, shimwir
 	s.orphanEpisode++
 	episode := s.orphanEpisode
 	s.orphanTimer = s.afterFunc(s.orphan.Deadline, func() { s.onOrphanDeadline(episode) })
-	since, until := hold.since, hold.until
+	answer := s.holdAnswerLocked()
+	until := hold.until
 	s.mu.Unlock()
 	if prolonged {
 		// Surface a prolonged hold: the harness has outlived the deadline it
 		// would have reaped at because a successor is still waiting for its
 		// control plane. It stays pending until adoption, cancel or lapse.
 		s.logger.Warn("sessionshim: harness kept past its orphan deadline by a pending successor",
-			"session", s.id.String(), "shim", s.shimID, "holder", req.HolderID, "heldSince", since)
+			"session", s.id.String(), "shim", s.shimID, "holder", req.HolderID, "orphanedSince", s.orphanedAt)
 	}
 	if err := s.publishOrphanRecord(episode, until); err != nil {
 		s.logger.Warn("sessionshim: republish record on successor hold", "session", s.id.String(), "error", err)
 	}
-	return until, since, "", ""
+	return answer, until, "", ""
 }
 
 // serveHoldCancel ends the orphan episode at a local cancel and reaps. It
 // takes the same linearization point as a firing deadline, so a cancel and a
-// controller installation cannot both win.
+// controller installation cannot both win. A headless run reaped this way
+// records the orphaned terminal cause, like an expired deadline.
 func (s *Shim) serveHoldCancel(w *shimwire.Writer, req shimwire.OrphanHold) error {
 	s.mu.Lock()
 	if code, detail := s.holdEligibleLocked(req); code != "" {
@@ -233,10 +294,9 @@ func (s *Shim) serveHoldCancel(w *shimwire.Writer, req shimwire.OrphanHold) erro
 		_ = sendError(w, code, detail)
 		return errOrphanKeepaliveServed
 	}
-	var since time.Time
-	if s.hold != nil {
-		since = s.hold.since
-	}
+	answer := s.holdAnswerLocked()
+	answer.HolderID = req.HolderID
+	answer.HolderGeneration = req.HolderGeneration
 	s.orphanTimer.Stop()
 	s.orphanTimer = nil
 	s.orphanEpisode++
@@ -244,7 +304,7 @@ func (s *Shim) serveHoldCancel(w *shimwire.Writer, req shimwire.OrphanHold) erro
 	s.hold = nil
 	s.mu.Unlock()
 	s.logger.Warn("sessionshim: held orphan cancelled locally; reaping harness process group",
-		"session", s.id.String(), "shim", s.shimID, "holder", req.HolderID)
+		"session", s.id.String(), "shim", s.shimID, "holder", req.HolderID, "reason", req.Reason)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), s.orphan.TerminationGrace+5*time.Second)
 		defer cancel()
@@ -252,12 +312,8 @@ func (s *Shim) serveHoldCancel(w *shimwire.Writer, req shimwire.OrphanHold) erro
 			s.logger.Error("sessionshim: cancelled orphan termination", "session", s.id.String(), "error", err)
 		}
 	}()
-	answer := &shimwire.OrphanHold{HolderID: req.HolderID, HolderEpoch: req.HolderEpoch}
-	if !since.IsZero() {
-		answer.HeldSinceUnixNano = since.UnixNano()
-	}
 	if err := writeTyped(w, shimwire.TypeHeartbeat, func() ([]byte, error) {
-		return shimwire.EncodeHeartbeat(shimwire.HeartbeatMsg{Phase: shimwire.PhaseExited, Hold: answer})
+		return shimwire.EncodeHeartbeat(shimwire.HeartbeatMsg{Phase: shimwire.PhaseExited, Hold: &answer})
 	}); err != nil {
 		return fmt.Errorf("sessionshim: answer hold cancel: %w", err)
 	}

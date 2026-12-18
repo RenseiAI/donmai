@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/internal/fakeclock"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
@@ -111,6 +112,9 @@ func (p *successorPlane) resolver(controller string) func() (SessionShimCarrierP
 			return testSessionShimProofV2Readiness()
 		}
 		err = fmt.Errorf("readiness: control plane answered %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return SessionShimCarrierProofV2Readiness{}, fmt.Errorf("%w: %w", ErrSessionShimReadinessUnauthorized, err)
+		}
 		if ra := resp.Header.Get("Retry-After"); ra != "" {
 			var secs int
 			_, _ = fmt.Sscanf(ra, "%d", &secs)
@@ -187,6 +191,12 @@ func newSuccessorFixture(t *testing.T, harnesses int) *successorFixture {
 
 func (f *successorFixture) newDaemon(controller string) *Daemon {
 	f.t.Helper()
+	return f.newDaemonWith(controller, nil)
+}
+
+// newDaemonWith lets a test adjust the session-shim configuration.
+func (f *successorFixture) newDaemonWith(controller string, adjust func(*SessionShimConfig)) *Daemon {
+	f.t.Helper()
 	dir := filepath.Join(f.dir, controller)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		f.t.Fatal(err)
@@ -200,24 +210,28 @@ func (f *successorFixture) newDaemon(controller string) *Daemon {
 		f.t.Fatal(err)
 	}
 	att := activationTestAttestation()
+	shimCfg := SessionShimConfig{
+		EnableAdoption: true, EnableOwnership: true, RequireCredentialAttestation: true,
+		GetCarrierProofV2Readiness: f.plane.resolver(controller),
+		ControllerID:               controller, AttestationCapabilities: att.Capabilities,
+		OrgID: successorOrg, RegistryDir: f.registryDir,
+		Orphan: sessionshim.OrphanPolicy{Deadline: successorOrphanDeadline, TerminationGrace: time.Second},
+		OnAdoptionBatch: func(context.Context, SessionShimAdoptionBatch) (SessionShimAdoptionBatchReceipt, error) {
+			return SessionShimAdoptionBatchReceipt{DurableCorrelation: []byte("successor"), AdoptionRevision: "revision-batch"}, nil
+		},
+		OnAdoptionPublished: func(context.Context, SessionShimAdoptionPublication) ([]SessionShimCarrierActivationReceipt, error) {
+			return nil, nil
+		},
+		OnCarrierActivationAcknowledged: func(SessionShimPublishedBatchReceipt) {},
+	}
+	if adjust != nil {
+		adjust(&shimCfg)
+	}
 	d := New(Options{
 		ConfigPath: configPath, JWTPath: filepath.Join(dir, "daemon.jwt"),
 		HTTPHost: "127.0.0.1", HTTPPort: 0, SkipWizard: true,
 		OrchestratorHTTPClient: f.plane.server.Client(),
-		SessionShim: SessionShimConfig{
-			EnableAdoption: true, EnableOwnership: true, RequireCredentialAttestation: true,
-			GetCarrierProofV2Readiness: f.plane.resolver(controller),
-			ControllerID:               controller, AttestationCapabilities: att.Capabilities,
-			OrgID: successorOrg, RegistryDir: f.registryDir,
-			Orphan: sessionshim.OrphanPolicy{Deadline: successorOrphanDeadline, TerminationGrace: time.Second},
-			OnAdoptionBatch: func(context.Context, SessionShimAdoptionBatch) (SessionShimAdoptionBatchReceipt, error) {
-				return SessionShimAdoptionBatchReceipt{DurableCorrelation: []byte("successor"), AdoptionRevision: "revision-batch"}, nil
-			},
-			OnAdoptionPublished: func(context.Context, SessionShimAdoptionPublication) ([]SessionShimCarrierActivationReceipt, error) {
-				return nil, nil
-			},
-			OnCarrierActivationAcknowledged: func(SessionShimPublishedBatchReceipt) {},
-		},
+		SessionShim:            shimCfg,
 	})
 	d.shims.setSessionShimClock(f.clock.Now, f.clock.After)
 	d.shims.readinessJitter = func(delay time.Duration) time.Duration { return delay }
@@ -270,8 +284,19 @@ func (f *successorFixture) startDriven(d *Daemon, during func()) error {
 	stop := make(chan struct{})
 	driven := f.drive(stop)
 	defer func() { close(stop); <-driven }()
+	// A failing test cancels Start before the daemon's own cleanup stops it,
+	// so an assertion failure ends the test instead of hanging the package.
+	ctx, cancel := context.WithCancel(context.Background())
+	returned := make(chan struct{})
+	f.t.Cleanup(func() {
+		cancel()
+		select {
+		case <-returned:
+		case <-time.After(10 * time.Second):
+		}
+	})
 	result := make(chan error, 1)
-	go func() { result <- d.Start(context.Background()) }()
+	go func() { result <- d.Start(ctx); close(returned) }()
 	if during != nil {
 		during()
 	}
@@ -569,7 +594,7 @@ func newRetryPolicyDaemon(t *testing.T, clock *fakeclock.Clock, resolve func() (
 	}})
 	d.shims.setSessionShimClock(clock.Now, clock.After)
 	d.shims.readinessJitter = func(delay time.Duration) time.Duration { return delay }
-	h := &sessionShimSuccessorHold{d: d, stop: make(chan struct{}), done: make(chan struct{}), superseded: make(chan struct{})}
+	h := newSessionShimSuccessorHold(d, nil)
 	close(h.done)
 	d.shims.mu.Lock()
 	d.shims.pendingHolds[sessionshim.Identity{OrgID: successorOrg, SessionID: "held"}] = sessionShimPendingHold{
@@ -638,6 +663,50 @@ func TestStartupReadinessRetryPolicy(t *testing.T) {
 			},
 		},
 		{
+			name: "refused credentials stop at once",
+			resolve: func(e env) func() (SessionShimCarrierProofV2Readiness, error) {
+				return func() (SessionShimCarrierProofV2Readiness, error) {
+					e.calls.Add(1)
+					return SessionShimCarrierProofV2Readiness{}, fmt.Errorf("readiness: HTTP 401: %w", ErrSessionShimReadinessUnauthorized)
+				}
+			},
+			wantErr: ErrSessionShimReadinessUnauthorized,
+			check: func(t *testing.T, e env, _ time.Duration) {
+				if got := e.calls.Load(); got != 1 {
+					t.Errorf("calls after refused credentials = %d, want 1", got)
+				}
+			},
+		},
+		{
+			name: "a client unauthorized error stops at once",
+			resolve: func(e env) func() (SessionShimCarrierProofV2Readiness, error) {
+				return func() (SessionShimCarrierProofV2Readiness, error) {
+					e.calls.Add(1)
+					return SessionShimCarrierProofV2Readiness{}, fmt.Errorf("readiness: %w", afclient.ErrUnauthorized)
+				}
+			},
+			wantErr: afclient.ErrUnauthorized,
+			check: func(t *testing.T, e env, _ time.Duration) {
+				if got := e.calls.Load(); got != 1 {
+					t.Errorf("calls after an unauthorized answer = %d, want 1", got)
+				}
+			},
+		},
+		{
+			name: "no held session left ends the wait",
+			resolve: func(e env) func() (SessionShimCarrierProofV2Readiness, error) {
+				return func() (SessionShimCarrierProofV2Readiness, error) {
+					e.calls.Add(1)
+					return SessionShimCarrierProofV2Readiness{}, errors.New("unreachable")
+				}
+			},
+			during: func(t *testing.T, e env, _ *Daemon, h *sessionShimSuccessorHold, _ context.CancelFunc) {
+				waitForSuccessor(t, "a retry", func() bool { return e.calls.Load() >= 2 })
+				h.drop(sessionshim.Identity{OrgID: successorOrg, SessionID: "held"}, errors.New("ended"))
+			},
+			wantErr: ErrSessionShimReadinessUnavailable,
+		},
+		{
 			name: "Retry-After is honoured",
 			resolve: func(e env) func() (SessionShimCarrierProofV2Readiness, error) {
 				return func() (SessionShimCarrierProofV2Readiness, error) {
@@ -677,7 +746,7 @@ func TestStartupReadinessRetryPolicy(t *testing.T) {
 			},
 			during: func(t *testing.T, e env, _ *Daemon, h *sessionShimSuccessorHold, _ context.CancelFunc) {
 				waitForSuccessor(t, "a retry", func() bool { return e.calls.Load() >= 2 })
-				h.markSuperseded(sessionshim.Identity{}, errors.New("newer holder"))
+				h.lose(sessionshim.Identity{OrgID: successorOrg, SessionID: "held"}, errors.New("newer holder"))
 			},
 			wantErr: ErrSessionShimSuccessorSuperseded,
 		},
