@@ -102,6 +102,12 @@ type AdoptOptions struct {
 	// RequireFullHostFrames explicitly opts every newly adopted controller into
 	// selected-v3 raw HostFrame consumption when the peer also supports v3.
 	RequireFullHostFrames bool
+	// AdoptHeadless admits headless records: each is dialled with a headless
+	// controller at the headless profile's own range. Off (the default), a
+	// headless record is classified exactly as before — its range does not
+	// overlap the interactive one, so it is quarantined as protocol-mismatched
+	// and its own orphan clock bounds it.
+	AdoptHeadless bool
 
 	Logger *slog.Logger
 	Now    func() time.Time
@@ -439,11 +445,12 @@ func Adopt(ctx context.Context, opts AdoptOptions) (AdoptionResult, error) {
 		// Range overlap is checked from the RECORD before dialling, so a plainly
 		// incompatible shim is classified without a connection attempt. The live
 		// handshake re-checks against what the shim actually says.
-		if _, negErr := shimwire.Negotiate(rec.ProtocolMin, rec.ProtocolMax, shimwire.ProtocolMin, shimwire.ProtocolMax); negErr != nil {
+		localMin, localMax := opts.localRangeFor(rec)
+		if _, negErr := shimwire.Negotiate(rec.ProtocolMin, rec.ProtocolMax, localMin, localMax); negErr != nil {
 			result.Quarantined = append(result.Quarantined,
 				NewQuarantinedSession(rec, QuarantineProtocolMismatch,
 					fmt.Sprintf("shim speaks [%d,%d], this daemon speaks [%d,%d]",
-						rec.ProtocolMin, rec.ProtocolMax, shimwire.ProtocolMin, shimwire.ProtocolMax), now))
+						rec.ProtocolMin, rec.ProtocolMax, localMin, localMax), now))
 			log.Warn("sessionshim: quarantined protocol-incompatible shim (not killed)",
 				"session", id.String(), "shimRange", fmt.Sprintf("[%d,%d]", rec.ProtocolMin, rec.ProtocolMax))
 			continue
@@ -646,11 +653,29 @@ func (o AdoptOptions) ResolvedEventBacklogDropBound() time.Duration {
 	}.ResolvedEventBacklogDropBound()
 }
 
+// adoptsHeadless reports whether this pass dials rec as a headless shim.
+func (o AdoptOptions) adoptsHeadless(rec Record) bool {
+	return o.AdoptHeadless && rec.Workload == WorkloadHeadless
+}
+
+// localRangeFor is the protocol range this pass offers rec before dialling:
+// the headless profile's own range for an admitted headless record, the
+// build's interactive range otherwise.
+func (o AdoptOptions) localRangeFor(rec Record) (uint32, uint32) {
+	if o.adoptsHeadless(rec) {
+		return shimwire.HeadlessMin, shimwire.HeadlessMax
+	}
+	return shimwire.ProtocolMin, shimwire.ProtocolMax
+}
+
 func dialForAdoption(ctx context.Context, rec Record, opts AdoptOptions) (*Controller, error) {
 	id := rec.Identity()
 	probe := ControllerOptions{
 		ProtocolMin: opts.ProtocolMin, ProtocolMax: opts.ProtocolMax,
 		RequireFullHostFrames: opts.RequireFullHostFrames,
+	}
+	if opts.adoptsHeadless(rec) {
+		probe = ControllerOptions{Workload: WorkloadHeadless}
 	}
 	localMin, localMax, rangeErr := probe.protocolRange()
 	if rangeErr != nil {
@@ -723,6 +748,11 @@ func dialForAdoption(ctx context.Context, rec Record, opts AdoptOptions) (*Contr
 		ProtocolMin:                opts.ProtocolMin,
 		ProtocolMax:                opts.ProtocolMax,
 		RequireFullHostFrames:      opts.RequireFullHostFrames,
+	}
+	if opts.adoptsHeadless(rec) {
+		copts.Workload = WorkloadHeadless
+		copts.ProtocolMin, copts.ProtocolMax = 0, 0
+		copts.RequireFullHostFrames = false
 	}
 	if opts.NextGeneration != nil {
 		next := opts.NextGeneration
