@@ -42,6 +42,9 @@ type successorPlane struct {
 	ready  func(controller string, now time.Time, call int) (status int, retryAfter string)
 	calls  map[string]int
 	clock  *fakeclock.Clock
+	// inflight counts readiness requests on the wire; the driver holds the
+	// clock still while one is, as it does for a hold exchange.
+	inflight atomic.Int32
 }
 
 func newSuccessorPlane(t *testing.T, clock *fakeclock.Clock) *successorPlane {
@@ -103,6 +106,8 @@ func (p *successorPlane) readinessCalls(controller string) int {
 // gateway timeout or throttle surfaces as an error, Retry-After included.
 func (p *successorPlane) resolver(controller string) func() (SessionShimCarrierProofV2Readiness, error) {
 	return func() (SessionShimCarrierProofV2Readiness, error) {
+		p.inflight.Add(1)
+		defer p.inflight.Add(-1)
 		resp, err := p.server.Client().Get(p.server.URL + "/readiness?controller=" + controller)
 		if err != nil {
 			return SessionShimCarrierProofV2Readiness{}, err
@@ -244,10 +249,13 @@ func (f *successorFixture) newDaemonWith(controller string, adjust func(*Session
 
 // exchanging reports whether any successor has a hold exchange in flight.
 func (f *successorFixture) exchanging() bool {
+	if f.plane != nil && f.plane.inflight.Load() > 0 {
+		return true
+	}
 	f.daemonsMu.Lock()
 	defer f.daemonsMu.Unlock()
 	for _, d := range f.daemons {
-		if d.shims.holdExchanges.Load() > 0 {
+		if d.shims.holdExchanges.Load() > 0 || d.shims.adoptingHeld.Load() {
 			return true
 		}
 	}
@@ -269,8 +277,11 @@ func (f *successorFixture) drive(stop <-chan struct{}) <-chan struct{} {
 				// A hold exchange is a real socket round trip; simulated
 				// time stands still until it lands, as it effectively
 				// does against a real deadline.
-				if !f.exchanging() {
-					f.clock.Advance(time.Second)
+				if !f.exchanging() && f.clock.Advance(time.Second) > 0 {
+					// A timer just fired: give the goroutine it woke (a
+					// renewal, a retry) time to start — and so to mark an
+					// exchange in flight — before simulated time moves on.
+					time.Sleep(25 * time.Millisecond)
 				}
 			}
 		}

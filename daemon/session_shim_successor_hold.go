@@ -60,6 +60,10 @@ const (
 	// renewals can be lost before any hold lapses.
 	sessionShimHoldRenewMax = 30 * time.Second
 	sessionShimHoldRenewMin = time.Second
+	// sessionShimLineageEndedConfirmSpacing is how far apart two negative
+	// LineageLive answers must be before an interactive lineage counts as
+	// ended.
+	sessionShimLineageEndedConfirmSpacing = 30 * time.Second
 )
 
 // SessionShimDefaultHoldCeiling bounds a successor hold on a headless
@@ -165,6 +169,10 @@ type sessionShimSuccessorHold struct {
 	// lost are sessions a newer successor took over; this one never adopts
 	// them. Guarded by d.shims.mu.
 	lost map[sessionshim.Identity]struct{}
+
+	// lineageDoubts are interactive lineages whose LineageLive answered no
+	// and is not yet confirmed. Guarded by d.shims.mu.
+	lineageDoubts map[sessionshim.Identity]sessionShimLineageDoubt
 }
 
 func newSessionShimSuccessorHold(d *Daemon, registry *sessionshim.Registry) *sessionShimSuccessorHold {
@@ -177,6 +185,8 @@ func newSessionShimSuccessorHold(d *Daemon, registry *sessionshim.Registry) *ses
 		superseded: make(chan struct{}),
 		empty:      make(chan struct{}),
 		lost:       make(map[sessionshim.Identity]struct{}),
+
+		lineageDoubts: make(map[sessionshim.Identity]sessionShimLineageDoubt),
 	}
 }
 
@@ -208,6 +218,7 @@ func (d *Daemon) beginSessionShimSuccessorHold() *sessionShimSuccessorHold {
 			records = append(records, entry.Record)
 		}
 	}
+	h.pruneLegacyFirstSeen(records)
 	h.holdAll(records, true)
 	d.shims.mu.Lock()
 	held := len(d.shims.pendingHolds)
@@ -248,10 +259,58 @@ func (h *sessionShimSuccessorHold) holdCeiling(rec sessionshim.Record) time.Dura
 	if o.ExternalReleaseThreshold <= 0 {
 		return 0
 	}
-	if cfg.LineageLive != nil && h.d.sessionShimLineageHeldContext(h.d.shims.recoveryCtx, cfg, rec.Identity()) {
+	if cfg.LineageLive != nil && !h.lineageEndedConfirmed(cfg, rec.Identity()) {
 		return 0
 	}
 	return ceiling
+}
+
+// lineageEndedConfirmed asks the composing layer whether it still holds an
+// interactive lineage and reports true only for a confirmed "no".
+//
+// The predicate answers a bool, so a transient failure behind it (a registry
+// read that failed, a timeout) is indistinguishable from a definite "no".
+// Ending an interactive harness cannot be undone, so one negative answer never
+// does it: the lineage counts as ended only after at least two negative
+// answers spaced at least sessionShimLineageEndedConfirmSpacing apart, with
+// no positive answer in between. A positive answer, or a predicate that
+// panics, keeps the session held.
+func (h *sessionShimSuccessorHold) lineageEndedConfirmed(cfg SessionShimConfig, id sessionshim.Identity) bool {
+	held := func() (held bool) {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("session shim: LineageLive panicked; keeping the session held", "session", id.String(), "panic", r)
+				held = true
+			}
+		}()
+		return h.d.sessionShimLineageHeldContext(h.d.shims.recoveryCtx, cfg, id)
+	}()
+	now := h.d.shimNow()
+	h.d.shims.mu.Lock()
+	if held {
+		delete(h.lineageDoubts, id)
+		h.d.shims.mu.Unlock()
+		return false
+	}
+	doubt := h.lineageDoubts[id]
+	if doubt.negatives == 0 {
+		doubt.since = now
+	}
+	doubt.negatives++
+	h.lineageDoubts[id] = doubt
+	h.d.shims.mu.Unlock()
+	ended := doubt.negatives >= 2 && now.Sub(doubt.since) >= sessionShimLineageEndedConfirmSpacing
+	if !ended {
+		slog.Warn("session shim: the composing layer answered that it no longer holds a held interactive lineage; "+
+			"keeping it held until a later answer confirms it", "session", id.String(), "negatives", doubt.negatives)
+	}
+	return ended
+}
+
+// sessionShimLineageDoubt counts consecutive negative LineageLive answers.
+type sessionShimLineageDoubt struct {
+	negatives int
+	since     time.Time
 }
 
 // sessionShimBaseHoldCeiling is the ceiling a headless hold stops at; see
@@ -365,12 +424,21 @@ func (h *sessionShimSuccessorHold) store(id sessionshim.Identity, initial bool, 
 }
 
 // keepAliveLegacy keeps a shim that predates holds alive with plain orphan
-// keepalives. Such a shim cannot report when it lost its controller, so the
-// ceiling runs from a conservative estimate: one whole deadline before this
-// successor first saw it.
+// keepalives. Such a shim cannot report when it lost its controller, and it
+// enforces no ceiling, so the daemon does both: the ceiling runs from a
+// conservative estimate, one whole deadline before ANY successor first saw this
+// shim incarnation. That first sighting is persisted beside the registry, so a
+// chain of restarting successors shares one ceiling instead of each starting a
+// fresh one. Where the sighting cannot be persisted, the shim is not extended
+// at all and keeps the deadline it already has.
 func (h *sessionShimSuccessorHold) keepAliveLegacy(ctx context.Context, rec sessionshim.Record, initial bool, ceiling time.Duration) {
 	id := rec.Identity()
-	estimate := h.firstScan.Add(-h.d.sessionShimConfig().Orphan.Deadline)
+	seen, serr := h.legacyFirstSeen(rec)
+	if serr != nil {
+		h.drop(id, fmt.Errorf("record first sighting of a shim that predates holds: %w", serr))
+		return
+	}
+	estimate := seen.Add(-h.d.sessionShimConfig().Orphan.Deadline)
 	if ceiling > 0 && !h.d.shimNow().Before(estimate.Add(ceiling)) {
 		h.ceilingReached(rec, sessionshim.ErrHoldCeilingReached)
 		return
@@ -637,6 +705,7 @@ func (h *sessionShimSuccessorHold) recheckBeforeAdoption() {
 	if h == nil {
 		return
 	}
+	h.d.shims.adoptingHeld.Store(true)
 	h.stopRenewing()
 	h.holdAll(h.pendingRecords(), false)
 }
@@ -649,6 +718,7 @@ func (h *sessionShimSuccessorHold) release() {
 		return
 	}
 	h.stopRenewing()
+	h.d.shims.adoptingHeld.Store(false)
 	h.d.shims.mu.Lock()
 	clear(h.d.shims.pendingHolds)
 	if h.d.shims.successorHold == h {

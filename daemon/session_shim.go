@@ -1610,6 +1610,10 @@ type sessionShimState struct {
 	// it; a test driving a fake clock holds time still while one runs, so a
 	// slow socket round trip cannot age a fake deadline past it.
 	holdExchanges atomic.Int32
+	// adoptingHeld is set from the final hold recheck until the hold is
+	// released — the adoption pass over held sessions. Like holdExchanges it
+	// is read only by tests driving a fake clock.
+	adoptingHeld atomic.Bool
 	// readinessJitter, when set, replaces the random jitter on the startup
 	// readiness backoff. Nil in every production daemon.
 	readinessJitter func(time.Duration) time.Duration

@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/fakeclock"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -184,11 +186,9 @@ func TestHoldCeilingByWorkload(t *testing.T) {
 			func(sessionshim.OrphanPolicy) time.Duration { return 0 },
 		},
 		{
-			"interactive with a released lineage stops", "", threshold,
+			"interactive with one unconfirmed negative answer stays held", "", threshold,
 			func(context.Context, sessionshim.Identity) bool { return false },
-			func(o sessionshim.OrphanPolicy) time.Duration {
-				return o.ExternalReleaseThreshold - o.Deadline - o.TerminationGrace - o.PropagationMargin
-			},
+			func(sessionshim.OrphanPolicy) time.Duration { return 0 },
 		},
 	}
 	for _, tc := range cases {
@@ -361,4 +361,180 @@ func TestHeldSessionsListAndStopOverHTTPDuringStartup(t *testing.T) {
 	}
 	f.assertNoKills(map[int]bool{2: true})
 	f.assertServingAdopted(d, []int{0, 1})
+}
+
+// TestInteractiveLineageEndRequiresConfirmation: an interactive lineage counts
+// as ended only after two negative answers at least the confirmation spacing
+// apart, with no positive answer between them.
+func TestInteractiveLineageEndRequiresConfirmation(t *testing.T) {
+	t.Parallel()
+	type answer struct {
+		after time.Duration // simulated time before this answer
+		held  bool
+		panic bool
+	}
+	cases := []struct {
+		name    string
+		answers []answer
+		ended   bool
+	}{
+		{"one negative answer", []answer{{0, false, false}}, false},
+		{"two negatives too close together", []answer{{0, false, false}, {time.Second, false, false}}, false},
+		{"two negatives spaced apart", []answer{{0, false, false}, {sessionShimLineageEndedConfirmSpacing, false, false}}, true},
+		{"a positive answer in between resets", []answer{
+			{0, false, false}, {sessionShimLineageEndedConfirmSpacing, true, false}, {sessionShimLineageEndedConfirmSpacing, false, false},
+		}, false},
+		{"a panicking predicate keeps holding", []answer{
+			{0, false, true}, {sessionShimLineageEndedConfirmSpacing, false, true}, {sessionShimLineageEndedConfirmSpacing, false, true},
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clock := fakeclock.New(time.Unix(1_800_000_000, 0))
+			var next atomic.Int32
+			d := New(Options{SkipRegistration: true, SessionShim: SessionShimConfig{
+				EnableAdoption: true, ControllerID: "controller-lineage", OrgID: successorOrg,
+				RegistryDir: t.TempDir(),
+				LineageLive: func(context.Context, sessionshim.Identity) bool {
+					a := tc.answers[next.Load()]
+					if a.panic {
+						panic("lineage registry unreadable")
+					}
+					return a.held
+				},
+				Orphan: sessionshim.OrphanPolicy{
+					Deadline: successorOrphanDeadline, TerminationGrace: time.Second,
+					ExternalReleaseThreshold: successorReleaseThreshold,
+				},
+			}})
+			d.shims.setSessionShimClock(clock.Now, clock.After)
+			h := newSessionShimSuccessorHold(d, nil)
+			rec := sessionshim.Record{OrgID: successorOrg, SessionID: "s"}
+			var got time.Duration
+			for i, a := range tc.answers {
+				clock.Advance(a.after)
+				next.Store(int32(i))
+				got = h.holdCeiling(rec)
+			}
+			if ended := got != 0; ended != tc.ended {
+				t.Fatalf("lineage ended = %v (ceiling %s), want %v", ended, got, tc.ended)
+			}
+		})
+	}
+}
+
+// TestSuccessorHoldSurvivesAFalseLineageAnswer: past the ceiling, an
+// interactive session whose lineage predicate answers no once — a transient
+// failure — stays held and is adopted; one whose lineage really ended is
+// reaped.
+func TestSuccessorHoldSurvivesAFalseLineageAnswer(t *testing.T) {
+	cases := []struct {
+		name       string
+		persistent bool
+	}{
+		{name: "one false answer, then true again"},
+		{name: "the lineage really ended", persistent: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSuccessorFixture(t, 3)
+			var recovered, flipped atomic.Bool
+			var falses atomic.Int32
+			f.plane.setReady(func(string, time.Time, int) (int, string) {
+				if recovered.Load() {
+					return http.StatusOK, ""
+				}
+				return http.StatusGatewayTimeout, ""
+			})
+			d := f.newDaemonWith("controller-successor", func(c *SessionShimConfig) {
+				c.Orphan.ExternalReleaseThreshold = 5 * time.Minute // ceiling 3m29s
+				c.LineageLive = func(_ context.Context, id sessionshim.Identity) bool {
+					if id != f.ids[0] || !flipped.Load() {
+						return true
+					}
+					if !tc.persistent && falses.Load() > 0 {
+						return true
+					}
+					falses.Add(1)
+					return false
+				}
+			})
+			err := f.startDriven(d, func() {
+				waitForSuccessor(t, "every session held", func() bool { return pendingCount(d) == 3 })
+				start := f.clock.Now()
+				awaitSimulated(t, f.clock, start.Add(6*time.Minute))
+				flipped.Store(true)
+				waitForSuccessor(t, "a false lineage answer", func() bool { return falses.Load() >= 1 })
+				awaitSimulated(t, f.clock, f.clock.Now().Add(3*time.Minute))
+				if tc.persistent {
+					select {
+					case <-f.shims[0].TerminalDone():
+					case <-time.After(10 * time.Second):
+						t.Error("a lineage that really ended was still held")
+					}
+				}
+				recovered.Store(true)
+			})
+			if err != nil {
+				t.Fatalf("Start = %v", err)
+			}
+			if tc.persistent {
+				f.assertNoKills(map[int]bool{0: true})
+				f.assertServingAdopted(d, []int{1, 2})
+				return
+			}
+			f.assertNoKills(nil)
+			f.assertServingAdopted(d, []int{0, 1, 2})
+		})
+	}
+}
+
+// TestLegacyShimCeilingSurvivesSuccessorRestarts: a chain of restarting
+// successors shares one ceiling for a shim that predates holds, so the chain
+// cannot keep it past the release threshold.
+func TestLegacyShimCeilingSurvivesSuccessorRestarts(t *testing.T) {
+	f := newSuccessorFixture(t, 1)
+	reg, err := sessionshim.NewRegistry(f.registryDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := reg.Get(f.ids[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	adjust := func(c *SessionShimConfig) { c.Orphan.ExternalReleaseThreshold = successorReleaseThreshold }
+	start := f.clock.Now()
+	for n := 0; n < 4 && !reaped(f.shims[0]); n++ {
+		d := f.newDaemonWith(fmt.Sprintf("controller-%d", n), adjust)
+		h := newSessionShimSuccessorHold(d, reg)
+		d.shims.mu.Lock()
+		d.shims.successorHold = h
+		d.shims.mu.Unlock()
+		// Drive this successor's plain keepalives (the path a shim that
+		// predates holds takes) until it stops extending.
+		for renewals := 0; ; renewals++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			h.keepAliveLegacy(ctx, rec, renewals == 0, h.holdCeiling(rec))
+			cancel()
+			if pendingCount(d) == 0 || reaped(f.shims[0]) {
+				break
+			}
+			f.clock.Advance(30 * time.Second)
+			time.Sleep(15 * time.Millisecond)
+		}
+		// The supervisor restarts the daemon 30 s later.
+		f.clock.Advance(30 * time.Second)
+		time.Sleep(15 * time.Millisecond)
+	}
+	for !reaped(f.shims[0]) && f.clock.Now().Sub(start) < successorReleaseThreshold {
+		f.clock.Advance(10 * time.Second)
+		time.Sleep(15 * time.Millisecond)
+	}
+	select {
+	case <-f.shims[0].TerminalDone():
+	case <-time.After(5 * time.Second):
+		t.Fatalf("legacy harness still running %s after the chain began, past the %s threshold",
+			f.clock.Now().Sub(start), successorReleaseThreshold)
+	}
 }

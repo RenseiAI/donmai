@@ -110,9 +110,9 @@ func (c *Clock) Pending() int {
 }
 
 // Advance moves the clock forward by d, firing every timer that falls due in
-// deadline order. Each AfterFunc callback runs in its own goroutine, as with
-// the real clock.
-func (c *Clock) Advance(d time.Duration) {
+// deadline order, and reports how many fired. Each AfterFunc callback runs in
+// its own goroutine, as with the real clock.
+func (c *Clock) Advance(d time.Duration) (fired int) {
 	c.mu.Lock()
 	target := c.now.Add(d)
 	for {
@@ -128,6 +128,7 @@ func (c *Clock) Advance(d time.Duration) {
 		t := c.timers[0]
 		c.timers = c.timers[1:]
 		t.active = false
+		fired++
 		if t.at.After(c.now) {
 			c.now = t.at
 		}
@@ -139,4 +140,5 @@ func (c *Clock) Advance(d time.Duration) {
 	}
 	c.now = target
 	c.mu.Unlock()
+	return fired
 }
