@@ -16,6 +16,8 @@ type Clock struct {
 	now    time.Time
 	timers []*Timer
 	seq    uint64
+	// running counts AfterFunc callbacks fired and not yet returned.
+	running int
 }
 
 // New returns a clock reading start.
@@ -60,6 +62,13 @@ func (c *Clock) After(d time.Duration) <-chan time.Time {
 	t := &Timer{c: c, ch: ch}
 	c.armLocked(t, d)
 	return ch
+}
+
+// Running reports how many AfterFunc callbacks have fired and not returned.
+func (c *Clock) Running() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.running
 }
 
 func (c *Clock) armLocked(t *Timer, d time.Duration) {
@@ -147,7 +156,15 @@ func (c *Clock) Advance(d time.Duration) (fired int) {
 			c.now = t.at
 		}
 		if t.fn != nil {
-			go t.fn()
+			c.running++
+			go func(fn func()) {
+				defer func() {
+					c.mu.Lock()
+					c.running--
+					c.mu.Unlock()
+				}()
+				fn()
+			}(t.fn)
 		} else {
 			t.ch <- c.now
 		}

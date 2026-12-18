@@ -42,10 +42,11 @@ func (f *successorFixture) reapTimes() func() []time.Time {
 	}
 }
 
-// awaitSimulated waits (in real time) until the driven clock passes at.
+// awaitSimulated waits until the driven clock passes at. The real-time bound
+// is a deadlock guard only.
 func awaitSimulated(t *testing.T, clock interface{ Now() time.Time }, at time.Time) {
 	t.Helper()
-	deadline := time.Now().Add(60 * time.Second)
+	deadline := time.Now().Add(successorDeadlockGuard)
 	for clock.Now().Before(at) {
 		if time.Now().After(deadline) {
 			t.Fatalf("simulated clock did not reach %s", at)

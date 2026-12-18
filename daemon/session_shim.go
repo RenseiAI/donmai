@@ -1610,6 +1610,11 @@ type sessionShimState struct {
 	// it; a test driving a fake clock holds time still while one runs, so a
 	// slow socket round trip cannot age a fake deadline past it.
 	holdExchanges atomic.Int32
+	// holdScanned is set once the startup scan has placed its holds (or
+	// found nothing to hold). Like holdExchanges it is read only by tests
+	// driving a fake clock: simulated time must not move between a
+	// successor's launch and its holds, as no real time passes there.
+	holdScanned atomic.Bool
 	// adoptingHeld is set from the final hold recheck until the hold is
 	// released — the adoption pass over held sessions. Like holdExchanges it
 	// is read only by tests driving a fake clock.
