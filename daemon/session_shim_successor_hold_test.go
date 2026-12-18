@@ -34,6 +34,10 @@ import (
 
 const successorOrphanDeadline = 90 * time.Second
 
+// successorDeadlockGuard bounds every real-time wait in these scenarios. It
+// only ends a test that would otherwise hang; nothing waits on it to pass.
+const successorDeadlockGuard = 2 * time.Minute
+
 // successorPlane is the fake control plane. ready decides each readiness
 // answer from the simulated time and the per-controller call count.
 type successorPlane struct {
@@ -136,8 +140,11 @@ type successorFixture struct {
 	// still while any of them has a hold exchange in flight.
 	daemonsMu sync.Mutex
 	daemons   []*Daemon
-	clock     *fakeclock.Clock
-	plane     *successorPlane
+	// launched are the successors whose Start is running; until each has
+	// placed its holds or returned, simulated time stands still.
+	launched []*successorLaunch
+	clock    *fakeclock.Clock
+	plane    *successorPlane
 	// resolving counts resolver calls in flight for tests without a plane.
 	resolving   atomic.Int32
 	dir         string
@@ -253,19 +260,67 @@ func (f *successorFixture) newDaemonWith(controller string, adjust func(*Session
 	return d
 }
 
-// exchanging reports whether any successor has a hold exchange in flight.
+// successorLaunch is one running Start.
+type successorLaunch struct {
+	d        *Daemon
+	returned atomic.Bool
+}
+
+// launch runs d.Start(ctx) and delivers its result. Simulated time stands
+// still from here until the successor has placed its holds or Start has
+// returned: a real successor scans and holds within milliseconds of launch,
+// so however slow the test host is, no fake deadline may pass in that window.
+func (f *successorFixture) launch(ctx context.Context, d *Daemon) <-chan error {
+	l := &successorLaunch{d: d}
+	f.daemonsMu.Lock()
+	f.launched = append(f.launched, l)
+	f.daemonsMu.Unlock()
+	result := make(chan error, 1)
+	go func() {
+		err := d.Start(ctx)
+		l.returned.Store(true)
+		result <- err
+	}()
+	return result
+}
+
+// exchanging reports whether simulated time must stand still: a successor
+// is still launching, or has a hold exchange, readiness call or adoption
+// pass in flight.
 func (f *successorFixture) exchanging() bool {
 	if (f.plane != nil && f.plane.inflight.Load() > 0) || f.resolving.Load() > 0 {
 		return true
 	}
 	f.daemonsMu.Lock()
 	defer f.daemonsMu.Unlock()
+	for _, l := range f.launched {
+		if !l.returned.Load() && !l.d.shims.holdScanned.Load() {
+			return true
+		}
+	}
 	for _, d := range f.daemons {
 		if d.shims.holdExchanges.Load() > 0 || d.shims.adoptingHeld.Load() {
 			return true
 		}
 	}
 	return false
+}
+
+// settle waits, after the clock fired timers, until what they woke has
+// visibly acted: a callback ran to completion, and each woken waiter either
+// started an exchange or armed its next wait. Pending counts the waits still
+// armed; before is that count ahead of the advance. A woken goroutine that
+// simply ends never re-arms, so the wait is bounded.
+func (f *successorFixture) settle(before int) {
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if f.clock.Running() == 0 && (f.exchanging() || f.clock.Pending() >= before) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Let a woken goroutine finish the step it started.
+	time.Sleep(5 * time.Millisecond)
 }
 
 // drive advances the shared clock one simulated second every few real
@@ -283,11 +338,14 @@ func (f *successorFixture) drive(stop <-chan struct{}) <-chan struct{} {
 				// A hold exchange is a real socket round trip; simulated
 				// time stands still until it lands, as it effectively
 				// does against a real deadline.
-				if !f.exchanging() && f.clock.Advance(f.nextStep()) > 0 {
-					// A timer just fired: give the goroutine it woke (a
-					// renewal, a retry) time to start — and so to mark an
-					// exchange in flight — before simulated time moves on.
-					time.Sleep(25 * time.Millisecond)
+				if f.exchanging() {
+					continue
+				}
+				before := f.clock.Pending()
+				if f.clock.Advance(f.nextStep()) > 0 {
+					// A timer just fired: the goroutine it woke (a renewal,
+					// a retry) acts before simulated time moves on.
+					f.settle(before)
 				}
 			}
 		}
@@ -323,23 +381,28 @@ func (f *successorFixture) startDriven(d *Daemon, during func()) error {
 		case <-time.After(10 * time.Second):
 		}
 	})
+	started := f.launch(ctx, d)
 	result := make(chan error, 1)
-	go func() { result <- d.Start(ctx); close(returned) }()
+	go func() { result <- <-started; close(returned) }()
 	if during != nil {
 		during()
 	}
 	select {
 	case err := <-result:
 		return err
-	case <-time.After(60 * time.Second):
+	case <-time.After(successorDeadlockGuard):
 		f.t.Fatal("Start did not return")
 		return nil
 	}
 }
 
+// waitForSuccessor waits for a condition the scenario makes inevitable.
+// Simulated time stands still while a successor launches or exchanges, so
+// how long the condition takes in real time depends only on host load; the
+// bound is a deadlock guard, not a timing assumption.
 func waitForSuccessor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(successorDeadlockGuard)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -554,14 +617,17 @@ func TestCompetingSuccessorsLeaveOneControllerPerSession(t *testing.T) {
 
 	stop := make(chan struct{})
 	driven := f.drive(stop)
-	olderResult := make(chan error, 1)
-	go func() { olderResult <- older.Start(context.Background()) }()
+	olderResult := f.launch(context.Background(), older)
 	waitForSuccessor(t, "the older successor to hold every session", func() bool { return pendingCount(older) == 3 })
-	newerErr := newer.Start(context.Background())
-	var olderErr error
+	var newerErr, olderErr error
+	select {
+	case newerErr = <-f.launch(context.Background(), newer):
+	case <-time.After(successorDeadlockGuard):
+		t.Fatal("the newer successor did not start")
+	}
 	select {
 	case olderErr = <-olderResult:
-	case <-time.After(30 * time.Second):
+	case <-time.After(successorDeadlockGuard):
 		t.Fatal("the superseded successor did not stand down")
 	}
 	close(stop)

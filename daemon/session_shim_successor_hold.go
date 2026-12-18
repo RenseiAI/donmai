@@ -195,7 +195,11 @@ func newSessionShimSuccessorHold(d *Daemon, registry *sessionshim.Registry) *ses
 // fails Start: a hold that cannot be placed leaves the shim on its ordinary
 // deadline, exactly as before holds existed.
 func (d *Daemon) beginSessionShimSuccessorHold() *sessionShimSuccessorHold {
-	if d.shims == nil || !d.sessionShimEnabled() || !d.sessionShimConfig().EnableAdoption {
+	if d.shims == nil {
+		return nil
+	}
+	defer d.shims.holdScanned.Store(true)
+	if !d.sessionShimEnabled() || !d.sessionShimConfig().EnableAdoption {
 		return nil
 	}
 	registry, err := d.sessionShimRegistry()
