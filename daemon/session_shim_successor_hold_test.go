@@ -277,7 +277,7 @@ func (f *successorFixture) drive(stop <-chan struct{}) <-chan struct{} {
 				// A hold exchange is a real socket round trip; simulated
 				// time stands still until it lands, as it effectively
 				// does against a real deadline.
-				if !f.exchanging() && f.clock.Advance(time.Second) > 0 {
+				if !f.exchanging() && f.clock.Advance(f.nextStep()) > 0 {
 					// A timer just fired: give the goroutine it woke (a
 					// renewal, a retry) time to start — and so to mark an
 					// exchange in flight — before simulated time moves on.
@@ -287,6 +287,17 @@ func (f *successorFixture) drive(stop <-chan struct{}) <-chan struct{} {
 		}
 	}()
 	return done
+}
+
+// nextStep is how far the driver may move simulated time at once: straight to
+// the next pending timer, since nothing on the clock happens before it, but at
+// least a second and at most thirty.
+func (f *successorFixture) nextStep() time.Duration {
+	step := time.Second
+	if due, ok := f.clock.NextDue(); ok {
+		step = min(max(due.Sub(f.clock.Now()), time.Second), 30*time.Second)
+	}
+	return step
 }
 
 // startDriven runs Start while the clock is driven, and returns its result.

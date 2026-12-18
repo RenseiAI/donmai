@@ -96,9 +96,9 @@ func TestSuccessorHoldStopsAtTheHoldCeiling(t *testing.T) {
 				if tc.bounded {
 					return
 				}
-				awaitSimulated(t, f.clock, start.Add(20*time.Minute))
+				awaitSimulated(t, f.clock, start.Add(successorReleaseThreshold+time.Minute))
 				if got := pendingCount(d); got != 3 {
-					t.Errorf("held sessions at 20 min = %d, want 3", got)
+					t.Errorf("held sessions a minute past the threshold = %d, want 3", got)
 				}
 				recovered.Store(true)
 			})
@@ -448,7 +448,7 @@ func TestSuccessorHoldSurvivesAFalseLineageAnswer(t *testing.T) {
 				return http.StatusGatewayTimeout, ""
 			})
 			d := f.newDaemonWith("controller-successor", func(c *SessionShimConfig) {
-				c.Orphan.ExternalReleaseThreshold = 5 * time.Minute // ceiling 3m29s
+				c.Orphan.ExternalReleaseThreshold = 3 * time.Minute // ceiling 1m29s
 				c.LineageLive = func(_ context.Context, id sessionshim.Identity) bool {
 					if id != f.ids[0] || !flipped.Load() {
 						return true
@@ -463,10 +463,10 @@ func TestSuccessorHoldSurvivesAFalseLineageAnswer(t *testing.T) {
 			err := f.startDriven(d, func() {
 				waitForSuccessor(t, "every session held", func() bool { return pendingCount(d) == 3 })
 				start := f.clock.Now()
-				awaitSimulated(t, f.clock, start.Add(6*time.Minute))
+				awaitSimulated(t, f.clock, start.Add(150*time.Second))
 				flipped.Store(true)
 				waitForSuccessor(t, "a false lineage answer", func() bool { return falses.Load() >= 1 })
-				awaitSimulated(t, f.clock, f.clock.Now().Add(3*time.Minute))
+				awaitSimulated(t, f.clock, f.clock.Now().Add(90*time.Second))
 				if tc.persistent {
 					select {
 					case <-f.shims[0].TerminalDone():

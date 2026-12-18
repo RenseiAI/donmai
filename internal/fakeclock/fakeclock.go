@@ -109,6 +109,20 @@ func (c *Clock) Pending() int {
 	return len(c.timers)
 }
 
+// NextDue reports when the earliest pending timer falls due, and whether one
+// is pending.
+func (c *Clock) NextDue() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var next time.Time
+	for _, t := range c.timers {
+		if next.IsZero() || t.at.Before(next) {
+			next = t.at
+		}
+	}
+	return next, !next.IsZero()
+}
+
 // Advance moves the clock forward by d, firing every timer that falls due in
 // deadline order, and reports how many fired. Each AfterFunc callback runs in
 // its own goroutine, as with the real clock.
