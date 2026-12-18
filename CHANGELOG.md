@@ -10,6 +10,12 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.37 — 2026-12-18
+
+### Chores
+
+- Bind shim incarnation IDs to kernel boots
+
 ## v0.73.36 — 2026-12-18
 
 ### Chores
