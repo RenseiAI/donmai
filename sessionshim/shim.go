@@ -2565,7 +2565,7 @@ func newShimID() (string, error) {
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", fmt.Errorf("sessionshim: generate shim id: %w", err)
 	}
-	return hex.EncodeToString(b[:]), nil
+	return bindShimBoot(hex.EncodeToString(b[:]), kernelBootUUID()), nil
 }
 
 // statSocket returns the socket's device and inode, the pair a discovery record
