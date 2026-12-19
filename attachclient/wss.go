@@ -84,8 +84,34 @@ func (h *host) runWSSLeg(ctx context.Context, conn *websocket.Conn, cl hostClaim
 	legCtx = h.continuationContext(legCtx)
 	defer conn.CloseNow() //nolint:errcheck // best-effort teardown
 
+	// A ring-recovery attempt (recovery.go) subscribes at the current stream
+	// head and declares everything the relay lost up to it; the head is read
+	// once so the declared gap and the first streamed seq always agree.
+	recovering := h.recovery != nil
+	var (
+		gap     *seqGap
+		fromSeq attachwire.HostSeq
+	)
+	if recovering {
+		_, head, err := h.cfg.Session.Snapshot()
+		if err != nil {
+			return res, fmt.Errorf("attachclient: reading stream head for ring recovery: %w", err)
+		}
+		fromSeq, gap = head, h.recoveryGap(head)
+	}
+
+	// The relay's acknowledgement of a recovery is a snapshot_request on this
+	// leg. Install the signal before anything can arrive.
+	var acked <-chan struct{}
+	if recovering {
+		signal := make(chan struct{}, 1)
+		h.snapshotRequested.Store(&signal)
+		defer h.snapshotRequested.Store(nil)
+		acked = signal
+	}
+
 	// Send the subscribe control on open (§ 7, zeroed headers per § 2).
-	subFrame, err := buildHostSubscribe(cl, continuationSchemas(h.continuationSource())...)
+	subFrame, err := buildHostSubscribe(cl, gap, continuationSchemas(h.continuationSource())...)
 	if err != nil {
 		return res, err
 	}
@@ -96,9 +122,10 @@ func (h *host) runWSSLeg(ctx context.Context, conn *websocket.Conn, cl hostClaim
 	// backoff). It is NOT authority confirmation until the relay sends a frame.
 	res.progressed = true
 
-	fromSeq, err := h.subscribeFromSeq()
-	if err != nil {
-		return res, fmt.Errorf("attachclient: resolving reconnect head: %w", err)
+	if !recovering {
+		if fromSeq, err = h.subscribeFromSeq(); err != nil {
+			return res, fmt.Errorf("attachclient: resolving reconnect head: %w", err)
+		}
 	}
 	sub, err := h.cfg.Session.Subscribe(fromSeq)
 	if err != nil {
@@ -122,38 +149,75 @@ func (h *host) runWSSLeg(ctx context.Context, conn *websocket.Conn, cl hostClaim
 	readerErr := make(chan error, 1)
 	go func() { readerErr <- h.wssReadLoop(legCtx, leg, authorityAt) }()
 
-	select {
-	case <-ctx.Done():
-		return res, ctx.Err()
-	case err := <-readerErr:
-		return res, err
-	case <-pumpDone:
-		// The subscription ended. If Exit was delivered, hold the connection for
-		// the bounded final-screen window (§ 12.2); otherwise it is a transient
-		// end (Close/ring end) → reconnect.
-		if _, ok := h.cfg.Session.Exit(); !ok {
-			return res, errors.New("attachclient: subscription ended before Exit")
+	// Recovery: a fresh full Snapshot follows the declared gap. Pre-Exit it is
+	// seq-bearing and rides the subscription just opened; post-Exit it goes
+	// out directly. Then the relay has RingRecoveryWindow to acknowledge.
+	var recoveryDeadline <-chan time.Time
+	if recovering {
+		snap, inStream, err := h.cfg.Session.EmitSnapshot()
+		if err != nil {
+			return res, fmt.Errorf("attachclient: emitting ring-recovery snapshot: %w", err)
 		}
-		res.exitDelivered = true
-		deadline := exitDeadline
-		if deadline.IsZero() {
-			deadline = h.now().Add(h.cfg.FinalScreenWindow)
+		if !inStream {
+			if err := leg.write(legCtx, snap.Encode()); err != nil {
+				return res, fmt.Errorf("attachclient: writing ring-recovery snapshot: %w", err)
+			}
 		}
-		res.windowDeadline = deadline
+		t := time.NewTimer(h.cfg.RingRecoveryWindow)
+		defer t.Stop()
+		recoveryDeadline = t.C
+	}
 
-		timer := time.NewTimer(time.Until(deadline))
-		defer timer.Stop()
+	for {
 		select {
 		case <-ctx.Done():
 			return res, ctx.Err()
 		case err := <-readerErr:
-			// Dropped mid-window → reconnect to serve the remaining window.
 			return res, err
-		case <-timer.C:
-			_ = conn.Close(websocket.StatusNormalClosure, "final-screen window elapsed")
-			res.windowServed = true
-			return res, nil
+		case <-acked:
+			h.recoveryAcked()
+			acked, recoveryDeadline = nil, nil
+		case <-recoveryDeadline:
+			_ = conn.Close(websocket.StatusTryAgainLater, "ring recovery not acknowledged")
+			return res, fmt.Errorf("%w (window %s)", errRecoveryUnacked, h.cfg.RingRecoveryWindow)
+		case <-pumpDone:
+			return h.serveWSSFinalWindow(ctx, conn, res, readerErr, exitDeadline)
 		}
+	}
+}
+
+// serveWSSFinalWindow runs once the subscription ended. If Exit was delivered
+// it holds the connection for the bounded final-screen window (§ 12.2);
+// otherwise it is a transient end (Close/ring end) → reconnect.
+func (h *host) serveWSSFinalWindow(
+	ctx context.Context,
+	conn *websocket.Conn,
+	res attemptResult,
+	readerErr <-chan error,
+	exitDeadline time.Time,
+) (attemptResult, error) {
+	if _, ok := h.cfg.Session.Exit(); !ok {
+		return res, errors.New("attachclient: subscription ended before Exit")
+	}
+	res.exitDelivered = true
+	deadline := exitDeadline
+	if deadline.IsZero() {
+		deadline = h.now().Add(h.cfg.FinalScreenWindow)
+	}
+	res.windowDeadline = deadline
+
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return res, ctx.Err()
+	case err := <-readerErr:
+		// Dropped mid-window → reconnect to serve the remaining window.
+		return res, err
+	case <-timer.C:
+		_ = conn.Close(websocket.StatusNormalClosure, "final-screen window elapsed")
+		res.windowServed = true
+		return res, nil
 	}
 }
 

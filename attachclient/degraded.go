@@ -178,8 +178,9 @@ func (h *host) httpClient() *http.Client {
 // frames as POST batches, answers snapshot_request via the outOfSeq array, and
 // periodically probes WSS for upgrade-back. Returns errUpgraded when WSS is
 // reachable again, ErrEpochStale on a stale-epoch reject, a *RelayRingMissError
-// when the relay (or our own retained ring) has lost history — RESET-AND-RETRY,
-// never terminal — or a transient error otherwise.
+// when the relay (or our own retained ring) has lost history — ring recovery,
+// never terminal — errRecoveryUnacked when a recovery attempt's Snapshot was
+// not acked within RingRecoveryWindow, or a transient error otherwise.
 func (h *host) runDegraded(ctx context.Context, tok string, cl hostClaims, exitDeadline time.Time) (attemptResult, error) {
 	var res attemptResult
 
@@ -215,10 +216,27 @@ func (h *host) runDegraded(ctx context.Context, tok string, cl hostClaims, exitD
 	upgradeCh := make(chan error, 1)
 	go h.upgradeProbe(legCtx, tokH, upgradeCh)
 
+	// A ring-recovery attempt (recovery.go) subscribes at the current stream
+	// head and declares everything the relay lost up to it: the subscribe
+	// control carries gapFrom/gapTo, and the first frame batch carries the
+	// § 14 gapFrom so the relay accepts the jump instead of rewinding.
+	recovering := h.recovery != nil
+	var (
+		gap     *seqGap
+		fromSeq attachwire.HostSeq
+	)
+	if recovering {
+		_, head, herr := h.cfg.Session.Snapshot()
+		if herr != nil {
+			return res, fmt.Errorf("attachclient: reading stream head for ring recovery: %w", herr)
+		}
+		fromSeq, gap = head, h.recoveryGap(head)
+	}
+
 	// Announce the host leg with a subscribe control in the first batch's
 	// outOfSeq (§ 14: host Control rides outOfSeq). Binding also happened on the
 	// SSE GET, so a failure here is non-fatal.
-	if subFrame, serr := buildHostSubscribe(cl, continuationSchemas(h.continuationSource())...); serr == nil {
+	if subFrame, serr := buildHostSubscribe(cl, gap, continuationSchemas(h.continuationSource())...); serr == nil {
 		batch := attachwire.HostFrameBatch{
 			BatchID:  newBatchID(),
 			OutOfSeq: []string{attachwire.EncodeFrameBase64(subFrame)},
@@ -230,9 +248,10 @@ func (h *host) runDegraded(ctx context.Context, tok string, cl hostClaims, exitD
 
 	// Begin streaming: Subscribe per the reconnect discipline; lastAck starts at
 	// the fromSeq (the relay corrects it via a 409 if its ack differs).
-	fromSeq, err := h.subscribeFromSeq()
-	if err != nil {
-		return res, fmt.Errorf("attachclient: resolving reconnect head: %w", err)
+	if !recovering {
+		if fromSeq, err = h.subscribeFromSeq(); err != nil {
+			return res, fmt.Errorf("attachclient: resolving reconnect head: %w", err)
+		}
 	}
 	sub, err := h.cfg.Session.Subscribe(fromSeq)
 	if err != nil {
@@ -244,10 +263,56 @@ func (h *host) runDegraded(ctx context.Context, tok string, cl hostClaims, exitD
 	lastAck := int64(fromSeq) //nolint:gosec // G115: host seq lives in the protocol varint domain
 	frames := sub.Frames()
 
+	// Recovery: a fresh full Snapshot follows the declared gap, and the relay
+	// acknowledges by acking it (a 200 whose ackSeq covers the Snapshot) within
+	// RingRecoveryWindow. gapFrom rides every frame batch until one is accepted.
+	var (
+		gapFrom          *int64
+		ackTarget        int64
+		postExitRecovery bool
+		recoveryDeadline <-chan time.Time
+	)
+	if recovering {
+		snap, inStream, serr := h.cfg.Session.EmitSnapshot()
+		if serr != nil {
+			return res, fmt.Errorf("attachclient: emitting ring-recovery snapshot: %w", serr)
+		}
+		gapFrom = int64Pointer(uint64(lastAck) + 1) //nolint:gosec // G115: lastAck is a non-negative host seq
+		ackTarget = lastAck
+		if inStream {
+			ackTarget = int64(snap.Seq) //nolint:gosec // G115: host seq lives in the protocol varint domain
+		} else {
+			// Post-Exit: the final screen is out-of-namespace and rides
+			// outOfSeq; the 200 for that batch is the acknowledgement.
+			postExitRecovery = true
+			select {
+			case outCh <- snap:
+			case <-legCtx.Done():
+				return res, legCtx.Err()
+			}
+		}
+		t := time.NewTimer(h.cfg.RingRecoveryWindow)
+		defer t.Stop()
+		recoveryDeadline = t.C
+	}
+	// lastRewind is the ack of the previous 409 with no 200 since. A second
+	// 409 at the same ack rejects a batch that started exactly at ack+1, so
+	// the relay cannot place this stream however often we rewind: an
+	// unrecoverable rewind, handled as a ring miss.
+	lastRewind := int64(-1)
+	noteAck := func(ack int64) {
+		if recoveryDeadline != nil && ack >= ackTarget {
+			h.recoveryAcked()
+			recoveryDeadline = nil
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return res, ctx.Err()
+		case <-recoveryDeadline:
+			return res, fmt.Errorf("%w (window %s)", errRecoveryUnacked, h.cfg.RingRecoveryWindow)
 		case derr := <-downErr:
 			return res, fmt.Errorf("attachclient: degraded SSE-down: %w", derr)
 		case upgradeResult := <-upgradeCh:
@@ -260,8 +325,12 @@ func (h *host) runDegraded(ctx context.Context, tok string, cl hostClaims, exitD
 				BatchID:  newBatchID(),
 				OutOfSeq: append([]string{attachwire.EncodeFrameBase64(oof)}, encodeFrames(drainFrames(outCh, maxDegradedBatch))...),
 			}
-			if _, _, perr := h.postHostBatch(legCtx, postURL, tokH, batch); perr != nil {
+			_, outcome, perr := h.postHostBatch(legCtx, postURL, tokH, batch)
+			if perr != nil {
 				return res, perr
+			}
+			if outcome == postOK && postExitRecovery {
+				noteAck(ackTarget)
 			}
 		case f, ok := <-frames:
 			if !ok {
@@ -282,25 +351,47 @@ func (h *host) runDegraded(ctx context.Context, tok string, cl hostClaims, exitD
 				return res, werr
 			}
 			batch := h.collectHostBatch(f, frames, outCh, lastAck)
+			batch.GapFrom = gapFrom
 			ack, outcome, perr := h.postHostBatch(legCtx, postURL, tokH, batch)
 			switch outcome {
 			case postOK:
-				lastAck = ack
+				lastAck, gapFrom, lastRewind = ack, nil, -1
+				noteAck(ack)
 			case postRewind:
+				if ack == lastRewind {
+					return res, &RelayRingMissError{
+						Code:    attachwire.CodeRingMiss,
+						Message: fmt.Sprintf("relay rejected a contiguous batch after rewinding to ack=%d", ack),
+						GapFrom: uint64(ack) + 1, //nolint:gosec // G115: ack is a non-negative host seq
+					}
+				}
+				lastRewind = ack
+				if gapFrom != nil {
+					// The relay rejected the declared gap (§ 14: a relay that does
+					// not honor gapFrom rejects per the contiguity rule). This
+					// recovery attempt failed; RunHost backs off and retries.
+					return res, &RelayRingMissError{
+						Code:    attachwire.CodeRingMiss,
+						Message: fmt.Sprintf("relay rejected the declared gap at seq %d (ack=%d)", *gapFrom, ack),
+						GapFrom: uint64(ack) + 1, //nolint:gosec // G115: ack is a non-negative host seq
+					}
+				}
 				// 409: the relay wants firstSeq == ack+1. Re-Subscribe(ack) and
 				// resend from the ring (§ 14). If our OWN retained ring can't
 				// satisfy that ack either (e.g. the relay restarted and its ack
 				// regressed below what we still hold), we lost the frames just as
 				// surely as the relay did — that is a ring miss by definition, and
-				// §13 makes ring misses RESET-AND-RETRY, never terminal: abandon
-				// this attempt and let the top-level loop re-attach fresh (fromSeq
-				// 0, no resume position) rather than fail the session.
+				// §13 makes ring misses never terminal: abandon this attempt and
+				// let the top-level loop run a ring recovery that declares
+				// ack+1..head as a gap (the § 14 gapFrom self-heal) rather than
+				// fail the session.
 				_ = sub.Close()
 				ns, err := h.cfg.Session.Subscribe(attachwire.HostSeq(ack)) //nolint:gosec // G115: ack is a non-negative host seq
 				if err != nil {
 					return res, &RelayRingMissError{
 						Code:    attachwire.CodeRingMiss,
 						Message: fmt.Sprintf("degraded rewind past local ring at ack=%d: %v", ack, err),
+						GapFrom: uint64(ack) + 1, //nolint:gosec // G115: ack is a non-negative host seq
 					}
 				}
 				sub, lastAck, frames = ns, ack, ns.Frames()

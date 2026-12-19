@@ -414,6 +414,19 @@ func (r *Runner) dispatchInteractive(
 			Kill: func(kctx context.Context, _, _ string) error {
 				return handle.Stop(kctx)
 			},
+			// Attach health (relay ring-state loss and its bounded recovery)
+			// lands in the session's step, so a session the relay cannot
+			// currently show reads "attach-degraded" in the host watch instead
+			// of only a periodic log line. The client rate-limits reports; the
+			// step is left alone once the PTY has exited.
+			OnStatus: func(st attachclient.AttachStatus) {
+				select {
+				case <-isess.Done():
+					return
+				default:
+				}
+				r.markInteractiveStep(worktreePath, qw.SessionID, attachStatusStep(st))
+			},
 			Logger: r.logger,
 		}
 		go func() { attachDone <- attachclient.RunHost(attachCtx, hostCfg) }()
@@ -662,6 +675,16 @@ func (r *Runner) finishInteractiveOwnershipLoss(
 	r.markInteractiveStep(worktreePath, qw.SessionID, "stopped")
 	usage.applyTo(res)
 	return res, heartbeat.ErrLostOwnership
+}
+
+// attachStatusStep maps an attach-health report onto the session step:
+// "running" while the relay holds the stream, "attach-recovering" /
+// "attach-degraded" while it does not.
+func attachStatusStep(st attachclient.AttachStatus) string {
+	if st.State == attachclient.AttachLive {
+		return "running"
+	}
+	return "attach-" + string(st.State)
 }
 
 // markInteractiveStep advances the session's on-disk CurrentStep on the

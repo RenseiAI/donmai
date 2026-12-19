@@ -19,8 +19,8 @@ import (
 //   - ErrEpochStale → RunHost validates current grant authority against the
 //     immutable local PTY epoch and applies finite same-epoch recovery;
 //   - *RelayStopError → terminal, RunHost stops;
-//   - *RelayRingMissError → RESET-AND-RETRY: never terminal (§13), the
-//     reconnect loop drops the local resume position and re-attaches fresh;
+//   - *RelayRingMissError → never terminal (§13): the reconnect loop runs a
+//     bounded ring recovery (declared gap + fresh snapshot, recovery.go);
 //   - *RelayRestartingError → the relay announced a PLANNED restart: never
 //     terminal, the reconnect loop waits out the named redial floor and dials
 //     the replacement;
@@ -111,6 +111,12 @@ func (h *host) handleControl(ctx context.Context, msg attachwire.ControlMessage)
 				upload.start(ctx, *m.Continuation)
 			}
 		}
+		if ch := h.snapshotRequested.Load(); ch != nil {
+			select {
+			case *ch <- struct{}{}:
+			default:
+			}
+		}
 		if inStream {
 			// Pre-Exit: the snapshot is seq-bearing and rides the subscription —
 			// nothing to transmit directly.
@@ -142,7 +148,7 @@ func (h *host) handleControl(ctx context.Context, msg attachwire.ControlMessage)
 			return nil, relayRestartControl(m)
 		case m.Code == attachwire.CodeRingMiss:
 			// §13: the relay lost its ring/room history (the designed relay-
-			// restart repair path is always safe) — RESET-AND-RETRY regardless
+			// restart repair path is always safe) — ring recovery regardless
 			// of the wire's retryable bit, never RelayStopError.
 			return nil, &RelayRingMissError{Code: m.Code, Message: m.Message}
 		case !m.Retryable:
