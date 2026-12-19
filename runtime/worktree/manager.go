@@ -259,6 +259,7 @@ type Manager struct {
 	publicationGitPath      string
 	envRunner               EnvCommandRunner
 	gitAuth                 GitAuth
+	mirrorProvider          MirrorProvider
 	baseFetchTimeout        time.Duration
 	delay                   time.Duration
 	credentialRetryDelays   []time.Duration
@@ -298,6 +299,21 @@ var baseFetchFlights = struct {
 	sync.Mutex
 	flights map[string]*baseFetchFlight
 }{flights: make(map[string]*baseFetchFlight)}
+
+// MirrorLease is an acquired read-only handle to a local bare mirror directory
+// used to seed a single-repository clone with --reference <Dir> --dissociate.
+// Release must be invoked once the clone and any follow-up fetch complete.
+type MirrorLease struct {
+	Dir     string
+	Release func()
+}
+
+// MirrorProvider acquires a local bare mirror lease for a single-repository
+// clone remote. Returning ok=false degrades cleanly to a plain clone without
+// failing provisioning.
+type MirrorProvider interface {
+	Acquire(ctx context.Context, sessionID, remote string) (lease MirrorLease, ok bool)
+}
 
 // ProvisionHook is a test/fault-injection seam at durable crash boundaries.
 type ProvisionHook func(stage string, acquisition workarea.AcquisitionRecord) error
@@ -391,6 +407,11 @@ type Options struct {
 	LifecycleHook func(stage string)
 	// BaseFetchTimeout bounds refreshing a base ref. Zero uses one minute.
 	BaseFetchTimeout time.Duration
+	// MirrorProvider, when non-nil, seeds single-repository StrategyClone
+	// provisions from a local bare mirror using --reference <dir> --dissociate
+	// and releases the lease once provisioning finishes. Nil preserves plain
+	// clones.
+	MirrorProvider MirrorProvider
 }
 
 // NewManager returns a Manager configured by opts.
@@ -467,6 +488,7 @@ func NewManager(opts Options) (*Manager, error) {
 		publicationGitPath:      publicationGitPath,
 		envRunner:               envRunner,
 		gitAuth:                 opts.GitAuth,
+		mirrorProvider:          opts.MirrorProvider,
 		baseFetchTimeout:        baseFetchTimeout,
 		delay:                   delay,
 		credentialRetryDelays:   opts.CredentialPropagationRetryDelays,
@@ -1820,7 +1842,9 @@ func (m *Manager) provisionLayoutOnce(
 	branchBaseSHA string,
 ) (paths map[string]string, skipped []string, acquisition workarea.AcquisitionRecord, resultErr error) {
 	if declaration == nil {
-		if err := m.provisionOnceWithReference(ctx, layout.Repository.String(), spec, "", branchBaseSHA); err != nil {
+		refPath, releaseMirror := m.acquireSingleRepoMirror(ctx, spec)
+		defer releaseMirror()
+		if err := m.provisionOnceWithReference(ctx, layout.Repository.String(), spec, refPath, branchBaseSHA); err != nil {
 			return nil, nil, workarea.AcquisitionRecord{}, err
 		}
 		paths = make(map[string]string, 1)
@@ -2007,9 +2031,33 @@ func skippableDeclaredRepository(repository workarea.NormalizedRepository, decla
 	return repository.Role == workarea.RepositoryRoleContext && repository.Authority == workarea.RepositoryReadOnly
 }
 
+// acquireSingleRepoMirror requests a local bare mirror lease for a
+// single-repository StrategyClone. On any unavailability it degrades cleanly
+// to an empty reference path and a no-op release function.
+func (m *Manager) acquireSingleRepoMirror(ctx context.Context, spec ProvisionSpec) (string, func()) {
+	if spec.Strategy != StrategyClone || spec.RepoURL == "" || m.mirrorProvider == nil {
+		return "", func() {}
+	}
+	lease, ok := m.mirrorProvider.Acquire(ctx, spec.SessionID, spec.RepoURL)
+	if !ok || lease.Dir == "" {
+		if lease.Release != nil {
+			lease.Release()
+		}
+		return "", func() {}
+	}
+	rel := lease.Release
+	if rel == nil {
+		rel = func() {}
+	}
+	var once sync.Once
+	return lease.Dir, func() { once.Do(rel) }
+}
+
 // provisionOnce performs one materialization attempt for spec.Strategy.
 func (m *Manager) provisionOnce(ctx context.Context, dst string, spec ProvisionSpec) error {
-	return m.provisionOnceWithReference(ctx, dst, spec, "", "")
+	refPath, releaseMirror := m.acquireSingleRepoMirror(ctx, spec)
+	defer releaseMirror()
+	return m.provisionOnceWithReference(ctx, dst, spec, refPath, "")
 }
 
 type baseFetchInfo struct {
@@ -2220,29 +2268,43 @@ func (m *Manager) provisionOnceWithReference(ctx context.Context, dst string, sp
 				cloneURL = clean
 			}
 		}
-		args := []string{"clone"}
-		if referencePath != "" {
-			args = append(args, "--reference", referencePath, "--dissociate")
-		}
-		if len(spec.SparsePaths) > 0 {
-			args = append(args, "--filter=blob:none", "--sparse")
-		}
-		if spec.Branch != "" {
-			args = append(args, "--branch", spec.Branch)
-		}
-		args = append(args, cloneURL, dst)
-		cloneArgs := append([]string(nil), args...)
-		out, err := m.runRemoteWithCredentialRetry(ctx, spec.SessionID, "clone", m.credentialPropagationDelays(), func() ([]byte, error) {
-			// A failed clone can leave a partial destination behind; remove
-			// it before the next attempt so the retry starts from a clean
-			// directory instead of failing on "already exists".
-			_ = os.RemoveAll(dst)
-			out, err := m.runGit(ctx, spec.RepoURL, cloneArgs...)
-			if err != nil && isCredentialPropagationError(out) {
-				err = fmt.Errorf("%w: %w (%s)", ErrCredentialPropagation, err, strings.TrimSpace(string(out)))
+		buildCloneArgs := func(ref string) []string {
+			args := []string{"clone"}
+			if ref != "" {
+				args = append(args, "--reference", ref, "--dissociate")
 			}
-			return out, err
-		})
+			if len(spec.SparsePaths) > 0 {
+				args = append(args, "--filter=blob:none", "--sparse")
+			}
+			if spec.Branch != "" {
+				args = append(args, "--branch", spec.Branch)
+			}
+			args = append(args, cloneURL, dst)
+			return args
+		}
+		runClone := func(ref string) ([]byte, error) {
+			cloneArgs := buildCloneArgs(ref)
+			return m.runRemoteWithCredentialRetry(ctx, spec.SessionID, "clone", m.credentialPropagationDelays(), func() ([]byte, error) {
+				// A failed clone can leave a partial destination behind; remove
+				// it before the next attempt so the retry starts from a clean
+				// directory instead of failing on "already exists".
+				_ = os.RemoveAll(dst)
+				out, err := m.runGit(ctx, spec.RepoURL, cloneArgs...)
+				if err != nil && isCredentialPropagationError(out) {
+					err = fmt.Errorf("%w: %w (%s)", ErrCredentialPropagation, err, strings.TrimSpace(string(out)))
+				}
+				return out, err
+			})
+		}
+		out, err := runClone(referencePath)
+		if err != nil && referencePath != "" && ctx.Err() == nil {
+			// Any mirror failure (missing reference path mid-clone, corrupt or
+			// stale mirror, verification failure) degrades cleanly to a plain
+			// clone without failing the launch.
+			m.logger.Warn("reference clone failed; degrading to plain clone",
+				"sessionId", spec.SessionID, "err", err)
+			out, err = runClone("")
+		}
 		if err != nil {
 			return fmt.Errorf("git clone: %w (%s)", err, strings.TrimSpace(string(out)))
 		}

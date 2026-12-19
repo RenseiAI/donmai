@@ -108,8 +108,8 @@ func TestRepoKeeperSettings_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if !cfg.RepoKeeper.Enabled {
-		t.Error("Enabled = false, want true")
+	if cfg.RepoKeeper.Enabled == nil || !*cfg.RepoKeeper.Enabled {
+		t.Error("Enabled = false/nil, want explicit true")
 	}
 	if cfg.RepoKeeper.MaxDiskGb != 5 {
 		t.Errorf("MaxDiskGb = %d, want 5", cfg.RepoKeeper.MaxDiskGb)
@@ -143,20 +143,24 @@ func TestRepoKeeperSettings_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig(reload): %v", err)
 	}
-	if reloaded.RepoKeeper != cfg.RepoKeeper {
+	if reloaded.RepoKeeper.Enabled == nil || *reloaded.RepoKeeper.Enabled != *cfg.RepoKeeper.Enabled ||
+		reloaded.RepoKeeper.MaxDiskGb != cfg.RepoKeeper.MaxDiskGb ||
+		reloaded.RepoKeeper.FetchIntervalSeconds != cfg.RepoKeeper.FetchIntervalSeconds ||
+		reloaded.RepoKeeper.AuthorizationWindowSeconds != cfg.RepoKeeper.AuthorizationWindowSeconds {
 		t.Errorf("reload repoKeeper = %+v, want %+v", reloaded.RepoKeeper, cfg.RepoKeeper)
 	}
 }
 
-// TestRepoKeeperSettings_Defaults proves the zero config keeps the keeper off
-// and resolves the documented default intervals.
+// TestRepoKeeperSettings_Defaults proves the keeper defaults to enabled when
+// repoKeeper is unset, disables when repoKeeper.enabled is explicitly false,
+// and preserves explicit false across WriteConfig -> LoadConfig rewrites.
 func TestRepoKeeperSettings_Defaults(t *testing.T) {
 	t.Parallel()
 
-	var cfg Config
-	settings := cfg.EffectiveRepoKeeperSettings()
-	if settings.Enabled {
-		t.Error("zero config must keep the keeper disabled")
+	var zero Config
+	settings := zero.EffectiveRepoKeeperSettings()
+	if !settings.Enabled {
+		t.Error("zero config must default the keeper to enabled")
 	}
 	if settings.MaxBytes != 0 {
 		t.Errorf("MaxBytes = %d, want 0 (no limit)", settings.MaxBytes)
@@ -166,6 +170,73 @@ func TestRepoKeeperSettings_Defaults(t *testing.T) {
 	}
 	if settings.AuthorizationWindow != time.Duration(DefaultRepoKeeperAuthorizationWindowSeconds)*time.Second {
 		t.Errorf("AuthorizationWindow = %v, want default", settings.AuthorizationWindow)
+	}
+
+	tests := []struct {
+		name        string
+		stanza      string
+		wantEnabled bool
+		wantNil     bool
+	}{
+		{
+			name:        "unset stanza defaults to enabled",
+			stanza:      "",
+			wantEnabled: true,
+			wantNil:     true,
+		},
+		{
+			name:        "explicit false disables and survives rewrite",
+			stanza:      "repoKeeper:\n    enabled: false\n",
+			wantEnabled: false,
+			wantNil:     false,
+		},
+		{
+			name:        "explicit true enables and survives rewrite",
+			stanza:      "repoKeeper:\n    enabled: true\n",
+			wantEnabled: true,
+			wantNil:     false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			in := filepath.Join(dir, "in.yaml")
+			raw := "apiVersion: donmai.dev/v1\n" +
+				"kind: LocalDaemon\n" +
+				"machine:\n    id: keeper-default-test\n" +
+				"capacity:\n    maxConcurrentSessions: 2\n" +
+				"orchestrator:\n    url: http://127.0.0.1:1\n" +
+				"autoUpdate:\n    channel: stable\n    schedule: nightly\n    drainTimeoutSeconds: 600\n" +
+				tc.stanza
+			if err := os.WriteFile(in, []byte(raw), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			cfg, err := LoadConfig(in)
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if got := cfg.EffectiveRepoKeeperSettings().Enabled; got != tc.wantEnabled {
+				t.Fatalf("EffectiveRepoKeeperSettings().Enabled = %v, want %v", got, tc.wantEnabled)
+			}
+			if (cfg.RepoKeeper.Enabled == nil) != tc.wantNil {
+				t.Fatalf("Enabled == nil is %v, want %v", cfg.RepoKeeper.Enabled == nil, tc.wantNil)
+			}
+			out := filepath.Join(dir, "out.yaml")
+			if err := WriteConfig(out, cfg); err != nil {
+				t.Fatalf("WriteConfig: %v", err)
+			}
+			reloaded, err := LoadConfig(out)
+			if err != nil {
+				t.Fatalf("LoadConfig(reload): %v", err)
+			}
+			if got := reloaded.EffectiveRepoKeeperSettings().Enabled; got != tc.wantEnabled {
+				t.Fatalf("reloaded EffectiveRepoKeeperSettings().Enabled = %v, want %v", got, tc.wantEnabled)
+			}
+			if (reloaded.RepoKeeper.Enabled == nil) != tc.wantNil {
+				t.Fatalf("reloaded Enabled == nil is %v, want %v", reloaded.RepoKeeper.Enabled == nil, tc.wantNil)
+			}
+		})
 	}
 }
 
@@ -196,10 +267,37 @@ func TestRepoKeeperSettings_RejectsNegative(t *testing.T) {
 	}
 }
 
-// TestRepoKeeper_DisabledCreatesNothing drives the production Start path with
-// the keeper disabled and proves nothing is created under repo-keeper/.
-func TestRepoKeeper_DisabledCreatesNothing(t *testing.T) {
+// TestRepoKeeper_EnabledByDefault verifies B-1: with no repoKeeper stanza in
+// daemon.yaml, Start constructs and reconciles the keeper so it is ready.
+func TestRepoKeeper_EnabledByDefault(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	d, _, cleanup := mustStartDaemon(t)
+	defer cleanup()
+
+	if d.RepoKeeper() == nil {
+		t.Fatal("RepoKeeper() = nil with no repoKeeper stanza in config, want constructed keeper")
+	}
+	if !d.RepoKeeper().Ready() {
+		t.Error("RepoKeeper().Ready() = false after Start, want true")
+	}
+}
+
+// TestRepoKeeper_DisabledCreatesNothing drives the production Start path with
+// repoKeeper.enabled explicitly set to false and proves nothing is created
+// under repo-keeper/ and the keeper is not constructed (B-2).
+func TestRepoKeeper_DisabledCreatesNothing(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	disabled := false
+	d, _, cleanup := mustStartDaemonWith(t, func(opts *Options) {
+		cfg, err := LoadConfig(opts.ConfigPath)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		cfg.RepoKeeper.Enabled = &disabled
+		if err := WriteConfig(opts.ConfigPath, cfg); err != nil {
+			t.Fatalf("WriteConfig: %v", err)
+		}
+	})
 	defer cleanup()
 
 	root := repoKeeperRoot()
@@ -225,8 +323,9 @@ func TestRepoKeeper_ProductionLayoutUnderStateHome(t *testing.T) {
 	root := repoKeeperRoot()
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 
+	enabled := true
 	cfg := DefaultConfig()
-	cfg.RepoKeeper.Enabled = true
+	cfg.RepoKeeper.Enabled = &enabled
 	d := New(Options{})
 	d.config = cfg
 	k := d.repoKeeperFor(filepath.Join(filepath.Dir(root), "worktrees"))
@@ -550,16 +649,26 @@ func TestServer_RepoKeeperSetKeys(t *testing.T) {
 			t.Errorf("%s message %q does not say a restart is needed", key, resp.Message)
 		}
 	}
-	if !d.config.RepoKeeper.Enabled || d.config.RepoKeeper.MaxDiskGb != 5 ||
+	if d.config.RepoKeeper.Enabled == nil || !*d.config.RepoKeeper.Enabled || d.config.RepoKeeper.MaxDiskGb != 5 ||
 		d.config.RepoKeeper.FetchIntervalSeconds != 45 || d.config.RepoKeeper.AuthorizationWindowSeconds != 120 {
 		t.Errorf("in-memory repoKeeper = %+v, want the set values", d.config.RepoKeeper)
 	}
 }
 
 // TestServer_Stats_RepoKeeperDisabledOmitsBlock proves the stats response
-// carries no keeper block while the keeper is disabled.
+// carries no keeper block while the keeper is explicitly disabled.
 func TestServer_Stats_RepoKeeperDisabledOmitsBlock(t *testing.T) {
-	_, srv, cleanup := mustStartDaemon(t)
+	disabled := false
+	_, srv, cleanup := mustStartDaemonWith(t, func(opts *Options) {
+		cfg, err := LoadConfig(opts.ConfigPath)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		cfg.RepoKeeper.Enabled = &disabled
+		if err := WriteConfig(opts.ConfigPath, cfg); err != nil {
+			t.Fatalf("WriteConfig: %v", err)
+		}
+	})
 	defer cleanup()
 
 	var resp afclient.DaemonStatsResponse
@@ -776,8 +885,8 @@ func TestServer_RepoKeeperEnabledRejectsOutOfRange(t *testing.T) {
 	if status != http.StatusBadRequest {
 		t.Fatalf("POST repoKeeper.enabled=2 -> %d, want 400", status)
 	}
-	if d.config.RepoKeeper.Enabled {
-		t.Error("repoKeeper.enabled=2 persisted as enabled, want refusal")
+	if d.config.RepoKeeper.Enabled != nil {
+		t.Errorf("repoKeeper.enabled=2 mutated config to %v, want nil (refusal)", *d.config.RepoKeeper.Enabled)
 	}
 }
 

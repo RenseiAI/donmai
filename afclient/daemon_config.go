@@ -163,8 +163,9 @@ type CapacityConfig struct {
 // RepoKeeperYAML is the in-memory representation of the daemon.yaml
 // `repoKeeper` block. Process-level: a change needs a drain-aware restart.
 type RepoKeeperYAML struct {
-	// Enabled gates keeper construction. Default off.
-	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Enabled gates keeper construction. Nil (absent) defaults to enabled;
+	// explicit false turns the keeper off and survives config rewrites.
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	// MaxDiskGb caps total mirror disk usage in GiB. 0 means no limit.
 	MaxDiskGb int64 `yaml:"maxDiskGb,omitempty" json:"maxDiskGb,omitempty"`
 	// FetchIntervalSeconds bounds how often a mirror is re-fetched.
@@ -172,6 +173,11 @@ type RepoKeeperYAML struct {
 	// AuthorizationWindowSeconds bounds how long a resolved authorization
 	// is honored.
 	AuthorizationWindowSeconds int64 `yaml:"authorizationWindowSeconds,omitempty" json:"authorizationWindowSeconds,omitempty"`
+}
+
+// IsEnabled reports the effective setting: on unless explicitly false.
+func (c RepoKeeperYAML) IsEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
 }
 
 // DaemonYAML is the in-memory representation of ~/.donmai/daemon.yaml.
