@@ -135,6 +135,15 @@ const (
 	// SessionOwnershipDirect means the session is a direct child of the daemon
 	// process and blocks planned daemon restarts while running.
 	SessionOwnershipDirect = "direct"
+
+	// SessionStatePreparingWorkspace is the daemon session state projected
+	// while a launching worker is cloning, fetching, adding a worktree, or
+	// running workspace setup commands before starting its harness.
+	SessionStatePreparingWorkspace = "preparing_workspace"
+
+	// SessionStatusReasonPreparingWorkspace is the operator-facing status
+	// reason paired with SessionStatePreparingWorkspace.
+	SessionStatusReasonPreparingWorkspace = "preparing workspace"
 )
 
 // Closed set of directOwnershipReason values recorded at launch selection time.
@@ -645,6 +654,27 @@ type DaemonSessionHandle struct {
 	// DirectOwnershipReason is the closed reason a direct-owned session took
 	// the direct path at launch. Empty for shim-owned sessions.
 	DirectOwnershipReason string `json:"directOwnershipReason,omitempty"`
+
+	// StatusReason is an optional human-readable reason qualifying State
+	// (for example "preparing workspace" while cloning or running setup).
+	// Absent against older daemons.
+	StatusReason string `json:"statusReason,omitempty"`
+
+	// WorkspacePrep carries bounded live workspace-preparation progress while
+	// State is SessionStatePreparingWorkspace. Nil otherwise or against older
+	// daemons.
+	WorkspacePrep *DaemonSessionWorkspacePrepStatus `json:"workspacePrep,omitempty"`
+}
+
+// DaemonSessionWorkspacePrepStatus carries bounded live workspace-preparation
+// progress projected on a launching session handle.
+type DaemonSessionWorkspacePrepStatus struct {
+	Phase          string `json:"phase,omitempty"`
+	Detail         string `json:"detail,omitempty"`
+	ProgressSeq    uint64 `json:"progressSeq,omitempty"`
+	BytesObserved  uint64 `json:"bytesObserved,omitempty"`
+	StartedAt      string `json:"startedAt,omitempty"`
+	LastProgressAt string `json:"lastProgressAt,omitempty"`
 }
 
 // ── DaemonClient ─────────────────────────────────────────────────────────────

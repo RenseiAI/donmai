@@ -90,8 +90,10 @@ func (m *Manager) fetchPullRequestHead(ctx context.Context, dst string, spec Pro
 	localRef := pr.ResolvedLocalRef()
 	remoteRef := pr.RemoteHeadRef()
 
+	observer := m.progressObserverFor(spec)
 	fetchOut, fetchErr := m.runRemoteWithCredentialRetry(ctx, spec.SessionID, "fetch", m.credentialPropagationDelays(), func() ([]byte, error) {
-		out, err := m.runGit(ctx, spec.RepoURL, "-C", dst, "fetch", "--no-tags", originRemote,
+		out, err := m.runGitWithProgress(ctx, spec.RepoURL, ProgressPhaseFetch, true, observer,
+			"-C", dst, "fetch", "--no-tags", originRemote,
 			"+"+remoteRef+":"+localRef)
 		if err != nil && isCredentialPropagationError(out) {
 			err = fmt.Errorf("%w: %w (%s)", ErrCredentialPropagation, err, strings.TrimSpace(string(out)))

@@ -450,10 +450,25 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.launchTimeout())
 	defer cancel()
 
+	d.registerLaunchingShim(id, launch.ProcessEpoch, spec, project, workarea, layout.Root.String(), started.PID)
+	defer d.unregisterLaunchingShim(id, launch.ProcessEpoch)
+	defer func() {
+		if removeErr := registry.RemoveWorkspacePrep(id, launch.ProcessEpoch); removeErr != nil {
+			slog.Warn("session shim: remove workspace prep sidecar",
+				"session", id.String(), "error", removeErr)
+		}
+	}()
+
 	launchProcess := d.shimLaunchProcessControl(started)
 	rec, err := awaitShimRecord(ctx, shimDiscoveryWait{
 		registry: registry, id: id, launch: launch, started: started,
-		process: launchProcess, liveBound: cfg.liveDiscoveryTimeout(),
+		process:        launchProcess,
+		liveBound:      cfg.liveDiscoveryTimeout(),
+		prepStallBound: cfg.workspacePrepStallTimeout(),
+		prepMaxBound:   cfg.workspacePrepMaxTimeout(),
+		onPrepUpdate: func(prep *sessionshim.WorkspacePrepRecord) {
+			d.updateLaunchingShimPrep(id, launch.ProcessEpoch, prep)
+		},
 	})
 	if err != nil {
 		// The shim never announced itself — through the ordinary wait, the
@@ -461,7 +476,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 		// while the launched process is alive. Nothing is adopted and nothing is
 		// counted.
 		slog.Error("session shim: launched worker never published a discovery record",
-			"session", id.String(), "pid", started.PID, "error", err)
+			"session", id.String(), "pid", started.PID, "reason", shimDiscoveryAbandonReason(err), "error", err)
 		if errors.Is(err, errShimDiscoveryAbandonedLiveProcess) {
 			// The process this daemon started is STILL RUNNING and can never be
 			// adopted — the launch never reached trackLaunchedShim, and a worker
@@ -2167,6 +2182,7 @@ func awaitShimRecord(ctx context.Context, wait shimDiscoveryWait) (sessionshim.R
 	// once-per-launch state, and a value copy per phase would reset it.
 	w := &wait
 	start := time.Now()
+	tracker := &shimPrepTracker{}
 	ticker := time.NewTicker(shimRecordPollInterval)
 	defer ticker.Stop()
 	var lastErr error
@@ -2178,10 +2194,13 @@ func awaitShimRecord(ctx context.Context, wait shimDiscoveryWait) (sessionshim.R
 		lastErr = err
 		select {
 		case <-ctx.Done():
-			if rec, ok := awaitShimRecordPostDeadlineGrace(w.registry, w.id, w.launch, w.started); ok {
-				return rec, nil
+			tracker.poll(w, time.Now())
+			if !tracker.inProgress() {
+				if rec, ok := awaitShimRecordPostDeadlineGrace(w.registry, w.id, w.launch, w.started); ok {
+					return rec, nil
+				}
 			}
-			return w.awaitWhileProcessLives(ctx, start, lastErr)
+			return w.awaitWhileProcessLives(ctx, start, lastErr, tracker)
 		case <-ticker.C:
 			// A worker that has DIED cannot still be about to publish. Ending
 			// here rather than serving out the launch clock is the same rule the
@@ -2191,6 +2210,13 @@ func awaitShimRecord(ctx context.Context, wait shimDiscoveryWait) (sessionshim.R
 			if w.processIsGone() {
 				return sessionshim.Record{}, w.exitedError(lastErr)
 			}
+			now := time.Now()
+			tracker.poll(w, now)
+			if w.process != nil && w.liveBound > 0 {
+				if prepErr := w.checkPrepBounds(tracker, start, now); prepErr != nil {
+					return sessionshim.Record{}, prepErr
+				}
+			}
 		}
 	}
 }
@@ -2198,7 +2224,8 @@ func awaitShimRecord(ctx context.Context, wait shimDiscoveryWait) (sessionshim.R
 // shimDiscoveryWait is one launch's discovery wait: where to look for the
 // record, which incarnation would count as this launch's own, and — new with
 // shim-discovery-deadline-2026-09-02 — how to ask whether the launched process
-// is still alive, plus the longer bound that liveness buys.
+// is still alive, plus the longer bound that liveness buys and the workspace-
+// preparation progress bounds that exclude active clones/setup from liveBound.
 //
 // process and liveBound are BOTH optional, and a wait missing either keeps
 // exactly the pre-extension behaviour: no liveness knowledge means no basis for
@@ -2211,9 +2238,20 @@ type shimDiscoveryWait struct {
 	started  sessionshim.ProcessIdentity
 	process  shimLaunchProcess
 	// liveBound is the TOTAL discovery budget, measured from the start of the
-	// wait, for a launch whose process stays alive — not an extra budget added
-	// on top of the launch clock. See SessionShimConfig.liveDiscoveryTimeout.
+	// wait (or from workspace-preparation completion when preparation is
+	// reported), for a launch whose process stays alive — not an extra budget
+	// added on top of the launch clock. See SessionShimConfig.liveDiscoveryTimeout.
 	liveBound time.Duration
+	// prepStallBound bounds how long workspace preparation may run with zero
+	// new observed progress before the worker is reaped as stalled. Zero derives
+	// from liveBound.
+	prepStallBound time.Duration
+	// prepMaxBound bounds the total duration of workspace preparation even while
+	// progress keeps arriving. Zero uses defaultWorkspacePrepMaxTimeout.
+	prepMaxBound time.Duration
+	// onPrepUpdate is called whenever the launch's observed workspace-prep state
+	// advances or completes so the daemon can project "preparing workspace".
+	onPrepUpdate func(prep *sessionshim.WorkspacePrepRecord)
 	// probeErrorLogged makes the "could not probe the launched process" warning
 	// once-per-launch rather than once-per-poll. Owned by the single goroutine
 	// running the wait; never read after it returns.
@@ -2234,30 +2272,49 @@ var errShimDiscoveryAbandonedLiveProcess = errors.New("the launched process was 
 // the bounded post-deadline grace poll found nothing, so the only question left
 // is whether there is still a worker to wait FOR.
 //
-// Measured live under concurrent launch load: a worker whose harness bootstraps
-// slowly had published nothing 31s after spawn, the daemon gave up at its launch
-// bound — and the worker went on to run the whole prompt un-adopted. It was never
-// a launch that produced nothing; it was a launch given a budget sized for an
-// unloaded host. While the pid lives there is something to wait for, so this
-// keeps waiting to liveBound; when it dies there is not, so this ends at once.
+// Workspace preparation (clone, fetch, worktree add, setup commands) is
+// excluded from liveBound while real progress keeps arriving on the launch's
+// non-adoptable prep sidecar:
+//   - While preparing: only stall silence (prepStallBound) and the overall
+//     preparation ceiling (prepMaxBound) can reap the worker.
+//   - Once preparation finishes: liveBound starts counting from preparation
+//     completion.
+//   - Legacy workers that never emit a prep sidecar retain liveBound measured
+//     from spawn, byte-for-byte unchanged.
 func (w *shimDiscoveryWait) awaitWhileProcessLives(
 	ctx context.Context,
 	start time.Time,
 	lastErr error,
+	tracker *shimPrepTracker,
 ) (sessionshim.Record, error) {
-	deadline := start.Add(w.liveBound)
-	if w.process == nil || w.liveBound <= 0 || !time.Now().Before(deadline) {
+	if tracker == nil {
+		tracker = &shimPrepTracker{}
+	}
+	if w.process == nil || w.liveBound <= 0 {
+		return sessionshim.Record{}, fmt.Errorf("waiting for discovery record: %w (last read: %v)", ctx.Err(), lastErr)
+	}
+	now := time.Now()
+	tracker.poll(w, now)
+	if !tracker.seen && !now.Before(start.Add(w.liveBound)) {
 		return sessionshim.Record{}, fmt.Errorf("waiting for discovery record: %w (last read: %v)", ctx.Err(), lastErr)
 	}
 	if w.processIsGone() {
 		return sessionshim.Record{}, w.exitedError(lastErr)
 	}
-	// ONE line at the old bound, not one per poll: a slow bootstrap is visible in
-	// the log exactly where an operator used to see the give-up, and the launch
-	// that eventually adopts says so on its own.
+	if prepErr := w.checkPrepBounds(tracker, start, now); prepErr != nil {
+		return sessionshim.Record{}, prepErr
+	}
+	if tracker.completed && !now.Before(tracker.completedObservedAt.Add(w.liveBound)) {
+		return sessionshim.Record{}, w.postPrepTimeoutError(start, tracker, lastErr)
+	}
+	// ONE line at the old bound, not one per poll: a slow bootstrap or workspace
+	// preparation is visible in the log exactly where an operator used to see
+	// the give-up, and the launch that eventually adopts says so on its own.
 	slog.Warn("session shim: still waiting for the discovery record; pid alive "+
 		"(shim-discovery-deadline-2026-09-02)",
 		"session", w.id.String(), "pid", w.started.PID,
+		"preparingWorkspace", tracker.inProgress(),
+		"prepPhase", tracker.lastPhase,
 		"launchBoundElapsed", time.Since(start).String(), "liveBound", w.liveBound.String())
 	ticker := time.NewTicker(shimRecordPollInterval)
 	defer ticker.Stop()
@@ -2283,8 +2340,29 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 		default:
 			lastErr = err
 		}
-		if !time.Now().Before(deadline) {
-			return sessionshim.Record{}, w.abandonedLiveError(start, fmt.Sprintf("last read: %v", lastErr))
+		now = time.Now()
+		wasCompleted := tracker.completed
+		tracker.poll(w, now)
+		if !wasCompleted && tracker.completed && !tracker.completionLogged {
+			tracker.completionLogged = true
+			slog.Info("session shim: workspace preparation completed; starting discovery bound",
+				"session", w.id.String(), "pid", w.started.PID,
+				"prepElapsed", tracker.completedObservedAt.Sub(tracker.prepStartedAt).Round(time.Millisecond).String(),
+				"liveBound", w.liveBound.String())
+		}
+		switch {
+		case tracker.inProgress():
+			if prepErr := w.checkPrepBounds(tracker, start, now); prepErr != nil {
+				return sessionshim.Record{}, prepErr
+			}
+		case tracker.completed:
+			if !now.Before(tracker.completedObservedAt.Add(w.liveBound)) {
+				return sessionshim.Record{}, w.postPrepTimeoutError(start, tracker, lastErr)
+			}
+		default:
+			if !now.Before(start.Add(w.liveBound)) {
+				return sessionshim.Record{}, w.abandonedLiveError(start, fmt.Sprintf("last read: %v", lastErr))
+			}
 		}
 		<-ticker.C
 		if w.processIsGone() {
@@ -4629,6 +4707,17 @@ func (d *Daemon) sessionShimHandles() []SessionHandle {
 	// harnesses too: listing them keeps a pending host from reading as idle.
 	for _, id := range d.pendingSessionShimHoldsNotAdoptedLocked() {
 		out = append(out, d.heldSessionHandleLocked(id))
+	}
+	// In-flight launches currently preparing their workspace or awaiting
+	// discovery are projected so the UI shows "preparing workspace" instead of
+	// silence while a slow clone or setup runs.
+	for id, entry := range d.shims.launching {
+		if _, adopted := d.shims.adopted[id]; adopted {
+			continue
+		}
+		handle := entry.handle
+		handle.WorkspacePrep = cloneWorkspacePrepStatus(handle.WorkspacePrep)
+		out = append(out, handle)
 	}
 	d.shims.mu.RUnlock()
 

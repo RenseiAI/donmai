@@ -13,6 +13,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/kit"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
+	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 // DefaultDepsInstallTimeout bounds the whole post-acquire dependency
@@ -92,7 +93,10 @@ func (r *Runner) installSessionDependencies(ctx context.Context, qw QueuedWork, 
 	}
 	var execer kit.Execer = r.depsExecer
 	if execer == nil {
-		execer = depsInstallExecer{}
+		execer = depsInstallExecer{onProgress: r.setupProgressCallback(workspacePrepDetailDeps)}
+	}
+	if r.prepObserver != nil {
+		_ = r.prepObserver.Progress(sessionshim.WorkspacePrepPhaseSetup, 0, workspacePrepDetailDeps)
 	}
 	// Cancellation never authorizes more work: an already-expired
 	// install context reports timed_out for every detected ecosystem
@@ -286,10 +290,16 @@ const (
 
 // depsInstallOutput bounds memory even when a failing tool floods its pipes.
 // stdout and stderr share this writer, so os/exec serializes their writes.
-type depsInstallOutput struct{ data []byte }
+type depsInstallOutput struct {
+	data       []byte
+	onProgress func(bytesDelta int)
+}
 
 func (b *depsInstallOutput) Write(p []byte) (int, error) {
 	n := len(p)
+	if n > 0 && b.onProgress != nil {
+		b.onProgress(n)
+	}
 	remaining := depsInstallOutputLimit - len(b.data)
 	if len(p) > remaining {
 		p = p[:remaining]
@@ -298,9 +308,11 @@ func (b *depsInstallOutput) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-type depsInstallExecer struct{}
+type depsInstallExecer struct {
+	onProgress func(bytesDelta int)
+}
 
-func (depsInstallExecer) Exec(ctx context.Context, dir, command string, env map[string]string) (int, error) {
+func (e depsInstallExecer) Exec(ctx context.Context, dir, command string, env map[string]string) (int, error) {
 	// This seam accepts exactly the two runner-authored commands, never shell
 	// syntax or arbitrary commands derived from repository content.
 	var cmd *exec.Cmd
@@ -328,7 +340,7 @@ func (depsInstallExecer) Exec(ctx context.Context, dir, command string, env map[
 	// A descendant can escape the group while retaining an output pipe.
 	// Bound that wait as well as the direct child's lifetime.
 	cmd.WaitDelay = depsInstallKillGrace
-	var output depsInstallOutput
+	output := depsInstallOutput{onProgress: e.onProgress}
 	cmd.Stdout, cmd.Stderr = &output, &output
 	err := cmd.Run()
 	if err == nil {

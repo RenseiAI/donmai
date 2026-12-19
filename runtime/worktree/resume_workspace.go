@@ -284,8 +284,10 @@ func (m *Manager) fetchParentResumeBranch(ctx context.Context, parent string, sp
 		return fmt.Errorf("runtime/worktree: lock parent for resume branch fetch: %w", err)
 	}
 	defer fetchUnlock()
+	observer := m.progressObserverFor(spec)
 	out, err := m.runRemoteWithCredentialRetry(ctx, spec.SessionID, "fetch", m.credentialPropagationDelays(), func() ([]byte, error) {
-		out, err := m.runGit(ctx, spec.RepoURL, "-C", parent, "fetch", "--no-tags", originRemote, "--", refSpec)
+		out, err := m.runGitWithProgress(ctx, spec.RepoURL, ProgressPhaseFetch, true, observer,
+			"-C", parent, "fetch", "--no-tags", originRemote, "--", refSpec)
 		if err != nil && isCredentialPropagationError(out) {
 			err = fmt.Errorf("%w: %w (%s)", ErrCredentialPropagation, err, strings.TrimSpace(string(out)))
 		}
@@ -331,9 +333,11 @@ func (m *Manager) finalizeResumeWorkspace(ctx context.Context, dst string, spec 
 		return nil
 	}
 	if spec.Strategy == StrategyClone {
+		observer := m.progressObserverFor(spec)
 		refSpec := "+refs/heads/" + prep.checkoutBranch + ":refs/remotes/origin/" + prep.checkoutBranch
 		out, err := m.runRemoteWithCredentialRetry(ctx, spec.SessionID, "fetch", m.credentialPropagationDelays(), func() ([]byte, error) {
-			out, err := m.runGit(ctx, spec.RepoURL, "-C", dst, "fetch", "--no-tags", originRemote, "--", refSpec)
+			out, err := m.runGitWithProgress(ctx, spec.RepoURL, ProgressPhaseFetch, true, observer,
+				"-C", dst, "fetch", "--no-tags", originRemote, "--", refSpec)
 			if err != nil && isCredentialPropagationError(out) {
 				err = fmt.Errorf("%w: %w (%s)", ErrCredentialPropagation, err, strings.TrimSpace(string(out)))
 			}
@@ -356,7 +360,8 @@ func (m *Manager) finalizeResumeWorkspace(ctx context.Context, dst string, spec 
 			return fmt.Errorf("%w: fetched branch %q is at %s, want verified tip %s",
 				ErrResumeBranchTipMismatch, prep.checkoutBranch, tip, expected)
 		}
-		out, err = m.runGit(ctx, "", "-C", dst, "checkout", "-B", prep.checkoutBranch, tip)
+		out, err = m.runGitWithProgress(ctx, "", ProgressPhaseCheckout, true, observer,
+			"-C", dst, "checkout", "-B", prep.checkoutBranch, tip)
 		if err != nil {
 			_ = os.RemoveAll(dst)
 			return fmt.Errorf("runtime/worktree: checkout predecessor branch %q at %s: %w (%s)",

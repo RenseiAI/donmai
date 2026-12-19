@@ -33,6 +33,7 @@ import (
 	"github.com/RenseiAI/donmai/runtime/stepheartbeat"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
+	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 // kitLoadSkills is the seam used for Kit skill loading in the runner
@@ -525,6 +526,20 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		res.Error = err.Error()
 		return res, err
 	}
+	var wtProgress worktree.ProgressObserver
+	if r.prepObserver != nil {
+		initialPhase := sessionshim.WorkspacePrepPhaseClone
+		switch provisionStrategy {
+		case worktree.StrategyWorktreeAdd:
+			initialPhase = sessionshim.WorkspacePrepPhaseWorktreeAdd
+		case worktree.StrategyEmpty:
+			initialPhase = sessionshim.WorkspacePrepPhaseSetup
+		}
+		_ = r.prepObserver.Begin(initialPhase, "preparing workspace")
+		wtProgress = func(ev worktree.ProgressEvent) {
+			_ = r.prepObserver.Progress(ev.Phase, ev.BytesDelta, ev.Detail)
+		}
+	}
 	wpath, err := r.wt.Provision(ctx, worktree.ProvisionSpec{
 		SessionID:             qw.SessionID,
 		RepoURL:               qw.Repository,
@@ -541,6 +556,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		CacheSeedID:           qw.CacheSeedID,
 		PullRequest:           qw.PullRequest,
 		ResumeWorkspace:       resumeWorkspaceSpec,
+		OnProgress:            wtProgress,
 	})
 	if err != nil {
 		res.Status = "failed"
@@ -875,7 +891,13 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 				"installSteps", len(demand.ToolchainInstall),
 				"postAcquireSteps", len(demand.PostAcquire),
 			)
-			execer := shellExecer{baseEnv: cappedSessionEnv(qw)}
+			if r.prepObserver != nil {
+				_ = r.prepObserver.Progress(sessionshim.WorkspacePrepPhaseSetup, 0, workspacePrepDetailToolchain)
+			}
+			execer := shellExecer{
+				baseEnv:    cappedSessionEnv(qw),
+				onProgress: r.setupProgressCallback(workspacePrepDetailToolchain),
+			}
 			provisioner := kit.NewProvisioner(r.logger)
 			if provErr := provisioner.Provision(ctx, execer, wpath, demand); provErr != nil {
 				res.Status = "failed"
@@ -1461,6 +1483,9 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// read from the same clock at Run entry, so the two reads bracket the
 	// preparation phase exactly.
 	res.PreparationSeconds = preparationSeconds(r.now, time.UnixMilli(startedAt))
+	if r.prepObserver != nil {
+		_ = r.prepObserver.Complete()
+	}
 	handle, err := r.spawnWithRetry(ctx, provider, spec, qw)
 	liveBearer := harnessKeptLiveMCPGatewayBearer(provider, effectiveMCPBearerFile.Path)
 	if err == nil && staticBearerAdvisory && !liveBearer {

@@ -1143,6 +1143,11 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request, id 
 	if key, found := s.daemon.sessionResumeKey(projected.SessionID, projected.OrganizationID); found {
 		projected.ResumeKey = key
 	}
+	if status, found := s.daemon.launchingSessionStatus(projected.SessionID, projected.OrganizationID); found {
+		projected.State = status.State
+		projected.StatusReason = status.StatusReason
+		projected.WorkspacePrep = status.WorkspacePrep
+	}
 	if !s.sessionDetailAuthenticated(r, id) {
 		writeJSON(w, http.StatusOK, redactSessionDetail(&projected))
 		return

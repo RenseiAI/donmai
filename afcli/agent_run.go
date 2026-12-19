@@ -656,11 +656,31 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 			"sessionId", qw.SessionID, "err", admissionErr)
 	}
 
+	var prepReporter *sessionshim.WorkspacePrepReporter
+	var wtProgressObserver worktree.ProgressObserver
+	if hasShimLaunch && detail.Mode == prompt.InteractiveRunMode {
+		var prepErr error
+		prepReporter, prepErr = sessionshim.NewWorkspacePrepReporter(launch)
+		if prepErr != nil {
+			logger.Warn("donmai agent run: workspace prep progress reporter unavailable",
+				"session", launch.Identity.String(), "err", prepErr)
+		} else {
+			wtProgressObserver = func(ev worktree.ProgressEvent) {
+				_ = prepReporter.Progress(ev.Phase, ev.BytesDelta, ev.Detail)
+			}
+		}
+	}
+
 	wtParent := opts.worktree
 	if wtParent == "" {
 		wtParent = statepath.Resolve("worktrees", "/tmp/.donmai/worktrees")
 	}
-	wm, err := worktree.NewManager(worktree.Options{ParentDir: wtParent, Logger: logger, RestoreSessionID: sessionID})
+	wm, err := worktree.NewManager(worktree.Options{
+		ParentDir:        wtParent,
+		Logger:           logger,
+		RestoreSessionID: sessionID,
+		ProgressObserver: wtProgressObserver,
+	})
 	if err != nil {
 		return preflightErr(fmt.Sprintf("worktree manager: %v", err))
 	}
@@ -773,6 +793,12 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 				return nil
 			}
 			return inProcRunner.RegisterHarnessPGID
+		}(),
+		WorkspacePrepObserver: func() runner.WorkspacePrepObserver {
+			if prepReporter == nil {
+				return nil
+			}
+			return prepReporter
 		}(),
 		// Runtime memory-inject (v2) needs NO worker config: the runner always
 		// wires the inject handler when the provider supports injection, and the

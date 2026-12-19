@@ -422,6 +422,19 @@ type SessionDetail struct {
 	// calls, and records the deferral on the terminal result. Opaque
 	// forwarder only — same pattern as the trace-context fields above.
 	DeferFailureTransition bool `json:"deferFailureTransition,omitempty"`
+
+	// State is the live daemon-projected lifecycle state for an in-flight
+	// launching session (for example "preparing_workspace" while cloning or
+	// running setup). Projected on read; omitted when not active.
+	State SessionState `json:"state,omitempty"`
+
+	// StatusReason qualifies State with an operator-facing reason (for example
+	// "preparing workspace"). Projected on read; omitted when empty.
+	StatusReason string `json:"statusReason,omitempty"`
+
+	// WorkspacePrep carries bounded live workspace-preparation progress while
+	// the session is preparing its workspace. Projected on read; nil otherwise.
+	WorkspacePrep *SessionWorkspacePrepStatus `json:"workspacePrep,omitempty"`
 }
 
 // SessionResolvedProfile mirrors runner.ResolvedProfile but lives in
@@ -1203,6 +1216,9 @@ func redactSessionDetail(d *SessionDetail) *SessionDetail {
 	out.OperationalPayload = nil
 	out.McpServers = redactMCPServers(d.McpServers)
 	out.RepositoryDeclaration = redactRepositoryDeclaration(d.RepositoryDeclaration)
+	// WorkspacePrep carries live preparation progress metadata; drop it from
+	// credential-free redacted detail reads while keeping State and StatusReason.
+	out.WorkspacePrep = nil
 	return &out
 }
 

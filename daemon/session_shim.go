@@ -753,6 +753,18 @@ type SessionShimConfig struct {
 	// defaultShimLaunchTimeout.
 	LaunchTimeout time.Duration
 
+	// WorkspacePrepStallTimeout bounds how long a launching worker may stay in
+	// workspace preparation (clone, fetch, worktree add, setup) with zero new
+	// observed progress before the daemon abandons and reaps it. Zero defaults
+	// to 2 × liveDiscoveryTimeout() (4m at the shipped 30s LaunchTimeout).
+	WorkspacePrepStallTimeout time.Duration
+
+	// WorkspacePrepMaxTimeout bounds the total duration of workspace
+	// preparation even while progress keeps arriving, preventing an unbounded
+	// trickle from holding a capacity slot indefinitely. Zero defaults to 30m
+	// (or WorkspacePrepStallTimeout when larger).
+	WorkspacePrepMaxTimeout time.Duration
+
 	// RegistryDir is where discovery records, sockets, and tombstones live.
 	// Empty resolves through the injected state-directory seam, so no
 	// install-specific path is compiled in.
@@ -1643,6 +1655,7 @@ type sessionShimState struct {
 	keepalives  map[sessionshim.Identity]sessionShimKeepaliveState
 	registry    *sessionshim.Registry
 	adopted     map[sessionshim.Identity]adoptedShim
+	launching   map[sessionshim.Identity]launchingShim
 	quarantined []sessionshim.QuarantinedSession
 	tombstoned  []sessionshim.Tombstone
 	// reportingTerminal marks incarnations whose durable terminal handoff is in
@@ -1794,6 +1807,7 @@ func newSessionShimState() *sessionShimState {
 	recoveryCtx, recoveryCancel := context.WithCancel(context.Background())
 	return &sessionShimState{
 		adopted:              make(map[sessionshim.Identity]adoptedShim),
+		launching:            make(map[sessionshim.Identity]launchingShim),
 		keepalives:           make(map[sessionshim.Identity]sessionShimKeepaliveState),
 		pendingHolds:         make(map[sessionshim.Identity]sessionShimPendingHold),
 		forwarded:            make(map[sessionshim.Identity]uint64),
