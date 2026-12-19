@@ -33,6 +33,17 @@ type NativeResume struct {
 	// starts from when this resume does not start and the session falls
 	// back to lossy (auto only). A started native resume never sees it.
 	Briefing string `json:"briefing,omitempty"`
+	// PredecessorBranch names the branch the predecessor worked on, when
+	// known. The runner verifies whether this pushed branch exists on the
+	// remote and checks it out at its verified tip in a new isolated worktree,
+	// or refuses when absent unless WorkspacePolicy is "clean-base".
+	PredecessorBranch string `json:"predecessorBranch,omitempty"`
+	// WorkspacePolicy controls missing-branch handling for the successor's
+	// isolated worktree: "" / "branch" (default) or "clean-base".
+	WorkspacePolicy string `json:"workspacePolicy,omitempty"`
+	// ExpectedBranchTip, when verified before launch, pins the remote tip
+	// commit SHA of PredecessorBranch that the successor checks out.
+	ExpectedBranchTip string `json:"expectedBranchTip,omitempty"`
 }
 
 // ConversationState locates a running session's harness conversation on the

@@ -5,6 +5,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/daemon"
+	"github.com/RenseiAI/donmai/runtime/conversation"
 )
 
 // TestDetailToQueuedWorkCarriesNativeResume pins the worker half of the
@@ -12,27 +13,52 @@ import (
 // copy, and an ordinary detail carries none.
 func TestDetailToQueuedWorkCarriesNativeResume(t *testing.T) {
 	t.Parallel()
-	block := &agent.NativeResume{PredecessorSessionID: "pred", Harness: "codex", ConversationID: "thread-1", StagedPath: "/staged", Strict: true}
+	block := &agent.NativeResume{
+		PredecessorSessionID: "pred",
+		Harness:              "codex",
+		ConversationID:       "thread-1",
+		StagedPath:           "/staged",
+		Strict:               true,
+		PredecessorBranch:    "agent/pred",
+		WorkspacePolicy:      "clean-base",
+		ExpectedBranchTip:    "0123456789abcdef0123456789abcdef01234567",
+	}
+	outcome := &conversation.ResumeOutcome{
+		PredecessorSessionID: "pred",
+		RequestedMode:        conversation.ModeNative,
+		Mode:                 conversation.ModeNative,
+		Workspace: &conversation.WorkspaceOutcome{
+			Policy: conversation.WorkspacePolicyCleanBase,
+			Status: conversation.WorkspaceStatusCleanBase,
+			Branch: "agent/pred",
+			Remote: "origin",
+			Note:   conversation.CleanBaseWorkspaceNote("agent/pred", "origin", "main"),
+		},
+	}
 	tests := []struct {
-		name string
-		in   *agent.NativeResume
+		name    string
+		in      *agent.NativeResume
+		outcome *conversation.ResumeOutcome
 	}{
-		{"successor", block},
-		{"ordinary session", nil},
+		{"successor", block, outcome},
+		{"ordinary session", nil, nil},
 	}
 	for _, tc := range tests {
-		queued, err := detailToQueuedWork(&daemon.SessionDetail{SessionID: "succ", NativeResume: tc.in})
+		queued, err := detailToQueuedWork(&daemon.SessionDetail{SessionID: "succ", NativeResume: tc.in, Resume: tc.outcome})
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 		if tc.in == nil {
-			if queued.NativeResume != nil {
-				t.Errorf("%s: work item carries %+v", tc.name, queued.NativeResume)
+			if queued.NativeResume != nil || queued.Resume != nil {
+				t.Errorf("%s: work item carries native=%+v resume=%+v", tc.name, queued.NativeResume, queued.Resume)
 			}
 			continue
 		}
 		if queued.NativeResume == nil || *queued.NativeResume != *tc.in || queued.NativeResume == tc.in {
 			t.Errorf("%s: work item = %+v, want a copy of %+v", tc.name, queued.NativeResume, tc.in)
+		}
+		if queued.Resume == nil || queued.Resume == tc.outcome || queued.Resume.Workspace == nil || queued.Resume.Workspace == tc.outcome.Workspace || *queued.Resume.Workspace != *tc.outcome.Workspace {
+			t.Errorf("%s: resume outcome = %+v, want deep copy of %+v", tc.name, queued.Resume, tc.outcome)
 		}
 	}
 }

@@ -2035,6 +2035,7 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 		PullRequest:             d.PullRequest,
 		NativeResume:            cloneNativeResume(d.NativeResume),
 		ResumeBriefing:          d.ResumeBriefing,
+		Resume:                  cloneResumeOutcome(d.Resume),
 		QueuedWork: prompt.QueuedWork{
 			SessionID:            d.SessionID,
 			SessionName:          d.SessionName,
@@ -2140,6 +2141,7 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 		// The native resume block is the host's own launch input (the
 		// staged copy it prepared), never part of the admitted payload.
 		qw.NativeResume = cloneNativeResume(d.NativeResume)
+		qw.Resume = cloneResumeOutcome(d.Resume)
 		qw.AdmissionReceipt = bytes.Clone(d.AdmissionReceipt)
 		qw.ClaimReceipt = bytes.Clone(d.ClaimReceipt)
 		qw.EffectiveCell = bytes.Clone(d.EffectiveCell)
@@ -2402,5 +2404,26 @@ func cloneNativeResume(in *agent.NativeResume) *agent.NativeResume {
 		return nil
 	}
 	out := *in
+	return &out
+}
+
+// cloneResumeOutcome copies the detail's resume outcome so the work item
+// never aliases the detail.
+func cloneResumeOutcome(in *conversation.ResumeOutcome) *conversation.ResumeOutcome {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if len(in.Reasons) > 0 {
+		out.Reasons = append([]conversation.Reason(nil), in.Reasons...)
+	}
+	if in.RetentionDays != nil {
+		days := *in.RetentionDays
+		out.RetentionDays = &days
+	}
+	if in.Workspace != nil {
+		ws := *in.Workspace
+		out.Workspace = &ws
+	}
 	return &out
 }
