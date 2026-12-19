@@ -138,11 +138,15 @@ func (d *Daemon) restoreAdoptedSessionDetail(registry *sessionshim.Registry, cfg
 			awaiting = true
 		}
 	}
-	if !d.sessionDetails.restoreAdopted(&detail, sidecar.ReadTokenDigest(), awaiting) {
+	if d.beforeRestoreAdoptedDetail != nil {
+		d.beforeRestoreAdoptedDetail()
+	}
+	workerID, awaiting, ok := d.sessionDetails.restoreAdoptedResolved(&detail, sidecar.ReadTokenDigest(), awaiting)
+	if !ok {
 		return
 	}
 	slog.Info("session shim: restored the adopted session's credential entry",
-		"session", id.String(), "workerId", detail.WorkerID, "awaitingRegistration", awaiting)
+		"session", id.String(), "workerId", workerID, "awaitingRegistration", awaiting)
 }
 
 // servesAdditionalScope reports whether orgID is one of the additional scopes
@@ -156,18 +160,33 @@ func (c SessionShimConfig) servesAdditionalScope(orgID string) bool {
 // generation owns its own detail. awaiting marks an entry adopted before this
 // daemon held a worker identity.
 func (s *sessionDetailStore) restoreAdopted(d *SessionDetail, readTokenDigest [sha256.Size]byte, awaiting bool) bool {
+	_, _, ok := s.restoreAdoptedResolved(d, readTokenDigest, awaiting)
+	return ok
+}
+
+func (s *sessionDetailStore) restoreAdoptedResolved(d *SessionDetail, readTokenDigest [sha256.Size]byte, awaiting bool) (string, bool, bool) {
 	if d == nil || d.SessionID == "" {
-		return false
+		return "", false, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.details[d.SessionID]; exists {
-		return false
+		return "", false, false
 	}
 	if _, exists := s.reserved[d.SessionID]; exists {
-		return false
+		return "", false, false
 	}
 	cp := *d
+	if awaiting {
+		if s.primaryIdentity.workerID != "" {
+			cp.WorkerID = s.primaryIdentity.workerID
+			cp.AuthToken = s.primaryIdentity.authToken
+			awaiting = false
+			s.applyCredentialRotationLocked(&cp)
+		}
+	} else {
+		s.applyCredentialRotationLocked(&cp)
+	}
 	s.details[d.SessionID] = &cp
 	s.generations[d.SessionID] = s.nextGenerationLocked()
 	if s.readTokenDigests == nil {
@@ -178,7 +197,7 @@ func (s *sessionDetailStore) restoreAdopted(d *SessionDetail, readTokenDigest [s
 		s.restored = make(map[string]bool)
 	}
 	s.restored[d.SessionID] = awaiting
-	return true
+	return cp.WorkerID, awaiting, true
 }
 
 // stampAwaitingIdentity stamps workerID and authToken onto every restored
@@ -191,6 +210,10 @@ func (s *sessionDetailStore) stampAwaitingIdentity(workerID, authToken string) i
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.primaryIdentity = credentialRotation{
+		workerID:  workerID,
+		authToken: authToken,
+	}
 	stamped := 0
 	for id, awaiting := range s.restored {
 		if !awaiting {
@@ -246,7 +269,11 @@ func (d *Daemon) restoreLegacyAdoptedSessionDetail(cfg SessionShimConfig, id ses
 			awaiting = true
 		}
 	}
-	if !d.sessionDetails.restoreAdopted(&detail, legacyReadTokenDigest, awaiting) {
+	if d.beforeRestoreAdoptedDetail != nil {
+		d.beforeRestoreAdoptedDetail()
+	}
+	_, awaiting, ok := d.sessionDetails.restoreAdoptedResolved(&detail, legacyReadTokenDigest, awaiting)
+	if !ok {
 		return
 	}
 	slog.Warn("session shim: adopted session has no detail sidecar (launched by an older daemon); "+
