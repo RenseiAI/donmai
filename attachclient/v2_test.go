@@ -1603,6 +1603,260 @@ func TestV2ClaimsBoundCandidateSnapshotAppliesExactProofDisposition(t *testing.T
 	}
 }
 
+const (
+	v2TestTraceparent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+	v2TestTracestate  = "vendor=value"
+)
+
+type v2TraceObservation struct {
+	authorization string
+	parents       []string
+	states        []string
+}
+
+func serveV2TraceUpgrades(obs chan v2TraceObservation, subs *atomic.Int32) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		obs <- v2TraceObservation{
+			authorization: r.Header.Get("Authorization"),
+			parents:       append([]string(nil), r.Header.Values("traceparent")...),
+			states:        append([]string(nil), r.Header.Values("tracestate")...),
+		}
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{attachwirev2.SubprotocolVersion}})
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow() //nolint:errcheck
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		frame, _, err := readV2TestFrame(ctx, conn)
+		if err != nil {
+			return
+		}
+		message, err := v2ControlFromFrame(frame)
+		if err != nil || message.ControlType() != attachwire.CtrlSubscribe {
+			return
+		}
+		subs.Add(1)
+		holdCtx, holdCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer holdCancel()
+		_, _, _ = readV2TestFrame(holdCtx, conn)
+	}))
+}
+
+func waitV2TraceSubs(t *testing.T, subs *atomic.Int32, want int32) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for subs.Load() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("subscriptions = %d, want %d", subs.Load(), want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestV2TraceCorrelationPreservedAcrossRedial(t *testing.T) {
+	t.Parallel()
+	tokenA := v2TestToken(t, func(claims map[string]any) { claims["jti"] = "223e4567-e89b-42d3-a456-426614174000" })
+	tokenB := v2TestToken(t, func(claims map[string]any) { claims["jti"] = "323e4567-e89b-42d3-a456-426614174000" })
+	tokens := []string{tokenA, tokenB}
+	var calls atomic.Int32
+	obs := make(chan v2TraceObservation, 2)
+	var subs atomic.Int32
+	server := serveV2TraceUpgrades(obs, &subs)
+	defer server.Close()
+	cfg := V2HostConfig{
+		AttachURL:   strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
+		TokenSource: func(context.Context) (string, error) { i := calls.Add(1) - 1; return tokens[i], nil },
+		Traceparent: v2TestTraceparent,
+		Tracestate:  v2TestTracestate,
+		DialTimeout: 5 * time.Second,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	first, err := DialV2HostCandidate(ctx, cfg)
+	if err != nil {
+		t.Fatalf("first DialV2HostCandidate: %v", err)
+	}
+	_ = first.Close()
+	second, err := DialV2HostCandidate(ctx, cfg)
+	if err != nil {
+		t.Fatalf("second DialV2HostCandidate: %v", err)
+	}
+	defer second.Close() //nolint:errcheck
+	for i, wantToken := range tokens {
+		select {
+		case o := <-obs:
+			if o.authorization != "Bearer "+wantToken {
+				t.Errorf("dial %d Authorization = %q, want bearer for attempt %d", i, o.authorization, i)
+			}
+			if len(o.parents) != 1 || o.parents[0] != v2TestTraceparent {
+				t.Errorf("dial %d traceparent = %q, want exactly [%q]", i, o.parents, v2TestTraceparent)
+			}
+			if len(o.states) != 1 || o.states[0] != v2TestTracestate {
+				t.Errorf("dial %d tracestate = %q, want exactly [%q]", i, o.states, v2TestTracestate)
+			}
+		case <-ctx.Done():
+			t.Fatalf("dial %d upgrade never reached the relay", i)
+		}
+	}
+	waitV2TraceSubs(t, &subs, 2)
+}
+
+func TestV2TraceCorrelationValidationOmitsMalformedIndependently(t *testing.T) {
+	t.Parallel()
+	oversized := strings.Repeat("s", 513)
+	for _, tc := range []struct {
+		name, parent, state string
+		wantParents         []string
+		wantStates          []string
+	}{
+		{name: "absent"},
+		{name: "malformed parent valid state kept", parent: "not-a-traceparent", state: v2TestTracestate, wantStates: []string{v2TestTracestate}},
+		{name: "valid parent oversized state dropped", parent: v2TestTraceparent, state: oversized, wantParents: []string{v2TestTraceparent}},
+		{name: "both invalid", parent: "bad", state: oversized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			obs := make(chan v2TraceObservation, 1)
+			var subs atomic.Int32
+			server := serveV2TraceUpgrades(obs, &subs)
+			defer server.Close()
+			token := v2TestToken(t, nil)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			candidate, err := DialV2HostCandidate(ctx, V2HostConfig{
+				AttachURL:   strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
+				TokenSource: func(context.Context) (string, error) { return token, nil },
+				Traceparent: tc.parent,
+				Tracestate:  tc.state,
+				DialTimeout: 5 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("DialV2HostCandidate: %v", err)
+			}
+			defer candidate.Close() //nolint:errcheck
+			select {
+			case o := <-obs:
+				if o.authorization != "Bearer "+token {
+					t.Errorf("Authorization = %q, want the attempt bearer", o.authorization)
+				}
+				if len(o.parents) != len(tc.wantParents) {
+					t.Errorf("traceparent = %q, want %q", o.parents, tc.wantParents)
+				} else {
+					for i := range o.parents {
+						if o.parents[i] != tc.wantParents[i] {
+							t.Errorf("traceparent[%d] = %q, want %q", i, o.parents[i], tc.wantParents[i])
+						}
+					}
+				}
+				if len(o.states) != len(tc.wantStates) {
+					t.Errorf("tracestate = %q, want %q", o.states, tc.wantStates)
+				} else {
+					for i := range o.states {
+						if o.states[i] != tc.wantStates[i] {
+							t.Errorf("tracestate[%d] = %q, want %q", i, o.states[i], tc.wantStates[i])
+						}
+					}
+				}
+			case <-ctx.Done():
+				t.Fatal("upgrade never reached the relay")
+			}
+			waitV2TraceSubs(t, &subs, 1)
+		})
+	}
+}
+
+func TestV2TraceCorrelationDialBoundsAndCredentialBoundary(t *testing.T) {
+	t.Parallel()
+	blockUpgrade := func(arrived chan struct{}) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(arrived)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		}))
+	}
+	t.Run("dial deadline bounds a hanging upgrade", func(t *testing.T) {
+		t.Parallel()
+		arrived := make(chan struct{})
+		server := blockUpgrade(arrived)
+		defer server.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := DialV2HostCandidate(ctx, V2HostConfig{
+			AttachURL:   strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
+			TokenSource: func(context.Context) (string, error) { return v2TestToken(t, nil), nil },
+			Traceparent: v2TestTraceparent,
+			Tracestate:  v2TestTracestate,
+			DialTimeout: 200 * time.Millisecond,
+		})
+		if err == nil {
+			t.Fatal("hanging upgrade succeeded, want the dial deadline to bound it")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("hanging upgrade error = %v, want context.DeadlineExceeded", err)
+		}
+		select {
+		case <-arrived:
+		case <-time.After(10 * time.Second):
+			t.Fatal("hanging upgrade never reached the relay")
+		}
+	})
+	t.Run("caller cancellation interrupts a hanging upgrade", func(t *testing.T) {
+		t.Parallel()
+		arrived := make(chan struct{})
+		server := blockUpgrade(arrived)
+		defer server.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			select {
+			case <-arrived:
+				cancel()
+			case <-time.After(5 * time.Second):
+			}
+		}()
+		_, err := DialV2HostCandidate(ctx, V2HostConfig{
+			AttachURL:   strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
+			TokenSource: func(context.Context) (string, error) { return v2TestToken(t, nil), nil },
+			Traceparent: v2TestTraceparent,
+			Tracestate:  v2TestTracestate,
+			DialTimeout: 10 * time.Second,
+		})
+		if err == nil {
+			t.Fatal("cancelled upgrade succeeded, want caller cancellation to interrupt it")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled upgrade error = %v, want context.Canceled", err)
+		}
+	})
+	t.Run("malformed token fails before any request", func(t *testing.T) {
+		t.Parallel()
+		var hits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer server.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := DialV2HostCandidate(ctx, V2HostConfig{
+			AttachURL:   strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
+			TokenSource: func(context.Context) (string, error) { return "not-a-jwt", nil },
+			Traceparent: v2TestTraceparent,
+			Tracestate:  v2TestTracestate,
+			DialTimeout: 5 * time.Second,
+		})
+		if err == nil {
+			t.Fatal("malformed token dial succeeded, want a credential refusal")
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("malformed token reached the relay %d times, want no request", hits.Load())
+		}
+	})
+}
+
 func TestV2RefusalsDoNotExposeCredentialsOrRawFrames(t *testing.T) {
 	const correlationSecret = "fixture-correlation-secret-never-report"
 	token := v2TestToken(t, func(claims map[string]any) {
