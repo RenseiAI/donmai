@@ -316,6 +316,12 @@ type statusRequest struct {
 	// empty — old platforms ignore it.
 	ContinuationOutcome string `json:"continuationOutcome,omitempty"`
 
+	// DeliveryOutcome classifies the delivery step when a session finished
+	// without opening a pull request (for example "no_changes" when the
+	// session branch had zero commits beyond its base). Additive; omitted
+	// when empty — old platforms ignore it.
+	DeliveryOutcome agent.DeliveryOutcome `json:"deliveryOutcome,omitempty"`
+
 	// TerminalWorkareaLease is the immutable path-free descriptor proving the
 	// successful workarea is durably retained before this status can trigger
 	// downstream verification.
@@ -833,6 +839,7 @@ func buildStatusRequest(creds RuntimeCredentials, r agent.Result, opts PostOptio
 		Result: r.WorkResult, ResultMarker: workResultMarker(r.WorkResult), CommitSHA: r.CommitSHA,
 		BaseSHA: r.BaseSHA, PullRequestURL: r.PullRequestURL, Manifest: r.Manifest, ReviewVerdict: r.ReviewVerdict,
 		ContinuationOutcome:      r.ContinuationOutcome,
+		DeliveryOutcome:          r.DeliveryOutcome,
 		TerminalWorkareaLease:    projection,
 		TerminalArchiveReference: archiveReference,
 		ContextPack:              opts.ContextPack,

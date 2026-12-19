@@ -2390,16 +2390,37 @@ tailRecovery:
 	// An exhausted session keeps the failure mode of the bound it ran out
 	// of: the backstop's open-PR attempt ran, but the turn never finished.
 	if repositoryDeclaration != nil && len(missingPRs) > 0 && !followUps.exhausted {
-		res.Status = "failed"
-		res.FailureMode = FailureBackstop
-		res.Error = "completion contract missing pull requests for mutable repositories: " + strings.Join(missingPRs, ", ")
+		if res.BackstopReport != nil && res.BackstopReport.NoChanges {
+			res.Status = "failed"
+			res.DeliveryOutcome = agent.DeliveryOutcomeNoChanges
+			if res.FailureMode == "" {
+				res.FailureMode = FailureNoChanges
+			}
+			if res.Error == "" {
+				res.Error = formatNoChangesMessage(noChangesAgentText(res, lastTurn, streamRes))
+			}
+		} else {
+			res.Status = "failed"
+			res.FailureMode = FailureBackstop
+			res.Error = "completion contract missing pull requests for mutable repositories: " + strings.Join(missingPRs, ", ")
+		}
 	} else if res.BackstopReport != nil && res.PullRequestURL == "" && qw.requiresPR() {
 		res.Status = "failed"
-		if res.FailureMode == "" {
-			res.FailureMode = FailureBackstop
-		}
-		if res.Error == "" && res.BackstopReport.Diagnostics != "" {
-			res.Error = res.BackstopReport.Diagnostics
+		if res.BackstopReport.NoChanges {
+			res.DeliveryOutcome = agent.DeliveryOutcomeNoChanges
+			if res.FailureMode == "" {
+				res.FailureMode = FailureNoChanges
+			}
+			if res.Error == "" {
+				res.Error = formatNoChangesMessage(noChangesAgentText(res, lastTurn, streamRes))
+			}
+		} else {
+			if res.FailureMode == "" {
+				res.FailureMode = FailureBackstop
+			}
+			if res.Error == "" && res.BackstopReport.Diagnostics != "" {
+				res.Error = res.BackstopReport.Diagnostics
+			}
 		}
 	}
 

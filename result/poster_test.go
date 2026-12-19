@@ -1109,8 +1109,9 @@ func TestPosterPost_StatusFailureModeSerialized(t *testing.T) {
 		runner.FailureAgentBlocked,      // "agent-blocked"
 		// "continue-pr-diverged"
 		runner.FailureContinuePullRequestDiverged,
+		runner.FailureNoChanges, // "no_changes"
 	}
-	if got, want := len(allFailureModes), 12; got != want {
+	if got, want := len(allFailureModes), 13; got != want {
 		t.Fatalf("failure-mode count = %d, want %d — a constant was added to "+
 			"runner/failure.go without updating this table", got, want)
 	}
@@ -1443,6 +1444,51 @@ func TestPosterPost_StatusContinuationOutcomeSerialized(t *testing.T) {
 			}
 			if present && string(got) != tc.want {
 				t.Errorf("continuationOutcome = %s; want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestPosterPost_StatusDeliveryOutcomeSerialized pins that the typed
+// delivery outcome reaches the status body, and is omitted when empty.
+func TestPosterPost_StatusDeliveryOutcomeSerialized(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		in   agent.DeliveryOutcome
+		want string
+	}{
+		{name: "omitted when empty"},
+		{name: "no changes", in: agent.DeliveryOutcomeNoChanges, want: `"no_changes"`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var statusBody []byte
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if strings.HasSuffix(r.URL.Path, "/status") {
+					statusBody = body
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(srv.Close)
+			p := newPoster(t, srv.URL, 0)
+			r := goodResult()
+			r.DeliveryOutcome = tc.in
+			if err := p.Post(context.Background(), "sess-do", r); err != nil {
+				t.Fatalf("Post: %v", err)
+			}
+			var body map[string]json.RawMessage
+			if err := json.Unmarshal(statusBody, &body); err != nil {
+				t.Fatalf("status body not JSON: %v (raw %q)", err, statusBody)
+			}
+			got, present := body["deliveryOutcome"]
+			if present != (tc.want != "") {
+				t.Fatalf("deliveryOutcome present = %v; want %v (body %s)", present, tc.want != "", statusBody)
+			}
+			if present && string(got) != tc.want {
+				t.Errorf("deliveryOutcome = %s; want %s", got, tc.want)
 			}
 		})
 	}
