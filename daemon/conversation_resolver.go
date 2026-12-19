@@ -1,0 +1,975 @@
+package daemon
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/RenseiAI/donmai/internal/statepath"
+	"github.com/RenseiAI/donmai/runtime/conversation"
+	"github.com/RenseiAI/donmai/runtime/statehome"
+	"github.com/RenseiAI/donmai/sessionshim"
+)
+
+// EvidenceLiveOwner indicates a discovered private Codex home still has a
+// live owner or child process recorded in its owner manifest.
+const EvidenceLiveOwner = "live_owner"
+
+// orphanReapedEndReason is written when an orphaned conversation is retained
+// at claim time on the strength of a reaped session-shim tombstone.
+const orphanReapedEndReason = "adopted orphaned conversation after session shim reaped the harness"
+
+// orphanDiscoveryQuery is the shared, harness-neutral query passed to each
+// registered orphanDiscoverer. Slice (a) implements Codex discovery; Slice
+// (c) plugs Claude discovery into the same interface.
+type orphanDiscoveryQuery struct {
+	PredecessorID          string
+	OrganizationID         string
+	Harness                string
+	WorktreeRoot           string
+	WorktreePaths          []string
+	ExplicitCwd            string
+	ExpectedConversationID string
+}
+
+// orphanDiscoveryResult is the harness-neutral result returned by an
+// orphanDiscoverer.
+type orphanDiscoveryResult struct {
+	Status          conversation.CodexDiscoveryStatus
+	Source          string
+	Harness         string
+	Capture         conversation.Capture
+	CandidatePath   string
+	Binding         string
+	OriginalEndedAt time.Time
+	AccountProof    conversation.AccountProof
+	TopLevelMatches int
+	SubagentMatches int
+	Reason          string
+}
+
+// orphanDiscoverer discovers surviving on-disk conversation state for a
+// provably-dead predecessor when neither a retained record nor an exact
+// org-scoped shim locator exists.
+type orphanDiscoverer interface {
+	Harness() string
+	Discover(query orphanDiscoveryQuery) orphanDiscoveryResult
+}
+
+type codexOrphanDiscoverer struct {
+	daemon *Daemon
+}
+
+func (c codexOrphanDiscoverer) Harness() string { return conversation.HarnessCodex }
+
+func (c codexOrphanDiscoverer) Discover(query orphanDiscoveryQuery) orphanDiscoveryResult {
+	res := conversation.DiscoverCodexOrphan(conversation.CodexOrphanQuery{
+		SessionID:              query.PredecessorID,
+		Roots:                  c.daemon.codexDiscoveryRoots(),
+		WorktreeRoot:           query.WorktreeRoot,
+		WorktreePaths:          query.WorktreePaths,
+		ExplicitCwd:            query.ExplicitCwd,
+		ExpectedConversationID: query.ExpectedConversationID,
+		MaxHomes:               c.daemon.opts.conversationMaxOrphanHomes,
+		MaxRolloutsPerHome:     c.daemon.opts.conversationMaxRolloutsPerHome,
+		OwnerAlive:             c.daemon.ownerProcessAlive,
+	})
+	out := orphanDiscoveryResult{
+		Status:          res.Status,
+		Source:          "codex_orphan",
+		Harness:         conversation.HarnessCodex,
+		TopLevelMatches: res.TopLevelMatches,
+		SubagentMatches: res.SubagentMatches,
+		Reason:          res.Reason,
+	}
+	if res.Candidate == nil {
+		return out
+	}
+	cand := res.Candidate
+	capture := conversation.Capture{
+		Harness:        conversation.HarnessCodex,
+		ConversationID: cand.ConversationID,
+		StateKind:      conversation.StateKindCodexHome,
+		StatePath:      cand.CodexHome,
+		Cwd:            cand.Cwd,
+		OrganizationID: query.OrganizationID,
+		Credential:     cand.AccountProof.Credential,
+	}
+	if cand.PrivateHome {
+		capture.CredentialFiles = []string{
+			filepath.Join(cand.CodexHome, conversation.CodexLoginFile),
+			filepath.Join(cand.CodexHome, "mcp-gateway-fallback-bearer"),
+		}
+	}
+	out.Capture = capture
+	out.CandidatePath = cand.CodexHome
+	out.Binding = cand.Binding
+	out.OriginalEndedAt = cand.ModTime
+	if out.OriginalEndedAt.IsZero() {
+		out.OriginalEndedAt = cand.StartedAt
+	}
+	out.AccountProof = cand.AccountProof
+	return out
+}
+
+// orphanDiscoverers returns the ordered set of pluggable orphan discoverers.
+// Slice (a) registers Codex discovery; Slice (c) appends Claude discovery.
+func (d *Daemon) orphanDiscoverers() []orphanDiscoverer {
+	return []orphanDiscoverer{
+		codexOrphanDiscoverer{daemon: d},
+	}
+}
+
+// lockPredecessor acquires the per-predecessor mutex used to serialize
+// claim-time rediscovery, retention, and successor admission.
+func (d *Daemon) lockPredecessor(predecessorID string) func() {
+	v, _ := d.conversationLocks.LoadOrStore(predecessorID, &sync.Mutex{})
+	mu := v.(*sync.Mutex) //nolint:forcetypeassert // map stores only *sync.Mutex.
+	mu.Lock()
+	return mu.Unlock
+}
+
+// conversationNow returns the daemon's current time (test-injectable).
+func (d *Daemon) conversationNow() time.Time {
+	if d.opts.conversationNow != nil {
+		return d.opts.conversationNow()
+	}
+	return time.Now()
+}
+
+// conversationWorktreeRoot returns the root directory holding per-session
+// worktrees (<state home>/worktrees).
+func (d *Daemon) conversationWorktreeRoot() string {
+	if strings.TrimSpace(d.opts.conversationWorktreeRoot) != "" {
+		return filepath.Clean(d.opts.conversationWorktreeRoot)
+	}
+	return statepath.Resolve("worktrees", "/tmp/.donmai/worktrees")
+}
+
+// codexDiscoveryRoots returns the approved roots bounded Codex orphan
+// discovery scans for donmai-codex-home-* directories. When
+// conversationAdoptRoots is configured (tests), only those roots are used.
+func (d *Daemon) codexDiscoveryRoots() []string {
+	if len(d.opts.conversationAdoptRoots) > 0 {
+		return dedupePaths(d.opts.conversationAdoptRoots)
+	}
+	var roots []string
+	if envHome := strings.TrimSpace(os.Getenv("CODEX_HOME")); envHome != "" && filepath.IsAbs(envHome) {
+		roots = append(roots, envHome)
+	}
+	if userHome, err := os.UserHomeDir(); err == nil && userHome != "" {
+		roots = append(roots, filepath.Join(userHome, ".codex"))
+	}
+	if stateRoot := statehome.StateDir(""); stateRoot != "" {
+		roots = append(roots, stateRoot)
+	}
+	if tmp := os.TempDir(); tmp != "" {
+		roots = append(roots, tmp)
+	}
+	return dedupePaths(roots)
+}
+
+func dedupePaths(paths []string) []string {
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
+}
+
+// ownerProcessAlive checks whether a process pinned in .donmai-owner.json is
+// still alive.
+func (d *Daemon) ownerProcessAlive(pid int, startedAt, startTicks int64, bootID string) bool {
+	if pid <= 0 {
+		return false
+	}
+	if d.opts.conversationProcessGone != nil {
+		return !d.opts.conversationProcessGone(pid)
+	}
+	if startedAt != 0 || startTicks != 0 {
+		alive, err := sessionshim.ProcessIdentity{
+			PID:        pid,
+			StartedAt:  startedAt,
+			StartTicks: startTicks,
+			BootID:     bootID,
+		}.Alive()
+		if err != nil {
+			// Unknown liveness must be treated conservatively as live.
+			return !conversation.ProcessGone(pid)
+		}
+		return alive
+	}
+	return !conversation.ProcessGone(pid)
+}
+
+// conversationRetentionFor returns the effective retention period for id,
+// honoring per-session overrides when recorded.
+func (d *Daemon) conversationRetentionFor(id string) time.Duration {
+	retention := d.conversationRetention()
+	store := d.conversationStore()
+	if store == nil || id == "" {
+		return retention
+	}
+	if out, ok := store.ResumeOutcomeOf(id); ok && out.RetentionDays != nil {
+		return SessionConversationConfig{RetentionDays: out.RetentionDays}.RetentionPeriod()
+	}
+	if days, ok := store.RetentionDaysOf(id); ok {
+		return SessionConversationConfig{RetentionDays: &days}.RetentionPeriod()
+	}
+	return retention
+}
+
+// effectiveShimOrgID resolves the exact organization id used for shim
+// registry lookups. When organizationID is non-empty, only that exact org
+// is queried — never falling back to default or scanning other orgs.
+func (d *Daemon) effectiveShimOrgID(organizationID string) string {
+	if trimmed := strings.TrimSpace(organizationID); trimmed != "" {
+		return trimmed
+	}
+	return d.sessionShimConfig().orgID()
+}
+
+// shimTombstone reads the exact org-scoped tombstone for (orgID, sessionID).
+// It never scans across other organizations by sessionID alone.
+func (d *Daemon) shimTombstone(sessionID, organizationID string) (sessionshim.Tombstone, bool) {
+	if sessionID == "" {
+		return sessionshim.Tombstone{}, false
+	}
+	registry, err := d.sessionShimRegistry()
+	if err != nil {
+		return sessionshim.Tombstone{}, false
+	}
+	orgID := d.effectiveShimOrgID(organizationID)
+	tomb, err := registry.GetTombstone(sessionshim.Identity{OrgID: orgID, SessionID: sessionID})
+	if err != nil {
+		return sessionshim.Tombstone{}, false
+	}
+	return tomb, true
+}
+
+// shimReapedTombstone returns the exact org-scoped tombstone when it proves
+// the harness process group was reaped.
+func (d *Daemon) shimReapedTombstone(sessionID, organizationID string) (sessionshim.Tombstone, bool) {
+	tomb, ok := d.shimTombstone(sessionID, organizationID)
+	if !ok || !tomb.GroupReaped {
+		return sessionshim.Tombstone{}, false
+	}
+	return tomb, true
+}
+
+// liveShimRecordAlive reports whether a live shim record exists for the
+// exact (orgID, sessionID) whose process is not proven dead.
+func (d *Daemon) liveShimRecordAlive(sessionID, organizationID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	registry, err := d.sessionShimRegistry()
+	if err != nil {
+		return false
+	}
+	orgID := d.effectiveShimOrgID(organizationID)
+	rec, err := registry.Get(sessionshim.Identity{OrgID: orgID, SessionID: sessionID})
+	if err != nil {
+		return false
+	}
+	if rec.PID <= 0 {
+		return true
+	}
+	return d.ownerProcessAlive(rec.PID, rec.ProcessStartedAt, rec.ProcessStartTicks, rec.BootID)
+}
+
+// resolvedCandidate is an unpersisted candidate discovered via explicit
+// adopt, org-scoped shim key, or bounded orphan discovery. It is never
+// persisted during preview; claim retains it once under the predecessor lock.
+type resolvedCandidate struct {
+	source          string
+	capture         conversation.Capture
+	candidatePath   string
+	binding         string
+	originalEndedAt time.Time
+	retainUntil     time.Time
+	endReason       string
+	accountProof    conversation.AccountProof
+}
+
+// resumeResolution captures every outcome of the shared read-only resolver
+// so preview, claim, and diagnostics observe the exact same resolution.
+type resumeResolution struct {
+	eval                    resumeEvaluation
+	recordState             conversation.RecordState
+	recordErr               error
+	stateReadable           bool
+	liveness                conversation.Liveness
+	livenessEndedAt         time.Time
+	provablyDead            bool
+	needsFinalizeProvenDead bool
+	candidate               *resolvedCandidate
+	discoveryStatus         string
+	discoverySource         string
+	discoveryPath           string
+	discoveryBinding        string
+	discoveryMatches        int
+	discoverySubagents      int
+	discoveryReason         string
+	discoveryMessage        string
+	historicalSource        string
+	historicalProof         conversation.AccountProof
+	originalCwd             string
+	now                     time.Time
+}
+
+// resolveResume runs the single read-only resolution pipeline shared by
+// preview (ResumeSession), diagnostics (DiagnoseConversation), and claim
+// (admitResume). Resolution order:
+//  1. Valid retained record (distinguishing absent/corrupt/unreadable/expired)
+//  2. Exact org-scoped shim key/tombstone (or explicit Adopt locator)
+//  3. Bounded orphan discovery ONLY for an authorized, provably-dead
+//     predecessor with no live owner
+//
+// resolveResume NEVER writes to disk, finalizes records, deletes credentials,
+// claims successors, or launches sessions.
+func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
+	now := d.conversationNow()
+	store := d.conversationStore()
+	orgID := strings.TrimSpace(in.orgID)
+
+	res := resumeResolution{
+		recordState:     conversation.RecordStateAbsent,
+		discoveryStatus: "not_found",
+		now:             now,
+	}
+
+	// Step 1: Inspect the durable conversation record without mutating disk.
+	var rec *conversation.Record
+	if store != nil {
+		got, state, err := store.Inspect(in.predecessorID, now)
+		res.recordState = state
+		res.recordErr = err
+		if state == conversation.RecordStateValid || state == conversation.RecordStateExpired {
+			// Enforce strict tenant isolation when the record carries an org id.
+			if got.OrganizationID != "" && orgID != "" && got.OrganizationID != orgID {
+				res.recordState = conversation.RecordStateAbsent
+				res.recordErr = nil
+			} else {
+				rec = &got
+				res.originalCwd = got.Cwd
+				res.discoveryStatus = "retained_record"
+				res.discoverySource = "store"
+				res.discoveryPath = got.StatePath
+				if got.Credential.Known() {
+					res.historicalSource = "record"
+					res.historicalProof = conversation.AccountProof{
+						Credential: got.Credential,
+						Status:     conversation.AccountProofVerified,
+						Source:     "record",
+					}
+				} else {
+					res.historicalProof = conversation.AccountProof{Status: conversation.AccountProofMissing}
+				}
+			}
+		}
+	}
+
+	// Probe liveness strictly read-only (never finalizes here).
+	liveness, evidence, endedAt, provablyDead := d.probeLiveness(in.predecessorID, orgID, rec)
+	res.liveness = liveness
+	res.livenessEndedAt = endedAt
+	res.provablyDead = provablyDead
+
+	var stateReason *conversation.Reason
+	var pre []conversation.Reason
+
+	switch res.recordState {
+	case conversation.RecordStateCorrupt:
+		res.discoveryStatus = "error"
+		res.discoveryReason = conversation.ReasonStateCorrupt
+		res.discoveryMessage = "retained conversation record is corrupt"
+		stateReason = &conversation.Reason{
+			Code:    conversation.ReasonStateCorrupt,
+			Message: "the conversation record on this host is corrupt: " + res.recordErr.Error(),
+		}
+	case conversation.RecordStateUnreadable:
+		res.discoveryStatus = "error"
+		res.discoveryReason = conversation.ReasonStateUnreadable
+		res.discoveryMessage = "retained conversation record is unreadable"
+		stateReason = &conversation.Reason{
+			Code:    conversation.ReasonStateUnreadable,
+			Message: "the conversation record on this host is unreadable: " + res.recordErr.Error(),
+		}
+	case conversation.RecordStateValid:
+		if liveness == conversation.LivenessProvenDead {
+			res.needsFinalizeProvenDead = true
+			res.stateReadable = store.RetainedReadable(in.predecessorID) || conversation.CaptureReadable(rec.Capture)
+			// Evaluate preconditions as if closed as failed, without mutating disk.
+			endCopy := endedAt
+			if endCopy.IsZero() {
+				endCopy = now
+			}
+			until := endCopy.Add(d.conversationRetentionFor(in.predecessorID))
+			if rec.RetainUntil != nil && rec.RetainUntil.Before(until) {
+				until = *rec.RetainUntil
+			}
+			inMem := *rec
+			inMem.EndedAt = &endCopy
+			inMem.EndStatus = conversation.EndStatusFailed
+			inMem.EndReason = provenGoneEndReasons[evidence]
+			inMem.Retained = res.stateReadable
+			inMem.RetainUntil = &until
+			if !inMem.Credential.Known() && len(inMem.CredentialFiles) > 0 {
+				if cred := conversation.StateCredential(inMem.Capture); cred.Known() {
+					inMem.Credential = cred
+					res.historicalSource = "private_login_link"
+					res.historicalProof = conversation.AccountProof{
+						Credential: cred,
+						Status:     conversation.AccountProofVerified,
+						Source:     "private_login_link",
+					}
+				}
+			}
+			rec = &inMem
+			liveness = conversation.LivenessEnded
+		} else {
+			res.stateReadable = store.RetainedReadable(in.predecessorID)
+		}
+	case conversation.RecordStateExpired:
+		res.stateReadable = store.RetainedReadable(in.predecessorID)
+	case conversation.RecordStateAbsent:
+		if liveness == conversation.LivenessEnded && store != nil {
+			// Step 2: Explicit adopt locator OR exact org-scoped shim key/tombstone.
+			adopt := in.adopt
+			adoptSource := "explicit_adopt"
+			adoptEndedAt := endedAt
+			if adopt == nil {
+				if shimAdopt, shimSource, shimEnd := d.shimResumeKeyAdoptionWithMeta(in.predecessorID, orgID); shimAdopt != nil {
+					adopt = shimAdopt
+					adoptSource = shimSource
+					if !shimEnd.IsZero() {
+						adoptEndedAt = shimEnd
+					}
+				}
+			}
+			switch {
+			case adopt != nil:
+				cand, reason := d.inspectCodexAdopt(in.predecessorID, orgID, *adopt, adoptSource, adoptEndedAt, now)
+				if reason != nil {
+					switch reason.Code {
+					case conversation.ReasonDiscoveryIncomplete:
+						res.discoveryStatus = "incomplete"
+					case conversation.ReasonDiscoveryAmbiguous:
+						res.discoveryStatus = "ambiguous"
+					case conversation.ReasonDiscoverySubagentOnly:
+						res.discoveryStatus = "subagent_only"
+					default:
+						res.discoveryStatus = "error"
+					}
+					res.discoverySource = adoptSource
+					res.discoveryReason = reason.Code
+					res.discoveryMessage = reason.Message
+					stateReason = reason
+				} else if cand != nil {
+					if in.candidateBinding != "" && cand.binding != in.candidateBinding {
+						stateReason = &conversation.Reason{
+							Code:    conversation.ReasonCandidateChanged,
+							Message: "the discovered conversation candidate changed since preview",
+						}
+						res.discoveryStatus = "error"
+						res.discoveryReason = conversation.ReasonCandidateChanged
+						res.discoveryMessage = stateReason.Message
+					} else {
+						res.candidate = cand
+						res.discoveryStatus = "shim_key"
+						if adoptSource == "explicit_adopt" {
+							res.discoveryStatus = "explicit_adopt"
+						}
+						res.discoverySource = adoptSource
+						res.discoveryPath = cand.candidatePath
+						res.discoveryBinding = cand.binding
+						res.discoveryMatches = 1
+						res.originalCwd = cand.capture.Cwd
+						res.historicalProof = cand.accountProof
+						res.historicalSource = cand.accountProof.Source
+						rec = candidateRecord(in.predecessorID, cand, now)
+						res.stateReadable = true
+					}
+				}
+			case provablyDead:
+				// Step 3: Bounded orphan discovery ONLY for an authorized,
+				// provably-dead predecessor (independent reaped evidence, no
+				// live owner).
+				d.resolveOrphanDiscovery(in, orgID, endedAt, now, &res, &rec, &liveness, &evidence, &stateReason)
+			default:
+				res.discoveryStatus = "skipped"
+				res.discoveryMessage = "orphan discovery requires independent terminal or reaped proof that the predecessor is dead"
+			}
+		} else if liveness == conversation.LivenessRunning || liveness == conversation.LivenessUnproven {
+			res.discoveryStatus = "skipped"
+			res.discoveryMessage = "predecessor is not proven dead"
+		}
+	}
+
+	ev := resumeEvaluation{
+		rec:              rec,
+		harness:          in.harness,
+		predecessor:      predecessorClass(evidence),
+		evidence:         evidence,
+		candidateBinding: res.discoveryBinding,
+	}
+	if rec != nil {
+		ev.conversationID, ev.branch = rec.ConversationID, rec.Branch
+		if ev.harness == "" {
+			ev.harness = rec.Harness
+		}
+		if in.conversationID != "" && in.conversationID != rec.ConversationID {
+			pre = append(pre, conversation.Reason{
+				Code:    conversation.ReasonStateMissing,
+				Message: fmt.Sprintf("the retained conversation is %s, not the expected %s", rec.ConversationID, in.conversationID),
+			})
+		}
+	}
+	if in.credential != nil && in.credential.Known() {
+		ev.credential, ev.credentialSource = *in.credential, "request"
+	} else if ev.harness != "" {
+		ev.credential, ev.credentialSource = d.hostCredential(ev.harness, in.env), "host"
+	}
+	if store != nil {
+		if holder, ok := store.SuccessorOf(in.predecessorID); ok && holder != in.successorID {
+			ev.resumedBy = holder
+			pre = append(pre, conversation.Reason{
+				Code:    conversation.ReasonPredecessorAlreadyResumed,
+				Message: "session " + holder + " already resumed this conversation; a predecessor resumes at most once",
+			})
+		}
+	}
+	decision := conversation.DecideWithStateReason(
+		rec,
+		res.stateReadable,
+		stateReason,
+		liveness,
+		conversation.Request{Mode: in.mode, Harness: in.harness, Credential: ev.credential},
+		now,
+	)
+	// Attach specific historical account conflict/untrusted detail when applicable.
+	if res.historicalProof.Status == conversation.AccountProofConflict || res.historicalProof.Status == conversation.AccountProofUntrusted {
+		for i := range decision.Reasons {
+			if decision.Reasons[i].Code == conversation.ReasonCredentialUnverified && res.historicalProof.Err != nil {
+				decision.Reasons[i].Message = res.historicalProof.Err.Error()
+				break
+			}
+		}
+	}
+	ev.mode, ev.refused, ev.reasons = decision.Mode, decision.Refused, decision.Reasons
+	if len(pre) > 0 && !decision.Refused && in.mode != conversation.ModeLossy {
+		ev.reasons = append(pre, ev.reasons...)
+		if in.mode == conversation.ModeNative {
+			ev.mode, ev.refused = "", true
+		} else {
+			ev.mode = conversation.ModeLossy
+		}
+	} else if len(pre) > 0 && decision.Refused {
+		ev.reasons = append(pre, ev.reasons...)
+	}
+	if in.requireSameAccount && !ev.refused {
+		if why, ok := sameAccount(rec, ev.credential); !ok {
+			ev.mode, ev.refused = "", true
+			ev.reasons = append(ev.reasons, why)
+		}
+	}
+	if liveness == conversation.LivenessEnded {
+		repoURL := strings.TrimSpace(in.repository)
+		if repoURL == "" && rec != nil {
+			repoURL = strings.TrimSpace(rec.Repository)
+		}
+		ws, wsReason := d.evaluateResumeWorkspace(in.workspacePolicy, repoURL, ev.branch)
+		ev.workspace = ws
+		if wsReason != nil {
+			ev.mode, ev.refused = "", true
+			ev.reasons = append(ev.reasons, *wsReason)
+		}
+	}
+	res.eval = ev
+	return res
+}
+
+func (d *Daemon) resolveOrphanDiscovery(
+	in resumeInput,
+	orgID string,
+	tombEndedAt time.Time,
+	now time.Time,
+	res *resumeResolution,
+	rec **conversation.Record,
+	liveness *conversation.Liveness,
+	evidence *string,
+	stateReason **conversation.Reason,
+) {
+	wtRoot := d.conversationWorktreeRoot()
+	var worktreePaths []string
+	if wtRoot != "" && in.predecessorID != "" {
+		worktreePaths = append(worktreePaths, filepath.Join(wtRoot, in.predecessorID))
+	}
+	if strings.TrimSpace(in.cwd) != "" {
+		worktreePaths = append(worktreePaths, filepath.Clean(in.cwd))
+		res.originalCwd = filepath.Clean(in.cwd)
+	} else if len(worktreePaths) > 0 {
+		res.originalCwd = worktreePaths[0]
+	}
+
+	query := orphanDiscoveryQuery{
+		PredecessorID:          in.predecessorID,
+		OrganizationID:         orgID,
+		Harness:                in.harness,
+		WorktreeRoot:           wtRoot,
+		WorktreePaths:          worktreePaths,
+		ExplicitCwd:            strings.TrimSpace(in.cwd),
+		ExpectedConversationID: strings.TrimSpace(in.conversationID),
+	}
+
+	var uniqueHits []orphanDiscoveryResult
+	var ambiguousHit *orphanDiscoveryResult
+	var incompleteHit *orphanDiscoveryResult
+	var subagentHit *orphanDiscoveryResult
+	var liveOwnerHit *orphanDiscoveryResult
+
+	for _, disc := range d.orphanDiscoverers() {
+		if query.Harness != "" && disc.Harness() != query.Harness {
+			continue
+		}
+		got := disc.Discover(query)
+		switch got.Status {
+		case conversation.CodexDiscoveryLiveOwner:
+			cp := got
+			liveOwnerHit = &cp
+		case conversation.CodexDiscoveryAmbiguous:
+			cp := got
+			ambiguousHit = &cp
+		case conversation.CodexDiscoveryIncomplete:
+			cp := got
+			incompleteHit = &cp
+		case conversation.CodexDiscoverySubagentOnly:
+			cp := got
+			subagentHit = &cp
+		case conversation.CodexDiscoveryUnique:
+			uniqueHits = append(uniqueHits, got)
+		}
+	}
+
+	switch {
+	case liveOwnerHit != nil:
+		*liveness = conversation.LivenessRunning
+		*evidence = EvidenceLiveOwner
+		res.liveness = conversation.LivenessRunning
+		res.provablyDead = false
+		res.discoveryStatus = "live_owner"
+		res.discoverySource = liveOwnerHit.Source
+		res.discoveryReason = conversation.ReasonPredecessorRunning
+		res.discoveryMessage = liveOwnerHit.Reason
+		return
+	case ambiguousHit != nil:
+		res.discoveryStatus = "ambiguous"
+		res.discoverySource = ambiguousHit.Source
+		res.discoveryMatches = ambiguousHit.TopLevelMatches
+		res.discoverySubagents = ambiguousHit.SubagentMatches
+		res.discoveryReason = conversation.ReasonDiscoveryAmbiguous
+		res.discoveryMessage = ambiguousHit.Reason
+		*stateReason = &conversation.Reason{
+			Code:    conversation.ReasonDiscoveryAmbiguous,
+			Message: ambiguousHit.Reason,
+		}
+		return
+	case len(uniqueHits) > 1:
+		res.discoveryStatus = "ambiguous"
+		res.discoveryMatches = len(uniqueHits)
+		res.discoveryReason = conversation.ReasonDiscoveryAmbiguous
+		res.discoveryMessage = fmt.Sprintf("found %d matching orphaned conversations across harnesses", len(uniqueHits))
+		*stateReason = &conversation.Reason{
+			Code:    conversation.ReasonDiscoveryAmbiguous,
+			Message: res.discoveryMessage,
+		}
+		return
+	case incompleteHit != nil:
+		res.discoveryStatus = "incomplete"
+		res.discoverySource = incompleteHit.Source
+		res.discoveryMatches = incompleteHit.TopLevelMatches
+		res.discoverySubagents = incompleteHit.SubagentMatches
+		res.discoveryReason = conversation.ReasonDiscoveryIncomplete
+		res.discoveryMessage = incompleteHit.Reason
+		*stateReason = &conversation.Reason{
+			Code:    conversation.ReasonDiscoveryIncomplete,
+			Message: incompleteHit.Reason,
+		}
+		return
+	case len(uniqueHits) == 0 && subagentHit != nil:
+		res.discoveryStatus = "subagent_only"
+		res.discoverySource = subagentHit.Source
+		res.discoverySubagents = subagentHit.SubagentMatches
+		res.discoveryReason = conversation.ReasonDiscoverySubagentOnly
+		res.discoveryMessage = subagentHit.Reason
+		*stateReason = &conversation.Reason{
+			Code:    conversation.ReasonDiscoverySubagentOnly,
+			Message: subagentHit.Reason,
+		}
+		return
+	case len(uniqueHits) == 0:
+		res.discoveryStatus = "not_found"
+		res.discoveryMessage = "no matching orphaned conversation found under approved roots"
+		return
+	}
+
+	hit := uniqueHits[0]
+	if in.candidateBinding != "" && hit.Binding != in.candidateBinding {
+		res.discoveryStatus = "error"
+		res.discoverySource = hit.Source
+		res.discoveryReason = conversation.ReasonCandidateChanged
+		res.discoveryMessage = "the discovered orphaned conversation changed since preview"
+		*stateReason = &conversation.Reason{
+			Code:    conversation.ReasonCandidateChanged,
+			Message: res.discoveryMessage,
+		}
+		return
+	}
+
+	origEnd := chooseOriginalEndTime(tombEndedAt, hit.OriginalEndedAt, now)
+	retention := d.conversationRetentionFor(in.predecessorID)
+	retainUntil := origEnd.Add(retention)
+
+	cand := &resolvedCandidate{
+		source:          hit.Source,
+		capture:         hit.Capture,
+		candidatePath:   hit.CandidatePath,
+		binding:         hit.Binding,
+		originalEndedAt: origEnd,
+		retainUntil:     retainUntil,
+		endReason:       orphanReapedEndReason,
+		accountProof:    hit.AccountProof,
+	}
+	res.candidate = cand
+	res.discoveryStatus = "orphan_codex"
+	res.discoverySource = hit.Source
+	res.discoveryPath = cand.candidatePath
+	res.discoveryBinding = cand.binding
+	res.discoveryMatches = 1
+	res.discoverySubagents = hit.SubagentMatches
+	if cand.capture.Cwd != "" {
+		res.originalCwd = cand.capture.Cwd
+	}
+	res.historicalProof = cand.accountProof
+	res.historicalSource = cand.accountProof.Source
+	*rec = candidateRecord(in.predecessorID, cand, now)
+	res.stateReadable = true
+}
+
+// chooseOriginalEndTime picks the original session end time without restarting
+// retention clocks forward. A reaped tombstone observation wins when present;
+// otherwise the rollout file's mtime is used; neither may exceed now.
+func chooseOriginalEndTime(tombEndedAt, artifactTime, now time.Time) time.Time {
+	end := tombEndedAt
+	if end.IsZero() {
+		end = artifactTime
+	}
+	if end.IsZero() || end.After(now) {
+		end = now
+	}
+	return end
+}
+
+func candidateRecord(predecessorID string, cand *resolvedCandidate, now time.Time) *conversation.Record {
+	end := cand.originalEndedAt
+	if end.IsZero() {
+		end = now
+	}
+	until := cand.retainUntil
+	return &conversation.Record{
+		SessionID:   predecessorID,
+		Capture:     cand.capture,
+		CapturedAt:  end,
+		EndedAt:     &end,
+		EndStatus:   conversation.EndStatusEnded,
+		EndReason:   cand.endReason,
+		Retained:    true,
+		RetainUntil: &until,
+	}
+}
+
+// probeLiveness classifies the predecessor's liveness strictly read-only.
+// It never writes to or finalizes the conversation store.
+func (d *Daemon) probeLiveness(sessionID, orgID string, rec *conversation.Record) (conversation.Liveness, string, time.Time, bool) {
+	if d.sessionRunningHere(sessionID) {
+		return conversation.LivenessRunning, EvidenceRunningHere, time.Time{}, false
+	}
+	if d.liveShimRecordAlive(sessionID, orgID) {
+		return conversation.LivenessUnproven, EvidenceNoProof, time.Time{}, false
+	}
+	if rec == nil {
+		if tomb, ok := d.shimReapedTombstone(sessionID, orgID); ok {
+			return conversation.LivenessEnded, EvidenceShimReaped, tomb.ObservedAt(), true
+		}
+		return conversation.LivenessEnded, EvidenceNoRecord, time.Time{}, false
+	}
+	if rec.Ended() {
+		ev := endedEvidence(rec.EndReason)
+		var endedAt time.Time
+		if rec.EndedAt != nil {
+			endedAt = *rec.EndedAt
+		}
+		return conversation.LivenessEnded, ev, endedAt, predecessorClass(ev) == PredecessorEnded
+	}
+	evidence, tombTime := d.harnessProvenGoneScoped(rec, orgID)
+	if evidence == "" {
+		return conversation.LivenessUnproven, EvidenceNoProof, time.Time{}, false
+	}
+	return conversation.LivenessProvenDead, evidence, tombTime, true
+}
+
+// inspectCodexAdopt validates an explicit AdoptCodexState or org-scoped shim
+// resume locator without writing anything to disk.
+func (d *Daemon) inspectCodexAdopt(
+	predecessorID, orgID string,
+	adopt AdoptCodexState,
+	source string,
+	tombEndedAt, now time.Time,
+) (*resolvedCandidate, *conversation.Reason) {
+	home := strings.TrimSpace(adopt.CodexHome)
+	if !filepath.IsAbs(home) {
+		return nil, &conversation.Reason{Code: conversation.ReasonStateMissing, Message: "the named codex state cannot be adopted: codexHome must be an absolute path"}
+	}
+	if hasPathTraversalSegment(home) {
+		return nil, &conversation.Reason{Code: conversation.ReasonStateMissing, Message: "the named codex state cannot be adopted: codexHome must not contain path traversal"}
+	}
+	resolvedHome, err := adoptableHome(home, d.opts.conversationAdoptRoots)
+	if err != nil {
+		return nil, &conversation.Reason{Code: conversation.ReasonStateMissing, Message: "the named codex state cannot be adopted: " + err.Error()}
+	}
+
+	privateHome := strings.HasPrefix(filepath.Base(resolvedHome), conversation.PrivateCodexHomePrefix)
+	if privateHome && conversation.PrivateCodexHomeHasLiveOwner(resolvedHome, d.ownerProcessAlive) {
+		return nil, &conversation.Reason{Code: conversation.ReasonPredecessorRunning, Message: "the named codex home still has a live owner process"}
+	}
+
+	disc := conversation.DiscoverCodexOrphanInHome(resolvedHome, conversation.CodexOrphanQuery{
+		SessionID:               predecessorID,
+		ExplicitCwd:             strings.TrimSpace(adopt.Cwd),
+		ExpectedConversationID:  strings.TrimSpace(adopt.ConversationID),
+		AllowAnyCwdInSingleHome: strings.TrimSpace(adopt.ConversationID) == "" && strings.TrimSpace(adopt.Cwd) == "",
+		MaxRolloutsPerHome:      d.opts.conversationMaxRolloutsPerHome,
+		OwnerAlive:              d.ownerProcessAlive,
+	})
+	switch disc.Status {
+	case conversation.CodexDiscoveryAmbiguous:
+		return nil, &conversation.Reason{Code: conversation.ReasonDiscoveryAmbiguous, Message: disc.Reason}
+	case conversation.CodexDiscoveryIncomplete:
+		return nil, &conversation.Reason{Code: conversation.ReasonDiscoveryIncomplete, Message: disc.Reason}
+	case conversation.CodexDiscoverySubagentOnly:
+		return nil, &conversation.Reason{Code: conversation.ReasonDiscoverySubagentOnly, Message: disc.Reason}
+	case conversation.CodexDiscoveryLiveOwner:
+		return nil, &conversation.Reason{Code: conversation.ReasonPredecessorRunning, Message: disc.Reason}
+	case conversation.CodexDiscoveryNotFound:
+		if id := strings.TrimSpace(adopt.ConversationID); id != "" {
+			return nil, &conversation.Reason{
+				Code:    conversation.ReasonStateMissing,
+				Message: fmt.Sprintf("the named codex state cannot be adopted: codexHome holds no readable rollout of thread %s", id),
+			}
+		}
+		return nil, &conversation.Reason{
+			Code:    conversation.ReasonStateMissing,
+			Message: "the named codex state cannot be adopted: codexHome holds no top-level thread to infer",
+		}
+	}
+
+	c := disc.Candidate
+	capture := conversation.Capture{
+		Harness:        conversation.HarnessCodex,
+		ConversationID: c.ConversationID,
+		StateKind:      conversation.StateKindCodexHome,
+		StatePath:      resolvedHome,
+		Cwd:            firstNonEmpty(strings.TrimSpace(adopt.Cwd), c.Cwd),
+		Branch:         adopt.Branch,
+		OrganizationID: orgID,
+		Credential:     c.AccountProof.Credential,
+	}
+	if privateHome {
+		capture.CredentialFiles = []string{
+			filepath.Join(resolvedHome, conversation.CodexLoginFile),
+			filepath.Join(resolvedHome, "mcp-gateway-fallback-bearer"),
+		}
+	}
+	if err := capture.Validate(); err != nil {
+		return nil, &conversation.Reason{Code: conversation.ReasonStateMissing, Message: "the named codex state cannot be adopted: " + err.Error()}
+	}
+	origEnd := chooseOriginalEndTime(tombEndedAt, c.ModTime, now)
+	retention := d.conversationRetentionFor(predecessorID)
+	endReason := adoptedEndReason
+	if source == "shim_tombstone" && !tombEndedAt.IsZero() {
+		endReason = orphanReapedEndReason
+	}
+	return &resolvedCandidate{
+		source:          source,
+		capture:         capture,
+		candidatePath:   resolvedHome,
+		binding:         c.Binding,
+		originalEndedAt: origEnd,
+		retainUntil:     origEnd.Add(retention),
+		endReason:       endReason,
+		accountProof:    c.AccountProof,
+	}, nil
+}
+
+// retainCandidateOnce persists an adopted or orphaned candidate into the
+// conversation store exactly once, preserving original end time and stricter
+// expiry. Must be called under d.lockPredecessor(predecessorID).
+func (d *Daemon) retainCandidateOnce(
+	store *conversation.Store,
+	predecessorID string,
+	cand *resolvedCandidate,
+	now time.Time,
+) (*conversation.Record, error) {
+	// If already persisted by a prior step/retry, reuse it without restarting clocks.
+	if existing, state, err := store.Inspect(predecessorID, now); err == nil && state == conversation.RecordStateValid && existing.Ended() && existing.Retained {
+		return &existing, nil
+	}
+	if !now.Before(cand.retainUntil) {
+		return nil, errors.New("candidate passed its retention period")
+	}
+	if _, err := store.Capture(predecessorID, cand.capture, cand.originalEndedAt); err != nil {
+		return nil, err
+	}
+	rec, _, err := store.FinalizeWith(predecessorID, conversation.FinalizeOptions{
+		Status:      conversation.EndStatusEnded,
+		Reason:      cand.endReason,
+		EndedAt:     cand.originalEndedAt,
+		Retention:   d.conversationRetentionFor(predecessorID),
+		RetainUntil: cand.retainUntil,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func hasPathTraversalSegment(p string) bool {
+	for _, part := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}

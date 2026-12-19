@@ -193,6 +193,7 @@ type Capture struct {
 	Cwd             string     `json:"cwd,omitempty"`
 	Repository      string     `json:"repository,omitempty"`
 	Branch          string     `json:"branch,omitempty"`
+	OrganizationID  string     `json:"organizationId,omitempty"`
 	Credential      Credential `json:"credential"`
 	// HarnessPID is the harness process id, the evidence a host uses to
 	// prove the harness dead when the session never recorded an end.

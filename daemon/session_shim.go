@@ -1945,7 +1945,9 @@ func (c SessionShimConfig) orgIDForSession(spec SessionSpec) string {
 }
 
 // sessionResumeKey reads the non-secret native resume locator for the local
-// status endpoint. A missing record simply has no resumable live session.
+// status endpoint and org-scoped resume lookup. When organizationID is
+// non-empty, only that exact organization is queried; it never falls back to
+// the default org or scans other tenants by session id alone.
 func (d *Daemon) sessionResumeKey(sessionID, organizationID string) (*sessionshim.ResumeKey, bool) {
 	if sessionID == "" {
 		return nil, false
@@ -1954,7 +1956,7 @@ func (d *Daemon) sessionResumeKey(sessionID, organizationID string) (*sessionshi
 	if err != nil {
 		return nil, false
 	}
-	orgID := organizationID
+	orgID := strings.TrimSpace(organizationID)
 	if orgID == "" {
 		orgID = d.sessionShimConfig().orgID()
 	}

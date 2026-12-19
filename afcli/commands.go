@@ -235,7 +235,7 @@ func RegisterCommands(root *cobra.Command, cfg Config) {
 	ds := scopedClientFactory(cfg)
 	root.AddCommand(newStatusCmd(ds))
 	root.AddCommand(newAgentCmd(ds, cfg.ProjectFunc, cfg))
-	root.AddCommand(newSessionCmd(ds, cfg.ProjectFunc))
+	root.AddCommand(newSessionCmdWithOrg(ds, cfg.ProjectFunc, cfg.OrgFunc))
 	root.AddCommand(newGovernorCmd(ds, cfg))
 	if cfg.EnableLegacyWorkerFleet {
 		root.AddCommand(newWorkerCmd(ds, cfg))

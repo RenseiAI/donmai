@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -161,7 +162,7 @@ var provenGoneEndReasons = map[string]string{
 // preflight's statement.
 func predecessorClass(evidence string) string {
 	switch evidence {
-	case EvidenceRunningHere:
+	case EvidenceRunningHere, EvidenceLiveOwner:
 		return PredecessorRunning
 	case EvidenceRecordedEnd, EvidenceProcessGone, EvidencePIDReused, EvidenceShimReaped:
 		return PredecessorEnded
@@ -169,39 +170,14 @@ func predecessorClass(evidence string) string {
 	return PredecessorUnknown
 }
 
-// conversationLiveness classifies the predecessor for a resume decision,
-// with the evidence behind it. An unended record whose session this host
-// no longer runs is proven dead by either piece of evidence
-// (harnessProvenGone) and is then closed as failed here; without one it
-// stays unproven. A session with no record is Ended for the decision (it
-// has no state to resume natively) but its evidence is no_record unless a
-// shim tombstone proves the harness reaped.
-func (d *Daemon) conversationLiveness(id string, rec *conversation.Record) (conversation.Liveness, string) {
-	if d.sessionRunningHere(id) {
-		return conversation.LivenessRunning, EvidenceRunningHere
-	}
-	if rec == nil {
-		if d.shimReapedSession(id) {
-			return conversation.LivenessEnded, EvidenceShimReaped
-		}
-		return conversation.LivenessEnded, EvidenceNoRecord
-	}
-	if rec.Ended() {
-		return conversation.LivenessEnded, endedEvidence(rec.EndReason)
-	}
-	evidence := d.harnessProvenGone(rec)
-	if evidence == "" {
-		return conversation.LivenessUnproven, EvidenceNoProof
-	}
-	d.finalizeConversation(rec.SessionID, conversation.EndStatusFailed, provenGoneEndReasons[evidence])
-	return conversation.LivenessProvenDead, evidence
-}
-
 // endedEvidence is the evidence behind an ended record, read back from the
 // reason it was closed with.
 func endedEvidence(reason string) string {
 	if reason == adoptedEndReason {
 		return EvidenceAdoptedState
+	}
+	if reason == orphanReapedEndReason {
+		return EvidenceShimReaped
 	}
 	for evidence, r := range provenGoneEndReasons {
 		if reason == r {
@@ -211,26 +187,29 @@ func endedEvidence(reason string) string {
 	return EvidenceRecordedEnd
 }
 
-// harnessProvenGone reports whether an unended session's harness is
+// harnessProvenGoneScoped reports whether an unended session's harness is
 // proven gone, and by what evidence ("" when it is not): the recorded
 // harness process is gone or its pid now names another process (the OS
 // start identity no longer matches), or the session shim that owned the
-// session left a tombstone proving it reaped the harness process group.
-// An interactive session killed by a daemon restart is proven dead either
-// way.
-func (d *Daemon) harnessProvenGone(rec *conversation.Record) string {
+// session left an org-scoped tombstone proving it reaped the harness
+// process group.
+func (d *Daemon) harnessProvenGoneScoped(rec *conversation.Record, orgID string) (string, time.Time) {
 	if evidence := d.harnessProcessGone(rec.Capture); evidence != "" {
-		return evidence
+		return evidence, time.Time{}
 	}
-	if d.shimReapedSession(rec.SessionID) {
-		return EvidenceShimReaped
+	lookupOrg := orgID
+	if lookupOrg == "" {
+		lookupOrg = rec.OrganizationID
 	}
-	return ""
+	if tomb, ok := d.shimReapedTombstone(rec.SessionID, lookupOrg); ok {
+		return EvidenceShimReaped, tomb.ObservedAt()
+	}
+	return "", time.Time{}
 }
 
-// harnessProcessGone is the process half of harnessProvenGone. A recorded
-// start identity is compared to whatever the pid names now; a bare pid
-// proves death only when no process has it at all.
+// harnessProcessGone is the process half of harnessProvenGoneScoped. A
+// recorded start identity is compared to whatever the pid names now; a bare
+// pid proves death only when no process has it at all.
 func (d *Daemon) harnessProcessGone(c conversation.Capture) string {
 	if c.HarnessPID <= 0 {
 		return ""
@@ -261,25 +240,6 @@ func (d *Daemon) harnessProcessGone(c conversation.Capture) string {
 	return ""
 }
 
-// shimReapedSession reports whether a session shim tombstone for the
-// session proves its harness process group reaped.
-func (d *Daemon) shimReapedSession(sessionID string) bool {
-	registry, err := d.sessionShimRegistry()
-	if err != nil {
-		return false
-	}
-	tombs, err := registry.ScanTombstones()
-	if err != nil {
-		return false
-	}
-	for _, t := range tombs {
-		if t.SessionID == sessionID && t.GroupReaped {
-			return true
-		}
-	}
-	return false
-}
-
 // sweepConversations closes proven-dead unended records and removes
 // records past their retention.
 func (d *Daemon) sweepConversations(now time.Time) {
@@ -292,7 +252,10 @@ func (d *Daemon) sweepConversations(now time.Time) {
 		slog.Warn("daemon: conversation sweep could not list records", "err", err)
 	}
 	for i := range unended {
-		_, _ = d.conversationLiveness(unended[i].SessionID, &unended[i])
+		liveness, evidence, endedAt, _ := d.probeLiveness(unended[i].SessionID, unended[i].OrganizationID, &unended[i])
+		if liveness == conversation.LivenessProvenDead {
+			d.finalizeConversationAt(unended[i].SessionID, conversation.EndStatusFailed, provenGoneEndReasons[evidence], endedAt)
+		}
 	}
 	removed, err := store.Sweep(now, d.conversationRetention())
 	if err != nil {
@@ -300,6 +263,36 @@ func (d *Daemon) sweepConversations(now time.Time) {
 	}
 	if len(removed) > 0 {
 		slog.Info("daemon: conversation retention expired", "removed", len(removed))
+	}
+}
+
+// finalizeConversationAt closes id's record preserving endedAt (when
+// non-zero and not in the future) so retention clocks are never restarted.
+func (d *Daemon) finalizeConversationAt(id, status, reason string, endedAt time.Time) {
+	store := d.conversationStore()
+	if store == nil || id == "" {
+		return
+	}
+	now := d.conversationNow()
+	end := endedAt
+	if end.IsZero() || end.After(now) {
+		end = now
+	}
+	retention := d.conversationRetentionFor(id)
+	rec, found, err := store.FinalizeWith(id, conversation.FinalizeOptions{
+		Status:    status,
+		Reason:    reason,
+		EndedAt:   end,
+		Retention: retention,
+	})
+	if err != nil {
+		slog.Warn( //nolint:gosec // G706: structured slog handler escapes values; the id is a daemon-validated session id
+			"daemon: conversation retention incomplete", "session_id", id, "err", err)
+	}
+	if found && err == nil {
+		slog.Info( //nolint:gosec // G706: structured slog handler escapes values; the id is a daemon-validated session id
+			"daemon: conversation retained", "session_id", id, "files", rec.RetainedFiles,
+			"credentials_deleted", len(rec.CredentialsDeleted), "retain_until", rec.RetainUntil)
 	}
 }
 
@@ -368,7 +361,12 @@ func (s *Server) handleConversationCapture(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "invalid body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	rec, err := store.Capture(id, capture, time.Now())
+	if capture.OrganizationID == "" {
+		if detail, ok := s.daemon.SessionDetail(id); ok && detail.OrganizationID != "" {
+			capture.OrganizationID = detail.OrganizationID
+		}
+	}
+	rec, err := store.Capture(id, capture, s.daemon.conversationNow())
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -454,6 +452,13 @@ type ResumeDirective struct {
 	// a missing predecessor branch on the remote: "" / "branch" (default) or
 	// "clean-base".
 	WorkspacePolicy string `json:"workspacePolicy,omitempty"`
+	// CandidateBinding optionally pins the opaque candidate binding observed
+	// during preview so claim-time rediscovery refuses if the on-disk
+	// candidate changed.
+	CandidateBinding string `json:"candidateBinding,omitempty"`
+	// Cwd optionally hints the predecessor's original working directory for
+	// orphan discovery when it differs from <state home>/worktrees/<id>.
+	Cwd string `json:"cwd,omitempty"`
 }
 
 // ResumeRequest is the body of POST /api/daemon/sessions/<id>/resume, a
@@ -461,6 +466,9 @@ type ResumeDirective struct {
 // and starts nothing. Successors are launched by claiming a session that
 // carries a ResumeDirective.
 type ResumeRequest struct {
+	// OrganizationID scopes shim and record resolution to this exact
+	// organization. Never falls back across tenants.
+	OrganizationID string `json:"organizationId,omitempty"`
 	// Mode is auto (default), native or lossy.
 	Mode string `json:"mode,omitempty"`
 	// DryRun must be true: the route launches nothing.
@@ -470,6 +478,12 @@ type ResumeRequest struct {
 	// ConversationID is the conversation the caller expects; see
 	// ResumeDirective.ConversationID.
 	ConversationID string `json:"conversationId,omitempty"`
+	// Cwd optionally hints the predecessor's original working directory for
+	// orphan discovery when it differs from <state home>/worktrees/<id>.
+	Cwd string `json:"cwd,omitempty"`
+	// CandidateBinding optionally verifies a previously observed opaque
+	// candidate binding.
+	CandidateBinding string `json:"candidateBinding,omitempty"`
 	// Credential is the successor's account or key identity. Absent
 	// compares this host's current credential for the harness.
 	Credential *conversation.Credential `json:"credential,omitempty"`
@@ -493,8 +507,8 @@ type ResumeRequest struct {
 type AdoptCodexState struct {
 	// CodexHome is the absolute CODEX_HOME the session ran under.
 	CodexHome string `json:"codexHome"`
-	// ConversationID is the recorded thread id. Empty infers it: the
-	// newest top-level thread in CodexHome (whose cwd is Cwd, when set).
+	// ConversationID is the recorded thread id. Empty requires a unique
+	// top-level thread in CodexHome (whose cwd is Cwd, when set).
 	ConversationID string `json:"conversationId,omitempty"`
 	Cwd            string `json:"cwd,omitempty"`
 	Branch         string `json:"branch,omitempty"`
@@ -510,7 +524,11 @@ type ResumeResponse struct {
 	Harness              string                `json:"harness,omitempty"`
 	ConversationID       string                `json:"conversationId,omitempty"`
 	Branch               string                `json:"branch,omitempty"`
-	DryRun               bool                  `json:"dryRun"`
+	// CandidateBinding is the opaque binding token for an unretained
+	// candidate discovered during preview. Passing it on claim ensures
+	// claim-time rediscovery adopts the exact same candidate.
+	CandidateBinding string `json:"candidateBinding,omitempty"`
+	DryRun           bool   `json:"dryRun"`
 	// CredentialSource says what the credential comparison used: the
 	// request's credential, or this host's current one for the harness.
 	CredentialSource string `json:"credentialSource,omitempty"`
@@ -545,6 +563,9 @@ func (s *Server) handleSessionResume(w http.ResponseWriter, r *http.Request, id 
 		http.Error(w, "invalid body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	if strings.TrimSpace(req.OrganizationID) == "" {
+		req.OrganizationID = strings.TrimSpace(r.Header.Get("X-Donmai-Org"))
+	}
 	resp, status := s.daemon.ResumeSession(id, req)
 	writeJSON(w, status, resp)
 }
@@ -570,14 +591,22 @@ func (d *Daemon) ResumeSession(predecessorID string, req ResumeRequest) (*Resume
 		return resp, http.StatusBadRequest
 	}
 	ev := d.evaluateResume(resumeInput{
-		predecessorID: predecessorID, mode: mode, harness: req.Harness,
-		conversationID: req.ConversationID, credential: req.Credential, adopt: req.Adopt,
+		predecessorID:      predecessorID,
+		mode:               mode,
+		harness:            req.Harness,
+		conversationID:     req.ConversationID,
+		cwd:                req.Cwd,
+		candidateBinding:   req.CandidateBinding,
+		credential:         req.Credential,
+		adopt:              req.Adopt,
+		orgID:              req.OrganizationID,
 		requireSameAccount: req.RequireSameAccount,
 		workspacePolicy:    workspacePolicy,
 		repository:         req.Repository,
 	})
 	resp.Mode, resp.Refused, resp.Reasons = ev.mode, ev.refused, ev.reasons
 	resp.Harness, resp.ConversationID, resp.Branch = ev.harness, ev.conversationID, ev.branch
+	resp.CandidateBinding = ev.candidateBinding
 	resp.CredentialSource, resp.ResumedBy = ev.credentialSource, ev.resumedBy
 	resp.Predecessor, resp.PredecessorEvidence = ev.predecessor, ev.evidence
 	resp.Workspace = ev.workspace
@@ -593,20 +622,19 @@ const reasonInvalidRequest = "invalid_request"
 
 // resumeInput is one resume evaluation's question.
 type resumeInput struct {
-	predecessorID  string
-	successorID    string // empty for a preflight
-	mode           conversation.Mode
-	harness        string
-	conversationID string
+	predecessorID    string
+	successorID      string // empty for a preflight
+	mode             conversation.Mode
+	harness          string
+	conversationID   string
+	cwd              string
+	candidateBinding string
 	// credential is the caller's statement; nil compares this host's
 	// current credential for the harness, under env.
 	credential *conversation.Credential
 	env        map[string]string
 	adopt      *AdoptCodexState
 	orgID      string
-	// persist adopts surviving state for real (a claim); a preflight only
-	// validates it.
-	persist bool
 	// requireSameAccount refuses every mode, lossy included, unless the
 	// successor's account is the one the predecessor recorded.
 	requireSameAccount bool
@@ -624,6 +652,7 @@ type resumeEvaluation struct {
 	harness          string
 	conversationID   string
 	branch           string
+	candidateBinding string
 	credential       conversation.Credential
 	credentialSource string
 	resumedBy        string
@@ -634,99 +663,10 @@ type resumeEvaluation struct {
 	workspace   *conversation.WorkspaceOutcome
 }
 
-// evaluateResume applies D11's preconditions to the predecessor: liveness,
-// retained state (adopting surviving codex state when there is no
-// record), expected conversation, harness, credential, and the
-// at-most-once successor claim. Shared by the preflight and the claim path.
+// evaluateResume runs the shared read-only resolver and returns its
+// evaluation without mutating disk or daemon state.
 func (d *Daemon) evaluateResume(in resumeInput) resumeEvaluation {
-	store := d.conversationStore()
-	var rec *conversation.Record
-	if store != nil {
-		if got, found, err := store.Get(in.predecessorID); err == nil && found {
-			rec = &got
-		}
-	}
-	liveness, evidence := d.conversationLiveness(in.predecessorID, rec)
-	if rec != nil && liveness == conversation.LivenessProvenDead {
-		// Re-read: the liveness probe just closed it as failed.
-		if got, found, err := store.Get(in.predecessorID); err == nil && found {
-			rec = &got
-		}
-		liveness = conversation.LivenessEnded
-	}
-	var pre []conversation.Reason
-	adopt := in.adopt
-	if rec == nil && adopt == nil && liveness == conversation.LivenessEnded {
-		adopt = d.shimResumeKeyAdoption(in.predecessorID, in.orgID)
-	}
-	if rec == nil && adopt != nil && liveness == conversation.LivenessEnded && store != nil {
-		adopted, err := d.adoptCodexState(store, in.predecessorID, *adopt, !in.persist)
-		if err != nil {
-			pre = append(pre, conversation.Reason{Code: conversation.ReasonStateMissing, Message: "the named codex state cannot be adopted: " + err.Error()})
-		} else {
-			rec = adopted
-		}
-	}
-	ev := resumeEvaluation{rec: rec, harness: in.harness, predecessor: predecessorClass(evidence), evidence: evidence}
-	readable := false
-	if rec != nil {
-		readable = store.RetainedReadable(in.predecessorID) || (!in.persist && adopt != nil && rec.Retained)
-		ev.conversationID, ev.branch = rec.ConversationID, rec.Branch
-		if ev.harness == "" {
-			ev.harness = rec.Harness
-		}
-		if in.conversationID != "" && in.conversationID != rec.ConversationID {
-			pre = append(pre, conversation.Reason{
-				Code:    conversation.ReasonStateMissing,
-				Message: fmt.Sprintf("the retained conversation is %s, not the expected %s", rec.ConversationID, in.conversationID),
-			})
-		}
-	}
-	if in.credential != nil && in.credential.Known() {
-		ev.credential, ev.credentialSource = *in.credential, "request"
-	} else if ev.harness != "" {
-		ev.credential, ev.credentialSource = d.hostCredential(ev.harness, in.env), "host"
-	}
-	if store != nil {
-		if holder, ok := store.SuccessorOf(in.predecessorID); ok && holder != in.successorID {
-			ev.resumedBy = holder
-			pre = append(pre, conversation.Reason{
-				Code:    conversation.ReasonPredecessorAlreadyResumed,
-				Message: "session " + holder + " already resumed this conversation; a predecessor resumes at most once",
-			})
-		}
-	}
-	decision := conversation.Decide(rec, readable, liveness, conversation.Request{Mode: in.mode, Harness: in.harness, Credential: ev.credential}, time.Now())
-	ev.mode, ev.refused, ev.reasons = decision.Mode, decision.Refused, decision.Reasons
-	if len(pre) > 0 && !decision.Refused && in.mode != conversation.ModeLossy {
-		ev.reasons = append(pre, ev.reasons...)
-		if in.mode == conversation.ModeNative {
-			ev.mode, ev.refused = "", true
-		} else {
-			ev.mode = conversation.ModeLossy
-		}
-	} else if len(pre) > 0 && decision.Refused {
-		ev.reasons = append(pre, ev.reasons...)
-	}
-	if in.requireSameAccount && !ev.refused {
-		if why, ok := sameAccount(rec, ev.credential); !ok {
-			ev.mode, ev.refused = "", true
-			ev.reasons = append(ev.reasons, why)
-		}
-	}
-	if liveness == conversation.LivenessEnded {
-		repoURL := strings.TrimSpace(in.repository)
-		if repoURL == "" && rec != nil {
-			repoURL = strings.TrimSpace(rec.Repository)
-		}
-		ws, wsReason := d.evaluateResumeWorkspace(in.workspacePolicy, repoURL, ev.branch)
-		ev.workspace = ws
-		if wsReason != nil {
-			ev.mode, ev.refused = "", true
-			ev.reasons = append(ev.reasons, *wsReason)
-		}
-	}
-	return ev
+	return d.resolveResume(in).eval
 }
 
 // sameAccount is the account check a successor under RequireSameAccount
@@ -763,12 +703,13 @@ func (e *ResumeRefusal) Error() string {
 }
 
 // admitResume applies a claimed session's resume directive before the
-// ordinary admission: it decides native or lossy, claims the predecessor
-// for this successor (at most once), stages a copy of the retained
-// conversation, and records the outcome on the session's detail and in the
-// conversation store. A refused native directive returns *ResumeRefusal.
-// The returned rollback undoes what this call created when the admission
-// that follows fails.
+// ordinary admission: under a per-predecessor lock it runs the shared
+// resolver, closes proven-dead unended records or retains an eligible
+// orphaned candidate once, claims the predecessor for this successor (at
+// most once), stages a copy of the retained conversation, and records the
+// outcome on the session's detail and in the conversation store. A refused
+// native directive returns *ResumeRefusal. The returned rollback undoes
+// what this call created when the admission that follows fails.
 func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), error) {
 	dir := spec.Resume
 	noop := func() {}
@@ -811,14 +752,36 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 			repoURL = detail.Repository
 		}
 	}
-	ev := d.evaluateResume(resumeInput{
-		predecessorID: dir.PredecessorSessionID, successorID: spec.SessionID, mode: mode,
-		harness: spec.Harness, conversationID: dir.ConversationID, env: spec.Env,
-		adopt: dir.Adopt, orgID: orgID, persist: true,
+
+	unlock := d.lockPredecessor(dir.PredecessorSessionID)
+	defer unlock()
+
+	input := resumeInput{
+		predecessorID:      dir.PredecessorSessionID,
+		successorID:        spec.SessionID,
+		mode:               mode,
+		harness:            spec.Harness,
+		conversationID:     dir.ConversationID,
+		cwd:                dir.Cwd,
+		candidateBinding:   dir.CandidateBinding,
+		env:                spec.Env,
+		adopt:              dir.Adopt,
+		orgID:              orgID,
 		requireSameAccount: dir.RequireSameAccount,
 		workspacePolicy:    workspacePolicy,
 		repository:         repoURL,
-	})
+	}
+	res := d.resolveResume(input)
+	if res.needsFinalizeProvenDead {
+		d.finalizeConversationAt(
+			dir.PredecessorSessionID,
+			conversation.EndStatusFailed,
+			provenGoneEndReasons[res.eval.evidence],
+			res.livenessEndedAt,
+		)
+		res = d.resolveResume(input)
+	}
+	ev := res.eval
 	if ev.refused {
 		return refuse(ev.reasons...)
 	}
@@ -855,11 +818,27 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 			created = prior != spec.SessionID
 		}
 	}
+	if ev.mode == conversation.ModeNative && res.candidate != nil {
+		retainedRec, err := d.retainCandidateOnce(store, dir.PredecessorSessionID, res.candidate, res.now)
+		if err != nil {
+			if created {
+				store.ReleaseSuccessor(dir.PredecessorSessionID, spec.SessionID)
+				created = false
+			}
+			if r, err := degrade(conversation.Reason{Code: conversation.ReasonStateMissing, Message: "retaining the discovered conversation failed: " + err.Error()}); err != nil {
+				return r, err
+			}
+		} else {
+			ev.rec = retainedRec
+		}
+	}
 	if ev.mode == conversation.ModeNative {
 		path, err := store.Stage(dir.PredecessorSessionID, spec.SessionID)
 		if err != nil {
-			store.ReleaseSuccessor(dir.PredecessorSessionID, spec.SessionID)
-			created = false
+			if created {
+				store.ReleaseSuccessor(dir.PredecessorSessionID, spec.SessionID)
+				created = false
+			}
 			if r, err := degrade(conversation.Reason{Code: conversation.ReasonStateMissing, Message: "staging the retained conversation failed: " + err.Error()}); err != nil {
 				return r, err
 			}
@@ -924,28 +903,18 @@ func briefLossySuccessor(detail *SessionDetail, briefing string) {
 	}
 }
 
-// shimResumeKeyAdoption reads the codex resume locator the session shim
-// recorded for an interactive session (its live record, or the tombstone
-// it left when it ended): the conversation of a session that ended before
-// this host captured conversations. Nil when the shim recorded none.
-func (d *Daemon) shimResumeKeyAdoption(sessionID, organizationID string) *AdoptCodexState {
-	key, found := d.sessionResumeKey(sessionID, organizationID)
-	if !found {
-		registry, err := d.sessionShimRegistry()
-		if err != nil {
-			return nil
-		}
-		orgID := organizationID
-		if orgID == "" {
-			orgID = d.sessionShimConfig().orgID()
-		}
-		tomb, err := registry.GetTombstone(sessionshim.Identity{OrgID: orgID, SessionID: sessionID})
-		if err != nil || tomb.ResumeKey == nil {
-			return nil
-		}
-		key = tomb.ResumeKey
+// shimResumeKeyAdoptionWithMeta returns the exact org-scoped shim resume
+// locator along with its source ("shim_live" or "shim_tombstone") and the
+// tombstone's original end time when present.
+func (d *Daemon) shimResumeKeyAdoptionWithMeta(sessionID, organizationID string) (*AdoptCodexState, string, time.Time) {
+	if key, found := d.sessionResumeKey(sessionID, organizationID); found {
+		return &AdoptCodexState{CodexHome: key.CodexHome, ConversationID: key.ThreadID}, "shim_live", time.Time{}
 	}
-	return &AdoptCodexState{CodexHome: key.CodexHome, ConversationID: key.ThreadID}
+	tomb, ok := d.shimTombstone(sessionID, organizationID)
+	if !ok || tomb.ResumeKey == nil {
+		return nil, "", time.Time{}
+	}
+	return &AdoptCodexState{CodexHome: tomb.ResumeKey.CodexHome, ConversationID: tomb.ResumeKey.ThreadID}, "shim_tombstone", tomb.ObservedAt()
 }
 
 // adoptCodexState turns a surviving codex home into the predecessor's
@@ -953,83 +922,32 @@ func (d *Daemon) shimResumeKeyAdoption(sessionID, organizationID string) *AdoptC
 // other. A dry run validates the same way and builds the record in memory
 // without writing anything.
 func (d *Daemon) adoptCodexState(store *conversation.Store, predecessorID string, adopt AdoptCodexState, dryRun bool) (*conversation.Record, error) {
-	home := strings.TrimSpace(adopt.CodexHome)
-	if !filepath.IsAbs(home) {
-		return nil, errors.New("codexHome must be an absolute path")
+	now := d.conversationNow()
+	cand, reason := d.inspectCodexAdopt(predecessorID, "", adopt, "explicit_adopt", time.Time{}, now)
+	if reason != nil {
+		return nil, errors.New(reason.Message)
 	}
-	home, err := adoptableHome(home, d.opts.conversationAdoptRoots)
-	if err != nil {
-		return nil, err
-	}
-	info, err := os.Stat(home)
-	if err != nil || !info.IsDir() {
-		return nil, errors.New("codexHome is not present")
-	}
-	if _, err := os.ReadDir(home); err != nil {
-		return nil, errors.New("codexHome is not readable")
-	}
-	id := strings.TrimSpace(adopt.ConversationID)
-	if id == "" {
-		inferred, ok := conversation.ResolveCodexThread(home, adopt.Cwd, time.Time{})
-		if !ok {
-			return nil, errors.New("codexHome holds no top-level thread to infer")
-		}
-		id = inferred
-	}
-	if !conversation.CodexThreadRetained(home, id) {
-		return nil, fmt.Errorf("codexHome holds no readable rollout of thread %s", id)
-	}
-	capture := conversation.Capture{
-		Harness:        conversation.HarnessCodex,
-		ConversationID: id,
-		StateKind:      conversation.StateKindCodexHome,
-		StatePath:      home,
-		Cwd:            adopt.Cwd,
-		Branch:         adopt.Branch,
-	}
-	// A private per-session home (the harness names them
-	// donmai-codex-home-*) still holds that session's login link and
-	// gateway bearer; adopting it ends the session the same way capture
-	// does, so they go. The operator's own codex home declares none.
-	//
-	// The account is read from that login link now — only its account
-	// identity, before anything deletes it — so a native successor must run
-	// as the same account. The operator's own codex home holds the host's
-	// CURRENT login, not proof of the account the session ran with, so an
-	// adoption of it (or of a private home whose link is gone) records no
-	// account: credential_unverified, which native refuses and auto
-	// continues lossy.
-	if strings.HasPrefix(filepath.Base(home), "donmai-codex-home-") {
-		capture.CredentialFiles = []string{filepath.Join(home, conversation.CodexLoginFile), filepath.Join(home, "mcp-gateway-fallback-bearer")}
-		capture.Credential = conversation.StateCredential(capture)
-	}
-	if err := capture.Validate(); err != nil {
-		return nil, err
-	}
-	now := time.Now()
 	if dryRun {
-		until := now.Add(d.conversationRetention())
-		return &conversation.Record{SessionID: predecessorID, Capture: capture, CapturedAt: now, EndedAt: &now, EndStatus: conversation.EndStatusEnded, Retained: true, RetainUntil: &until}, nil
+		return candidateRecord(predecessorID, cand, now), nil
 	}
-	if _, err := store.Capture(predecessorID, capture, now); err != nil {
-		return nil, err
-	}
-	rec, _, err := store.Finalize(predecessorID, conversation.EndStatusEnded, adoptedEndReason, now, d.conversationRetention())
-	if err != nil {
-		return nil, err
-	}
-	return &rec, nil
+	return d.retainCandidateOnce(store, predecessorID, cand, now)
 }
 
 // adoptableHome resolves a named codex home and accepts it only under a
 // root a codex home lives in on this host: the user's home directory or the
 // temp directory where the harness creates private per-session homes
-// (roots, when set, replaces both).
+// (roots, when set, replaces both). Containment under a trusted root is
+// verified before any filesystem access on home, and every path component
+// inside the root is inspected through os.OpenRoot so symlinks and path
+// traversal are rejected.
 func adoptableHome(home string, roots []string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(filepath.Clean(home))
-	if err != nil {
-		return "", errors.New("codexHome is not present")
+	if !filepath.IsAbs(home) {
+		return "", errors.New("codexHome must be an absolute path")
 	}
+	if hasPathTraversalSegment(home) {
+		return "", errors.New("codexHome must not contain path traversal")
+	}
+	clean := filepath.Clean(home)
 	if len(roots) == 0 {
 		if userHome, err := os.UserHomeDir(); err == nil {
 			roots = append(roots, userHome)
@@ -1037,18 +955,79 @@ func adoptableHome(home string, roots []string) (string, error) {
 		roots = append(roots, os.TempDir())
 	}
 	for _, root := range roots {
-		r, err := filepath.EvalSymlinks(root)
+		cleanRoot := filepath.Clean(root)
+		resolvedRoot, err := filepath.EvalSymlinks(cleanRoot)
 		if err != nil {
 			continue
 		}
-		// A cleaned path with the root (plus a separator) as its prefix is
-		// strictly inside it: Clean removed every "..".
-		candidate := filepath.Clean(resolved)
-		if strings.HasPrefix(candidate, filepath.Clean(r)+string(filepath.Separator)) {
+		resolvedRoot = filepath.Clean(resolvedRoot)
+		rootVariants := []string{cleanRoot}
+		if resolvedRoot != cleanRoot {
+			rootVariants = append(rootVariants, resolvedRoot)
+		}
+		for _, candidateRoot := range rootVariants {
+			rel, err := filepath.Rel(candidateRoot, clean)
+			if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || hasPathTraversalSegment(rel) {
+				continue
+			}
+			confined, err := verifyReadableDirInRoot(resolvedRoot, rel)
+			if err != nil {
+				return "", err
+			}
+			candidate := filepath.Clean(confined)
+			rootPrefix := filepath.Clean(resolvedRoot) + string(filepath.Separator)
+			if !strings.HasPrefix(candidate, rootPrefix) {
+				continue
+			}
 			return candidate, nil
 		}
 	}
 	return "", errors.New("codexHome is outside the user's home and temp directories")
+}
+
+// verifyReadableDirInRoot opens trustedRoot via os.OpenRoot, verifies that
+// rel (a strictly relative path) contains no symlink components at any
+// prefix and names a readable directory, and returns the canonical path
+// inside trustedRoot.
+func verifyReadableDirInRoot(trustedRoot, rel string) (string, error) {
+	r, err := os.OpenRoot(trustedRoot)
+	if err != nil {
+		return "", errors.New("codexHome is not present")
+	}
+	defer func() { _ = r.Close() }()
+
+	parts := strings.Split(filepath.Clean(rel), string(filepath.Separator))
+	var prefix string
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return "", errors.New("codexHome must not contain path traversal")
+		}
+		if prefix == "" {
+			prefix = part
+		} else {
+			prefix = filepath.Join(prefix, part)
+		}
+		info, err := r.Lstat(prefix)
+		if err != nil {
+			return "", errors.New("codexHome is not present")
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("codexHome must not be a symlink")
+		}
+		if !info.IsDir() {
+			return "", errors.New("codexHome is not a directory")
+		}
+	}
+	f, err := r.Open(prefix)
+	if err != nil {
+		return "", errors.New("codexHome is not readable")
+	}
+	_, rerr := f.Readdirnames(1)
+	_ = f.Close()
+	if rerr != nil && !errors.Is(rerr, io.EOF) {
+		return "", errors.New("codexHome is not readable")
+	}
+	return filepath.Join(trustedRoot, prefix), nil
 }
 
 // hostCredential is the credential identity a successor launched here

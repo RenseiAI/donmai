@@ -495,6 +495,7 @@ Localhost-only (binds 127.0.0.1). Endpoints:
 | `POST   /api/daemon/sessions/<id>/stop`| Per-session kill: terminate one session + free its slot (200 on stop, 404 if unknown). Siblings unaffected — the HOL-isolation cancel path |
 | `POST   /api/daemon/sessions/<id>/conversation` | The session's runner reports its harness conversation (session credential); see "Native resume of an ended session" |
 | `GET    /api/daemon/sessions/<id>/conversation` | The durable conversation record, readable after the session ends |
+| `GET    /api/daemon/sessions/<id>/conversation/diagnose` | Non-mutating resume diagnostics reporting discovery, historical/current identity, liveness, retention, and workspace outcomes |
 | `POST   /api/daemon/sessions/<id>/resume` | Preflight (dry run only): what a successor claimed now would get, native or briefed (lossy) |
 | `GET    /api/daemon/heartbeat`         | Most-recent heartbeat payload |
 | `GET    /api/daemon/doctor`            | Aggregated health snapshot |

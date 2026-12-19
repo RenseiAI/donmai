@@ -29,7 +29,13 @@ func ParseMode(s string) (Mode, bool) {
 // Reason codes. The list is closed (ADR-2026-11-23, 2026-12-17 amendment).
 const (
 	ReasonStateMissing                = "state_missing"
+	ReasonStateCorrupt                = "state_corrupt"
+	ReasonStateUnreadable             = "state_unreadable"
 	ReasonStateExpired                = "state_expired"
+	ReasonDiscoveryAmbiguous          = "discovery_ambiguous"
+	ReasonDiscoveryIncomplete         = "discovery_incomplete"
+	ReasonDiscoverySubagentOnly       = "discovery_subagent_only"
+	ReasonCandidateChanged            = "candidate_changed"
 	ReasonUnsupportedHarness          = "unsupported_harness"
 	ReasonHarnessMismatch             = "harness_mismatch"
 	ReasonCredentialMismatch          = "credential_mismatch"   //nolint:gosec // G101: a reason code, not a credential.
@@ -114,6 +120,14 @@ func resumeCapable(rec *Record) bool {
 // when the host holds no record. stateReadable reports whether the retained
 // copy is present on disk.
 func Decide(rec *Record, stateReadable bool, liveness Liveness, req Request, now time.Time) Decision {
+	return DecideWithStateReason(rec, stateReadable, nil, liveness, req, now)
+}
+
+// DecideWithStateReason is like Decide but replaces the generic state_missing
+// reason with stateReason when rec is nil and the resolver already classified
+// why state is unavailable (for example state_corrupt, state_unreadable,
+// discovery_ambiguous, discovery_subagent_only, or candidate_changed).
+func DecideWithStateReason(rec *Record, stateReadable bool, stateReason *Reason, liveness Liveness, req Request, now time.Time) Decision {
 	// Two writers on one branch are never acceptable, whatever the mode.
 	switch liveness {
 	case LivenessRunning:
@@ -126,12 +140,18 @@ func Decide(rec *Record, stateReadable bool, liveness Liveness, req Request, now
 	}
 	var reasons []Reason
 	switch {
+	case rec == nil && stateReason != nil:
+		reasons = append(reasons, *stateReason)
 	case rec == nil:
 		reasons = append(reasons, Reason{ReasonStateMissing, "this host holds no conversation record for the session"})
 	case rec.Expired(now):
 		reasons = append(reasons, Reason{ReasonStateExpired, "the retained conversation passed its retention period"})
 	case !rec.Retained || !stateReadable:
-		reasons = append(reasons, Reason{ReasonStateMissing, "no retained conversation state is readable on this host"})
+		if stateReason != nil {
+			reasons = append(reasons, *stateReason)
+		} else {
+			reasons = append(reasons, Reason{ReasonStateMissing, "no retained conversation state is readable on this host"})
+		}
 	}
 	if rec != nil {
 		if !resumeCapable(rec) {

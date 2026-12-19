@@ -187,6 +187,15 @@ type Options struct {
 	// conversationBranchProbe replaces the remote git branch probe during
 	// resume preflight and claim admission in tests.
 	conversationBranchProbe func(ctx context.Context, repoURL, branch string) (worktree.RemoteBranchStatus, error)
+	// conversationWorktreeRoot replaces the worktrees root used by orphan
+	// discovery in tests.
+	conversationWorktreeRoot string
+	// conversationNow replaces time.Now() in conversation tests.
+	conversationNow func() time.Time
+	// conversationMaxOrphanHomes and conversationMaxRolloutsPerHome override
+	// the Codex orphan discovery scan bounds in tests.
+	conversationMaxOrphanHomes     int
+	conversationMaxRolloutsPerHome int
 	// workerHostID replaces this host's worker host id lookup in tests.
 	workerHostID func(orgID string) string
 
@@ -729,6 +738,9 @@ type Daemon struct {
 	// on first use.
 	conversationsOnce sync.Once
 	conversations     *conversation.Store
+	// conversationLocks serializes claim-time orphan adoption and successor
+	// admission per predecessor session id.
+	conversationLocks sync.Map
 
 	// controlURL is the base URL of the local control API above, published by
 	// Server.Start once the listener has bound. Workers this daemon spawns are
