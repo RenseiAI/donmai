@@ -384,6 +384,16 @@ type SessionHandle struct {
 	// posture (enforced | best-effort | none) with the values. Nil when
 	// budgeting is off on this host.
 	SeatBudget *SessionSeatBudget `json:"seatBudget,omitempty"`
+
+	// Ownership reports how this session is supervised on this host ("shim" or
+	// "direct"). Omitted only by legacy embedders that cannot tell.
+	Ownership string `json:"ownership,omitempty"`
+
+	// DirectOwnershipReason is the closed reason a direct-owned session took
+	// the direct path at launch (ownership_disabled, composition_pending,
+	// mode_not_eligible, legacy_launcher_declined). Recorded once at launch
+	// selection time and never recomputed; empty for shim-owned sessions.
+	DirectOwnershipReason string `json:"directOwnershipReason,omitempty"`
 }
 
 // ── Heartbeat payload ──────────────────────────────────────────────────────

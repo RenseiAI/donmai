@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/attachclient"
 	"github.com/RenseiAI/donmai/attachwire"
 	"github.com/RenseiAI/donmai/daemon/seatbudget"
@@ -152,6 +153,14 @@ var (
 // destroyed by a daemon restart. A headless worker that dies with its daemon is
 // re-dispatched; a human's terminal is not.
 func (d *Daemon) shimOwnsSession(spec SessionSpec) bool {
+	owned, _ := d.shimOwnershipDecision(spec)
+	return owned
+}
+
+// shimOwnershipDecision returns whether spec launches under per-session shim
+// ownership and, when it does not, the closed directOwnershipReason recorded at
+// launch selection time.
+func (d *Daemon) shimOwnershipDecision(spec SessionSpec) (bool, string) {
 	identity := d.shimIdentity()
 	if identity.pendingComposition {
 		// A composition installed after startup is live for the adoption pass
@@ -160,12 +169,15 @@ func (d *Daemon) shimOwnsSession(spec SessionSpec) bool {
 		// a session admitted against capacity nobody has counted. Direct
 		// ownership in that window is the same posture the host had a moment
 		// earlier, so nothing regresses by waiting.
-		return false
+		return false, afclient.DirectOwnershipReasonCompositionPending
 	}
 	if !identity.config.EnableOwnership {
-		return false
+		return false, afclient.DirectOwnershipReasonOwnershipDisabled
 	}
-	return spec.Mode == interactiveRunMode
+	if spec.Mode != interactiveRunMode {
+		return false, afclient.DirectOwnershipReasonModeNotEligible
+	}
+	return true, ""
 }
 
 // nextShimProcessEpoch resolves the launch contract's process epoch for one
@@ -2377,6 +2389,7 @@ func (d *Daemon) trackLaunchedShim(
 		AcceptedAt: d.shimNow().UTC().Format(time.RFC3339),
 		State:      SessionRunning,
 		SeatBudget: launchedSeat,
+		Ownership:  afclient.SessionOwnershipShim,
 		// The workarea doubles as the worktree path a local reader joins with
 		// .agent/…; it is the same <parent>/<sessionID> leaf the direct path
 		// publishes, so a reader cannot tell shim-backed sessions apart by shape.
@@ -4481,7 +4494,7 @@ func (d *Daemon) sessionShimHandles() []SessionHandle {
 			// which may have changed since the launch. The admitted
 			// Repository, ProjectName and Harness come from the session
 			// sidecar the launching daemon wrote beside the same record.
-			handle = SessionHandle{SessionID: id.SessionID, State: SessionRunning}
+			handle = SessionHandle{SessionID: id.SessionID, State: SessionRunning, Ownership: afclient.SessionOwnershipShim}
 			key := shimSeatReportKey{id: id, epoch: entry.adoption.ProcessEpoch, shimID: entry.shimID}
 			if entry.controller != nil {
 				hello := entry.controller.Hello()
@@ -4500,6 +4513,8 @@ func (d *Daemon) sessionShimHandles() []SessionHandle {
 			}
 			pending = append(pending, pendingSeatReport{index: len(out), key: key})
 			pendingIdentity = append(pendingIdentity, pendingSessionIdentity{index: len(out), id: id, epoch: key.epoch})
+		} else if handle.Ownership == "" {
+			handle.Ownership = afclient.SessionOwnershipShim
 		}
 		out = append(out, handle)
 	}
@@ -4516,7 +4531,7 @@ func (d *Daemon) sessionShimHandles() []SessionHandle {
 		pendingIdentity = append(pendingIdentity, pendingSessionIdentity{
 			index: len(out), id: q.Identity(), epoch: q.ProcessEpoch,
 		})
-		out = append(out, SessionHandle{SessionID: q.SessionID, State: SessionRunning})
+		out = append(out, SessionHandle{SessionID: q.SessionID, State: SessionRunning, Ownership: afclient.SessionOwnershipShim})
 	}
 	// Sessions a successor holds while it waits for authority are running
 	// harnesses too: listing them keeps a pending host from reading as idle.

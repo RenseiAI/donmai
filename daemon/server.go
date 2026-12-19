@@ -415,6 +415,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		ProcessPriority:         daemonProcessPriorityStatus(),
 		SeatBudget:              seatBudgetReportWithQoS(s.daemon.daemonSeatBudget(), s.daemon.daemonSeatQoS()),
 		Confinement:             confinementStatus(),
+		DrainMode:               s.daemon.DrainMode(),
 		AutoUpdateDeferral:      s.daemon.autoUpdateDeferral(),
 		Timestamp:               time.Now().UTC().Format(time.RFC3339),
 	}
@@ -648,11 +649,14 @@ func (s *Server) handleRestartPrepare(w http.ResponseWriter, r *http.Request) {
 
 func writeRestartPreflightRefusal(w http.ResponseWriter, err error) {
 	cause := restartPreflightRefusalCause(err)
-	slog.Warn("daemon restart preflight refused; daemon remains draining", "cause", cause, "err", err)
+	count, blocking := directOwnedSessionRefusal(err)
+	slog.Warn("daemon restart preflight refused", "cause", cause, "err", err)
 	writeJSON(w, http.StatusConflict, &afclient.DaemonRestartPreflightRefusal{
-		Error: "daemon restart preflight refused",
-		Code:  afclient.DaemonRestartPreflightRefusalCode,
-		Cause: cause,
+		Error:               "daemon restart preflight refused",
+		Code:                afclient.DaemonRestartPreflightRefusalCode,
+		Cause:               cause,
+		DirectOwnedSessions: count,
+		BlockingSessions:    blocking,
 	})
 }
 
@@ -735,6 +739,18 @@ func (s *Server) handleDrain(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, &afclient.DaemonActionResponse{OK: false, Message: "invalid drain request: " + err.Error()})
 		return
 	}
+	mode, err := NormalizeDrainMode(body.Mode)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, &afclient.DaemonActionResponse{OK: false, Message: err.Error()})
+		return
+	}
+	if mode == afclient.DrainModeDirectOwned && body.TimeoutSeconds > 0 {
+		writeJSON(w, http.StatusBadRequest, &afclient.DaemonActionResponse{
+			OK:      false,
+			Message: "direct_owned drain mode never terminates sessions and rejects timeoutSeconds > 0",
+		})
+		return
+	}
 	var terminateAfter time.Duration
 	writeDeadline := time.Time{} // no deadline: the wait is as long as the sessions run
 	if body.TimeoutSeconds > 0 {
@@ -742,12 +758,14 @@ func (s *Server) handleDrain(w http.ResponseWriter, r *http.Request) {
 		writeDeadline = time.Now().Add(terminateAfter + drainResponseWriteGrace)
 	}
 	_ = http.NewResponseController(w).SetWriteDeadline(writeDeadline)
-	if err := s.daemon.DrainTerminateAfter(r.Context(), terminateAfter); err != nil {
+	if err := s.daemon.DrainWithMode(r.Context(), mode, terminateAfter); err != nil {
 		writeJSON(w, http.StatusConflict, &afclient.DaemonActionResponse{OK: false, Message: "drain incomplete: " + err.Error()})
 		return
 	}
 	message := "drained (no terminate deadline)"
-	if terminateAfter > 0 {
+	if mode == afclient.DrainModeDirectOwned {
+		message = "drained direct-owned sessions"
+	} else if terminateAfter > 0 {
 		message = fmt.Sprintf("drained (timeout %s)", terminateAfter)
 	}
 	writeJSON(w, http.StatusOK, &afclient.DaemonActionResponse{OK: true, Message: message})
@@ -1221,6 +1239,15 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		handle, err := s.daemon.AcceptWork(spec)
 		if err != nil {
+			var drainErr *DirectOwnedDrainAdmissionError
+			if errors.As(err, &drainErr) {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"error":     drainErr.Error(),
+					"code":      "direct_owned_drain_active",
+					"retryable": true,
+				})
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -137,12 +138,13 @@ func nextAutoUpdateDelay(now time.Time, schedule UpdateSchedule) time.Duration {
 // startAutoUpdateScheduler and Stop tears it down via
 // stopAutoUpdateScheduler.
 type autoUpdateScheduler struct {
-	daemon *Daemon
-	clock  updateClock
-	ctx    context.Context
-	cancel context.CancelFunc
-	quit   chan struct{}
-	done   chan struct{}
+	daemon   *Daemon
+	clock    updateClock
+	ctx      context.Context
+	cancel   context.CancelFunc
+	quit     chan struct{}
+	done     chan struct{}
+	retryNow chan struct{}
 	// inFlight collapses overlapping ticks into one attempt: a tick that
 	// arrives while an attempt runs logs and returns without work.
 	inFlight atomic.Bool
@@ -152,6 +154,14 @@ type autoUpdateScheduler struct {
 	applied atomic.Bool
 	// deferral is an immutable snapshot for the status endpoint.
 	deferral atomic.Pointer[afclient.DaemonAutoUpdateDeferral]
+
+	// mu guards deferredRelease, suppressedRelease, and operatorCancelGen.
+	// Lock ordering: Daemon.lifecycleMu -> autoUpdateScheduler.mu. Never call
+	// Daemon methods that take lifecycleMu while holding mu.
+	mu                sync.Mutex
+	deferredRelease   string
+	suppressedRelease string
+	operatorCancelGen uint64
 }
 
 // startAutoUpdateScheduler constructs and starts the scheduled-update loop
@@ -166,11 +176,12 @@ func (d *Daemon) startAutoUpdateScheduler() {
 	clock := d.autoUpdateClockOrDefault()
 	ctx, cancel := context.WithCancel(context.Background()) //nolint:gosec // G118: cancel stored on the scheduler and called in stopAutoUpdateScheduler
 	s := &autoUpdateScheduler{
-		daemon: d,
-		clock:  clock,
-		ctx:    ctx,
-		quit:   make(chan struct{}),
-		done:   make(chan struct{}),
+		daemon:   d,
+		clock:    clock,
+		ctx:      ctx,
+		quit:     make(chan struct{}),
+		done:     make(chan struct{}),
+		retryNow: make(chan struct{}, 1),
 	}
 	s.cancel = cancel
 	d.lifecycleMu.Lock()
@@ -207,6 +218,7 @@ func (d *Daemon) stopAutoUpdateSchedulerContext(ctx context.Context) {
 	d.lifecycleMu.Lock()
 	s := d.autoUpdateScheduler
 	d.autoUpdateScheduler = nil
+	d.cancelSchedulerDrainLocked(false)
 	d.lifecycleMu.Unlock()
 	if s == nil {
 		return
@@ -258,6 +270,7 @@ func (s *autoUpdateScheduler) run() {
 		case <-s.quit:
 			return
 		case <-timer:
+		case <-s.retryNow:
 		}
 		s.attemptOnce()
 	}
@@ -313,8 +326,21 @@ func (s *autoUpdateScheduler) attemptOnce() {
 		return
 	}
 	if manifest == nil {
-		// Up-to-date: no lifecycle transition, the machine never drains.
+		// Up-to-date (or deferred release withdrawn): clear deferral and leave
+		// any scheduler-owned direct_owned drain so full admission resumes.
+		s.mu.Lock()
+		s.deferredRelease = ""
+		s.suppressedRelease = ""
 		s.deferral.Store(nil)
+		s.mu.Unlock()
+		d.leaveSchedulerDirectOwnedDrain()
+		return
+	}
+	s.mu.Lock()
+	suppressed := s.suppressedRelease != "" && s.suppressedRelease == manifest.Version
+	cancelGen := s.operatorCancelGen
+	s.mu.Unlock()
+	if suppressed {
 		return
 	}
 	// Reuse the pre-checked snapshot so neither a live reload nor a
@@ -324,16 +350,54 @@ func (s *autoUpdateScheduler) attemptOnce() {
 	// checkAutoUpdateRelease), so the attempt deadline only bounds the
 	// network half.
 	result, err := d.updateWithConfig(ctx, autoCfg, true)
-	if count := directOwnedSessionRefusalCount(err); count > 0 {
+	if count, blocking := directOwnedSessionRefusal(err); count > 0 {
+		s.mu.Lock()
+		if s.operatorCancelGen != cancelGen {
+			s.mu.Unlock()
+			return
+		}
+		since := ""
+		if prev := s.deferral.Load(); prev != nil && prev.Since != "" && s.deferredRelease == manifest.Version {
+			since = prev.Since
+		} else {
+			now := time.Now()
+			if s.clock != nil {
+				now = s.clock.Now()
+			}
+			since = now.UTC().Format(time.RFC3339)
+		}
+		s.deferredRelease = manifest.Version
 		deferral := &afclient.DaemonAutoUpdateDeferral{
-			Cause: afclient.DaemonRestartCauseDirectOwnedSessions, DirectOwnedSessions: count,
+			Cause:               afclient.DaemonRestartCauseDirectOwnedSessions,
+			DirectOwnedSessions: count,
+			Since:               since,
+			BlockingSessions:    blocking,
 		}
 		s.deferral.Store(deferral)
-		slog.Warn("daemon: scheduled auto-update deferred; will retry on next tick",
+		s.mu.Unlock()
+
+		// Enter direct_owned drain (when the daemon is running) so new
+		// direct-owned sessions cannot starve this release, and retry as soon
+		// as the residual set empties.
+		if drainCtx, entered := d.enterSchedulerDirectOwnedDrain(s.ctx); entered && drainCtx != nil && s.retryNow != nil && d.spawner != nil {
+			spawner := d.spawner
+			go func() {
+				if waitErr := spawner.waitForDirectOwnedEmpty(drainCtx); waitErr == nil {
+					select {
+					case s.retryNow <- struct{}{}:
+					default:
+					}
+				}
+			}()
+		}
+		slog.Warn("daemon: scheduled auto-update deferred; holding direct_owned drain until residual sessions exit",
 			"cause", deferral.Cause, "direct_owned_sessions", count)
 		return
 	}
+	s.mu.Lock()
+	s.deferredRelease = ""
 	s.deferral.Store(nil)
+	s.mu.Unlock()
 	if err != nil {
 		slog.Warn("daemon: scheduled auto-update failed; daemon remains draining", "error", err)
 		return
@@ -368,6 +432,26 @@ func (s *autoUpdateScheduler) attemptOnce() {
 		slog.Info("daemon: scheduled auto-update applied; requesting restart", "version", result.Version)
 		d.requestAutoUpdateRestart()
 	}
+}
+
+// onOperatorCancel records that an operator Pause or Resume cancelled the
+// scheduler's deferral/drain wait so a later tick for the same release does
+// not undo the operator's action.
+func (s *autoUpdateScheduler) onOperatorCancel(hadDrain bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !hadDrain && s.deferral.Load() == nil && s.deferredRelease == "" {
+		return
+	}
+	s.operatorCancelGen++
+	if s.deferredRelease != "" {
+		s.suppressedRelease = s.deferredRelease
+	}
+	s.deferredRelease = ""
+	s.deferral.Store(nil)
 }
 
 func (d *Daemon) autoUpdateDeferral() *afclient.DaemonAutoUpdateDeferral {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -486,8 +487,8 @@ func TestRestartPreflightRefusesUncoveredDirectOwnedSession(t *testing.T) {
 	if d.shims.restart != nil {
 		t.Fatal("direct-owned refusal minted a stop authorization")
 	}
-	if d.State() != StateDraining || d.spawner.IsAccepting() {
-		t.Fatalf("direct-owned refusal state/admission = (%q,%v)", d.State(), d.spawner.IsAccepting())
+	if d.State() != StateRunning || !d.spawner.IsAccepting() {
+		t.Fatalf("direct-owned refusal state/admission = (%q,%v), want restored (running,true)", d.State(), d.spawner.IsAccepting())
 	}
 }
 
@@ -792,5 +793,281 @@ func TestRestartPreparationAuditWriteLeavesNoTemporaryFiles(t *testing.T) {
 			names = append(names, entry.Name())
 		}
 		t.Fatalf("audit directory entries = %v, want only %s", names, restartPreparationStateName)
+	}
+}
+
+func TestRestartPreflight_SessionPopulationAndPriorStateMatrix(t *testing.T) {
+	t.Parallel()
+	type population struct {
+		name     string
+		hasShim  bool
+		directID []struct {
+			id     string
+			mode   string
+			reason string
+		}
+		wantState afclient.DaemonRestartPreflightState
+		wantRefus bool
+	}
+	populations := []population{
+		{name: "no_sessions", wantState: afclient.DaemonRestartNotRequired},
+		{name: "shim_only", hasShim: true, wantState: afclient.DaemonRestartPrepared},
+		{
+			name: "direct_only",
+			directID: []struct{ id, mode, reason string }{
+				{id: "dir-b", mode: "", reason: afclient.DirectOwnershipReasonModeNotEligible},
+				{id: "dir-a", mode: interactiveRunMode, reason: afclient.DirectOwnershipReasonCompositionPending},
+			},
+			wantRefus: true,
+		},
+		{
+			name:    "mixed",
+			hasShim: true,
+			directID: []struct{ id, mode, reason string }{
+				{id: "dir-only", mode: "", reason: afclient.DirectOwnershipReasonOwnershipDisabled},
+			},
+			wantRefus: true,
+		},
+	}
+	priorStates := []State{StateRunning, StatePaused}
+
+	for _, pop := range populations {
+		for _, prior := range priorStates {
+			t.Run(pop.name+"/"+string(prior), func(t *testing.T) {
+				t.Parallel()
+				store := restartExactStoreFunc(func(_ context.Context, request sessionshim.FenceRequest) (sessionshim.FenceAcknowledgement, error) {
+					return sessionshim.FenceAcknowledgement{
+						RequestBytes: append([]byte(nil), request.RequestBytes...), DurableRevision: "rev-1",
+					}, nil
+				})
+				var shims []sessionshim.Identity
+				if pop.hasShim {
+					shims = append(shims, sessionshim.Identity{OrgID: "org", SessionID: "shim-1"})
+				}
+				d := newRestartTestDaemon(t, store, shims...)
+				d.setState(prior)
+				if prior == StatePaused {
+					d.spawner.Pause()
+				}
+				for _, ds := range pop.directID {
+					d.spawner.mu.Lock()
+					d.spawner.sessions[ds.id] = &spawnedSession{
+						handle: SessionHandle{
+							SessionID:             ds.id,
+							State:                 SessionRunning,
+							Ownership:             afclient.SessionOwnershipDirect,
+							DirectOwnershipReason: ds.reason,
+						},
+						spec: SessionSpec{SessionID: ds.id, Mode: ds.mode},
+					}
+					d.spawner.mu.Unlock()
+				}
+
+				server := httptest.NewServer(NewServer(d).httpd.Handler)
+				t.Cleanup(server.Close)
+				client := afclient.NewDaemonClientFromURL(server.URL)
+
+				res, err := client.PrepareRestart()
+				if !pop.wantRefus {
+					if err != nil {
+						t.Fatalf("PrepareRestart error = %v, want %q", err, pop.wantState)
+					}
+					if res.State != pop.wantState {
+						t.Fatalf("PrepareRestart state = %q, want %q", res.State, pop.wantState)
+					}
+					if d.State() != StateDraining || d.spawner.IsAccepting() {
+						t.Fatalf("after allowed preflight state/accepting = (%q, %v), want (draining, false)", d.State(), d.spawner.IsAccepting())
+					}
+					return
+				}
+
+				var refusal *afclient.DaemonRestartPreflightRefusalError
+				if !errors.As(err, &refusal) {
+					t.Fatalf("PrepareRestart error = %v, want *DaemonRestartPreflightRefusalError", err)
+				}
+				if refusal.Cause != afclient.DaemonRestartCauseDirectOwnedSessions {
+					t.Fatalf("refusal cause = %q, want %q", refusal.Cause, afclient.DaemonRestartCauseDirectOwnedSessions)
+				}
+				if refusal.DirectOwnedSessions != len(pop.directID) {
+					t.Fatalf("refusal directOwnedSessions = %d, want %d", refusal.DirectOwnedSessions, len(pop.directID))
+				}
+				if len(refusal.BlockingSessions) != len(pop.directID) {
+					t.Fatalf("len(blockingSessions) = %d, want %d (%+v)", len(refusal.BlockingSessions), len(pop.directID), refusal.BlockingSessions)
+				}
+				// Verify sorted order by sessionId.
+				for i := 1; i < len(refusal.BlockingSessions); i++ {
+					if refusal.BlockingSessions[i-1].SessionID >= refusal.BlockingSessions[i].SessionID {
+						t.Fatalf("blockingSessions not sorted by sessionId: %+v", refusal.BlockingSessions)
+					}
+				}
+				for _, b := range refusal.BlockingSessions {
+					if b.Mode == "" {
+						t.Fatalf("blocking session %q has empty mode", b.SessionID)
+					}
+					if b.DirectOwnershipReason == "" {
+						t.Fatalf("blocking session %q has empty directOwnershipReason", b.SessionID)
+					}
+				}
+				// Requirement D: prior admission state is restored.
+				if d.State() != prior {
+					t.Fatalf("state after direct_owned_sessions refusal = %q, want restored %q", d.State(), prior)
+				}
+				wantAccepting := prior == StateRunning
+				if d.spawner.IsAccepting() != wantAccepting {
+					t.Fatalf("accepting after direct_owned_sessions refusal = %v, want %v", d.spawner.IsAccepting(), wantAccepting)
+				}
+			})
+		}
+	}
+}
+
+func TestRestartPreflight_BlockingSessionsCapAndSecretFree(t *testing.T) {
+	t.Parallel()
+	d := newRestartTestDaemon(t, nil)
+	const total = 60
+	for i := range total {
+		id := fmt.Sprintf("sess-%03d", i)
+		d.spawner.mu.Lock()
+		d.spawner.sessions[id] = &spawnedSession{
+			handle: SessionHandle{
+				SessionID:             id,
+				State:                 SessionRunning,
+				Ownership:             afclient.SessionOwnershipDirect,
+				DirectOwnershipReason: afclient.DirectOwnershipReasonModeNotEligible,
+			},
+			spec: SessionSpec{
+				SessionID: id,
+				Env:       map[string]string{"SECRET_TOKEN": "super-secret-value-never-expose"},
+			},
+		}
+		d.spawner.mu.Unlock()
+	}
+
+	server := httptest.NewServer(NewServer(d).httpd.Handler)
+	t.Cleanup(server.Close)
+	res, err := http.Post(server.URL+"/api/daemon/restart/prepare", "application/json", nil) //nolint:gosec
+	if err != nil {
+		t.Fatalf("POST restart/prepare: %v", err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if res.StatusCode != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", res.StatusCode)
+	}
+	if bytes.Contains(raw, []byte("super-secret-value-never-expose")) || bytes.Contains(raw, []byte("SECRET_TOKEN")) {
+		t.Fatalf("refusal body leaked secret/env material: %s", raw)
+	}
+	var refusal afclient.DaemonRestartPreflightRefusal
+	if err := json.Unmarshal(raw, &refusal); err != nil {
+		t.Fatalf("decode refusal: %v", err)
+	}
+	if refusal.DirectOwnedSessions != total {
+		t.Fatalf("directOwnedSessions = %d, want %d", refusal.DirectOwnedSessions, total)
+	}
+	if len(refusal.BlockingSessions) != afclient.MaxBlockingSessions {
+		t.Fatalf("len(blockingSessions) = %d, want cap %d", len(refusal.BlockingSessions), afclient.MaxBlockingSessions)
+	}
+	if refusal.BlockingSessions[0].SessionID != "sess-000" || refusal.BlockingSessions[49].SessionID != "sess-049" {
+		t.Fatalf("blockingSessions boundary = (%q .. %q), want (sess-000 .. sess-049)",
+			refusal.BlockingSessions[0].SessionID, refusal.BlockingSessions[49].SessionID)
+	}
+}
+
+func TestManualUpdateRefusalRestoresAdmissionState(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		setup          func(*Daemon)
+		wantState      State
+		wantAccepting  bool
+		wantDrainMode  afclient.DrainMode
+		wantDirectMode bool
+	}{
+		{
+			name:          "running stays running",
+			setup:         func(d *Daemon) { d.setState(StateRunning) },
+			wantState:     StateRunning,
+			wantAccepting: true,
+		},
+		{
+			name: "paused stays paused",
+			setup: func(d *Daemon) {
+				d.setState(StatePaused)
+				d.spawner.Pause()
+			},
+			wantState:     StatePaused,
+			wantAccepting: false,
+		},
+		{
+			name: "direct_owned drain stays direct_owned drain",
+			setup: func(d *Daemon) {
+				d.setState(StateRunning)
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan error, 1)
+				go func() { done <- d.DrainWithMode(ctx, afclient.DrainModeDirectOwned, 0) }()
+				deadline := time.Now().Add(2 * time.Second)
+				for d.DrainMode() != afclient.DrainModeDirectOwned && time.Now().Before(deadline) {
+					time.Sleep(5 * time.Millisecond)
+				}
+				cancel()
+				<-done
+			},
+			wantState:      StateDraining,
+			wantAccepting:  false,
+			wantDrainMode:  afclient.DrainModeDirectOwned,
+			wantDirectMode: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := newRestartTestDaemon(t, nil)
+			d.config = &Config{}
+			d.spawner.mu.Lock()
+			d.spawner.sessions["blocking-1"] = &spawnedSession{
+				handle: SessionHandle{
+					SessionID:             "blocking-1",
+					State:                 SessionRunning,
+					Ownership:             afclient.SessionOwnershipDirect,
+					DirectOwnershipReason: afclient.DirectOwnershipReasonOwnershipDisabled,
+				},
+				spec: SessionSpec{SessionID: "blocking-1"},
+			}
+			d.spawner.mu.Unlock()
+			tc.setup(d)
+
+			server := httptest.NewServer(NewServer(d).httpd.Handler)
+			t.Cleanup(server.Close)
+			res, err := http.Post(server.URL+"/api/daemon/update", "application/json", nil) //nolint:gosec
+			if err != nil {
+				t.Fatalf("POST /api/daemon/update: %v", err)
+			}
+			defer func() { _ = res.Body.Close() }()
+			if res.StatusCode != http.StatusConflict {
+				body, _ := io.ReadAll(res.Body)
+				t.Fatalf("status = %d (%s), want 409", res.StatusCode, body)
+			}
+			var refusal afclient.DaemonRestartPreflightRefusal
+			if err := json.NewDecoder(res.Body).Decode(&refusal); err != nil {
+				t.Fatalf("decode refusal: %v", err)
+			}
+			if refusal.Cause != afclient.DaemonRestartCauseDirectOwnedSessions || refusal.DirectOwnedSessions != 1 || len(refusal.BlockingSessions) != 1 {
+				t.Fatalf("refusal = %+v, want direct_owned_sessions with 1 blocking session", refusal)
+			}
+			if d.State() != tc.wantState {
+				t.Fatalf("state after refused manual update = %q, want %q", d.State(), tc.wantState)
+			}
+			if d.spawner.IsAccepting() != tc.wantAccepting {
+				t.Fatalf("accepting after refused manual update = %v, want %v", d.spawner.IsAccepting(), tc.wantAccepting)
+			}
+			if d.DrainMode() != tc.wantDrainMode {
+				t.Fatalf("drainMode after refused manual update = %q, want %q", d.DrainMode(), tc.wantDrainMode)
+			}
+			if d.spawner.IsDrainingDirectOwned() != tc.wantDirectMode {
+				t.Fatalf("spawner.IsDrainingDirectOwned() = %v, want %v", d.spawner.IsDrainingDirectOwned(), tc.wantDirectMode)
+			}
+		})
 	}
 }

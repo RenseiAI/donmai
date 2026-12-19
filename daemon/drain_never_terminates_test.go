@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -10,6 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 // drainFixture is a daemon whose spawner owns one long-running session that
@@ -334,4 +338,373 @@ func TestResumeDuringDrainCancelsPendingTermination(t *testing.T) {
 		t.Fatalf("drain response after Resume = %s, want a not-OK cancellation by resume", rec.Body.String())
 	}
 	f.assertNoStopFor(t, 1500*time.Millisecond)
+}
+
+func (f *drainFixture) awaitDirectOwnedDraining(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for f.d.State() != StateDraining || f.d.DrainMode() != afclient.DrainModeDirectOwned || !f.spawner.IsDrainingDirectOwned() {
+		if time.Now().After(deadline) {
+			t.Fatalf("direct_owned drain never began: state=%q drainMode=%q spawnerDirectDrain=%v",
+				f.d.State(), f.d.DrainMode(), f.spawner.IsDrainingDirectOwned())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestDrainDirectOwned_LifecycleTable covers direct_owned drain completion,
+// shim-only immediate completion, Pause, Resume, newer drain, restart prepare,
+// update, Stop, and client disconnect, proving zero StopSession calls on
+// direct_owned drain's account.
+func TestDrainDirectOwned_LifecycleTable(t *testing.T) {
+	t.Parallel()
+
+	t.Run("shim_only_immediate_200", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []string{`{}`, `{"mode":"all"}`, `{"mode":"direct_owned"}`} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+				f := newDrainFixture(t, nil)
+				f.finishSession() // zero direct-owned sessions
+				// Add a shim-owned session; neither drain mode may wait for or signal it.
+				shimID := sessionshim.Identity{OrgID: "org", SessionID: "shim-only"}
+				f.d.shims.mu.Lock()
+				f.d.shims.adopted[shimID] = adoptedShim{
+					shimID: "shim-id-1",
+					handle: SessionHandle{SessionID: shimID.SessionID, State: SessionRunning, Ownership: afclient.SessionOwnershipShim},
+				}
+				f.d.shims.mu.Unlock()
+
+				rec := awaitDrainResponse(t, f.postDrain(context.Background(), mode))
+				if rec.Code != http.StatusOK || !decodeDrainResponse(t, rec).OK {
+					t.Fatalf("drain(%s) with only shim sessions = %d %s, want 200 OK", mode, rec.Code, rec.Body.String())
+				}
+				if f.stops.Load() != 0 {
+					t.Fatalf("StopSession ran %d time(s), want 0", f.stops.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("complete_while_shim_launches_admitted_and_direct_refused", func(t *testing.T) {
+		t.Parallel()
+		f := newDrainFixture(t, nil)
+		project := ProjectConfig{ID: "p", Repository: "github.com/a/b"}
+		f.spawner.SetProjects([]ProjectConfig{project})
+		f.spawner.opts.ShimOwnershipDecision = func(spec SessionSpec) (bool, string) {
+			if spec.Mode == interactiveRunMode {
+				return true, ""
+			}
+			return false, afclient.DirectOwnershipReasonModeNotEligible
+		}
+		f.spawner.opts.ShimSpawn = func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
+			return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning, Ownership: afclient.SessionOwnershipShim}, nil
+		}
+
+		done := f.postDrain(context.Background(), `{"mode":"direct_owned"}`)
+		f.awaitDirectOwnedDraining(t)
+
+		// Status reports draining with drainMode=direct_owned.
+		statusRec := httptest.NewRecorder()
+		f.srv.handleStatus(statusRec, httptest.NewRequest(http.MethodGet, "/api/daemon/status", nil))
+		var status afclient.DaemonStatusResponse
+		if err := json.Unmarshal(statusRec.Body.Bytes(), &status); err != nil {
+			t.Fatalf("decode status: %v", err)
+		}
+		if status.Status != afclient.DaemonDraining || status.DrainMode != afclient.DrainModeDirectOwned {
+			t.Fatalf("status = (%q, drainMode=%q), want (draining, direct_owned)", status.Status, status.DrainMode)
+		}
+
+		// Shim-selected launch is admitted through Daemon.AcceptWork during direct_owned drain.
+		shimHandle, err := f.d.AcceptWork(SessionSpec{SessionID: "new-shim", Repository: project.Repository, Mode: interactiveRunMode})
+		if err != nil {
+			t.Fatalf("AcceptWork(shim) during direct_owned drain: %v", err)
+		}
+		if shimHandle.Ownership != afclient.SessionOwnershipShim {
+			t.Fatalf("shimHandle.Ownership = %q, want shim", shimHandle.Ownership)
+		}
+
+		// Direct-path launch is refused with typed retryable error.
+		_, err = f.d.AcceptWork(SessionSpec{SessionID: "new-direct", Repository: project.Repository})
+		var drainErr *DirectOwnedDrainAdmissionError
+		if !errors.As(err, &drainErr) || !drainErr.Retryable() {
+			t.Fatalf("AcceptWork(direct) error = %v, want retryable *DirectOwnedDrainAdmissionError", err)
+		}
+
+		// Direct session finishes on its own -> drain returns 200 with zero stops.
+		f.finishSession()
+		rec := awaitDrainResponse(t, done)
+		if rec.Code != http.StatusOK || !decodeDrainResponse(t, rec).OK {
+			t.Fatalf("drain response = %d %s, want 200 OK", rec.Code, rec.Body.String())
+		}
+		if f.stops.Load() != 0 {
+			t.Fatalf("StopSession ran %d time(s), want 0", f.stops.Load())
+		}
+	})
+
+	for _, tc := range []struct {
+		name            string
+		supersede       func(t *testing.T, f *drainFixture, cancelClient context.CancelFunc)
+		wantState       State
+		wantDrainMode   afclient.DrainMode
+		wantMaxStops    int32
+		wantWaitOK      bool
+		wantMsgContains string
+	}{
+		{
+			name: "pause supersedes without terminating",
+			supersede: func(t *testing.T, f *drainFixture, _ context.CancelFunc) {
+				if !f.d.Pause() {
+					t.Fatal("Pause during direct_owned drain returned false")
+				}
+			},
+			wantState:       StatePaused,
+			wantDrainMode:   "",
+			wantMaxStops:    0,
+			wantMsgContains: "pause",
+		},
+		{
+			name: "resume supersedes without terminating",
+			supersede: func(t *testing.T, f *drainFixture, _ context.CancelFunc) {
+				if err := f.d.ResumeContext(context.Background()); err != nil {
+					t.Fatalf("Resume during direct_owned drain: %v", err)
+				}
+			},
+			wantState:       StateRunning,
+			wantDrainMode:   "",
+			wantMaxStops:    0,
+			wantMsgContains: "resume",
+		},
+		{
+			name: "newer all drain supersedes without terminating",
+			supersede: func(t *testing.T, f *drainFixture, _ context.CancelFunc) {
+				second := f.postDrain(context.Background(), `{"mode":"all"}`)
+				deadline := time.Now().Add(2 * time.Second)
+				for (f.d.DrainMode() != afclient.DrainModeAll || f.spawner.IsDrainingDirectOwned()) && time.Now().Before(deadline) {
+					time.Sleep(5 * time.Millisecond)
+				}
+				if f.d.DrainMode() != afclient.DrainModeAll || f.spawner.IsDrainingDirectOwned() {
+					t.Fatalf("newer all drain never superseded direct_owned drain: mode=%q directDrain=%v", f.d.DrainMode(), f.spawner.IsDrainingDirectOwned())
+				}
+				f.finishSession()
+				if rec := awaitDrainResponse(t, second); rec.Code != http.StatusOK {
+					t.Fatalf("second drain = %d %s, want 200", rec.Code, rec.Body.String())
+				}
+			},
+			wantState:       StateDraining,
+			wantDrainMode:   afclient.DrainModeAll,
+			wantMaxStops:    0,
+			wantMsgContains: "superseded",
+		},
+		{
+			name: "restart prepare supersedes without terminating",
+			supersede: func(t *testing.T, f *drainFixture, _ context.CancelFunc) {
+				_, err := f.d.PrepareRestart(context.Background())
+				if !errors.Is(err, ErrRestartPreflightRefused) {
+					t.Fatalf("PrepareRestart = %v, want direct_owned refusal", err)
+				}
+			},
+			wantState:       StateDraining,
+			wantDrainMode:   afclient.DrainModeDirectOwned,
+			wantMaxStops:    0,
+			wantMsgContains: "superseded",
+		},
+		{
+			name: "manual update supersedes without terminating",
+			supersede: func(t *testing.T, f *drainFixture, _ context.CancelFunc) {
+				f.d.config = &Config{}
+				_, err := f.d.Update(context.Background())
+				if !errors.Is(err, ErrRestartPreflightRefused) {
+					t.Fatalf("Update = %v, want direct_owned refusal", err)
+				}
+			},
+			wantState:       StateDraining,
+			wantDrainMode:   afclient.DrainModeDirectOwned,
+			wantMaxStops:    0,
+			wantMsgContains: "superseded",
+		},
+		{
+			name: "client disconnect keeps direct_owned drain active without terminating",
+			supersede: func(_ *testing.T, _ *drainFixture, cancelClient context.CancelFunc) {
+				cancelClient()
+			},
+			wantState:     StateDraining,
+			wantDrainMode: afclient.DrainModeDirectOwned,
+			wantMaxStops:  0,
+		},
+		{
+			name: "stop supersedes direct_owned drain",
+			supersede: func(_ *testing.T, f *drainFixture, _ context.CancelFunc) {
+				stopCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				defer cancel()
+				_ = f.d.Stop(stopCtx)
+			},
+			wantState:       StateDraining,
+			wantDrainMode:   afclient.DrainModeAll,
+			wantMaxStops:    1, // Stop itself owns termination, never direct_owned drain
+			wantMsgContains: "superseded",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newDrainFixture(t, nil)
+			clientCtx, cancelClient := context.WithCancel(context.Background())
+			defer cancelClient()
+			done := f.postDrain(clientCtx, `{"mode":"direct_owned"}`)
+			f.awaitDirectOwnedDraining(t)
+
+			tc.supersede(t, f, cancelClient)
+			rec := awaitDrainResponse(t, done)
+			resp := decodeDrainResponse(t, rec)
+			if resp.OK != tc.wantWaitOK {
+				t.Fatalf("drain OK = %v (%s), want %v", resp.OK, rec.Body.String(), tc.wantWaitOK)
+			}
+			if tc.wantMsgContains != "" && !strings.Contains(resp.Message, tc.wantMsgContains) {
+				t.Fatalf("drain message = %q, want substring %q", resp.Message, tc.wantMsgContains)
+			}
+			if f.d.State() != tc.wantState {
+				t.Fatalf("state = %q, want %q", f.d.State(), tc.wantState)
+			}
+			if f.d.DrainMode() != tc.wantDrainMode {
+				t.Fatalf("drainMode = %q, want %q", f.d.DrainMode(), tc.wantDrainMode)
+			}
+			if tc.wantMaxStops == 0 {
+				f.assertNoStopFor(t, 150*time.Millisecond)
+			} else if f.stops.Load() > tc.wantMaxStops {
+				t.Fatalf("StopSession ran %d time(s), want <= %d", f.stops.Load(), tc.wantMaxStops)
+			}
+		})
+	}
+}
+
+func TestPollClaimGate_DirectOwnedDrain(t *testing.T) {
+	t.Parallel()
+
+	markShimReady := func(d *Daemon) {
+		d.shims.mu.Lock()
+		d.shims.adoptionComplete = true
+		d.shims.carrierActivationComplete = true
+		d.shims.mu.Unlock()
+	}
+
+	for _, tc := range []struct {
+		name        string
+		build       func() *Daemon
+		wantBlocked bool
+		wantReason  string
+	}{
+		{
+			name: "ownership disabled in direct_owned drain blocks polling",
+			build: func() *Daemon {
+				d := New(Options{})
+				d.setDrainMode(afclient.DrainModeDirectOwned)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: true,
+			wantReason:  "daemon is draining direct-owned sessions",
+		},
+		{
+			name: "adoption_only (ownership disabled) in direct_owned drain blocks polling",
+			build: func() *Daemon {
+				d := New(Options{SessionShim: SessionShimConfig{EnableAdoption: true, EnableOwnership: false}})
+				markShimReady(d)
+				d.setDrainMode(afclient.DrainModeDirectOwned)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: true,
+			wantReason:  "daemon is draining direct-owned sessions",
+		},
+		{
+			name: "composition pending in direct_owned drain blocks polling",
+			build: func() *Daemon {
+				d := New(Options{SessionShim: SessionShimConfig{EnableOwnership: true}})
+				markShimReady(d)
+				id := *d.shimIdentity()
+				id.pendingComposition = true
+				d.shimIdentityRef.Store(&id)
+				d.setDrainMode(afclient.DrainModeDirectOwned)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: true,
+			wantReason:  "daemon is draining direct-owned sessions",
+		},
+		{
+			name: "ownership enabled but headless not shim-eligible blocks polling",
+			build: func() *Daemon {
+				d := New(Options{SessionShim: SessionShimConfig{EnableOwnership: true}})
+				markShimReady(d)
+				d.spawner = NewWorkerSpawner(SpawnerOptions{
+					ShimOwnershipDecision: d.shimOwnershipDecision,
+				})
+				d.setDrainMode(afclient.DrainModeDirectOwned)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: true,
+			wantReason:  "daemon is draining direct-owned sessions",
+		},
+		{
+			name: "ownership enabled and both headless and interactive shim-eligible allows polling",
+			build: func() *Daemon {
+				d := New(Options{SessionShim: SessionShimConfig{EnableOwnership: true}})
+				markShimReady(d)
+				d.spawner = NewWorkerSpawner(SpawnerOptions{
+					ShimOwnershipDecision: func(SessionSpec) (bool, string) { return true, "" },
+				})
+				d.setDrainMode(afclient.DrainModeDirectOwned)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: false,
+			wantReason:  "",
+		},
+		{
+			name: "all drain mode blocks polling with draining reason",
+			build: func() *Daemon {
+				d := New(Options{})
+				d.setDrainMode(afclient.DrainModeAll)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: true,
+			wantReason:  claimSuspendedReasonDraining,
+		},
+		{
+			name: "running state allows polling",
+			build: func() *Daemon {
+				d := New(Options{})
+				d.setState(StateRunning)
+				return d
+			},
+			wantBlocked: false,
+			wantReason:  "",
+		},
+		{
+			name: "scheduler direct_owned drain with ownership disabled blocks polling",
+			build: func() *Daemon {
+				d := New(Options{})
+				d.spawner = NewWorkerSpawner(SpawnerOptions{})
+				d.setState(StateRunning)
+				if _, entered := d.enterSchedulerDirectOwnedDrain(context.Background()); !entered {
+					t.Fatal("enterSchedulerDirectOwnedDrain returned false")
+				}
+				return d
+			},
+			wantBlocked: true,
+			wantReason:  "daemon is draining direct-owned sessions",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := tc.build()
+			blocked, reason := d.PollClaimGate()()
+			if blocked != tc.wantBlocked || reason != tc.wantReason {
+				t.Fatalf("PollClaimGate()() = (blocked=%v, reason=%q), want (blocked=%v, reason=%q)",
+					blocked, reason, tc.wantBlocked, tc.wantReason)
+			}
+		})
+	}
 }

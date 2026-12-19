@@ -3007,3 +3007,356 @@ func TestSpawner_ActiveSessionCountsConcurrentLifecycle(t *testing.T) {
 		}
 	}
 }
+
+func TestSpawner_SessionOwnershipAndDirectReasonTable(t *testing.T) {
+	t.Parallel()
+	project := ProjectConfig{ID: "proj", Repository: "github.com/a/b"}
+
+	for _, tc := range []struct {
+		name          string
+		buildSpawner  func(t *testing.T) *WorkerSpawner
+		spec          SessionSpec
+		wantOwnership string
+		wantReason    string
+	}{
+		{
+			name: "daemon ownership_disabled",
+			buildSpawner: func(t *testing.T) *WorkerSpawner {
+				t.Helper()
+				d := New(Options{SkipRegistration: true, SessionShim: SessionShimConfig{EnableOwnership: false}})
+				return NewWorkerSpawner(SpawnerOptions{
+					Projects:              []ProjectConfig{project},
+					MaxConcurrentSessions: 2,
+					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+					ShimOwnershipDecision: d.shimOwnershipDecision,
+					ShimSpawn: func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
+						return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning}, nil
+					},
+				})
+			},
+			spec:          SessionSpec{SessionID: "s-disabled", Repository: project.Repository, Mode: interactiveRunMode},
+			wantOwnership: afclient.SessionOwnershipDirect,
+			wantReason:    afclient.DirectOwnershipReasonOwnershipDisabled,
+		},
+		{
+			name: "daemon composition_pending",
+			buildSpawner: func(t *testing.T) *WorkerSpawner {
+				t.Helper()
+				d := New(Options{SkipRegistration: true, SessionShim: SessionShimConfig{EnableOwnership: true}})
+				id := *d.shimIdentity()
+				id.pendingComposition = true
+				d.shimIdentityRef.Store(&id)
+				return NewWorkerSpawner(SpawnerOptions{
+					Projects:              []ProjectConfig{project},
+					MaxConcurrentSessions: 2,
+					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+					ShimOwnershipDecision: d.shimOwnershipDecision,
+					ShimSpawn: func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
+						return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning}, nil
+					},
+				})
+			},
+			spec:          SessionSpec{SessionID: "s-pending", Repository: project.Repository, Mode: interactiveRunMode},
+			wantOwnership: afclient.SessionOwnershipDirect,
+			wantReason:    afclient.DirectOwnershipReasonCompositionPending,
+		},
+		{
+			name: "daemon mode_not_eligible",
+			buildSpawner: func(t *testing.T) *WorkerSpawner {
+				t.Helper()
+				d := New(Options{SkipRegistration: true, SessionShim: SessionShimConfig{EnableOwnership: true}})
+				return NewWorkerSpawner(SpawnerOptions{
+					Projects:              []ProjectConfig{project},
+					MaxConcurrentSessions: 2,
+					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+					ShimOwnershipDecision: d.shimOwnershipDecision,
+					ShimSpawn: func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
+						return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning}, nil
+					},
+				})
+			},
+			spec:          SessionSpec{SessionID: "s-headless", Repository: project.Repository, Mode: ""},
+			wantOwnership: afclient.SessionOwnershipDirect,
+			wantReason:    afclient.DirectOwnershipReasonModeNotEligible,
+		},
+		{
+			name: "legacy_launcher_declined",
+			buildSpawner: func(t *testing.T) *WorkerSpawner {
+				t.Helper()
+				return NewWorkerSpawner(SpawnerOptions{
+					Projects:              []ProjectConfig{project},
+					MaxConcurrentSessions: 2,
+					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+					ShimSpawn: func(SessionSpec, ProjectConfig, []string) (*SessionHandle, error) {
+						return nil, nil
+					},
+				})
+			},
+			spec:          SessionSpec{SessionID: "s-legacy", Repository: project.Repository, Mode: interactiveRunMode},
+			wantOwnership: afclient.SessionOwnershipDirect,
+			wantReason:    afclient.DirectOwnershipReasonLegacyLauncherDeclined,
+		},
+		{
+			name: "no shim launcher configured",
+			buildSpawner: func(t *testing.T) *WorkerSpawner {
+				t.Helper()
+				return NewWorkerSpawner(SpawnerOptions{
+					Projects:              []ProjectConfig{project},
+					MaxConcurrentSessions: 2,
+					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+				})
+			},
+			spec:          SessionSpec{SessionID: "s-plain", Repository: project.Repository},
+			wantOwnership: afclient.SessionOwnershipDirect,
+			wantReason:    afclient.DirectOwnershipReasonOwnershipDisabled,
+		},
+		{
+			name: "shim_owned",
+			buildSpawner: func(t *testing.T) *WorkerSpawner {
+				t.Helper()
+				d := New(Options{SkipRegistration: true, SessionShim: SessionShimConfig{EnableOwnership: true}})
+				return NewWorkerSpawner(SpawnerOptions{
+					Projects:              []ProjectConfig{project},
+					MaxConcurrentSessions: 2,
+					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+					ShimOwnershipDecision: d.shimOwnershipDecision,
+					ShimSpawn: func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
+						return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning}, nil
+					},
+				})
+			},
+			spec:          SessionSpec{SessionID: "s-shim", Repository: project.Repository, Mode: interactiveRunMode},
+			wantOwnership: afclient.SessionOwnershipShim,
+			wantReason:    "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := tc.buildSpawner(t)
+			t.Cleanup(func() {
+				_ = s.Drain(time.Second)
+			})
+			handle, err := s.AcceptWork(tc.spec)
+			if err != nil {
+				t.Fatalf("AcceptWork(%q): %v", tc.spec.SessionID, err)
+			}
+			if handle.Ownership != tc.wantOwnership {
+				t.Fatalf("handle.Ownership = %q, want %q", handle.Ownership, tc.wantOwnership)
+			}
+			if handle.DirectOwnershipReason != tc.wantReason {
+				t.Fatalf("handle.DirectOwnershipReason = %q, want %q", handle.DirectOwnershipReason, tc.wantReason)
+			}
+			if tc.wantOwnership == afclient.SessionOwnershipDirect {
+				active := s.ActiveSessions()
+				if len(active) != 1 {
+					t.Fatalf("len(ActiveSessions) = %d, want 1", len(active))
+				}
+				if active[0].Ownership != afclient.SessionOwnershipDirect || active[0].DirectOwnershipReason != tc.wantReason {
+					t.Fatalf("ActiveSessions[0] ownership/reason = (%q, %q), want (%q, %q)",
+						active[0].Ownership, active[0].DirectOwnershipReason, afclient.SessionOwnershipDirect, tc.wantReason)
+				}
+			}
+		})
+	}
+}
+
+func TestSpawner_DirectOwnedDrainResidualAdmission(t *testing.T) {
+	t.Parallel()
+	project := ProjectConfig{ID: "proj", Repository: "github.com/a/b"}
+
+	for _, tc := range []struct {
+		name           string
+		selector       func(SessionSpec) (bool, string)
+		shimSpawn      func(SessionSpec, ProjectConfig, []string) (*SessionHandle, error)
+		spec           SessionSpec
+		wantAdmitted   bool
+		wantReason     string
+		wantPreSpawns  int32
+		wantShimSpawns int32
+	}{
+		{
+			name: "shim-selected admitted during direct_owned drain",
+			selector: func(spec SessionSpec) (bool, string) {
+				if spec.Mode == interactiveRunMode {
+					return true, ""
+				}
+				return false, afclient.DirectOwnershipReasonModeNotEligible
+			},
+			shimSpawn: func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
+				return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning}, nil
+			},
+			spec:           SessionSpec{SessionID: "shim-ok", Repository: project.Repository, Mode: interactiveRunMode},
+			wantAdmitted:   true,
+			wantPreSpawns:  1,
+			wantShimSpawns: 1,
+		},
+		{
+			name: "direct-path refused with typed retryable error",
+			selector: func(SessionSpec) (bool, string) {
+				return false, afclient.DirectOwnershipReasonModeNotEligible
+			},
+			shimSpawn: func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
+				return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning}, nil
+			},
+			spec:           SessionSpec{SessionID: "direct-no", Repository: project.Repository, Mode: ""},
+			wantAdmitted:   false,
+			wantReason:     afclient.DirectOwnershipReasonModeNotEligible,
+			wantPreSpawns:  0,
+			wantShimSpawns: 0,
+		},
+		{
+			name:     "legacy combined launcher declined refused with typed retryable error",
+			selector: nil,
+			shimSpawn: func(SessionSpec, ProjectConfig, []string) (*SessionHandle, error) {
+				return nil, nil
+			},
+			spec:           SessionSpec{SessionID: "legacy-no", Repository: project.Repository, Mode: ""},
+			wantAdmitted:   false,
+			wantReason:     afclient.DirectOwnershipReasonLegacyLauncherDeclined,
+			wantPreSpawns:  1,
+			wantShimSpawns: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var preSpawnCalls atomic.Int32
+			var shimSpawnCalls atomic.Int32
+			var abortCalls atomic.Int32
+			s := NewWorkerSpawner(SpawnerOptions{
+				Projects:              []ProjectConfig{project},
+				MaxConcurrentSessions: 2,
+				WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+				ShimOwnershipDecision: tc.selector,
+				ShimSpawn: func(spec SessionSpec, p ProjectConfig, env []string) (*SessionHandle, error) {
+					shimSpawnCalls.Add(1)
+					return tc.shimSpawn(spec, p, env)
+				},
+				OnPreSpawn: func(_ SessionSpec, env []string) ([]string, error) {
+					preSpawnCalls.Add(1)
+					return env, nil
+				},
+				OnSpawnAborted: func(SessionSpec, error) {
+					abortCalls.Add(1)
+				},
+			})
+			s.DrainDirectOwned()
+			if !s.IsDrainingDirectOwned() {
+				t.Fatal("IsDrainingDirectOwned() = false, want true")
+			}
+
+			handle, err := s.AcceptWork(tc.spec)
+			if tc.wantAdmitted {
+				if err != nil {
+					t.Fatalf("AcceptWork(%q) error = %v, want admitted", tc.spec.SessionID, err)
+				}
+				if handle == nil || handle.Ownership != afclient.SessionOwnershipShim {
+					t.Fatalf("handle = %+v, want shim ownership", handle)
+				}
+			} else {
+				var drainErr *DirectOwnedDrainAdmissionError
+				if !errors.As(err, &drainErr) || !errors.Is(err, ErrDirectOwnedDrainAdmissionRefused) {
+					t.Fatalf("AcceptWork(%q) error = %v, want *DirectOwnedDrainAdmissionError", tc.spec.SessionID, err)
+				}
+				if !drainErr.Retryable() {
+					t.Fatal("DirectOwnedDrainAdmissionError.Retryable() = false, want true")
+				}
+				if drainErr.DirectOwnershipReason != tc.wantReason {
+					t.Fatalf("DirectOwnershipReason = %q, want %q", drainErr.DirectOwnershipReason, tc.wantReason)
+				}
+				if s.ActiveCount() != 0 {
+					t.Fatalf("ActiveCount = %d, want 0 after refused direct launch", s.ActiveCount())
+				}
+			}
+			if got := preSpawnCalls.Load(); got != tc.wantPreSpawns {
+				t.Fatalf("OnPreSpawn calls = %d, want %d", got, tc.wantPreSpawns)
+			}
+			if got := shimSpawnCalls.Load(); got != tc.wantShimSpawns {
+				t.Fatalf("ShimSpawn calls = %d, want %d", got, tc.wantShimSpawns)
+			}
+		})
+	}
+}
+
+func TestSpawner_DirectOwnershipReasonNotRecomputedAfterConfigChange(t *testing.T) {
+	t.Parallel()
+	project := ProjectConfig{ID: "proj", Repository: "github.com/a/b"}
+	d := New(Options{SkipRegistration: true, SessionShim: SessionShimConfig{EnableOwnership: true}})
+	id := *d.shimIdentity()
+	id.pendingComposition = true
+	d.shimIdentityRef.Store(&id)
+
+	s := NewWorkerSpawner(SpawnerOptions{
+		Projects:              []ProjectConfig{project},
+		MaxConcurrentSessions: 2,
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+		ShimOwnershipDecision: d.shimOwnershipDecision,
+		ShimSpawn: func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
+			return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning}, nil
+		},
+	})
+	t.Cleanup(func() { _ = s.Drain(time.Second) })
+
+	handle, err := s.AcceptWork(SessionSpec{SessionID: "launched-pending", Repository: project.Repository, Mode: interactiveRunMode})
+	if err != nil {
+		t.Fatalf("AcceptWork: %v", err)
+	}
+	if handle.Ownership != afclient.SessionOwnershipDirect || handle.DirectOwnershipReason != afclient.DirectOwnershipReasonCompositionPending {
+		t.Fatalf("initial ownership/reason = (%q, %q), want (direct, composition_pending)", handle.Ownership, handle.DirectOwnershipReason)
+	}
+
+	// Composition becomes live afterwards; the already-running direct session
+	// must never be converted or have its launch reason recomputed.
+	live := *d.shimIdentity()
+	live.pendingComposition = false
+	d.shimIdentityRef.Store(&live)
+
+	active := s.ActiveSessions()
+	if len(active) != 1 {
+		t.Fatalf("len(ActiveSessions) = %d, want 1", len(active))
+	}
+	if active[0].Ownership != afclient.SessionOwnershipDirect || active[0].DirectOwnershipReason != afclient.DirectOwnershipReasonCompositionPending {
+		t.Fatalf("after composition live: ownership/reason = (%q, %q), want unchanged (direct, composition_pending)",
+			active[0].Ownership, active[0].DirectOwnershipReason)
+	}
+}
+
+func TestSpawner_DirectOwnedDrainIgnoresInFlightShimReservation(t *testing.T) {
+	t.Parallel()
+	project := ProjectConfig{ID: "proj", Repository: "github.com/a/b"}
+	shimEntered := make(chan struct{})
+	releaseShim := make(chan struct{})
+	s := NewWorkerSpawner(SpawnerOptions{
+		Projects:              []ProjectConfig{project},
+		MaxConcurrentSessions: 2,
+		ShimOwnershipDecision: func(spec SessionSpec) (bool, string) {
+			return spec.Mode == interactiveRunMode, afclient.DirectOwnershipReasonModeNotEligible
+		},
+		ShimSpawn: func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
+			close(shimEntered)
+			<-releaseShim
+			return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning}, nil
+		},
+	})
+
+	shimDone := make(chan error, 1)
+	go func() {
+		_, err := s.AcceptWork(SessionSpec{SessionID: "shim-inflight", Repository: project.Repository, Mode: interactiveRunMode})
+		shimDone <- err
+	}()
+	select {
+	case <-shimEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for shim launch to enter ShimSpawn")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.awaitDirectOwnedDrained(ctx); err != nil {
+		t.Fatalf("awaitDirectOwnedDrained waited on in-flight shim reservation: %v", err)
+	}
+
+	close(releaseShim)
+	if err := <-shimDone; err != nil {
+		t.Fatalf("shim launch failed: %v", err)
+	}
+}

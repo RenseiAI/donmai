@@ -89,31 +89,49 @@ func (d *Daemon) prepareRestartWithLease(ctx context.Context, lease *lifecycleLe
 		d.lifecycleMu.Unlock()
 		return afclient.DaemonRestartPreflightResponse{}, restartPreflightError("terminal stop has begun (state %q)", state)
 	}
-	switch d.State() {
+	priorState := d.State()
+	switch priorState {
 	case StateRunning, StatePaused, StateDraining:
 	default:
-		state := d.State()
 		d.lifecycleMu.Unlock()
-		return afclient.DaemonRestartPreflightResponse{}, restartPreflightError("current state %q", state)
+		return afclient.DaemonRestartPreflightResponse{}, restartPreflightError("current state %q", priorState)
 	}
+	priorDrainMode := d.DrainMode()
 	// Restart preparation now owns the draining state; an operator drain wait
 	// ends here and can no longer terminate sessions or be paused away.
 	d.cancelManualDrainLocked(errDrainSuperseded)
-	d.setState(StateDraining)
 	spawner := d.spawner
+	var priorAdmission spawnerAdmissionMode
+	hasPriorAdmission := spawner != nil
+	if hasPriorAdmission {
+		priorAdmission = spawner.admissionMode()
+	}
+	d.setDrainMode(afclient.DrainModeAll)
+	d.setState(StateDraining)
 	d.lifecycleMu.Unlock()
 
 	if spawner != nil {
 		if err := spawner.pauseAndWaitSpawnReservations(ctx); err != nil {
 			return afclient.DaemonRestartPreflightResponse{}, restartPreflightCause(afclient.DaemonRestartCauseSettleSessionAdmissions, "settle session admissions", err)
 		}
-		if active, _ := spawner.ActiveSessionCounts(); active != 0 {
+		if active, blocking := spawner.DirectOwnedBlockingSessions(); active != 0 {
+			d.restoreAdmissionAfterDirectOwnedRefusal(lease, priorState, priorDrainMode, priorAdmission, hasPriorAdmission)
 			return afclient.DaemonRestartPreflightResponse{}, fmt.Errorf(
 				"%w: %d direct-owned session(s) remain outside session-shim coverage",
-				&restartPreflightStageError{cause: afclient.DaemonRestartCauseDirectOwnedSessions, directOwnedSessions: active}, active,
+				&restartPreflightStageError{
+					cause:               afclient.DaemonRestartCauseDirectOwnedSessions,
+					directOwnedSessions: active,
+					blockingSessions:    blocking,
+				}, active,
 			)
 		}
 	}
+
+	// The direct-owned gate passed: restart preparation now owns draining, so
+	// any scheduler-owned direct_owned drain watcher ends here.
+	d.lifecycleMu.Lock()
+	d.cancelSchedulerDrainLocked(false)
+	d.lifecycleMu.Unlock()
 
 	preparation, err := d.restartPreparationSnapshot()
 	if err != nil {
@@ -412,6 +430,7 @@ func restartPreflightError(format string, args ...any) error {
 type restartPreflightStageError struct {
 	cause               string
 	directOwnedSessions int
+	blockingSessions    []afclient.DaemonBlockingSession
 }
 
 func (e *restartPreflightStageError) Error() string { return ErrRestartPreflightRefused.Error() }
@@ -432,14 +451,74 @@ func restartPreflightRefusalCause(err error) string {
 	return afclient.DaemonRestartPreflightRefusalCode
 }
 
-// directOwnedSessionRefusalCount only recognizes the direct-owned stage,
-// not a downstream error wrapped by another preflight stage.
-func directOwnedSessionRefusalCount(err error) int {
+// directOwnedSessionRefusal returns the total direct-owned session count and
+// bounded blocking session list when err is a direct_owned_sessions preflight
+// refusal.
+func directOwnedSessionRefusal(err error) (int, []afclient.DaemonBlockingSession) {
 	var stage *restartPreflightStageError
 	if errors.As(err, &stage) && stage.cause == afclient.DaemonRestartCauseDirectOwnedSessions {
-		return stage.directOwnedSessions
+		return stage.directOwnedSessions, stage.blockingSessions
 	}
-	return 0
+	return 0, nil
+}
+
+// restoreAdmissionAfterDirectOwnedRefusal restores the daemon's lifecycle state
+// and spawner admission posture from before a direct_owned_sessions preflight
+// refusal. Because this check precedes any preparation or fence writes, no stop
+// authorization exists to abandon.
+func (d *Daemon) restoreAdmissionAfterDirectOwnedRefusal(
+	lease *lifecycleLease,
+	priorState State,
+	priorDrainMode afclient.DrainMode,
+	priorAdmission spawnerAdmissionMode,
+	hasPriorAdmission bool,
+) {
+	switch priorState {
+	case StatePaused:
+		d.lifecycleMu.Lock()
+		defer d.lifecycleMu.Unlock()
+		if !d.ownsLifecycleLocked(lease) || d.stopGen != nil || d.State() != StateDraining {
+			return
+		}
+		if hasPriorAdmission && d.spawner != nil {
+			d.spawner.setAdmissionMode(priorAdmission)
+		}
+		d.setState(StatePaused)
+	case StateRunning:
+		// A concurrent shim publication can independently close admission.
+		if !d.shims.publicationMu.TryLock() {
+			return
+		}
+		defer d.shims.publicationMu.Unlock()
+		d.lifecycleMu.Lock()
+		defer d.lifecycleMu.Unlock()
+		if !d.ownsLifecycleLocked(lease) || d.stopGen != nil || d.State() != StateDraining ||
+			d.sessionShimReadinessWithdrawn.Load() || d.updateSwapApplied.Load() {
+			return
+		}
+		if hasPriorAdmission && d.spawner != nil {
+			d.spawner.setAdmissionMode(priorAdmission)
+		}
+		d.setState(StateRunning)
+	case StateDraining:
+		if priorDrainMode != afclient.DrainModeDirectOwned || !hasPriorAdmission || priorAdmission != spawnerAdmissionDirectOwnedDrain {
+			return
+		}
+		if !d.shims.publicationMu.TryLock() {
+			return
+		}
+		defer d.shims.publicationMu.Unlock()
+		d.lifecycleMu.Lock()
+		defer d.lifecycleMu.Unlock()
+		if !d.ownsLifecycleLocked(lease) || d.stopGen != nil || d.State() != StateDraining ||
+			d.sessionShimReadinessWithdrawn.Load() || d.updateSwapApplied.Load() {
+			return
+		}
+		d.setDrainMode(afclient.DrainModeDirectOwned)
+		if d.spawner != nil {
+			d.spawner.DrainDirectOwned()
+		}
+	}
 }
 
 func (d *Daemon) newRestartPreparationID() (string, error) {
