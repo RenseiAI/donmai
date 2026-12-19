@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -575,6 +576,12 @@ func TestWorkTypeRoleDeclaredSecondaryBackstop(t *testing.T) {
 			text:  "Opened " + primaryPR + ".\nWORK_RESULT: passed",
 			files: map[string]string{"fix.go": "package fix\n"},
 			push:  []string{"refs/pull/7/head"},
+			during: func(t *testing.T, cwd string) {
+				// Leave an uncommitted change in the secondary mutable checkout
+				// so the declared backstop has real work to commit and publish.
+				secondaryDir := filepath.Join(filepath.Dir(cwd), "secondary")
+				writeFile(t, secondaryDir, "secondary.go", "package secondary\n")
+			},
 		}},
 	})
 	if res.Status != "completed" {
