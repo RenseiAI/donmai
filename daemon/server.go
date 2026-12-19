@@ -242,7 +242,9 @@ func (s *Server) gateHandler(mux http.Handler) http.Handler {
 			// attempt is verified against the session it names.
 			_, usageCallback := sessionUsagePath(r.URL.Path)
 			usageCallback = usageCallback && r.Method == http.MethodPost
-			if r.Method != http.MethodGet && r.Method != http.MethodHead && !callback && !usageCallback && local.auth.VerifyOperator(localBearer(r)) != nil {
+			_, _, mirrorCallback := sessionMirrorPath(r.URL.Path)
+			mirrorCallback = mirrorCallback && r.Method == http.MethodPost
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && !callback && !usageCallback && !mirrorCallback && local.auth.VerifyOperator(localBearer(r)) != nil {
 				http.Error(w, "operator authentication required", http.StatusUnauthorized)
 				return
 			}
@@ -547,7 +549,8 @@ func (d *Daemon) applyRepoKeeperSet(key string, n int64) bool {
 	}
 	switch key {
 	case "repoKeeper.enabled":
-		d.config.RepoKeeper.Enabled = n == 1
+		enabled := n == 1
+		d.config.RepoKeeper.Enabled = &enabled
 	case "repoKeeper.maxDiskGb":
 		d.config.RepoKeeper.MaxDiskGb = n
 	case "repoKeeper.fetchIntervalSeconds":
@@ -996,6 +999,16 @@ func (s *Server) handleSessionSubrouteAuth(w http.ResponseWriter, r *http.Reques
 		s.handleConversationCapture(w, r, id)
 		return
 	}
+	// Mirror lease acquire/release carry the worker's own session credential,
+	// just like usage and conversation capture.
+	if id, action, ok := sessionMirrorPath(r.URL.Path); ok && r.Method == http.MethodPost {
+		if action == "acquire" {
+			s.handleSessionMirrorAcquire(w, r, id)
+		} else {
+			s.handleSessionMirrorRelease(w, r, id)
+		}
+		return
+	}
 	s.requireControlAuth(s.handleSessionSubroute)(w, r)
 }
 
@@ -1033,6 +1046,14 @@ func (s *Server) handleSessionSubroute(w http.ResponseWriter, r *http.Request) {
 	}
 	if id, ok := conversationPath(r.URL.Path, "resume"); ok {
 		s.handleSessionResume(w, r, id)
+		return
+	}
+	if id, action, ok := sessionMirrorPath(r.URL.Path); ok {
+		if action == "acquire" {
+			s.handleSessionMirrorAcquire(w, r, id)
+		} else {
+			s.handleSessionMirrorRelease(w, r, id)
+		}
 		return
 	}
 	s.handleSessionDetail(w, r, tail)
@@ -1124,6 +1145,10 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request, id 
 	projected := *detail
 	if key, found := s.daemon.sessionResumeKey(projected.SessionID, projected.OrganizationID); found {
 		projected.ResumeKey = key
+	}
+	if status, found := s.daemon.sessionProvisioningStatus(projected.SessionID); found {
+		projected.State = SessionProvisioning
+		projected.Provisioning = status
 	}
 	if !s.sessionDetailAuthenticated(r, id) {
 		writeJSON(w, http.StatusOK, redactSessionDetail(&projected))

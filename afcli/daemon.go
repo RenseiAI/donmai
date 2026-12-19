@@ -1686,7 +1686,8 @@ func notifyUsagePingSet(cmd *cobra.Command, factory daemonClientFactory, host st
 func applyRepoKeeperSet(cfg *afclient.DaemonYAML, key string, n int64) {
 	switch key {
 	case "repoKeeper.enabled":
-		cfg.RepoKeeper.Enabled = n == 1
+		enabled := n == 1
+		cfg.RepoKeeper.Enabled = &enabled
 	case "repoKeeper.maxDiskGb":
 		cfg.RepoKeeper.MaxDiskGb = n
 	case "repoKeeper.fetchIntervalSeconds":

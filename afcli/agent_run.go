@@ -571,7 +571,16 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 	if wtParent == "" {
 		wtParent = statepath.Resolve("worktrees", "/tmp/.donmai/worktrees")
 	}
-	wm, err := worktree.NewManager(worktree.Options{ParentDir: wtParent, Logger: logger, RestoreSessionID: sessionID})
+	var mirrorProvider worktree.MirrorProvider
+	if daemonURL != "" {
+		mirrorProvider = newDaemonMirrorProvider(daemonURL, daemonToken, logger)
+	}
+	wm, err := worktree.NewManager(worktree.Options{
+		ParentDir:        wtParent,
+		Logger:           logger,
+		RestoreSessionID: sessionID,
+		MirrorProvider:   mirrorProvider,
+	})
 	if err != nil {
 		return preflightErr(fmt.Sprintf("worktree manager: %v", err))
 	}
