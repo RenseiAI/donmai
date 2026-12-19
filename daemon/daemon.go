@@ -772,6 +772,10 @@ type Daemon struct {
 	// runPreparedUpdate is a package-private test seam for the HTTP handoff from
 	// synchronous restart preparation into asynchronous update work.
 	runPreparedUpdate func(context.Context, AutoUpdateConfig, string) (*UpdateResult, error)
+	// beforeRestoreAdoptedDetail is a package-private test seam that runs
+	// between the credential snapshot and sessionDetails.restoreAdopted.
+	// Production leaves it nil.
+	beforeRestoreAdoptedDetail func()
 
 	// autoUpdateScheduler is the opt-in scheduled-update loop (see
 	// auto_update_scheduler.go). Nil unless Start opted in; Stop tears it
@@ -1164,6 +1168,42 @@ func (d *Daemon) RuntimeCredentials() (workerID, runtimeToken string) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.workerID, d.jwt
+}
+
+// installRegisteredIdentity installs the worker identity and runtime token
+// produced by registration and stamps any adopted session details that were
+// restored while the daemon did not yet hold an identity. Holding d.mu across
+// both steps orders them against concurrent RuntimeCredentials snapshots.
+func (d *Daemon) installRegisteredIdentity(workerID, token string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.workerID = workerID
+	d.jwt = token
+	// Sessions re-adopted before this daemon held a worker identity
+	// take the one it just registered under.
+	if d.sessionDetails != nil {
+		d.sessionDetails.stampAwaitingIdentity(workerID, token)
+	}
+}
+
+// installRefreshedIdentity installs the worker identity and runtime token
+// produced by a credential refresh and updates every session detail scoped to
+// the superseded worker id. Holding d.mu across both steps orders them against
+// concurrent RuntimeCredentials snapshots.
+func (d *Daemon) installRefreshedIdentity(workerID, token string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	prevWorkerID := d.workerID
+	d.workerID = workerID
+	d.jwt = token
+	// Only the sessions claimed under THIS registration's identity.
+	// A process serving several worker identities keeps each one's
+	// children on their own bearer — see
+	// sessionDetailStore.UpdateRuntimeCredentials for what an
+	// unscoped sweep does to the identities this one does not own.
+	if d.sessionDetails != nil {
+		d.sessionDetails.UpdateRuntimeCredentials(prevWorkerID, workerID, token)
+	}
 }
 
 // HostStatus returns the most recent hostStatus reported by the platform
@@ -1829,15 +1869,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 				return receiptErr
 			}
 		}
-		d.mu.Lock()
-		d.workerID = regResp.WorkerID
-		d.jwt = regResp.RuntimeToken
-		d.mu.Unlock()
-		// Sessions re-adopted before this daemon held a worker identity
-		// take the one it just registered under.
-		if d.sessionDetails != nil {
-			d.sessionDetails.stampAwaitingIdentity(regResp.WorkerID, regResp.RuntimeToken)
-		}
+		d.installRegisteredIdentity(regResp.WorkerID, regResp.RuntimeToken)
 		return nil
 	}
 
@@ -2212,23 +2244,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 				return d.validateAndRetainSessionShimRefreshReceipt(result)
 			},
 			OnRefreshed: func(result *RefreshTokenResult) {
-				// Capture the identity being superseded under the same lock that
-				// installs its replacement: it is the scope key for the session
-				// re-stamp below, and reading it afterwards would race a
-				// concurrent refresh into stamping the wrong generation.
-				d.mu.Lock()
-				prevWorkerID := d.workerID
-				d.workerID = result.WorkerID
-				d.jwt = result.RuntimeToken
-				d.mu.Unlock()
-				// Only the sessions claimed under THIS registration's identity.
-				// A process serving several worker identities keeps each one's
-				// children on their own bearer — see
-				// sessionDetailStore.UpdateRuntimeCredentials for what an
-				// unscoped sweep does to the identities this one does not own.
-				if d.sessionDetails != nil {
-					d.sessionDetails.UpdateRuntimeCredentials(prevWorkerID, result.WorkerID, result.RuntimeToken)
-				}
+				d.installRefreshedIdentity(result.WorkerID, result.RuntimeToken)
 			},
 		})
 		refreshCreds := credentials.Refresh

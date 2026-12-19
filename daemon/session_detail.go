@@ -670,6 +670,31 @@ type sessionDetailStore struct {
 	// session id. The value reports whether the entry still awaits this
 	// daemon's worker identity (adopted before the daemon registered).
 	restored map[string]bool
+	// credentialRotations records the latest runtime-credential rotation
+	// applied for each superseded worker id (prevWorkerID -> latest
+	// {workerID, authToken}). UpdateRuntimeCredentials writes here even when
+	// no entry matched so an adopted session restored concurrently with a
+	// refresh picks up the rotated credentials under s.mu.
+	credentialRotations map[string]credentialRotation
+	rotationSeq         uint64
+	// primaryIdentity records the latest worker identity stamped by
+	// stampAwaitingIdentity (and kept current when UpdateRuntimeCredentials
+	// rotates that identity), so an adopted session that started restoring
+	// before registration completed still receives the daemon's identity
+	// under s.mu instead of remaining awaiting.
+	primaryIdentity credentialRotation
+}
+
+// maxTrackedCredentialRotations bounds sessionDetailStore.credentialRotations.
+// Credential refreshes are infrequent, so a small fixed cap prevents unbounded
+// growth across long-lived daemons while retaining any rotation chain that can
+// overlap an in-flight adoption.
+const maxTrackedCredentialRotations = 256
+
+type credentialRotation struct {
+	workerID  string
+	authToken string
+	seq       uint64
 }
 
 // pendingSessionReservation is the invisible ownership marker Reserve
@@ -907,6 +932,7 @@ func (s *sessionDetailStore) UpdateRuntimeCredentials(prevWorkerID, workerID, au
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.recordCredentialRotationLocked(prevWorkerID, workerID, authToken)
 	updated := 0
 	// Reservations carry the latest credentials so a refresh that lands
 	// mid-accept is folded into the published detail instead of lost.
@@ -938,6 +964,101 @@ func (s *sessionDetailStore) UpdateRuntimeCredentials(prevWorkerID, workerID, au
 		updated++
 	}
 	return updated
+}
+
+// recordCredentialRotationLocked records the latest runtime-credential
+// rotation for prevWorkerID so an adopted session whose detail is inserted
+// after this refresh still receives the rotated credentials. Caller holds s.mu.
+func (s *sessionDetailStore) recordCredentialRotationLocked(prevWorkerID, workerID, authToken string) {
+	if s.credentialRotations == nil {
+		s.credentialRotations = make(map[string]credentialRotation)
+	}
+	s.rotationSeq++
+	next := credentialRotation{
+		workerID:  workerID,
+		authToken: authToken,
+		seq:       s.rotationSeq,
+	}
+	if prev, ok := s.credentialRotations[prevWorkerID]; ok {
+		if next.workerID == "" {
+			next.workerID = prev.workerID
+		}
+		if next.authToken == "" && (prev.workerID == "" || prev.workerID == prevWorkerID) {
+			next.authToken = prev.authToken
+		}
+	}
+	s.credentialRotations[prevWorkerID] = next
+
+	// If the refresh moved onto an identity that was previously superseded,
+	// replace or clear that old outgoing edge so replaying rotations never
+	// cycles back to a retired identity.
+	if workerID != "" && workerID != prevWorkerID {
+		if _, hadOutgoing := s.credentialRotations[workerID]; hadOutgoing {
+			if authToken != "" {
+				s.rotationSeq++
+				s.credentialRotations[workerID] = credentialRotation{
+					workerID:  workerID,
+					authToken: authToken,
+					seq:       s.rotationSeq,
+				}
+			} else {
+				delete(s.credentialRotations, workerID)
+			}
+		}
+	}
+
+	// Keep the recorded primary identity current when a refresh rotates it so
+	// an awaiting adoption that finishes after registration plus subsequent
+	// refreshes still receives the latest identity.
+	if s.primaryIdentity.workerID != "" && s.primaryIdentity.workerID == prevWorkerID {
+		if workerID != "" {
+			s.primaryIdentity.workerID = workerID
+		}
+		if authToken != "" {
+			s.primaryIdentity.authToken = authToken
+		}
+	}
+
+	for len(s.credentialRotations) > maxTrackedCredentialRotations {
+		var (
+			oldestKey string
+			oldestSeq uint64
+			first     = true
+		)
+		for k, v := range s.credentialRotations {
+			if first || v.seq < oldestSeq {
+				oldestKey = k
+				oldestSeq = v.seq
+				first = false
+			}
+		}
+		delete(s.credentialRotations, oldestKey)
+	}
+}
+
+// applyCredentialRotationLocked advances d along any recorded runtime-credential
+// rotations starting from d.WorkerID. Caller holds s.mu.
+func (s *sessionDetailStore) applyCredentialRotationLocked(d *SessionDetail) {
+	if d == nil || d.WorkerID == "" || len(s.credentialRotations) == 0 {
+		return
+	}
+	limit := len(s.credentialRotations)
+	for range limit {
+		rot, ok := s.credentialRotations[d.WorkerID]
+		if !ok {
+			return
+		}
+		prev := d.WorkerID
+		if rot.workerID != "" {
+			d.WorkerID = rot.workerID
+		}
+		if rot.authToken != "" {
+			d.AuthToken = rot.authToken
+		}
+		if d.WorkerID == prev {
+			return
+		}
+	}
 }
 
 // Delete removes the detail for the given session id (idempotent).
