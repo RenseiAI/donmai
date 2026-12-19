@@ -43,6 +43,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	spanruntime "github.com/RenseiAI/donmai/runtime/span"
 )
 
 // DefaultInterval is the step-heartbeat cadence. Calibrated against the
@@ -87,7 +89,11 @@ type Config struct {
 	// instances.
 	AuthToken string
 	// Traceparent and Tracestate carry the dispatch W3C trace context.
-	// Empty values omit the corresponding request headers.
+	// Each field is emitted only when it passes validation
+	// (spanruntime.ValidTraceparent / spanruntime.ValidTracestate); a
+	// malformed or absent field is omitted while the beat still sends.
+	// Runner sanitizing covers the consumer boundary; emitter validation
+	// covers direct embedders.
 	Traceparent string
 	Tracestate  string
 	// CredentialProvider returns the latest worker id + runtime token. When
@@ -405,6 +411,12 @@ func (e *Emitter) stopChannel() <-chan struct{} {
 // session. Mirrors maybePostRunning's failure posture in
 // runtime/activity/poster.go.
 func (e *Emitter) beat(ctx context.Context) {
+	client := e.cfg.client()
+	if client.Timeout <= 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultHTTPTimeout)
+		defer cancel()
+	}
 	creds := e.cfg.credentials(ctx)
 	body, err := json.Marshal(stepHeartbeatBody{
 		WorkerID:  creds.WorkerID,
@@ -424,16 +436,16 @@ func (e *Emitter) beat(ctx context.Context) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if e.cfg.Traceparent != "" {
+	if spanruntime.ValidTraceparent(e.cfg.Traceparent) {
 		req.Header.Set("traceparent", e.cfg.Traceparent)
 	}
-	if e.cfg.Tracestate != "" {
+	if spanruntime.ValidTracestate(e.cfg.Tracestate) {
 		req.Header.Set("tracestate", e.cfg.Tracestate)
 	}
 	if creds.AuthToken != "" {
 		req.Header.Set("Authorization", "Bearer "+creds.AuthToken)
 	}
-	resp, err := e.cfg.client().Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		e.cfg.logger().Debug("step-heartbeat post failed",
 			"sessionId", e.cfg.SessionID, "err", err)

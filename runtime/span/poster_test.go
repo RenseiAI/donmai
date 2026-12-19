@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -313,19 +314,33 @@ func TestPoster_CancelledRunContextStillDrainsOnStop(t *testing.T) {
 func TestPosterDispatchTraceHeaders(t *testing.T) {
 	t.Parallel()
 	const parent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+	overlongState := "vendor=" + strings.Repeat("x", 600)
+	controlState := "vendor=bad\x00state"
 	for _, tc := range []struct {
-		name, parent, state string
+		name                  string
+		inParent, inState     string
+		wantParent, wantState string
 	}{
-		{name: "both", parent: parent, state: "vendor=value"},
-		{name: "parent only", parent: parent},
-		{name: "state only", state: "vendor=value"},
+		{name: "both", inParent: parent, inState: "vendor=value", wantParent: parent, wantState: "vendor=value"},
+		{name: "parent only", inParent: parent, wantParent: parent},
+		{name: "state only", inState: "vendor=value", wantState: "vendor=value"},
 		{name: "absent"},
+		{name: "malformed parent with valid state", inParent: "not-a-traceparent", inState: "vendor=value", wantState: "vendor=value"},
+		{name: "valid parent with overlong state", inParent: parent, inState: overlongState, wantParent: parent},
+		{name: "valid parent with control-byte state", inParent: parent, inState: controlState, wantParent: parent},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var attempts atomic.Int64
+			bodies := make(chan []byte, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				for name, want := range map[string]string{"traceparent": tc.parent, "tracestate": tc.state} {
+				if got := r.URL.Path; got != DefaultEndpointPath {
+					t.Errorf("path = %q, want %q", got, DefaultEndpointPath)
+				}
+				if got := r.Header.Get("Authorization"); got != "Bearer token-1" {
+					t.Errorf("Authorization = %q, want %q", got, "Bearer token-1")
+				}
+				for name, want := range map[string]string{"traceparent": tc.wantParent, "tracestate": tc.wantState} {
 					values, present := r.Header[http.CanonicalHeaderKey(name)]
 					if want == "" {
 						if present {
@@ -335,13 +350,15 @@ func TestPosterDispatchTraceHeaders(t *testing.T) {
 						t.Errorf("%s = %q; want [%q]", name, values, want)
 					}
 				}
+				body, _ := io.ReadAll(r.Body)
+				bodies <- body
 				attempts.Add(1)
 				w.WriteHeader(http.StatusAccepted)
 			}))
 			t.Cleanup(srv.Close)
 			p, err := NewPoster(PosterConfig{
-				BaseURL: srv.URL, HTTPClient: srv.Client(),
-				Traceparent: tc.parent, Tracestate: tc.state,
+				BaseURL: srv.URL, HTTPClient: srv.Client(), AuthToken: "token-1",
+				Traceparent: tc.inParent, Tracestate: tc.inState,
 				FlushSpans: 2, FlushInterval: time.Hour,
 			})
 			if err != nil {
@@ -350,15 +367,205 @@ func TestPosterDispatchTraceHeaders(t *testing.T) {
 			if err := p.Start(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if !p.Send(sampleLlmSpan(1)) {
+			if !p.Send(sampleLlmSpan(7)) {
 				t.Fatal("Send rejected")
 			}
 			_ = p.Stop()
 			if got := attempts.Load(); got != 1 {
 				t.Fatalf("post attempts = %d; want 1", got)
 			}
+			if got := p.Posted(); got != 1 {
+				t.Fatalf("posted = %d; want 1", got)
+			}
+			if got := p.Batches(); got != 1 {
+				t.Fatalf("batches = %d; want 1", got)
+			}
+			select {
+			case body := <-bodies:
+				var batch []json.RawMessage
+				if err := json.Unmarshal(body, &batch); err != nil {
+					t.Fatalf("decode batch: %v", err)
+				}
+				if len(batch) != 1 {
+					t.Fatalf("batch size = %d; want 1", len(batch))
+				}
+				want, err := agent.MarshalSpan(sampleLlmSpan(7))
+				if err != nil {
+					t.Fatalf("encode want span: %v", err)
+				}
+				if !bytes.Equal(batch[0], want) {
+					t.Fatalf("span body mismatch\nwant=%s\ngot =%s", want, batch[0])
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for span POST body")
+			}
 		})
 	}
+}
+
+type blockingAttemptTransport struct {
+	entered     chan struct{}
+	release     chan struct{}
+	attempts    atomic.Int64
+	mu          sync.Mutex
+	deadline    time.Time
+	hasDeadline bool
+	errValue    error
+}
+
+func (b *blockingAttemptTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	b.attempts.Add(1)
+	b.mu.Lock()
+	if b.deadline.IsZero() {
+		b.deadline, b.hasDeadline = req.Context().Deadline()
+	}
+	b.mu.Unlock()
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-req.Context().Done():
+		b.mu.Lock()
+		b.errValue = req.Context().Err()
+		b.mu.Unlock()
+		return nil, req.Context().Err()
+	case <-b.release:
+		return &http.Response{
+			StatusCode: http.StatusAccepted,
+			Body:       io.NopCloser(strings.NewReader("")),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	}
+}
+
+// TestPosterInjectedClientAttemptBound pins that a poster built with an
+// unbounded (zero-timeout) client still bounds every HTTP attempt with
+// DefaultHTTPTimeout derived from the incoming run context: the request
+// carries a positive remaining deadline, caller cancellation returns
+// promptly, and an earlier parent deadline is honored instead of
+// extended. Removing the attempt bound leaves the first subtest without a
+// deadline; deriving the bound from Background leaves the second subtest
+// hanging for the full timeout instead of the parent deadline.
+func TestPosterInjectedClientAttemptBound(t *testing.T) {
+	t.Parallel()
+	t.Run("unbounded parent gets default bound", func(t *testing.T) {
+		t.Parallel()
+		rec := &blockingAttemptTransport{entered: make(chan struct{}, 1), release: make(chan struct{})}
+		t.Cleanup(func() {
+			select {
+			case <-rec.release:
+			default:
+				close(rec.release)
+			}
+		})
+		client := &http.Client{Transport: rec}
+		p, err := NewPoster(PosterConfig{
+			BaseURL: "http://span.test", HTTPClient: client,
+			FlushSpans: 1, FlushInterval: time.Hour,
+			Sleep: func(time.Duration) {},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := p.Start(runCtx); err != nil {
+			t.Fatal(err)
+		}
+		if !p.Send(sampleLlmSpan(1)) {
+			cancel()
+			_ = p.Stop()
+			t.Fatal("Send rejected")
+		}
+		select {
+		case <-rec.entered:
+		case <-time.After(2 * time.Second):
+			cancel()
+			_ = p.Stop()
+			t.Fatal("threshold flush did not enter blocking transport")
+		}
+		rec.mu.Lock()
+		dl, ok := rec.deadline, rec.hasDeadline
+		rec.mu.Unlock()
+		if !ok {
+			cancel()
+			_ = p.Stop()
+			t.Fatal("request has no deadline; want bound at most DefaultHTTPTimeout")
+		}
+		if remaining := time.Until(dl); remaining <= 0 || remaining > DefaultHTTPTimeout {
+			cancel()
+			_ = p.Stop()
+			t.Fatalf("remaining request deadline = %v; want (0, %v]", remaining, DefaultHTTPTimeout)
+		}
+		cancel()
+		stopDone := make(chan struct{})
+		go func() { _ = p.Stop(); close(stopDone) }()
+		select {
+		case <-stopDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Stop did not return within 3s of caller cancellation")
+		}
+		if got := rec.attempts.Load(); got < 1 {
+			t.Fatalf("transport attempts = %d; want >= 1", got)
+		}
+	})
+	t.Run("earlier parent deadline survives", func(t *testing.T) {
+		t.Parallel()
+		rec := &blockingAttemptTransport{entered: make(chan struct{}, 1), release: make(chan struct{})}
+		t.Cleanup(func() {
+			select {
+			case <-rec.release:
+			default:
+				close(rec.release)
+			}
+		})
+		client := &http.Client{Transport: rec}
+		p, err := NewPoster(PosterConfig{
+			BaseURL: "http://span.test", HTTPClient: client,
+			FlushSpans: 1, FlushInterval: time.Hour,
+			Sleep: func(time.Duration) {},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parentCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		if err := p.Start(parentCtx); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		if !p.Send(sampleLlmSpan(2)) {
+			_ = p.Stop()
+			t.Fatal("Send rejected")
+		}
+		select {
+		case <-rec.entered:
+		case <-time.After(2 * time.Second):
+			_ = p.Stop()
+			t.Fatal("threshold flush did not enter blocking transport")
+		}
+		stopDone := make(chan struct{})
+		go func() { _ = p.Stop(); close(stopDone) }()
+		select {
+		case <-stopDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Stop did not return within 3s; parent 500ms deadline did not bound the attempt")
+		}
+		if elapsed := time.Since(start); elapsed >= DefaultHTTPTimeout {
+			t.Fatalf("stop took %v; want < %v (parent deadline must survive)", elapsed, DefaultHTTPTimeout)
+		}
+		rec.mu.Lock()
+		errValue := rec.errValue
+		rec.mu.Unlock()
+		if !errors.Is(errValue, context.DeadlineExceeded) {
+			t.Fatalf("transport error = %v; want context.DeadlineExceeded", errValue)
+		}
+		if got := rec.attempts.Load(); got < 1 {
+			t.Fatalf("transport attempts = %d; want >= 1", got)
+		}
+	})
 }
 
 // TestPosterHangingTransportCancelled pins the cancellation bound on the

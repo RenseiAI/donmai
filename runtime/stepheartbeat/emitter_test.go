@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -860,18 +861,27 @@ func TestBeatsCarryCacheUsage(t *testing.T) {
 func TestDispatchTraceHeaders(t *testing.T) {
 	t.Parallel()
 	const parent = "00-11111111111111111111111111111111-2222222222222222-01"
-	for _, tc := range []struct{ name, parent, state string }{
-		{name: "both", parent: parent, state: "vendor=value"},
-		{name: "parent-only", parent: parent},
-		{name: "state-only", state: "vendor=value"},
+	overlongState := "vendor=" + strings.Repeat("x", 600)
+	controlState := "vendor=bad\x00state"
+	for _, tc := range []struct {
+		name                  string
+		inParent, inState     string
+		wantParent, wantState string
+	}{
+		{name: "both", inParent: parent, inState: "vendor=value", wantParent: parent, wantState: "vendor=value"},
+		{name: "parent-only", inParent: parent, wantParent: parent},
+		{name: "state-only", inState: "vendor=value", wantState: "vendor=value"},
 		{name: "absent"},
+		{name: "malformed parent with valid state", inParent: "not-a-traceparent", inState: "vendor=value", wantState: "vendor=value"},
+		{name: "valid parent with overlong state", inParent: parent, inState: overlongState, wantParent: parent},
+		{name: "valid parent with control-byte state", inParent: parent, inState: controlState, wantParent: parent},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var hits atomic.Int64
 			srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
 				hits.Add(1)
-				for name, want := range map[string]string{"traceparent": tc.parent, "tracestate": tc.state} {
+				for name, want := range map[string]string{"traceparent": tc.wantParent, "tracestate": tc.wantState} {
 					if got := r.Header.Values(name); (want == "" && len(got) != 0) || (want != "" && (len(got) != 1 || got[0] != want)) {
 						t.Errorf("%s = %q, want %q (absent when empty)", name, got, want)
 					}
@@ -880,7 +890,7 @@ func TestDispatchTraceHeaders(t *testing.T) {
 			})
 			e, err := stepheartbeat.New(stepheartbeat.Config{
 				SessionID: "session", WorkerID: "worker", BaseURL: srv.URL,
-				Traceparent: tc.parent, Tracestate: tc.state,
+				Traceparent: tc.inParent, Tracestate: tc.inState,
 				Interval: time.Hour, HTTPClient: srv.Client(),
 			})
 			if err != nil {
@@ -895,6 +905,149 @@ func TestDispatchTraceHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+type blockingAttemptTransport struct {
+	entered     chan struct{}
+	release     chan struct{}
+	attempts    atomic.Int64
+	mu          sync.Mutex
+	deadline    time.Time
+	hasDeadline bool
+	errValue    error
+}
+
+func (b *blockingAttemptTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	b.attempts.Add(1)
+	b.mu.Lock()
+	if b.deadline.IsZero() {
+		b.deadline, b.hasDeadline = req.Context().Deadline()
+	}
+	b.mu.Unlock()
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-req.Context().Done():
+		b.mu.Lock()
+		b.errValue = req.Context().Err()
+		b.mu.Unlock()
+		return nil, req.Context().Err()
+	case <-b.release:
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("")),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	}
+}
+
+// TestEmitterInjectedClientAttemptBound pins that an emitter built with an
+// unbounded (zero-timeout) client still bounds every beat with
+// DefaultHTTPTimeout derived from the incoming run context: the request
+// carries a positive remaining deadline, caller cancellation returns the
+// synchronous first beat promptly, and an earlier parent deadline is
+// honored instead of extended. Removing the attempt bound leaves the first
+// subtest without a deadline; deriving the bound from Background leaves the
+// second subtest hanging for the full timeout instead of the parent
+// deadline.
+func TestEmitterInjectedClientAttemptBound(t *testing.T) {
+	t.Parallel()
+	t.Run("unbounded parent gets default bound", func(t *testing.T) {
+		t.Parallel()
+		rec := &blockingAttemptTransport{entered: make(chan struct{}, 1), release: make(chan struct{})}
+		t.Cleanup(func() {
+			select {
+			case <-rec.release:
+			default:
+				close(rec.release)
+			}
+		})
+		client := &http.Client{Transport: rec}
+		e, err := stepheartbeat.New(stepheartbeat.Config{
+			SessionID: "session", BaseURL: "http://stepheartbeat.test", HTTPClient: client,
+			Interval: time.Hour,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		started := make(chan error, 1)
+		go func() { started <- e.Start(runCtx) }()
+		t.Cleanup(func() { _ = e.Stop() })
+		select {
+		case <-rec.entered:
+		case err := <-started:
+			t.Fatalf("Start returned %v before entering blocking transport", err)
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("first beat did not enter blocking transport")
+		}
+		rec.mu.Lock()
+		dl, ok := rec.deadline, rec.hasDeadline
+		rec.mu.Unlock()
+		if !ok {
+			cancel()
+			t.Fatal("request has no deadline; want bound at most DefaultHTTPTimeout")
+		}
+		if remaining := time.Until(dl); remaining <= 0 || remaining > stepheartbeat.DefaultHTTPTimeout {
+			cancel()
+			t.Fatalf("remaining request deadline = %v; want (0, %v]", remaining, stepheartbeat.DefaultHTTPTimeout)
+		}
+		cancel()
+		select {
+		case err := <-started:
+			if err != nil {
+				t.Fatalf("Start = %v, want nil", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Start did not return within 3s of caller cancellation")
+		}
+		if got := rec.attempts.Load(); got < 1 {
+			t.Fatalf("transport attempts = %d; want >= 1", got)
+		}
+	})
+	t.Run("earlier parent deadline survives", func(t *testing.T) {
+		t.Parallel()
+		rec := &blockingAttemptTransport{entered: make(chan struct{}, 1), release: make(chan struct{})}
+		t.Cleanup(func() {
+			select {
+			case <-rec.release:
+			default:
+				close(rec.release)
+			}
+		})
+		client := &http.Client{Transport: rec}
+		e, err := stepheartbeat.New(stepheartbeat.Config{
+			SessionID: "session", BaseURL: "http://stepheartbeat.test", HTTPClient: client,
+			Interval: time.Hour,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = e.Stop() })
+		parentCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		if err := e.Start(parentCtx); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed >= stepheartbeat.DefaultHTTPTimeout {
+			t.Fatalf("first beat took %v; want < %v (parent deadline must survive)", elapsed, stepheartbeat.DefaultHTTPTimeout)
+		}
+		rec.mu.Lock()
+		errValue := rec.errValue
+		rec.mu.Unlock()
+		if !errors.Is(errValue, context.DeadlineExceeded) {
+			t.Fatalf("transport error = %v; want context.DeadlineExceeded", errValue)
+		}
+		if got := rec.attempts.Load(); got < 1 {
+			t.Fatalf("transport attempts = %d; want >= 1", got)
+		}
+	})
 }
 
 // TestAuthRejectionCount drives the production beat path through Start: two
