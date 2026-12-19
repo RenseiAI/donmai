@@ -148,6 +148,11 @@ const (
 	// DirectOwnershipReasonModeNotEligible means the session run mode was not
 	// eligible for session-shim ownership on this host at launch.
 	DirectOwnershipReasonModeNotEligible = "mode_not_eligible"
+	// DirectOwnershipReasonKillScopeUnavailable means headless session-shim
+	// ownership was enabled in daemon configuration, but this host had no
+	// usable kill scope (e.g. no systemd transient-scope backend or an
+	// unsupported OS) so the seat fell back to the direct path.
+	DirectOwnershipReasonKillScopeUnavailable = "kill_scope_unavailable"
 	// DirectOwnershipReasonLegacyLauncherDeclined means a legacy combined-decision
 	// shim launcher returned (nil, nil) and fell back to the direct path.
 	DirectOwnershipReasonLegacyLauncherDeclined = "legacy_launcher_declined"

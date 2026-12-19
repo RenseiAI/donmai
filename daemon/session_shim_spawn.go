@@ -161,6 +161,12 @@ func (d *Daemon) shimOwnsSession(spec SessionSpec) bool {
 // shimOwnershipDecision returns whether spec launches under per-session shim
 // ownership and, when it does not, the closed directOwnershipReason recorded at
 // launch selection time.
+//
+// Interactive sessions require EnableOwnership (and no pending composition).
+// Non-interactive (headless, dispatched) seats additionally require
+// EnableHeadlessOwnership (else mode_not_eligible) and a usable host kill scope
+// (else kill_scope_unavailable so the seat falls back to direct ownership
+// rather than failing to launch).
 func (d *Daemon) shimOwnershipDecision(spec SessionSpec) (bool, string) {
 	identity := d.shimIdentity()
 	if identity.pendingComposition {
@@ -182,7 +188,7 @@ func (d *Daemon) shimOwnershipDecision(spec SessionSpec) (bool, string) {
 		return false, afclient.DirectOwnershipReasonModeNotEligible
 	}
 	if !d.headlessShimKillScopeAvailable() {
-		return false, afclient.DirectOwnershipReasonModeNotEligible
+		return false, afclient.DirectOwnershipReasonKillScopeUnavailable
 	}
 	return true, ""
 }

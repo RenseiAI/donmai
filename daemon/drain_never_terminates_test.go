@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/daemon/seatbudget"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -635,6 +636,47 @@ func TestPollClaimGate_DirectOwnedDrain(t *testing.T) {
 			name: "ownership enabled but headless not shim-eligible blocks polling",
 			build: func() *Daemon {
 				d := New(Options{SessionShim: SessionShimConfig{EnableOwnership: true}})
+				markShimReady(d)
+				d.spawner = NewWorkerSpawner(SpawnerOptions{
+					ShimOwnershipDecision: d.shimOwnershipDecision,
+				})
+				d.setDrainMode(afclient.DrainModeDirectOwned)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: true,
+			wantReason:  "daemon is draining direct-owned sessions",
+		},
+		{
+			name: "headless switch on with usable kill scope allows polling",
+			build: func() *Daemon {
+				d := New(Options{SessionShim: SessionShimConfig{
+					EnableOwnership:         true,
+					EnableHeadlessOwnership: true,
+				}})
+				d.shimScope = linuxSystemdShimScope()
+				markShimReady(d)
+				d.spawner = NewWorkerSpawner(SpawnerOptions{
+					ShimOwnershipDecision: d.shimOwnershipDecision,
+				})
+				d.setDrainMode(afclient.DrainModeDirectOwned)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: false,
+			wantReason:  "",
+		},
+		{
+			name: "headless switch on without usable kill scope blocks polling",
+			build: func() *Daemon {
+				d := New(Options{SessionShim: SessionShimConfig{
+					EnableOwnership:         true,
+					EnableHeadlessOwnership: true,
+				}})
+				d.shimScope = shimScopeProbe{
+					goos:      "linux",
+					placement: func() seatbudget.Placement { return seatbudget.PlacementNone },
+				}
 				markShimReady(d)
 				d.spawner = NewWorkerSpawner(SpawnerOptions{
 					ShimOwnershipDecision: d.shimOwnershipDecision,

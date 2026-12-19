@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/daemon/seatbudget"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/sessionshim"
@@ -191,68 +192,83 @@ func runDaemonHeadlessLauncherHelper() int {
 
 // TestShimOwnsSessionHeadlessSelectionMatrix covers every axis of Requirement 2
 // and AC1/AC3: switch off/on, mode, kill-scope availability, GOOS, EnableOwnership,
-// and pendingComposition.
+// pendingComposition, and the closed directOwnershipReason returned by
+// shimOwnershipDecision.
 func TestShimOwnsSessionHeadlessSelectionMatrix(t *testing.T) {
 	t.Parallel()
 
 	allModes := []string{interactiveRunMode, "", "headless", "interview", "batch", "autonomous"}
 
 	cases := []struct {
-		name               string
-		enableOwnership    bool
-		enableHeadless     bool
-		pendingComposition bool
-		scope              shimScopeProbe
-		wantInteractive    bool
-		wantNonInteractive bool
+		name                     string
+		enableOwnership          bool
+		enableHeadless           bool
+		pendingComposition       bool
+		scope                    shimScopeProbe
+		wantInteractive          bool
+		wantInteractiveReason    string
+		wantNonInteractive       bool
+		wantNonInteractiveReason string
 	}{
 		{
-			name:               "switch off darwin",
-			enableOwnership:    true,
-			enableHeadless:     false,
-			scope:              shimScopeProbe{goos: "darwin"},
-			wantInteractive:    true,
-			wantNonInteractive: false,
+			name:                     "switch off darwin",
+			enableOwnership:          true,
+			enableHeadless:           false,
+			scope:                    shimScopeProbe{goos: "darwin"},
+			wantInteractive:          true,
+			wantInteractiveReason:    "",
+			wantNonInteractive:       false,
+			wantNonInteractiveReason: afclient.DirectOwnershipReasonModeNotEligible,
 		},
 		{
-			name:               "switch off linux systemd available",
-			enableOwnership:    true,
-			enableHeadless:     false,
-			scope:              linuxSystemdShimScope(),
-			wantInteractive:    true,
-			wantNonInteractive: false,
+			name:                     "switch off linux systemd available",
+			enableOwnership:          true,
+			enableHeadless:           false,
+			scope:                    linuxSystemdShimScope(),
+			wantInteractive:          true,
+			wantInteractiveReason:    "",
+			wantNonInteractive:       false,
+			wantNonInteractiveReason: afclient.DirectOwnershipReasonModeNotEligible,
 		},
 		{
-			name:               "switch on darwin",
-			enableOwnership:    true,
-			enableHeadless:     true,
-			scope:              shimScopeProbe{goos: "darwin"},
-			wantInteractive:    true,
-			wantNonInteractive: true,
+			name:                     "switch on darwin",
+			enableOwnership:          true,
+			enableHeadless:           true,
+			scope:                    shimScopeProbe{goos: "darwin"},
+			wantInteractive:          true,
+			wantInteractiveReason:    "",
+			wantNonInteractive:       true,
+			wantNonInteractiveReason: "",
 		},
 		{
-			name:               "switch on linux systemd available",
-			enableOwnership:    true,
-			enableHeadless:     true,
-			scope:              linuxSystemdShimScope(),
-			wantInteractive:    true,
-			wantNonInteractive: true,
+			name:                     "switch on linux systemd available",
+			enableOwnership:          true,
+			enableHeadless:           true,
+			scope:                    linuxSystemdShimScope(),
+			wantInteractive:          true,
+			wantInteractiveReason:    "",
+			wantNonInteractive:       true,
+			wantNonInteractiveReason: "",
 		},
 		{
-			name:               "switch on linux placement none falls back to direct",
-			enableOwnership:    true,
-			enableHeadless:     true,
-			scope:              shimScopeProbe{goos: "linux", placement: func() seatbudget.Placement { return seatbudget.PlacementNone }},
-			wantInteractive:    true,
-			wantNonInteractive: false,
+			name:                     "switch on linux placement none falls back to direct",
+			enableOwnership:          true,
+			enableHeadless:           true,
+			scope:                    shimScopeProbe{goos: "linux", placement: func() seatbudget.Placement { return seatbudget.PlacementNone }},
+			wantInteractive:          true,
+			wantInteractiveReason:    "",
+			wantNonInteractive:       false,
+			wantNonInteractiveReason: afclient.DirectOwnershipReasonKillScopeUnavailable,
 		},
 		{
-			name:               "switch on linux cgroupfs only falls back to direct",
-			enableOwnership:    true,
-			enableHeadless:     true,
-			scope:              shimScopeProbe{goos: "linux", placement: func() seatbudget.Placement { return seatbudget.PlacementCgroupFS }},
-			wantInteractive:    true,
-			wantNonInteractive: false,
+			name:                     "switch on linux cgroupfs only falls back to direct",
+			enableOwnership:          true,
+			enableHeadless:           true,
+			scope:                    shimScopeProbe{goos: "linux", placement: func() seatbudget.Placement { return seatbudget.PlacementCgroupFS }},
+			wantInteractive:          true,
+			wantInteractiveReason:    "",
+			wantNonInteractive:       false,
+			wantNonInteractiveReason: afclient.DirectOwnershipReasonKillScopeUnavailable,
 		},
 		{
 			name:            "switch on linux bus mismatch falls back to direct",
@@ -264,41 +280,51 @@ func TestShimOwnsSessionHeadlessSelectionMatrix(t *testing.T) {
 				userScope:   func() bool { return true },
 				ownBusClass: func() string { return "system" },
 			},
-			wantInteractive:    true,
-			wantNonInteractive: false,
+			wantInteractive:          true,
+			wantInteractiveReason:    "",
+			wantNonInteractive:       false,
+			wantNonInteractiveReason: afclient.DirectOwnershipReasonKillScopeUnavailable,
 		},
 		{
-			name:               "switch on unsupported os windows",
-			enableOwnership:    true,
-			enableHeadless:     true,
-			scope:              shimScopeProbe{goos: "windows"},
-			wantInteractive:    true,
-			wantNonInteractive: false,
+			name:                     "switch on unsupported os windows",
+			enableOwnership:          true,
+			enableHeadless:           true,
+			scope:                    shimScopeProbe{goos: "windows"},
+			wantInteractive:          true,
+			wantInteractiveReason:    "",
+			wantNonInteractive:       false,
+			wantNonInteractiveReason: afclient.DirectOwnershipReasonKillScopeUnavailable,
 		},
 		{
-			name:               "switch on unsupported os freebsd",
-			enableOwnership:    true,
-			enableHeadless:     true,
-			scope:              shimScopeProbe{goos: "freebsd"},
-			wantInteractive:    true,
-			wantNonInteractive: false,
+			name:                     "switch on unsupported os freebsd",
+			enableOwnership:          true,
+			enableHeadless:           true,
+			scope:                    shimScopeProbe{goos: "freebsd"},
+			wantInteractive:          true,
+			wantInteractiveReason:    "",
+			wantNonInteractive:       false,
+			wantNonInteractiveReason: afclient.DirectOwnershipReasonKillScopeUnavailable,
 		},
 		{
-			name:               "ownership off suppresses both",
-			enableOwnership:    false,
-			enableHeadless:     true,
-			scope:              shimScopeProbe{goos: "darwin"},
-			wantInteractive:    false,
-			wantNonInteractive: false,
+			name:                     "ownership off suppresses both",
+			enableOwnership:          false,
+			enableHeadless:           true,
+			scope:                    shimScopeProbe{goos: "darwin"},
+			wantInteractive:          false,
+			wantInteractiveReason:    afclient.DirectOwnershipReasonOwnershipDisabled,
+			wantNonInteractive:       false,
+			wantNonInteractiveReason: afclient.DirectOwnershipReasonOwnershipDisabled,
 		},
 		{
-			name:               "pending composition suppresses both",
-			enableOwnership:    true,
-			enableHeadless:     true,
-			pendingComposition: true,
-			scope:              shimScopeProbe{goos: "darwin"},
-			wantInteractive:    false,
-			wantNonInteractive: false,
+			name:                     "pending composition suppresses both",
+			enableOwnership:          true,
+			enableHeadless:           true,
+			pendingComposition:       true,
+			scope:                    shimScopeProbe{goos: "darwin"},
+			wantInteractive:          false,
+			wantInteractiveReason:    afclient.DirectOwnershipReasonCompositionPending,
+			wantNonInteractive:       false,
+			wantNonInteractiveReason: afclient.DirectOwnershipReasonCompositionPending,
 		},
 	}
 
@@ -320,12 +346,20 @@ func TestShimOwnsSessionHeadlessSelectionMatrix(t *testing.T) {
 				d.shimIdentityRef.Store(&cp)
 			}
 			for _, mode := range allModes {
-				want := tc.wantNonInteractive
+				wantOwned := tc.wantNonInteractive
+				wantReason := tc.wantNonInteractiveReason
 				if mode == interactiveRunMode {
-					want = tc.wantInteractive
+					wantOwned = tc.wantInteractive
+					wantReason = tc.wantInteractiveReason
 				}
-				if got := d.shimOwnsSession(SessionSpec{SessionID: "s1", Mode: mode}); got != want {
-					t.Errorf("shimOwnsSession(mode=%q) = %v, want %v", mode, got, want)
+				spec := SessionSpec{SessionID: "s1", Mode: mode}
+				gotOwned, gotReason := d.shimOwnershipDecision(spec)
+				if gotOwned != wantOwned || gotReason != wantReason {
+					t.Errorf("shimOwnershipDecision(mode=%q) = (%v, %q), want (%v, %q)",
+						mode, gotOwned, gotReason, wantOwned, wantReason)
+				}
+				if got := d.shimOwnsSession(spec); got != wantOwned {
+					t.Errorf("shimOwnsSession(mode=%q) = %v, want %v", mode, got, wantOwned)
 				}
 			}
 		})
@@ -375,6 +409,7 @@ func TestHeadlessSwitchOnWithoutKillScopeFallsBackToDirectLaunch(t *testing.T) {
 				WorktreeParentDir:     dir,
 			})
 			d.spawner.opts.ShimOwns = d.shimOwnsSession
+			d.spawner.opts.ShimOwnershipDecision = d.shimOwnershipDecision
 			d.spawner.opts.ShimSpawn = d.launchSessionShim
 			d.spawner.Resume()
 			t.Cleanup(func() { _ = d.spawner.StopSession("sess-direct") })
@@ -389,6 +424,11 @@ func TestHeadlessSwitchOnWithoutKillScopeFallsBackToDirectLaunch(t *testing.T) {
 			}
 			if handle == nil || handle.SessionID != "sess-direct" {
 				t.Fatalf("handle = %+v, want sess-direct", handle)
+			}
+			if handle.Ownership != afclient.SessionOwnershipDirect || handle.DirectOwnershipReason != afclient.DirectOwnershipReasonKillScopeUnavailable {
+				t.Fatalf("handle ownership/reason = (%q, %q), want (%q, %q)",
+					handle.Ownership, handle.DirectOwnershipReason,
+					afclient.SessionOwnershipDirect, afclient.DirectOwnershipReasonKillScopeUnavailable)
 			}
 			if got, _ := d.spawner.ActiveSessionCounts(); got != 1 {
 				t.Fatalf("ActiveSessionCounts() = %d, want 1 (direct-owned)", got)
