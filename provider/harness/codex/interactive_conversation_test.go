@@ -877,3 +877,122 @@ drain:
 		t.Fatalf("terminal = %+v; want a successful ResultEvent", terminal)
 	}
 }
+
+func TestInteractiveConversationTailer_DegradesAndRecoversWithoutDoubleEmit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		disrupt func(t *testing.T, path string) (restore func(t *testing.T))
+	}{
+		{
+			name: "chmod 000 then restore",
+			disrupt: func(t *testing.T, path string) func(*testing.T) {
+				t.Helper()
+				if err := os.Chmod(path, 0o000); err != nil {
+					t.Fatalf("chmod 000: %v", err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+				// If running as a user that bypasses 000 permissions (e.g. root),
+				// skip this subtest; the rename subtest still exercises the path.
+				if f, err := os.Open(path); err == nil {
+					_ = f.Close()
+					t.Skip("process can still read mode 000 files")
+				}
+				return func(t *testing.T) {
+					t.Helper()
+					if err := os.Chmod(path, 0o600); err != nil {
+						t.Fatalf("restore chmod 600: %v", err)
+					}
+				}
+			},
+		},
+		{
+			name: "rename away then restore",
+			disrupt: func(t *testing.T, path string) func(*testing.T) {
+				t.Helper()
+				moved := path + ".moved"
+				if err := os.Rename(path, moved); err != nil {
+					t.Fatalf("rename away: %v", err)
+				}
+				return func(t *testing.T) {
+					t.Helper()
+					if err := os.Rename(moved, path); err != nil {
+						t.Fatalf("restore rename: %v", err)
+					}
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			const threadID = "thread-health-1"
+			path := writeConversationRollout(t, home, threadID, []string{
+				conversationRolloutLine(t, assistantMessageLine("msg-1", "before outage")),
+			})
+
+			tailer := newInteractiveConversationTailer(home, func() string { return threadID })
+			initial := tailer.sweep()
+			if len(initial) != 1 {
+				t.Fatalf("initial sweep = %d events, want 1", len(initial))
+			}
+
+			restore := tt.disrupt(t, path)
+
+			// Repeated IO errors on a previously-existing resolved rollout degrade health.
+			var degradedEvents []agent.Event
+			for range 3 {
+				degradedEvents = append(degradedEvents, tailer.sweep()...)
+			}
+			sawUnreadable := false
+			for _, ev := range degradedEvents {
+				if sys, ok := ev.(agent.SystemEvent); ok &&
+					sys.Subtype == agent.SystemSubtypeCaptureHealth &&
+					sys.Message == agent.CaptureHealthTranscriptUnreadable {
+					sawUnreadable = true
+				}
+			}
+			if !sawUnreadable {
+				t.Fatalf("expected capture_health/%s after repeated IO errors, got %#v",
+					agent.CaptureHealthTranscriptUnreadable, degradedEvents)
+			}
+
+			// Restore the rollout and append a second message.
+			restore(t)
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				t.Fatalf("open restored rollout: %v", err)
+			}
+			if _, err := f.WriteString(conversationRolloutLine(t, assistantMessageLine("msg-2", "after recovery")) + "\n"); err != nil {
+				_ = f.Close()
+				t.Fatalf("append restored rollout: %v", err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("close restored rollout: %v", err)
+			}
+
+			recovered := tailer.sweep()
+			sawOK := false
+			var texts []string
+			for _, ev := range recovered {
+				switch v := ev.(type) {
+				case agent.SystemEvent:
+					if v.Subtype == agent.SystemSubtypeCaptureHealth && v.Message == agent.CaptureHealthOK {
+						sawOK = true
+					}
+				case agent.AssistantTextEvent:
+					texts = append(texts, v.Text)
+				}
+			}
+			if !sawOK {
+				t.Fatalf("expected capture_health/ok on recovery, got %#v", recovered)
+			}
+			if len(texts) != 1 || texts[0] != "after recovery" {
+				t.Fatalf("recovered texts = %v, want [after recovery] without double-emitting msg-1", texts)
+			}
+		})
+	}
+}

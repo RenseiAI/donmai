@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -647,4 +648,86 @@ func TestAgentListSandboxFlag(t *testing.T) {
 	if strings.Contains(out, "test-3") {
 		t.Errorf("output should not contain 'test-3' (no provider session); got:\n%s", out)
 	}
+}
+
+func TestAgentListActivityLivenessRendering(t *testing.T) {
+	t.Parallel()
+
+	t.Run("absent fields produce byte-identical output", func(t *testing.T) {
+		t.Parallel()
+		sessions := []afclient.SessionResponse{
+			{ID: "sess-1", Identifier: "ENG-101", Status: afclient.StatusWorking, Duration: 125, WorkType: "development"},
+			{ID: "sess-2", Identifier: "ENG-102", Status: afclient.StatusQueued, Duration: 45, WorkType: "qa"},
+		}
+		out, err := runListWithStub(t, &stubDataSource{sessions: sessions}, nil)
+		if err != nil {
+			t.Fatalf("execute: %v", err)
+		}
+		const want = "SESSION ID  IDENTIFIER  STATUS   DURATION  WORK TYPE\n" +
+			"sess-1      ENG-101     working  2m5s      development\n" +
+			"sess-2      ENG-102     queued   45s       qa\n"
+		if out != want {
+			t.Fatalf("output mismatch when liveness fields are absent:\ngot:\n%q\nwant:\n%q", out, want)
+		}
+	})
+
+	t.Run("present inputState and stale activityCapture render clearly", func(t *testing.T) {
+		t.Parallel()
+		staleSince := time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+		sessions := []afclient.SessionResponse{
+			{
+				ID:         "sess-work",
+				Identifier: "ENG-201",
+				Status:     afclient.StatusWorking,
+				Duration:   300,
+				WorkType:   "interactive",
+				InputState: "working",
+			},
+			{
+				ID:         "sess-wait",
+				Identifier: "ENG-202",
+				Status:     afclient.StatusWorking,
+				Duration:   600,
+				WorkType:   "interactive",
+				InputState: "awaiting_input",
+			},
+			{
+				ID:         "sess-approve",
+				Identifier: "ENG-203",
+				Status:     afclient.StatusWorking,
+				Duration:   900,
+				WorkType:   "interactive",
+				InputState: "awaiting_approval",
+			},
+			{
+				ID:             "sess-stale",
+				Identifier:     "ENG-204",
+				Status:         afclient.StatusWorking,
+				Duration:       7200,
+				WorkType:       "interactive",
+				LastActivityAt: staleSince,
+				InputState:     "unknown",
+				ActivityCapture: &afclient.SessionActivityCapture{
+					State:  "stale",
+					Since:  staleSince,
+					Reason: "relay_missing",
+				},
+			},
+		}
+		out, err := runListWithStub(t, &stubDataSource{sessions: sessions}, nil)
+		if err != nil {
+			t.Fatalf("execute: %v", err)
+		}
+		for _, want := range []string{
+			"ACTIVITY",
+			"working",
+			"waiting for input",
+			"waiting for approval",
+			"stale 2h (relay_missing)",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("rendered table missing %q; got:\n%s", want, out)
+			}
+		}
+	})
 }

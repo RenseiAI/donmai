@@ -314,8 +314,39 @@ func wrapActivityHandle(h *interactiveConversationHandle, relay *activityrelay.R
 	go func() {
 		defer wg.Done()
 		var flushed sync.Once
+		var relayClosed bool
+		var lastHealth activityrelay.Health
+		sweepTick := func() {
+			if relayClosed {
+				return
+			}
+			events, res := tailer.HealAndSweep(relay, activityrelay.MaxLinesPerSweep, activityrelay.MaxEventsPerSweep)
+			switch res.Health {
+			case activityrelay.HealthUnrecoverable:
+				if lastHealth != activityrelay.HealthUnrecoverable {
+					lastHealth = activityrelay.HealthUnrecoverable
+					emit(agent.CaptureHealthEvent(agent.CaptureHealthRelayUnrecoverable))
+				}
+				return
+			case activityrelay.HealthMissing:
+				if lastHealth != activityrelay.HealthMissing {
+					lastHealth = activityrelay.HealthMissing
+					emit(agent.CaptureHealthEvent(agent.CaptureHealthRelayMissing))
+				}
+				return
+			case activityrelay.HealthOK, activityrelay.HealthHealed:
+				if lastHealth == activityrelay.HealthMissing || lastHealth == activityrelay.HealthUnrecoverable {
+					emit(agent.CaptureHealthEvent(agent.CaptureHealthOK))
+				}
+				lastHealth = res.Health
+			}
+			for _, ev := range events {
+				emit(ev)
+			}
+		}
 		flush := func() {
 			flushed.Do(func() {
+				relayClosed = true
 				if d := finalActivitySweepDelay.Load(); d > 0 {
 					time.Sleep(time.Duration(d))
 				}
@@ -332,15 +363,15 @@ func wrapActivityHandle(h *interactiveConversationHandle, relay *activityrelay.R
 		defer flush()
 		ticker := time.NewTicker(activityrelay.RelayPollInterval)
 		defer ticker.Stop()
+		sweepTick()
 		for {
-			for _, ev := range tailer.Sweep(activityrelay.MaxLinesPerSweep, activityrelay.MaxEventsPerSweep) {
-				emit(ev)
-			}
 			select {
 			case event, ok := <-h.Events():
 				if !ok {
-					for _, ev := range tailer.Sweep(activityrelay.MaxLinesPerSweep, activityrelay.MaxEventsPerSweep) {
-						emit(ev)
+					if !relayClosed {
+						for _, ev := range tailer.Sweep(activityrelay.MaxLinesPerSweep, activityrelay.MaxEventsPerSweep) {
+							emit(ev)
+						}
 					}
 					return
 				}
@@ -354,6 +385,7 @@ func wrapActivityHandle(h *interactiveConversationHandle, relay *activityrelay.R
 					emit(event)
 				}
 			case <-ticker.C:
+				sweepTick()
 			}
 		}
 	}()

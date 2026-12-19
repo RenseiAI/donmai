@@ -1685,3 +1685,320 @@ func TestRunningNudgeCarriesTheResumeOutcome(t *testing.T) {
 		t.Fatal("the running nudge did not carry the resume outcome")
 	}
 }
+
+type capturedActivityWire struct {
+	Type         string            `json:"type"`
+	Content      string            `json:"content"`
+	Timestamp    string            `json:"timestamp"`
+	ContextKey   string            `json:"contextKey"`
+	ContextValue string            `json:"contextValue"`
+	ContextData  map[string]string `json:"contextData"`
+}
+
+func TestPoster_GapResumedMarkerAndObservationTimestamps(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		status   = http.StatusUnauthorized
+		received []capturedActivityWire
+	)
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/activity") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		mu.Lock()
+		code := status
+		mu.Unlock()
+		if code != http.StatusOK {
+			w.WriteHeader(code)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var env struct {
+			Activity capturedActivityWire `json:"activity"`
+		}
+		if err := json.Unmarshal(raw, &env); err == nil {
+			mu.Lock()
+			received = append(received, env.Activity)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	curTime := t0
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	setTime := func(ts time.Time) {
+		clockMu.Lock()
+		curTime = ts
+		clockMu.Unlock()
+	}
+
+	eventsCh := make(chan activity.DeliveryEvent, 16)
+	p, err := activity.New(activity.Config{
+		SessionID:      "sess-gap-1",
+		WorkerID:       "w1",
+		BaseURL:        srv.URL,
+		HTTPClient:     srv.Client(),
+		Now:            nowFn,
+		Sleep:          func(time.Duration) {},
+		MaxRetries:     2,
+		InitialBackoff: time.Millisecond,
+		MaxBackoff:     time.Millisecond,
+		OnDelivery: func(ev activity.DeliveryEvent) {
+			eventsCh <- ev
+		},
+	})
+	if err != nil {
+		t.Fatalf("activity.New: %v", err)
+	}
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Stop() })
+
+	// 1. Send two events while endpoint returns 401 -> both exhaust retries and drop.
+	tDrop1 := t0.Add(10 * time.Second)
+	setTime(tDrop1)
+	p.Send(context.Background(), agent.AssistantTextEvent{Text: "dropped 1"})
+	ev1 := <-eventsCh
+	if ev1.Delivered {
+		t.Fatal("expected first event to drop on 401")
+	}
+
+	tDrop2 := t0.Add(20 * time.Second)
+	setTime(tDrop2)
+	p.Send(context.Background(), agent.AssistantTextEvent{Text: "dropped 2"})
+	ev2 := <-eventsCh
+	if ev2.Delivered {
+		t.Fatal("expected second event to drop on 401")
+	}
+
+	stats := p.Stats()
+	if stats.ConsecutiveFailures != 2 {
+		t.Fatalf("ConsecutiveFailures = %d, want 2", stats.ConsecutiveFailures)
+	}
+	if stats.DroppedCount != 2 {
+		t.Fatalf("DroppedCount = %d, want 2", stats.DroppedCount)
+	}
+	if !stats.DroppedSince.Equal(tDrop1) {
+		t.Fatalf("DroppedSince = %v, want %v", stats.DroppedSince, tDrop1)
+	}
+	if !stats.LastDeliveredAt.IsZero() {
+		t.Fatalf("LastDeliveredAt = %v, want zero before any delivery", stats.LastDeliveredAt)
+	}
+
+	// 2. Recover endpoint to 200. Enqueue an event observed at tObs3, then advance
+	// clock before delivery to prove the activity carries observation time, not arrival time.
+	tObs3 := t0.Add(30 * time.Second)
+	setTime(tObs3)
+	mu.Lock()
+	status = http.StatusOK
+	mu.Unlock()
+	p.Send(context.Background(), agent.AssistantTextEvent{Text: "recovered event"})
+	ev3 := <-eventsCh
+	if !ev3.Delivered {
+		t.Fatal("expected third event to be delivered after recovery")
+	}
+
+	// 3. Send a fourth event to verify no duplicate resumed marker is emitted.
+	tObs4 := t0.Add(40 * time.Second)
+	setTime(tObs4)
+	p.Send(context.Background(), agent.AssistantTextEvent{Text: "steady event"})
+	ev4 := <-eventsCh
+	if !ev4.Delivered {
+		t.Fatal("expected fourth event to be delivered")
+	}
+
+	mu.Lock()
+	got := append([]capturedActivityWire(nil), received...)
+	mu.Unlock()
+
+	if len(got) != 3 {
+		t.Fatalf("received %d activities, want 3 (resumed + recovered + steady): %+v", len(got), got)
+	}
+
+	// First must be the single activityCapture=resumed marker.
+	resumed := got[0]
+	if resumed.Type != "context" || resumed.ContextKey != activity.ActivityCaptureContextKey || resumed.ContextValue != activity.ActivityCaptureResumedValue {
+		t.Fatalf("first activity = %+v, want context activityCapture=resumed", resumed)
+	}
+	if resumed.ContextData["dropped"] != "2" {
+		t.Fatalf("resumed dropped = %q, want 2", resumed.ContextData["dropped"])
+	}
+	if resumed.ContextData["gapStart"] != tDrop1.UTC().Format(time.RFC3339) {
+		t.Fatalf("resumed gapStart = %q, want %q", resumed.ContextData["gapStart"], tDrop1.UTC().Format(time.RFC3339))
+	}
+	if resumed.ContextData["gapEnd"] != tObs3.UTC().Format(time.RFC3339) {
+		t.Fatalf("resumed gapEnd = %q, want %q", resumed.ContextData["gapEnd"], tObs3.UTC().Format(time.RFC3339))
+	}
+	wantContent := activity.CaptureResumedContent(2, tDrop1, tObs3)
+	if resumed.Content != wantContent {
+		t.Fatalf("resumed content = %q, want %q", resumed.Content, wantContent)
+	}
+
+	// Second must be the recovered event stamped with its observation time.
+	if got[1].Content != "recovered event" || got[1].Timestamp != tObs3.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("second activity = %+v, want recovered event at %s", got[1], tObs3.UTC().Format(time.RFC3339Nano))
+	}
+	// Third must be the steady event (no second resumed marker).
+	if got[2].Content != "steady event" || got[2].Timestamp != tObs4.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("third activity = %+v, want steady event at %s", got[2], tObs4.UTC().Format(time.RFC3339Nano))
+	}
+
+	finalStats := p.Stats()
+	if finalStats.ConsecutiveFailures != 0 || finalStats.DroppedCount != 0 || !finalStats.DroppedSince.IsZero() {
+		t.Fatalf("post-recovery stats = %+v, want cleared failures/drops", finalStats)
+	}
+	if !finalStats.LastDeliveredAt.Equal(tObs4) {
+		t.Fatalf("LastDeliveredAt = %v, want %v", finalStats.LastDeliveredAt, tObs4)
+	}
+}
+
+func TestPoster_LateDeliveredEventPreservesObservationTimestamp(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		attempts int
+		received []capturedActivityWire
+	)
+	tObs := time.Date(2026, 12, 19, 11, 0, 0, 0, time.UTC)
+	tArrived := tObs.Add(5 * time.Minute)
+
+	var clockMu sync.Mutex
+	curTime := tObs
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/activity") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		mu.Lock()
+		attempts++
+		a := attempts
+		mu.Unlock()
+		if a == 1 {
+			// Advance wall clock before retry succeeds.
+			clockMu.Lock()
+			curTime = tArrived
+			clockMu.Unlock()
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var env struct {
+			Activity capturedActivityWire `json:"activity"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		mu.Lock()
+		received = append(received, env.Activity)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+
+	doneCh := make(chan activity.DeliveryEvent, 1)
+	p, err := activity.New(activity.Config{
+		SessionID:      "sess-late-ts",
+		WorkerID:       "w1",
+		BaseURL:        srv.URL,
+		HTTPClient:     srv.Client(),
+		Now:            nowFn,
+		Sleep:          func(time.Duration) {},
+		MaxRetries:     3,
+		InitialBackoff: time.Millisecond,
+		MaxBackoff:     time.Millisecond,
+		OnDelivery:     func(ev activity.DeliveryEvent) { doneCh <- ev },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Stop() })
+
+	p.Send(context.Background(), agent.AssistantTextEvent{Text: "delayed work"})
+	ev := <-doneCh
+	if !ev.Delivered {
+		t.Fatal("expected delayed event to succeed on retry")
+	}
+
+	mu.Lock()
+	got := append([]capturedActivityWire(nil), received...)
+	mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("received %d activities, want 1", len(got))
+	}
+	if got[0].Timestamp != tObs.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("late event timestamp = %q, want observation time %q (not arrival time %q)",
+			got[0].Timestamp, tObs.UTC().Format(time.RFC3339Nano), tArrived.UTC().Format(time.RFC3339Nano))
+	}
+}
+
+func TestPoster_StaleContextMarkerFixedContent(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		received []capturedActivityWire
+	)
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/activity") {
+			raw, _ := io.ReadAll(r.Body)
+			var env struct {
+				Activity capturedActivityWire `json:"activity"`
+			}
+			_ = json.Unmarshal(raw, &env)
+			mu.Lock()
+			received = append(received, env.Activity)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	p, err := activity.New(activity.Config{
+		SessionID:  "sess-stale-marker",
+		WorkerID:   "w1",
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p.Send(context.Background(), activity.CaptureStaleEvent(activity.CaptureReasonRelayUnrecoverable))
+	if err := p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	got := append([]capturedActivityWire(nil), received...)
+	mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("received %d activities, want 1", len(got))
+	}
+	if got[0].Type != "context" || got[0].ContextKey != activity.ActivityCaptureContextKey || got[0].ContextValue != activity.ActivityCaptureStaleValue {
+		t.Fatalf("stale marker = %+v, want context activityCapture=stale", got[0])
+	}
+	if got[0].ContextData["reason"] != activity.CaptureReasonRelayUnrecoverable {
+		t.Fatalf("stale reason = %q, want %q", got[0].ContextData["reason"], activity.CaptureReasonRelayUnrecoverable)
+	}
+	if got[0].Content != activity.CaptureStaleContent(activity.CaptureReasonRelayUnrecoverable) {
+		t.Fatalf("stale content = %q, want %q", got[0].Content, activity.CaptureStaleContent(activity.CaptureReasonRelayUnrecoverable))
+	}
+}

@@ -257,7 +257,7 @@ func wrapInteractiveHandle(h *ptycli.Handle, hook *stopHookChannel, relay *activ
 	go func() {
 		defer wg.Done()
 		defer tailsWg.Done()
-		tailer := newInteractiveUsageTailerWithActivity(hook, activity)
+		tailer := newInteractiveUsageTailerWithRelay(hook, relay, activity)
 		tailer.run(session.Done(), emit)
 	}()
 	// Transcript conversation tail: while the session runs, its JSONL

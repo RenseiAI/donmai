@@ -70,10 +70,15 @@ const (
 // single tailer goroutine owns it.
 type interactiveUsageTailer struct {
 	hook *stopHookChannel
-	// activity is the session's hook-telemetry relay, or nil when the
+	// relay is the session's hook-telemetry relay owner, or nil when the
+	// session runs without it. Verified and healed at most once per tick
+	// while the session is alive.
+	relay *activityrelay.Relay
+	// activity is the session's hook-telemetry relay tailer, or nil when the
 	// session runs without it. Swept beside the transcript on every tick
 	// so lifecycle markers share the usage tail's cadence and flush.
-	activity *activityrelay.Tailer
+	activity        *activityrelay.Tailer
+	lastRelayHealth activityrelay.Health
 	// path is the transcript offset belongs to. Clearing the conversation
 	// moves the session to a new transcript; the read restarts at its first
 	// byte rather than at the old file's offset.
@@ -92,10 +97,10 @@ func newInteractiveUsageTailer(hook *stopHookChannel) *interactiveUsageTailer {
 	return &interactiveUsageTailer{hook: hook, seen: make(map[string]struct{})}
 }
 
-// newInteractiveUsageTailerWithActivity is newInteractiveUsageTailer with
-// the session's activity relay attached.
-func newInteractiveUsageTailerWithActivity(hook *stopHookChannel, activity *activityrelay.Tailer) *interactiveUsageTailer {
-	return &interactiveUsageTailer{hook: hook, activity: activity, seen: make(map[string]struct{})}
+// newInteractiveUsageTailerWithRelay attaches both the relay owner (for
+// per-tick self-healing) and its tailer.
+func newInteractiveUsageTailerWithRelay(hook *stopHookChannel, relay *activityrelay.Relay, activity *activityrelay.Tailer) *interactiveUsageTailer {
+	return &interactiveUsageTailer{hook: hook, relay: relay, activity: activity, seen: make(map[string]struct{})}
 }
 
 // run polls until sessionDone closes, emitting newly mapped usage events via
@@ -123,7 +128,30 @@ func (t *interactiveUsageTailer) run(sessionDone <-chan struct{}, emit func(agen
 // same channel as the usage meter, and the sidecar's cumulative total
 // becomes one cost-only delta event (see sweepSidecarCost).
 func (t *interactiveUsageTailer) sweepBoth() []agent.Event {
-	events := sweepActivityRelay(t.activity)
+	var events []agent.Event
+	if t.activity != nil && t.relay != nil {
+		relayed, res := t.activity.HealAndSweep(t.relay, activityrelay.MaxLinesPerSweep, activityrelay.MaxEventsPerSweep)
+		switch res.Health {
+		case activityrelay.HealthUnrecoverable:
+			if t.lastRelayHealth != activityrelay.HealthUnrecoverable {
+				t.lastRelayHealth = activityrelay.HealthUnrecoverable
+				events = append(events, agent.CaptureHealthEvent(agent.CaptureHealthRelayUnrecoverable))
+			}
+		case activityrelay.HealthMissing:
+			if t.lastRelayHealth != activityrelay.HealthMissing {
+				t.lastRelayHealth = activityrelay.HealthMissing
+				events = append(events, agent.CaptureHealthEvent(agent.CaptureHealthRelayMissing))
+			}
+		case activityrelay.HealthOK, activityrelay.HealthHealed:
+			if t.lastRelayHealth == activityrelay.HealthMissing || t.lastRelayHealth == activityrelay.HealthUnrecoverable {
+				events = append(events, agent.CaptureHealthEvent(agent.CaptureHealthOK))
+			}
+			t.lastRelayHealth = res.Health
+			events = append(events, relayed...)
+		}
+	} else {
+		events = sweepActivityRelay(t.activity)
+	}
 	events = append(events, t.sweep()...)
 	if ev, ok := t.sweepSidecarCost(); ok {
 		events = append(events, ev)

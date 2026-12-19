@@ -413,3 +413,245 @@ func TestSweepDefersOversizeLinePastCap(t *testing.T) {
 		t.Fatalf("third event = %#v, want harness_lifecycle/stop", third[0])
 	}
 }
+
+func TestRelayHealTable(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		corrupt        func(t *testing.T, r *Relay, tailer *Tailer) (verifyUntouched func(t *testing.T))
+		wantHealth     Health
+		wantOffsetZero bool
+		wantScriptOK   bool
+	}{
+		{
+			name: "intact relay reports ok",
+			corrupt: func(t *testing.T, r *Relay, tailer *Tailer) func(*testing.T) {
+				appendLines(t, r.EventsPath(), `{"v":1,"event":"session_start","ts":"t"}`)
+				if got := tailer.Sweep(MaxLinesPerSweep, MaxEventsPerSweep); len(got) != 1 {
+					t.Fatalf("initial sweep = %d, want 1", len(got))
+				}
+				return nil
+			},
+			wantHealth:     HealthOK,
+			wantOffsetZero: false,
+			wantScriptOK:   true,
+		},
+		{
+			name: "dir removed recreates dir and script and resets offset",
+			corrupt: func(t *testing.T, r *Relay, tailer *Tailer) func(*testing.T) {
+				appendLines(t, r.EventsPath(), `{"v":1,"event":"session_start","ts":"t"}`)
+				_ = tailer.Sweep(MaxLinesPerSweep, MaxEventsPerSweep)
+				if tailer.Offset() == 0 {
+					t.Fatal("expected non-zero offset before dir removal")
+				}
+				if err := os.RemoveAll(r.Dir()); err != nil {
+					t.Fatalf("remove relay dir: %v", err)
+				}
+				return nil
+			},
+			wantHealth:     HealthHealed,
+			wantOffsetZero: true,
+			wantScriptOK:   true,
+		},
+		{
+			name: "script removed rewrites script",
+			corrupt: func(t *testing.T, r *Relay, tailer *Tailer) func(*testing.T) {
+				appendLines(t, r.EventsPath(), `{"v":1,"event":"session_start","ts":"t"}`)
+				_ = tailer.Sweep(MaxLinesPerSweep, MaxEventsPerSweep)
+				if err := os.Remove(r.ScriptPath()); err != nil {
+					t.Fatalf("remove script: %v", err)
+				}
+				return nil
+			},
+			wantHealth:     HealthHealed,
+			wantOffsetZero: false,
+			wantScriptOK:   true,
+		},
+		{
+			name: "script altered is detected and rewritten",
+			corrupt: func(t *testing.T, r *Relay, tailer *Tailer) func(*testing.T) {
+				appendLines(t, r.EventsPath(), `{"v":1,"event":"session_start","ts":"t"}`)
+				_ = tailer.Sweep(MaxLinesPerSweep, MaxEventsPerSweep)
+				if err := os.WriteFile(r.ScriptPath(), []byte("#!/bin/sh\necho tampered\n"), 0o600); err != nil {
+					t.Fatalf("alter script: %v", err)
+				}
+				return nil
+			},
+			wantHealth:     HealthHealed,
+			wantOffsetZero: false,
+			wantScriptOK:   true,
+		},
+		{
+			name: "events file removed resets tailer offset to zero",
+			corrupt: func(t *testing.T, r *Relay, tailer *Tailer) func(*testing.T) {
+				appendLines(t, r.EventsPath(), `{"v":1,"event":"session_start","ts":"t"}`)
+				_ = tailer.Sweep(MaxLinesPerSweep, MaxEventsPerSweep)
+				if tailer.Offset() == 0 {
+					t.Fatal("expected non-zero offset before events removal")
+				}
+				if err := os.Remove(r.EventsPath()); err != nil {
+					t.Fatalf("remove events: %v", err)
+				}
+				return nil
+			},
+			wantHealth:     HealthOK,
+			wantOffsetZero: true,
+			wantScriptOK:   true,
+		},
+		{
+			name: "path replaced by symlink is refused without following",
+			corrupt: func(t *testing.T, r *Relay, _ *Tailer) func(*testing.T) {
+				target := t.TempDir()
+				if err := os.RemoveAll(r.Dir()); err != nil {
+					t.Fatalf("remove dir: %v", err)
+				}
+				if err := os.Symlink(target, r.Dir()); err != nil {
+					t.Fatalf("symlink: %v", err)
+				}
+				t.Cleanup(func() { _ = os.Remove(r.Dir()) })
+				return func(t *testing.T) {
+					t.Helper()
+					info, err := os.Lstat(r.Dir())
+					if err != nil {
+						t.Fatalf("lstat symlink: %v", err)
+					}
+					if info.Mode()&os.ModeSymlink == 0 {
+						t.Fatalf("expected symlink to remain untouched, got mode %v", info.Mode())
+					}
+					if _, err := os.Stat(filepath.Join(target, relayScriptFile)); !os.IsNotExist(err) {
+						t.Fatalf("heal followed symlink and wrote script into target dir: err=%v", err)
+					}
+				}
+			},
+			wantHealth: HealthUnrecoverable,
+		},
+		{
+			name: "path replaced by regular file is refused without overwriting",
+			corrupt: func(t *testing.T, r *Relay, _ *Tailer) func(*testing.T) {
+				if err := os.RemoveAll(r.Dir()); err != nil {
+					t.Fatalf("remove dir: %v", err)
+				}
+				if err := os.WriteFile(r.Dir(), []byte("sentinel"), 0o600); err != nil {
+					t.Fatalf("write file at dir path: %v", err)
+				}
+				t.Cleanup(func() { _ = os.Remove(r.Dir()) })
+				return func(t *testing.T) {
+					t.Helper()
+					raw, err := os.ReadFile(r.Dir())
+					if err != nil {
+						t.Fatalf("read sentinel file: %v", err)
+					}
+					if string(raw) != "sentinel" {
+						t.Fatalf("sentinel file modified: got %q, want %q", raw, "sentinel")
+					}
+				}
+			},
+			wantHealth: HealthUnrecoverable,
+		},
+		{
+			name: "foreign-owned dir is refused without modifying",
+			corrupt: func(t *testing.T, r *Relay, _ *Tailer) func(*testing.T) {
+				if err := os.Remove(r.ScriptPath()); err != nil {
+					t.Fatalf("remove script: %v", err)
+				}
+				r.ownerCheck = func(os.FileInfo) bool { return false }
+				t.Cleanup(func() {
+					r.ownerCheck = nil
+					_ = r.Close()
+				})
+				return func(t *testing.T) {
+					t.Helper()
+					if _, err := os.Lstat(r.ScriptPath()); !os.IsNotExist(err) {
+						t.Fatalf("heal wrote script into foreign-owned dir: err=%v", err)
+					}
+				}
+			},
+			wantHealth: HealthUnrecoverable,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			r, err := New()
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			t.Cleanup(func() { _ = r.Close() })
+			tailer := NewTailer(r.EventsPath())
+
+			var verifyUntouched func(*testing.T)
+			if tt.corrupt != nil {
+				verifyUntouched = tt.corrupt(t, r, tailer)
+			}
+
+			_, res := tailer.HealAndSweep(r, MaxLinesPerSweep, MaxEventsPerSweep)
+			if res.Health != tt.wantHealth {
+				t.Fatalf("HealAndSweep health = %q (err=%v), want %q", res.Health, res.Err, tt.wantHealth)
+			}
+			if verifyUntouched != nil {
+				verifyUntouched(t)
+			}
+			if tt.wantHealth == HealthUnrecoverable {
+				if res.Err == nil {
+					t.Fatal("expected non-nil error for unrecoverable relay")
+				}
+				return
+			}
+
+			if tt.wantOffsetZero && tailer.Offset() != 0 {
+				t.Fatalf("tailer offset = %d, want 0", tailer.Offset())
+			}
+			if !tt.wantOffsetZero && tailer.Offset() == 0 {
+				t.Fatal("tailer offset unexpectedly reset to 0")
+			}
+
+			if tt.wantScriptOK {
+				dirInfo, err := os.Lstat(r.Dir())
+				if err != nil {
+					t.Fatalf("lstat dir: %v", err)
+				}
+				if !dirInfo.IsDir() || dirInfo.Mode().Perm() != 0o700 {
+					t.Fatalf("dir mode = %v, want dir 0700", dirInfo.Mode())
+				}
+				scriptInfo, err := os.Lstat(r.ScriptPath())
+				if err != nil {
+					t.Fatalf("lstat script: %v", err)
+				}
+				if !scriptInfo.Mode().IsRegular() || scriptInfo.Mode().Perm() != 0o700 {
+					t.Fatalf("script mode = %v, want regular 0700", scriptInfo.Mode())
+				}
+				gotScript := string(mustRead(t, r.ScriptPath()))
+				if want := scriptSource(r.EventsPath()); gotScript != want {
+					t.Fatalf("script content mismatch after heal:\ngot:\n%s\nwant:\n%s", gotScript, want)
+				}
+
+				// Run the healed script via /bin/sh and verify exit 0 + one appended line.
+				cmd := exec.Command("/bin/sh", r.ScriptPath(), "stop") //nolint:gosec // test executes its own temp relay script
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("healed script failed: %v (out=%q)", err, out)
+				}
+				events, sweepRes := tailer.HealAndSweep(r, MaxLinesPerSweep, MaxEventsPerSweep)
+				if sweepRes.Health != HealthOK {
+					t.Fatalf("post-heal sweep health = %q, want ok", sweepRes.Health)
+				}
+				if len(events) != 1 {
+					t.Fatalf("post-heal sweep emitted %d events, want 1", len(events))
+				}
+				sys, ok := events[0].(agent.SystemEvent)
+				if !ok || sys.Subtype != agent.SystemSubtypeHarnessLifecycle || sys.Message != agent.HarnessLifecycleStop {
+					t.Fatalf("post-heal event = %#v, want harness_lifecycle/stop", events[0])
+				}
+
+				// Healed relay still closes cleanly.
+				if err := r.Close(); err != nil {
+					t.Fatalf("Close after heal: %v", err)
+				}
+				if _, err := os.Lstat(r.Dir()); !os.IsNotExist(err) {
+					t.Fatalf("relay dir still exists after Close: err=%v", err)
+				}
+			}
+		})
+	}
+}
