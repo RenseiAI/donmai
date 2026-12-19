@@ -30,9 +30,10 @@ var ErrInvalidSessionID = errors.New("conversation: invalid session id")
 
 // Store keeps one directory per session under root:
 //
-//	<root>/<session-id>/record.json   the Record
-//	<root>/<session-id>/state/        the retained conversation copy
-//	<root>/<session-id>/staged/       a copy staged for this session to resume from
+//	<root>/<session-id>/record.json          the Record
+//	<root>/<session-id>/launch-receipt.json  launch-time identity receipt + locator
+//	<root>/<session-id>/state/               the retained conversation copy
+//	<root>/<session-id>/staged/              a copy staged for this session to resume from
 //
 // Every method is safe for concurrent use within one process.
 type Store struct {
@@ -374,8 +375,12 @@ func (s *Store) Sweep(now time.Time, retention time.Duration) ([]string, error) 
 		case found:
 			expired = rec.Expired(now)
 		default:
-			info, ierr := e.Info()
-			expired = ierr == nil && now.Sub(info.ModTime()) > retention
+			if receipt, hasReceipt, rerr := s.getLaunchReceiptLocked(id); rerr == nil && hasReceipt {
+				expired = receipt.Expired(now, retention)
+			} else {
+				info, ierr := e.Info()
+				expired = ierr == nil && now.Sub(info.ModTime()) > retention
+			}
 		}
 		if !expired {
 			continue

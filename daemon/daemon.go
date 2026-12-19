@@ -4038,11 +4038,13 @@ func (d *Daemon) acceptWorkWithDetail(spec SessionSpec, detail *SessionDetail, p
 			return nil, err
 		}
 		d.recordHarnessStateRetention(spec)
+		d.recordLaunchReceipt(spec, detail, handle)
 		return handle, nil
 	}
 	handle, err := d.acceptWorkAdmitted(spec, detail, permit)
 	if err == nil {
 		d.recordHarnessStateRetention(spec)
+		d.recordLaunchReceipt(spec, detail, handle)
 	}
 	return handle, err
 }
