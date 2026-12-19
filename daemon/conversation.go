@@ -450,6 +450,10 @@ type ResumeDirective struct {
 	// Adopt names surviving codex state for a predecessor this host holds
 	// no conversation record for. See AdoptCodexState.
 	Adopt *AdoptCodexState `json:"adopt,omitempty"`
+	// WorkspacePolicy controls how the successor's isolated worktree handles
+	// a missing predecessor branch on the remote: "" / "branch" (default) or
+	// "clean-base".
+	WorkspacePolicy string `json:"workspacePolicy,omitempty"`
 }
 
 // ResumeRequest is the body of POST /api/daemon/sessions/<id>/resume, a
@@ -475,6 +479,12 @@ type ResumeRequest struct {
 	// Adopt names surviving codex state; see AdoptCodexState. A preflight
 	// validates it without writing anything.
 	Adopt *AdoptCodexState `json:"adopt,omitempty"`
+	// WorkspacePolicy controls missing-branch handling: "" / "branch"
+	// (default) or "clean-base".
+	WorkspacePolicy string `json:"workspacePolicy,omitempty"`
+	// Repository optionally supplies the git remote URL/path to verify the
+	// predecessor's branch against when the stored record carries none.
+	Repository string `json:"repository,omitempty"`
 }
 
 // AdoptCodexState names a codex conversation that survives on disk without
@@ -516,6 +526,10 @@ type ResumeResponse struct {
 	Predecessor string `json:"predecessor"`
 	// PredecessorEvidence names the evidence behind Predecessor.
 	PredecessorEvidence string `json:"predecessorEvidence"`
+	// Workspace reports how the successor's isolated worktree resolves the
+	// predecessor's pushed branch (branch_verified, branch_missing,
+	// clean_base, no_branch, or unverified).
+	Workspace *conversation.WorkspaceOutcome `json:"workspace,omitempty"`
 }
 
 // handleSessionResume is POST /api/daemon/sessions/<id>/resume, the
@@ -540,10 +554,15 @@ func (s *Server) handleSessionResume(w http.ResponseWriter, r *http.Request, id 
 func (d *Daemon) ResumeSession(predecessorID string, req ResumeRequest) (*ResumeResponse, int) {
 	mode, ok := conversation.ParseMode(req.Mode)
 	resp := &ResumeResponse{PredecessorSessionID: predecessorID, RequestedMode: mode, DryRun: req.DryRun}
+	workspacePolicy, wsPolicyErr := validateResumeWorkspacePolicy(req.WorkspacePolicy)
 	switch {
 	case !ok:
 		resp.Refused = true
 		resp.Reasons = []conversation.Reason{{Code: reasonInvalidRequest, Message: fmt.Sprintf("unknown mode %q", req.Mode)}}
+		return resp, http.StatusBadRequest
+	case wsPolicyErr != nil:
+		resp.Refused = true
+		resp.Reasons = []conversation.Reason{*wsPolicyErr}
 		return resp, http.StatusBadRequest
 	case !req.DryRun:
 		resp.Refused = true
@@ -554,11 +573,14 @@ func (d *Daemon) ResumeSession(predecessorID string, req ResumeRequest) (*Resume
 		predecessorID: predecessorID, mode: mode, harness: req.Harness,
 		conversationID: req.ConversationID, credential: req.Credential, adopt: req.Adopt,
 		requireSameAccount: req.RequireSameAccount,
+		workspacePolicy:    workspacePolicy,
+		repository:         req.Repository,
 	})
 	resp.Mode, resp.Refused, resp.Reasons = ev.mode, ev.refused, ev.reasons
 	resp.Harness, resp.ConversationID, resp.Branch = ev.harness, ev.conversationID, ev.branch
 	resp.CredentialSource, resp.ResumedBy = ev.credentialSource, ev.resumedBy
 	resp.Predecessor, resp.PredecessorEvidence = ev.predecessor, ev.evidence
+	resp.Workspace = ev.workspace
 	if ev.refused {
 		return resp, http.StatusConflict
 	}
@@ -588,6 +610,8 @@ type resumeInput struct {
 	// requireSameAccount refuses every mode, lossy included, unless the
 	// successor's account is the one the predecessor recorded.
 	requireSameAccount bool
+	workspacePolicy    conversation.WorkspacePolicy
+	repository         string
 }
 
 // resumeEvaluation is the answer: the mode to use (native or lossy), or a
@@ -607,6 +631,7 @@ type resumeEvaluation struct {
 	// host can prove it (PredecessorRunning/Ended/Unknown, Evidence*).
 	predecessor string
 	evidence    string
+	workspace   *conversation.WorkspaceOutcome
 }
 
 // evaluateResume applies D11's preconditions to the predecessor: liveness,
@@ -689,6 +714,18 @@ func (d *Daemon) evaluateResume(in resumeInput) resumeEvaluation {
 			ev.reasons = append(ev.reasons, why)
 		}
 	}
+	if liveness == conversation.LivenessEnded {
+		repoURL := strings.TrimSpace(in.repository)
+		if repoURL == "" && rec != nil {
+			repoURL = strings.TrimSpace(rec.Repository)
+		}
+		ws, wsReason := d.evaluateResumeWorkspace(in.workspacePolicy, repoURL, ev.branch)
+		ev.workspace = ws
+		if wsReason != nil {
+			ev.mode, ev.refused = "", true
+			ev.reasons = append(ev.reasons, *wsReason)
+		}
+	}
 	return ev
 }
 
@@ -736,12 +773,15 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 	dir := spec.Resume
 	noop := func() {}
 	mode, ok := conversation.ParseMode(dir.Mode)
+	workspacePolicy, wsPolicyErr := validateResumeWorkspacePolicy(dir.WorkspacePolicy)
 	refuse := func(reasons ...conversation.Reason) (func(), error) {
 		return noop, &ResumeRefusal{PredecessorSessionID: dir.PredecessorSessionID, Reasons: reasons}
 	}
 	switch {
 	case !ok:
 		return refuse(conversation.Reason{Code: reasonInvalidRequest, Message: fmt.Sprintf("unknown resume mode %q", dir.Mode)})
+	case wsPolicyErr != nil:
+		return refuse(*wsPolicyErr)
 	case dir.PredecessorSessionID == "" || spec.SessionID == "":
 		return refuse(conversation.Reason{Code: reasonInvalidRequest, Message: "a resume directive needs the predecessor's and the successor's session ids"})
 	case dir.PredecessorSessionID == spec.SessionID:
@@ -762,14 +802,22 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 		return noop, nil
 	}
 	orgID := spec.OrganizationID
-	if detail != nil && detail.OrganizationID != "" {
-		orgID = detail.OrganizationID
+	repoURL := spec.Repository
+	if detail != nil {
+		if detail.OrganizationID != "" {
+			orgID = detail.OrganizationID
+		}
+		if detail.Repository != "" {
+			repoURL = detail.Repository
+		}
 	}
 	ev := d.evaluateResume(resumeInput{
 		predecessorID: dir.PredecessorSessionID, successorID: spec.SessionID, mode: mode,
 		harness: spec.Harness, conversationID: dir.ConversationID, env: spec.Env,
 		adopt: dir.Adopt, orgID: orgID, persist: true,
 		requireSameAccount: dir.RequireSameAccount,
+		workspacePolicy:    workspacePolicy,
+		repository:         repoURL,
 	})
 	if ev.refused {
 		return refuse(ev.reasons...)
@@ -822,13 +870,9 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 	outcome := conversation.ResumeOutcome{
 		PredecessorSessionID: dir.PredecessorSessionID, RequestedMode: mode, Mode: ev.mode,
 		Reasons: ev.reasons, Harness: ev.harness, ConversationID: ev.conversationID,
-		RetentionDays: dir.RetentionDays,
+		RetentionDays: dir.RetentionDays, Workspace: ev.workspace,
 	}
 	if detail != nil {
-		if detail.Branch == "" && ev.branch != "" {
-			// The successor works in a new worktree on the predecessor's branch.
-			detail.Branch = ev.branch
-		}
 		if staged != "" {
 			detail.NativeResume = &agent.NativeResume{
 				PredecessorSessionID:          dir.PredecessorSessionID,
@@ -842,6 +886,7 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 				Briefing:                      dir.Briefing,
 			}
 		}
+		applyResumeWorkspaceToDetail(detail, ev, workspacePolicy)
 		if ev.mode == conversation.ModeLossy {
 			briefLossySuccessor(detail, dir.Briefing)
 		}

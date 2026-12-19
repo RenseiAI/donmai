@@ -24,6 +24,7 @@ import (
 	"github.com/RenseiAI/donmai/internal/kit"
 	"github.com/RenseiAI/donmai/internal/providerretry"
 	"github.com/RenseiAI/donmai/prompt"
+	"github.com/RenseiAI/donmai/runtime/conversation"
 	"github.com/RenseiAI/donmai/runtime/executionevent"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 	spanruntime "github.com/RenseiAI/donmai/runtime/span"
@@ -517,6 +518,13 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		provisionBranch = ""
 		provisionSourceRef = ""
 	}
+	resumeWorkspaceSpec, err := resolveResumeWorkspace(qw, repositoryFree)
+	if err != nil {
+		res.Status = "failed"
+		res.FailureMode = FailureWorktreeProvision
+		res.Error = err.Error()
+		return res, err
+	}
 	wpath, err := r.wt.Provision(ctx, worktree.ProvisionSpec{
 		SessionID:             qw.SessionID,
 		RepoURL:               qw.Repository,
@@ -532,6 +540,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		RepositoryFilter:      qw.RepositoryFilter,
 		CacheSeedID:           qw.CacheSeedID,
 		PullRequest:           qw.PullRequest,
+		ResumeWorkspace:       resumeWorkspaceSpec,
 	})
 	if err != nil {
 		res.Status = "failed"
@@ -569,6 +578,30 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		return res, err
 	}
 	res.WorktreePath = wpath
+	resumedVerifiedBranch := false
+	if resumeWorkspaceSpec != nil && !repositoryFree {
+		if receipt, receiptErr := r.wt.Result(qw.SessionID); receiptErr == nil && receipt.ResumeWorkspace != nil {
+			switch receipt.ResumeWorkspace.Status {
+			case conversation.WorkspaceStatusBranchVerified:
+				branch = receipt.ResumeWorkspace.Branch
+				qw.Branch = branch
+				resumedVerifiedBranch = true
+				r.logger.Info("resumed session checked out verified predecessor branch",
+					"sessionId", qw.SessionID, "branch", branch, "verifiedTip", receipt.ResumeWorkspace.VerifiedTip)
+			case conversation.WorkspaceStatusCleanBase:
+				if branch == "" || branch == receipt.ResumeWorkspace.Branch {
+					branch = "agent/" + qw.SessionID
+				}
+				qw.Branch = branch
+				if receipt.ResumeWorkspace.Note != "" {
+					res.PostSessionWarnings = append(res.PostSessionWarnings, receipt.ResumeWorkspace.Note)
+					r.logger.Warn("resumed session started from clean base without unpushed predecessor edits",
+						"sessionId", qw.SessionID, "missingBranch", receipt.ResumeWorkspace.Branch,
+						"baseBranch", receipt.ResumeWorkspace.BaseBranch, "branch", branch)
+				}
+			}
+		}
+	}
 	// Provision-time launch-base receipt: the worktree manager owns the exact
 	// commit the explicit BaseRef selected. Capture it here, before the agent
 	// can commit, so the terminal status can show the launch base instead of
@@ -723,6 +756,8 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	switch {
 	case continueMode:
 		r.logger.Info("continuing pull request head branch", "branch", branch, "sessionId", qw.SessionID)
+	case resumedVerifiedBranch:
+		r.logger.Info("continuing verified predecessor branch", "branch", branch, "sessionId", qw.SessionID)
 	case repositoryFree:
 		r.logger.Info("repository-free workarea provisioned without a git branch", "sessionId", qw.SessionID)
 	case repositoryDeclaration != nil && refBranch == "":

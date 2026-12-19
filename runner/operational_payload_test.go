@@ -192,6 +192,7 @@ func TestOperationalPayloadProjectionClassifiesEveryQueuedWorkField(t *testing.T
 		// same route.
 		"NativeResume":   "daemon-runtime",
 		"ResumeBriefing": "daemon-runtime",
+		"Resume":         "daemon-runtime",
 	}
 	typeOfQueuedWork := reflect.TypeOf(QueuedWork{})
 	for index := 0; index < typeOfQueuedWork.NumField(); index++ {

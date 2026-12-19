@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/internal/gitexec"
+	"github.com/RenseiAI/donmai/runtime/conversation"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 	"github.com/RenseiAI/donmai/runtime/harnessstate"
 	"github.com/RenseiAI/donmai/runtime/workarea"
@@ -243,6 +244,10 @@ type ProvisionResult struct {
 	// BaseFetched reports whether the base refresh was performed successfully.
 	// It is true for a caller that shared another caller's in-flight fetch.
 	BaseFetched bool
+	// ResumeWorkspace records how a resumed session's isolated worktree
+	// resolved the predecessor's branch (verified remote tip, clean-base, or
+	// no-branch). Nil for ordinary non-resumed sessions.
+	ResumeWorkspace *conversation.WorkspaceOutcome
 }
 
 // Manager owns the lifecycle of per-session worktrees. The zero value
@@ -713,6 +718,11 @@ type ProvisionSpec struct {
 	// carries it: the multi-repository declaration path builds its own
 	// per-repository specs, which deliberately name no pull request.
 	PullRequest *workarea.PullRequestV1
+	// ResumeWorkspace configures isolated worktree provisioning for a resumed
+	// session: verifying the predecessor's pushed branch on the remote,
+	// checking it out at its verified tip, or requiring an explicit clean-base
+	// choice when the branch is absent. Nil preserves ordinary provisioning.
+	ResumeWorkspace *ResumeWorkspaceSpec
 }
 
 // Provision creates a worktree for the session, retrying up to
@@ -723,6 +733,9 @@ type ProvisionSpec struct {
 // Returns the worktree path on success.
 func (m *Manager) Provision(ctx context.Context, spec ProvisionSpec) (string, error) {
 	if err := validateRequiredBranchBase(spec); err != nil {
+		return "", err
+	}
+	if err := validateResumeWorkspace(spec); err != nil {
 		return "", err
 	}
 	if spec.SessionID == "" {
@@ -849,9 +862,36 @@ func (m *Manager) Provision(ctx context.Context, spec ProvisionSpec) (string, er
 		return "", err
 	}
 
-	baseInfo, fetchErr := m.refreshBase(ctx, parentRepoPath, spec)
-	if fetchErr != nil {
-		return "", fetchErr
+	resumePrep, resumeErr := m.prepareResumeWorkspace(ctx, parentRepoPath, spec)
+	if resumeErr != nil {
+		return "", resumeErr
+	}
+	if resumePrep != nil {
+		if resumePrep.checkoutBranch != "" && spec.Strategy == StrategyClone {
+			// Clone default/base first; finalizeResumeWorkspace fetches the
+			// exact refs/heads/<branch> ref (immune to tag/branch collisions)
+			// and checks out the verified commit SHA.
+			spec.Branch = ""
+		} else if resumePrep.cleanBase && spec.ResumeWorkspace != nil && spec.Branch == spec.ResumeWorkspace.PredecessorBranch {
+			if spec.Strategy == StrategyWorktreeAdd {
+				spec.Branch = "agent/" + spec.SessionID
+			} else {
+				spec.Branch = spec.BaseRef
+			}
+		}
+	}
+
+	var baseInfo baseFetchInfo
+	if resumePrep != nil && resumePrep.checkoutBranch != "" && spec.Strategy == StrategyWorktreeAdd {
+		if err := m.fetchParentResumeBranch(ctx, parentRepoPath, spec, resumePrep); err != nil {
+			return "", err
+		}
+	} else {
+		var fetchErr error
+		baseInfo, fetchErr = m.refreshBase(ctx, parentRepoPath, spec)
+		if fetchErr != nil {
+			return "", fetchErr
+		}
 	}
 	var branchBaseSHA string
 	if spec.RequireBranchBase && spec.Strategy == StrategyWorktreeAdd {
@@ -873,7 +913,7 @@ func (m *Manager) Provision(ctx context.Context, spec ProvisionSpec) (string, er
 					"sessionId", spec.SessionID, "err", probeErr)
 			}
 		}
-		repositories, skipped, acquisition, err := m.provisionLayoutOnce(ctx, layout, declaration, workareaID, spec, branchBaseSHA)
+		repositories, skipped, acquisition, err := m.provisionLayoutOnce(ctx, layout, declaration, workareaID, spec, branchBaseSHA, resumePrep)
 		if err == nil {
 			res := &ProvisionResult{
 				Path: dst, WorkareaRoot: root, WorkareaID: workareaID,
@@ -882,6 +922,9 @@ func (m *Manager) Provision(ctx context.Context, spec ProvisionSpec) (string, er
 				ParentRepoPath: parentRepoPath, Attempts: attempts,
 				BaseRef: baseInfo.Ref, BaseFetchDuration: baseInfo.Duration,
 				BaseFetched: baseInfo.Fetched,
+			}
+			if resumePrep != nil {
+				res.ResumeWorkspace = cloneWorkspaceOutcome(&resumePrep.outcome)
 			}
 			if acquisition.AcquisitionID != "" {
 				res.AcquisitionID = acquisition.AcquisitionID
@@ -928,7 +971,7 @@ func (m *Manager) Provision(ctx context.Context, spec ProvisionSpec) (string, er
 				"strategy", spec.Strategy.String(), "attempts", attempt)
 			return res.Path, nil
 		}
-		if errors.Is(err, ErrWorkareaRootOccupied) {
+		if errors.Is(err, ErrWorkareaRootOccupied) || isDeterministicResumeWorkspaceErr(err) {
 			return "", err
 		}
 		// A fresh credential the remote has not recognized yet surfaces as a
@@ -1757,6 +1800,7 @@ func (m *Manager) Result(sessionID string) (ProvisionResult, error) {
 		out.Repositories[name] = path
 	}
 	out.SkippedRepositories = append([]string(nil), res.SkippedRepositories...)
+	out.ResumeWorkspace = cloneWorkspaceOutcome(res.ResumeWorkspace)
 	return out, nil
 }
 
@@ -1818,9 +1862,10 @@ func (m *Manager) provisionLayoutOnce(
 	workareaID string,
 	spec ProvisionSpec,
 	branchBaseSHA string,
+	resumePrep *preparedResumeWorkspace,
 ) (paths map[string]string, skipped []string, acquisition workarea.AcquisitionRecord, resultErr error) {
 	if declaration == nil {
-		if err := m.provisionOnceWithReference(ctx, layout.Repository.String(), spec, "", branchBaseSHA); err != nil {
+		if err := m.provisionOnceWithReference(ctx, layout.Repository.String(), spec, "", branchBaseSHA, resumePrep); err != nil {
 			return nil, nil, workarea.AcquisitionRecord{}, err
 		}
 		paths = make(map[string]string, 1)
@@ -1920,7 +1965,17 @@ func (m *Manager) provisionLayoutOnce(
 			Strategy:    StrategyClone,
 			SparsePaths: append([]string(nil), repository.Source.Paths...),
 		}
-		if err := m.provisionOnceWithReference(ctx, repositoryPath.String(), repositorySpec, seedPaths[repository.Name], ""); err != nil {
+		var repoResumePrep *preparedResumeWorkspace
+		if resumePrep != nil && repository.Name == declaration.Selected.Name {
+			repoResumePrep = resumePrep
+			repositorySpec.ResumeWorkspace = spec.ResumeWorkspace
+			if resumePrep.checkoutBranch != "" {
+				repositorySpec.Branch = ""
+			} else if resumePrep.cleanBase && spec.ResumeWorkspace != nil && repositorySpec.Branch == spec.ResumeWorkspace.PredecessorBranch {
+				repositorySpec.Branch = ""
+			}
+		}
+		if err := m.provisionOnceWithReference(ctx, repositoryPath.String(), repositorySpec, seedPaths[repository.Name], "", repoResumePrep); err != nil {
 			if !skippableDeclaredRepository(repository, declaration) {
 				return nil, nil, workarea.AcquisitionRecord{}, fmt.Errorf("runtime/worktree: provision declared repository %q: %w", repository.Name, err)
 			}
@@ -2009,7 +2064,7 @@ func skippableDeclaredRepository(repository workarea.NormalizedRepository, decla
 
 // provisionOnce performs one materialization attempt for spec.Strategy.
 func (m *Manager) provisionOnce(ctx context.Context, dst string, spec ProvisionSpec) error {
-	return m.provisionOnceWithReference(ctx, dst, spec, "", "")
+	return m.provisionOnceWithReference(ctx, dst, spec, "", "", nil)
 }
 
 type baseFetchInfo struct {
@@ -2182,7 +2237,7 @@ func normalizeBaseRef(ref string) (string, error) {
 	return ref, nil
 }
 
-func (m *Manager) provisionOnceWithReference(ctx context.Context, dst string, spec ProvisionSpec, referencePath, branchBaseSHA string) error {
+func (m *Manager) provisionOnceWithReference(ctx context.Context, dst string, spec ProvisionSpec, referencePath, branchBaseSHA string, resumePrep *preparedResumeWorkspace) error {
 	if _, err := os.Stat(dst); err == nil {
 		// Every strategy requires exclusive ownership of the destination.
 		return fmt.Errorf("destination already exists: %s", dst)
@@ -2262,32 +2317,40 @@ func (m *Manager) provisionOnceWithReference(ctx context.Context, dst string, sp
 		// The dispatched pull request's head is materialized here, inside the
 		// clone step and before Provision returns, so the agent never observes
 		// a workarea that is missing the commit it was dispatched against.
-		return m.fetchPullRequestHead(ctx, dst, spec)
+		if err := m.fetchPullRequestHead(ctx, dst, spec); err != nil {
+			return err
+		}
+		return m.finalizeResumeWorkspace(ctx, dst, spec, resumePrep)
 	case StrategyWorktreeAdd:
 		parent := spec.ParentRepoPath
 		if parent == "" {
 			return errors.New("ParentRepoPath required for StrategyWorktreeAdd")
 		}
 		args := []string{"-C", parent, "worktree", "add"}
-		if spec.Branch != "" {
-			args = append(args, "--no-track", "-B", spec.Branch)
-		}
-		args = append(args, dst)
-		if spec.RequireBranchBase {
-			if !branchTipSHA(branchBaseSHA) {
-				return fmt.Errorf("%w: no current branch fetch proof", ErrInvalidBaseRef)
+		switch {
+		case resumePrep != nil && resumePrep.checkoutBranch != "":
+			args = append(args, "--no-track", "-B", resumePrep.checkoutBranch, dst, resumePrep.verifiedTip)
+		default:
+			if spec.Branch != "" {
+				args = append(args, "--no-track", "-B", spec.Branch)
 			}
-			args = append(args, branchBaseSHA)
-		} else if spec.Branch != "" || spec.BaseRef != "" {
-			baseRef := baseRefForSpec(spec)
-			baseRef, refErr := normalizeBaseRef(baseRef)
-			if refErr != nil {
-				return refErr
+			args = append(args, dst)
+			if spec.RequireBranchBase {
+				if !branchTipSHA(branchBaseSHA) {
+					return fmt.Errorf("%w: no current branch fetch proof", ErrInvalidBaseRef)
+				}
+				args = append(args, branchBaseSHA)
+			} else if spec.Branch != "" || spec.BaseRef != "" {
+				baseRef := baseRefForSpec(spec)
+				baseRef, refErr := normalizeBaseRef(baseRef)
+				if refErr != nil {
+					return refErr
+				}
+				// `git worktree add -B name dst origin/name` checks out
+				// the remote branch when one exists; locally created
+				// branches are also fine because -B resets the branch.
+				args = append(args, "origin/"+baseRef)
 			}
-			// `git worktree add -B name dst origin/name` checks out
-			// the remote branch when one exists; locally created
-			// branches are also fine because -B resets the branch.
-			args = append(args, "origin/"+baseRef)
 		}
 		worktreeUnlock := acquireParentWorktreeLock(parent)
 		out, err := m.runGit(ctx, spec.RepoURL, args...)
@@ -2295,7 +2358,7 @@ func (m *Manager) provisionOnceWithReference(ctx context.Context, dst string, sp
 		if err != nil {
 			return fmt.Errorf("git worktree add: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
-		return nil
+		return m.finalizeResumeWorkspace(ctx, dst, spec, resumePrep)
 	default:
 		return fmt.Errorf("unknown strategy: %d", spec.Strategy)
 	}

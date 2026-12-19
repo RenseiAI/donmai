@@ -30,6 +30,7 @@ import (
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 	"github.com/RenseiAI/donmai/runtime/repokeeper"
 	"github.com/RenseiAI/donmai/runtime/workarea"
+	"github.com/RenseiAI/donmai/runtime/worktree"
 )
 
 // LandingWorkType is the poll WorkType wire value for a landing-run trigger:
@@ -183,6 +184,9 @@ type Options struct {
 	// home must live under (default: the user's home and temp directories)
 	// in tests.
 	conversationAdoptRoots []string
+	// conversationBranchProbe replaces the remote git branch probe during
+	// resume preflight and claim admission in tests.
+	conversationBranchProbe func(ctx context.Context, repoURL, branch string) (worktree.RemoteBranchStatus, error)
 	// workerHostID replaces this host's worker host id lookup in tests.
 	workerHostID func(orgID string) string
 

@@ -37,6 +37,9 @@ type ResumeOutcome struct {
 	// RetentionDays overrides how long this successor's own conversation
 	// is retained after it ends. Nil keeps the host's configured period.
 	RetentionDays *int `json:"retentionDays,omitempty"`
+	// Workspace records how the successor's isolated worktree handled the
+	// predecessor's branch (verified pushed branch, clean-base, or unverified).
+	Workspace *WorkspaceOutcome `json:"workspace,omitempty"`
 }
 
 // ClaimSuccessor records successor as the one session that resumes

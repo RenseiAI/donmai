@@ -48,6 +48,7 @@ func newSessionCmd(ds func() afclient.DataSource, projectFunc func() string) *co
 	cmd.AddCommand(stopSub)
 	cmd.AddCommand(promptSub)
 	cmd.AddCommand(newSessionStreamCmd(ds))
+	cmd.AddCommand(newSessionResumeCmd(defaultSessionResumeClient))
 
 	return cmd
 }

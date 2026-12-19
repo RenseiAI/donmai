@@ -8,6 +8,7 @@ import (
 	"github.com/RenseiAI/donmai/executioncell"
 	"github.com/RenseiAI/donmai/internal/interview"
 	"github.com/RenseiAI/donmai/prompt"
+	"github.com/RenseiAI/donmai/runtime/conversation"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 )
 
@@ -34,6 +35,11 @@ type QueuedWork struct {
 	// pointer to it on disk when it exceeds the harness's launch-argument
 	// limit (briefingSeed), so a large briefing never fails the spawn.
 	ResumeBriefing string `json:"resumeBriefing,omitempty"`
+
+	// Resume carries the daemon's resume admission outcome (including the
+	// resolved workspace policy/outcome) for both native and lossy successors.
+	// Nil on ordinary non-resumed sessions.
+	Resume *conversation.ResumeOutcome `json:"resume,omitempty"`
 
 	// toolLifecycleProfileID is trusted process selection. It is absent from
 	// every session and operational-payload wire representation.
