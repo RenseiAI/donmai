@@ -267,6 +267,19 @@
 // sessions nobody aimed at the program never land on it. Removing the
 // declaration is a deliberate, reviewed change.
 //
-// Not implemented yet, and declared absent in the manifest: interactive
-// sessions.
+// Interactive sessions: when Spec.Interactive is non-nil, the adapter
+// launches donmai's own hidden console subcommand (`harness-console
+// antigravity`) under a PTY through provider/harness/ptycli. The console
+// itself launches the user's installed program as `agy acp` over pipes
+// using the exact same binary resolution, flags and environment rules as a
+// headless session; the program never sees a terminal. The console renders
+// a sanitized line-oriented chat interface on the PTY, drives multi-turn
+// session/prompt and mid-turn steering, puts policy-ask permission
+// requests to the attending person with approval markers, replays
+// session/load history marked as history without re-emitting it as
+// new-turn events, emits structured agent events as NDJSON on a dedicated
+// inherited descriptor, and accepts runner notices over a control
+// descriptor. The manifest's SupportsInteractivePTY flag therefore means
+// that donmai hosts an interactive terminal for this harness while still
+// speaking only ACP to the program.
 package antigravity

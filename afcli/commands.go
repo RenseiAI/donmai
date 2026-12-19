@@ -254,6 +254,7 @@ func RegisterCommands(root *cobra.Command, cfg Config) {
 	}
 	root.AddCommand(newEvalCmd(cfg))
 	root.AddCommand(newStubAgentCmd())
+	root.AddCommand(newHarnessConsoleCmd())
 	root.AddCommand(newArchCmd(cfg))
 	root.AddCommand(linearcmd.New(ds, binaryName(cfg), cfg.LinearDocumentCreator))
 	root.AddCommand(newGitHubCmd(ds, cfg))

@@ -1404,6 +1404,197 @@ func TestInteractive_PullChannelActivityDefersTheIdleBound(t *testing.T) {
 	}
 }
 
+type fakeACPNotifierHandle struct {
+	agent.InteractiveCapable
+	deliver func(ctx context.Context, text string) error
+}
+
+func (h *fakeACPNotifierHandle) DeliverACPNotice(ctx context.Context, text string) error {
+	return h.deliver(ctx, text)
+}
+
+var _ agent.InteractiveACPNotifier = (*fakeACPNotifierHandle)(nil)
+
+func startInteractiveDispatchACP(
+	t *testing.T, sessionID string, deliver func(ctx context.Context, text string) error,
+) *interactiveDispatch {
+	t.Helper()
+	t.Setenv(envAttachURL, "")
+	t.Setenv(envAttachToken, "")
+
+	d := &interactiveDispatch{
+		session:  liveRecordingInteractiveSession(),
+		injectCh: make(chan heartbeat.InjectPayload, 8),
+		clock:    newNoticeRetryClock(),
+		pulser:   newFakeInteractivePulser(),
+		res:      &Result{SessionID: sessionID},
+		done:     make(chan error, 1),
+		events:   make(chan agent.Event),
+	}
+	r := minimalRunner(t)
+	r.interactiveNoticeClock = d.clock
+
+	var handle agent.Handle = &testInteractiveHandle{
+		Handle:  &fakeHandle{events: d.events},
+		session: d.session,
+	}
+	if deliver != nil {
+		handle = &fakeACPNotifierHandle{
+			InteractiveCapable: handle.(agent.InteractiveCapable),
+			deliver:            deliver,
+		}
+	}
+	qw := QueuedWork{QueuedWork: prompt.QueuedWork{
+		SessionID: sessionID,
+		Mode:      interactiveRunMode,
+	}}
+	go func() {
+		_, err := r.dispatchInteractive(
+			context.Background(), handle, t.TempDir(), qw, d.res, &recordingSink{}, d.pulser, d.injectCh, agent.NoticeDeliveryACP,
+		)
+		d.done <- err
+	}()
+	t.Cleanup(func() { d.finish(t) })
+	return d
+}
+
+// TestInteractive_ACPNoticeLeg covers the ACP-driven interactive notice leg:
+// idle start, mid-turn steer confirmation, mid-composition hold, unknown
+// outcome dead-letter (never retried), transient ErrNoTurnRunning retry,
+// and declared-but-absent channel dead-letter.
+func TestInteractive_ACPNoticeLeg(t *testing.T) {
+	t.Run("idle start delivers and acks without typing to PTY", func(t *testing.T) {
+		var gotTexts []string
+		var mu sync.Mutex
+		d := startInteractiveDispatchACP(t, "sess-acp-idle", func(_ context.Context, text string) error {
+			mu.Lock()
+			gotTexts = append(gotTexts, text)
+			mu.Unlock()
+			return nil
+		})
+
+		d.injectCh <- heartbeat.InjectPayload{DeliveryID: "dlv-acp-idle", Text: "line one\nline two"}
+		d.pulser.waitAcked(t, "dlv-acp-idle")
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(gotTexts) != 1 || gotTexts[0] != "line one\nline two" {
+			t.Fatalf("delivered texts = %v, want exact multiline payload", gotTexts)
+		}
+		if writes := d.session.recordedWrites(); len(writes) != 0 {
+			t.Fatalf("ACP delivery wrote %d sequences to PTY; must never type into terminal", len(writes))
+		}
+	})
+
+	t.Run("mid-turn steer acks only on confirmation", func(t *testing.T) {
+		started := make(chan struct{})
+		confirm := make(chan struct{})
+		d := startInteractiveDispatchACP(t, "sess-acp-steer", func(ctx context.Context, _ string) error {
+			close(started)
+			select {
+			case <-confirm:
+				return nil
+			case <-ctx.Done():
+				return agent.ErrDeliveryUnknown
+			}
+		})
+
+		d.injectCh <- heartbeat.InjectPayload{DeliveryID: "dlv-acp-steer", Text: "steer now"}
+		<-started
+		if got := d.pulser.acked(); len(got) != 0 {
+			t.Fatalf("notice acked before program confirmation: %v", got)
+		}
+		close(confirm)
+		d.pulser.waitAcked(t, "dlv-acp-steer")
+	})
+
+	t.Run("mid-composition hold blocks ack until line submitted or cleared", func(t *testing.T) {
+		holding := make(chan struct{})
+		release := make(chan struct{})
+		d := startInteractiveDispatchACP(t, "sess-acp-compose", func(ctx context.Context, _ string) error {
+			close(holding)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return agent.ErrNoTurnRunning
+			}
+		})
+
+		d.injectCh <- heartbeat.InjectPayload{DeliveryID: "dlv-acp-compose", Text: "wait for prompt"}
+		<-holding
+		if got := d.pulser.acked(); len(got) != 0 {
+			t.Fatalf("held mid-composition notice was acked early: %v", got)
+		}
+		if got := d.pulser.deadLettered(); len(got) != 0 {
+			t.Fatalf("held mid-composition notice was dead-lettered: %+v", got)
+		}
+		if writes := d.session.recordedWrites(); len(writes) != 0 {
+			t.Fatalf("held notice mixed bytes into PTY: %q", writes)
+		}
+		close(release)
+		d.pulser.waitAcked(t, "dlv-acp-compose")
+	})
+
+	t.Run("unknown outcome dead-letters immediately and never retries", func(t *testing.T) {
+		var calls int
+		var mu sync.Mutex
+		d := startInteractiveDispatchACP(t, "sess-acp-unknown", func(_ context.Context, _ string) error {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			return agent.ErrDeliveryUnknown
+		})
+
+		d.injectCh <- heartbeat.InjectPayload{DeliveryID: "dlv-acp-unknown", Text: "uncertain"}
+		reason := d.pulser.waitDeadLettered(t, "dlv-acp-unknown")
+		if reason != noticeDeadDeliveryUnknown {
+			t.Fatalf("dead-letter reason = %q, want %q", reason, noticeDeadDeliveryUnknown)
+		}
+		mu.Lock()
+		gotCalls := calls
+		mu.Unlock()
+		if gotCalls != 1 {
+			t.Fatalf("DeliverACPNotice called %d times, want 1 (ErrDeliveryUnknown is final)", gotCalls)
+		}
+		if got := d.pulser.acked(); len(got) != 0 {
+			t.Fatalf("unknown delivery was acked: %v", got)
+		}
+	})
+
+	t.Run("ErrNoTurnRunning holds and retries until delivered", func(t *testing.T) {
+		var calls int
+		var mu sync.Mutex
+		d := startInteractiveDispatchACP(t, "sess-acp-retry", func(_ context.Context, _ string) error {
+			mu.Lock()
+			calls++
+			c := calls
+			mu.Unlock()
+			if c == 1 {
+				return agent.ErrNoTurnRunning
+			}
+			return nil
+		})
+
+		d.injectCh <- heartbeat.InjectPayload{DeliveryID: "dlv-acp-retry", Text: "retry me"}
+		d.clock.waitArmed(t)
+		if got := d.pulser.acked(); len(got) != 0 {
+			t.Fatalf("transient ErrNoTurnRunning was acked: %v", got)
+		}
+		d.clock.fire(t)
+		d.pulser.waitAcked(t, "dlv-acp-retry")
+	})
+
+	t.Run("declared but absent ACP channel dead-letters immediately", func(t *testing.T) {
+		d := startInteractiveDispatchACP(t, "sess-acp-absent", nil)
+		d.injectCh <- heartbeat.InjectPayload{DeliveryID: "dlv-acp-absent", Text: "no channel"}
+		reason := d.pulser.waitDeadLettered(t, "dlv-acp-absent")
+		if reason != noticeDeadChannelAbsent {
+			t.Fatalf("dead-letter reason = %q, want %q", reason, noticeDeadChannelAbsent)
+		}
+	})
+}
+
 // TestInteractive_PullChannelUnconsumedAtSessionEndIsNeverAcked covers the exit
 // the cap never reaches: the session simply ends first.
 //
@@ -1506,7 +1697,7 @@ func TestNoticeRoutingIsKeyedOnTheDeclarationNotTheHarness(t *testing.T) {
 		{channel: agent.NoticeDeliveryMCPRPC},
 		{channel: agent.NoticeDeliveryHTTPSession},
 		{channel: agent.NoticeDeliveryRPCSteer},
-		{channel: agent.NoticeDeliveryACP},
+		{channel: agent.NoticeDeliveryACP, wantDriven: true, wantPull: false},
 		{channel: agent.NoticeDeliveryResumeInject},
 		{channel: agent.NoticeDeliveryInBoxLoop},
 		{channel: agent.NoticeDeliveryNone},

@@ -121,6 +121,11 @@ type Spec struct {
 	// Logger receives non-fatal diagnostics (e.g. escape-unsafe snapshot cells
 	// replaced with U+FFFD). Nil uses slog.Default().
 	Logger *slog.Logger
+
+	// ExtraFiles specifies additional open files to be inherited by the PTY
+	// child (os/exec.Cmd.ExtraFiles: entry i becomes descriptor 3+i in the
+	// child). Nil keeps the default (only the PTY slave on descriptors 0-2).
+	ExtraFiles []*os.File
 }
 
 func (s Spec) cols() uint16 {

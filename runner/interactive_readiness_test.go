@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/RenseiAI/donmai/agent"
+	antigravityprovider "github.com/RenseiAI/donmai/provider/harness/antigravity"
 	claudeprovider "github.com/RenseiAI/donmai/provider/harness/claude"
 	codexprovider "github.com/RenseiAI/donmai/provider/harness/codex"
 	"github.com/RenseiAI/donmai/provider/harness/muse"
@@ -93,6 +94,13 @@ func TestInteractiveReadiness_Contract(t *testing.T) {
 			wantReason:   agent.ChatReasonSessionEnded,
 			wantDeclared: true, wantDriven: true, wantExposed: true,
 		},
+		{
+			name:    "acp declared but absent is queue-only with the absent reason",
+			channel: agent.NoticeDeliveryACP, nch: nil,
+			wantState: agent.ChatStateIdle, wantLive: false, wantQueue: true,
+			wantReason:   agent.ChatReasonChannelAbsent,
+			wantDeclared: true, wantDriven: true, wantExposed: false,
+		},
 	}
 
 	for _, tc := range pullTests {
@@ -135,11 +143,23 @@ func TestInteractiveReadiness_Contract(t *testing.T) {
 		})
 	}
 
+	t.Run("acp exposed is live and ignores alternate screen", func(t *testing.T) {
+		sess := liveRecordingInteractiveSession()
+		sess.setAlternateScreen(true)
+		got := interactiveChatReadiness(agent.NoticeDeliveryACP, sess, nil, false, true)
+		if !got.LiveSupported || !got.QueueSupported || !got.Driven || !got.Exposed || got.Pull || got.State != agent.ChatStateIdle {
+			t.Fatalf("acp exposed readiness = %+v; want live+queued idle non-pull", got)
+		}
+		busy := interactiveChatReadiness(agent.NoticeDeliveryACP, sess, nil, true, true)
+		if !busy.LiveSupported || busy.State != agent.ChatStateBusy {
+			t.Fatalf("acp busy readiness = %+v; want live busy", busy)
+		}
+	})
+
 	undriven := []agent.NoticeDelivery{
 		agent.NoticeDeliveryMCPRPC,
 		agent.NoticeDeliveryHTTPSession,
 		agent.NoticeDeliveryRPCSteer,
-		agent.NoticeDeliveryACP,
 		agent.NoticeDeliveryResumeInject,
 		agent.NoticeDeliveryInBoxLoop,
 		agent.NoticeDeliveryNone,
@@ -217,12 +237,22 @@ func TestInteractiveReadiness_PinnedHarnessDeclarations(t *testing.T) {
 			t.Fatalf("pty-notice chat reason = %q; want %q", got.Reason, agent.ChatReasonPTYNoticeNotChat)
 		}
 	})
+	t.Run("acp is driven over the console control descriptor", func(t *testing.T) {
+		if !noticeChannelDrivenByRunner(agent.NoticeDeliveryACP) {
+			t.Fatal("acp must be driven: antigravity interactive console exposes the ACP control descriptor")
+		}
+		if noticeChannelIsPull(agent.NoticeDeliveryACP) {
+			t.Fatal("acp must not be classified as a pull hook channel")
+		}
+		if got := (&antigravityprovider.Provider{}).Manifest().Caps.NoticeDelivery; got != agent.NoticeDeliveryACP {
+			t.Fatalf("antigravity manifest NoticeDelivery = %q; want acp", got)
+		}
+	})
 	t.Run("every other structured channel stays undriven interactively", func(t *testing.T) {
 		for _, channel := range []agent.NoticeDelivery{
 			agent.NoticeDeliveryMCPRPC,
 			agent.NoticeDeliveryHTTPSession,
 			agent.NoticeDeliveryRPCSteer,
-			agent.NoticeDeliveryACP,
 			agent.NoticeDeliveryResumeInject,
 			agent.NoticeDeliveryInBoxLoop,
 		} {

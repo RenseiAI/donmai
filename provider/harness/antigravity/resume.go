@@ -34,6 +34,9 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 	if err != nil {
 		return nil, err
 	}
+	if prepared.Interactive != nil && p.Manifest().Caps.SupportsInteractivePTY {
+		return p.startInteractive(ctx, prepared, sessionID)
+	}
 	return p.start(ctx, prepared, sessionID)
 }
 
@@ -42,15 +45,11 @@ func (p *Provider) prepare(ctx context.Context, spec agent.Spec) (agent.Spec, er
 	if err := ctx.Err(); err != nil {
 		return agent.Spec{}, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
-	if spec.Interactive != nil {
-		return agent.Spec{}, fmt.Errorf("%w: antigravity: interactive sessions run over the protocol, not a terminal; not implemented yet: %w",
-			agent.ErrSpawnFailed, agent.ErrUnsupported)
-	}
 	prepared, err := agent.PrepareHarness(spec, p.Manifest())
 	if err != nil {
 		return agent.Spec{}, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
 	}
-	if strings.TrimSpace(prepared.Prompt) == "" {
+	if prepared.Interactive == nil && strings.TrimSpace(prepared.Prompt) == "" {
 		return agent.Spec{}, fmt.Errorf("%w: antigravity: the session has no prompt", agent.ErrSpawnFailed)
 	}
 	return prepared, nil

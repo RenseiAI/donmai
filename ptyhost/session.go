@@ -136,6 +136,9 @@ func Spawn(spec Spec) (*Session, error) {
 			cmd.Dir = spec.Cwd
 		}
 		cmd.Env = composeEnv(parentEnv, spec.Env)
+		if len(spec.ExtraFiles) > 0 {
+			cmd.ExtraFiles = spec.ExtraFiles
+		}
 		return cmd
 	}
 

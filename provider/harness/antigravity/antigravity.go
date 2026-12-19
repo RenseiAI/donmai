@@ -69,6 +69,11 @@ type Options struct {
 	// decisions. Nil means slog.Default().
 	Logger *slog.Logger
 
+	// ConsoleCommand overrides the command launched under the PTY for
+	// interactive sessions. Empty (the default) self-execs the embedding
+	// binary as `harness-console antigravity`. Intended for tests.
+	ConsoleCommand []string
+
 	fsys fileSystem
 	// beforePermission is a test seam run at the start of every permission
 	// answer.
@@ -85,15 +90,16 @@ type Options struct {
 // Provider launches the user's installed program over the Agent Client
 // Protocol, one program process per session.
 type Provider struct {
-	program      program
-	clientInfo   acp.Implementation
-	startTimeout time.Duration
-	turnTimeout  time.Duration
-	stopGrace    time.Duration
-	usageTimeout time.Duration
-	logger       *slog.Logger
-	fsys         fileSystem
-	noReopen     noReopenMemory
+	program        program
+	clientInfo     acp.Implementation
+	startTimeout   time.Duration
+	turnTimeout    time.Duration
+	stopGrace      time.Duration
+	usageTimeout   time.Duration
+	logger         *slog.Logger
+	fsys           fileSystem
+	noReopen       noReopenMemory
+	consoleCommand []string
 
 	beforePermission func()
 	inherited        func() []string
@@ -115,14 +121,15 @@ func New(opts Options) (*Provider, error) {
 		return nil, err
 	}
 	p := &Provider{
-		program:      program,
-		clientInfo:   opts.ClientInfo,
-		startTimeout: opts.StartTimeout,
-		turnTimeout:  opts.TurnTimeout,
-		stopGrace:    opts.StopGrace,
-		usageTimeout: opts.UsageTimeout,
-		logger:       opts.Logger,
-		fsys:         fsys,
+		program:        program,
+		clientInfo:     opts.ClientInfo,
+		startTimeout:   opts.StartTimeout,
+		turnTimeout:    opts.TurnTimeout,
+		stopGrace:      opts.StopGrace,
+		usageTimeout:   opts.UsageTimeout,
+		logger:         opts.Logger,
+		fsys:           fsys,
+		consoleCommand: append([]string(nil), opts.ConsoleCommand...),
 
 		beforePermission: opts.beforePermission,
 		inherited:        opts.inherited,
@@ -186,14 +193,19 @@ func (*Provider) Capabilities() agent.Capabilities {
 	}
 }
 
-// Spawn starts the program for one Headless session, completes initialize
-// and session creation, and sends spec.Prompt as the first turn. A program
-// that reports no usable sign-in fails Spawn with a *ConditionError of kind
-// ConditionSignInRequired wrapping agent.ErrNotAuthenticated.
+// Spawn starts the program for one Headless or interactive session,
+// completes initialize and session creation, and sends spec.Prompt as the
+// first turn (or waits for input when spec.Interactive != nil and
+// spec.Prompt is empty). A program that reports no usable sign-in fails
+// headless Spawn with a *ConditionError of kind ConditionSignInRequired
+// wrapping agent.ErrNotAuthenticated.
 func (p *Provider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, error) {
 	prepared, err := p.prepare(ctx, spec)
 	if err != nil {
 		return nil, err
+	}
+	if prepared.Interactive != nil && p.Manifest().Caps.SupportsInteractivePTY {
+		return p.startInteractive(ctx, prepared, "")
 	}
 	return p.start(ctx, prepared, "")
 }
