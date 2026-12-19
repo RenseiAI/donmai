@@ -950,6 +950,12 @@ type Result struct {
 	// every other run. Additive — old platforms ignore it.
 	ContinuationOutcome string `json:"continuationOutcome,omitempty"`
 
+	// DeliveryOutcome classifies the delivery step when a session finishes
+	// without opening a pull request (for example DeliveryOutcomeNoChanges
+	// when the session branch has zero commits beyond its base). Empty on
+	// every other run. Additive — old platforms ignore it.
+	DeliveryOutcome DeliveryOutcome `json:"deliveryOutcome,omitempty"`
+
 	// ToolCalls counts the tool calls the session made across every
 	// stream: the initial turn, injected turns, continuations and
 	// in-session retries. Always serialized (no omitempty) so a zero
@@ -1420,6 +1426,18 @@ func ValidatePullRequestFact(fact PullRequestFact) error {
 	return nil
 }
 
+// DeliveryOutcome classifies the runner's delivery step when a session
+// finishes without opening a pull request. Additive — old receivers ignore
+// it when serialized on terminal status.
+type DeliveryOutcome string
+
+const (
+	// DeliveryOutcomeNoChanges indicates a PR-requiring session finished
+	// with zero commits beyond its base branch after any backstop
+	// auto-commit, so neither git push nor forge PR creation was attempted.
+	DeliveryOutcomeNoChanges DeliveryOutcome = "no_changes"
+)
+
 // BackstopReport captures what the post-session backstop did, if
 // anything. Populated by runner/backstop.go (F.1.1 §5.6).
 type BackstopReport struct {
@@ -1458,6 +1476,17 @@ type BackstopReport struct {
 	// otherwise fast-forward push leaves it false. The runner maps it to
 	// the continue-pr-diverged failure mode.
 	ContinueDiverged bool `json:"continueDiverged,omitempty"`
+
+	// NoChanges is true when the backstop found zero commits beyond the
+	// session branch's base after staging and committing any eligible
+	// uncommitted changes, so neither git push nor pull request creation
+	// was attempted.
+	NoChanges bool `json:"noChanges,omitempty"`
+
+	// DeliveryOutcome carries the typed delivery outcome when the backstop
+	// concluded without creating a pull request (for example
+	// DeliveryOutcomeNoChanges).
+	DeliveryOutcome DeliveryOutcome `json:"deliveryOutcome,omitempty"`
 
 	// Repositories is the additive per-mutable-repository backstop projection.
 	// Empty retains the legacy singular report semantics.

@@ -7,13 +7,16 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/diagnostic"
 	"github.com/RenseiAI/donmai/internal/gitexec"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 	"github.com/RenseiAI/donmai/runtime/harnessstate"
@@ -252,6 +255,148 @@ const backstopMaxFiles = 200
 // Keeps us under ARG_MAX. Mirrors BACKSTOP_UNSTAGE_BATCH.
 const backstopUnstageBatch = 100
 
+const (
+	// maxNoChangesMessageBytes bounds the formatted no_changes terminal
+	// message so long agent explanations stay concise on terminal status
+	// payloads while remaining well under MaxHeadlessFailureTailBytes.
+	maxNoChangesMessageBytes = 500
+
+	// defaultNoChangesMessage is used when a session ends with zero commits
+	// beyond its base branch and produced no final message text.
+	defaultNoChangesMessage = "no changes to deliver: session branch has no commits beyond base"
+
+	noChangesMessagePrefix   = "no changes to deliver: "
+	noChangesTruncatedSuffix = "..."
+)
+
+// formatNoChangesMessage builds the terminal message for a no_changes
+// delivery outcome. It redacts secret-shaped tokens first, prefixes the
+// agent's last message text, and truncates cleanly on a UTF-8 rune boundary
+// when the text exceeds maxNoChangesMessageBytes. An empty message falls
+// back to defaultNoChangesMessage.
+func formatNoChangesMessage(agentText string) string {
+	clean := strings.TrimSpace(diagnostic.Redact(agentText))
+	clean = strings.ToValidUTF8(clean, string(utf8.RuneError))
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		return defaultNoChangesMessage
+	}
+	msg := noChangesMessagePrefix + clean
+	if len(msg) <= maxNoChangesMessageBytes {
+		return msg
+	}
+	keep := maxNoChangesMessageBytes - len(noChangesTruncatedSuffix)
+	return strings.TrimRightFunc(truncateOnRuneBoundary(msg, keep), unicode.IsSpace) + noChangesTruncatedSuffix
+}
+
+// noChangesAgentText selects the best available final assistant message text
+// for a no_changes outcome: Result.Summary first (stamped from the latest
+// turn's terminal message or assistant text), then the latest turn's
+// lastAssistantText, then the first turn's lastAssistantText.
+func noChangesAgentText(res *Result, lastTurn, firstTurn streamObservation) string {
+	if res != nil && strings.TrimSpace(res.Summary) != "" {
+		return res.Summary
+	}
+	if strings.TrimSpace(lastTurn.lastAssistantText) != "" {
+		return lastTurn.lastAssistantText
+	}
+	return firstTurn.lastAssistantText
+}
+
+// backstopBaseCandidates returns ordered git rev-parse candidates for the
+// session branch's base commit so the backstop can count commits ahead of
+// base before pushing or calling the forge.
+func backstopBaseCandidates(worktreePath string, qw QueuedWork, res *Result) []string {
+	var candidates []string
+	add := func(ref string) {
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			return
+		}
+		for _, existing := range candidates {
+			if existing == ref {
+				return
+			}
+		}
+		candidates = append(candidates, ref)
+	}
+
+	// 1. Explicit dispatch BaseRef (prefer the remote tracking ref so a
+	// local base branch the agent committed onto does not mask new commits).
+	if baseRef := strings.TrimSpace(qw.BaseRef); baseRef != "" {
+		if !strings.HasPrefix(baseRef, "refs/") && !strings.HasPrefix(baseRef, "origin/") {
+			add("refs/remotes/origin/" + baseRef)
+			add("refs/heads/" + baseRef)
+		}
+		add(baseRef)
+	}
+
+	// 2. Provision-time launch base SHA when recorded.
+	if res != nil && strings.TrimSpace(res.BaseSHA) != "" {
+		add(res.BaseSHA)
+	}
+
+	// 3. Remote default branch (origin/HEAD) — the base gh pr create targets
+	// when --base is omitted.
+	add("refs/remotes/origin/HEAD")
+
+	// 4. Provision-time checkout base recorded for this worktree.
+	if res != nil && strings.TrimSpace(worktreePath) != "" {
+		cleanWT := filepath.Clean(worktreePath)
+		for _, target := range res.rescueTargets {
+			if target.base != "" && filepath.Clean(target.path) == cleanWT {
+				add(target.base)
+				break
+			}
+		}
+	}
+
+	// 5. Common remote and local default branches when origin/HEAD is absent.
+	add("refs/remotes/origin/main")
+	add("refs/remotes/origin/master")
+	add("refs/heads/main")
+	add("refs/heads/master")
+
+	return candidates
+}
+
+// resolveBackstopBaseCommit resolves the first valid commit object from
+// backstopBaseCandidates. Returning the validated commit SHA ensures
+// downstream rev-list calls never pass an unvalidated ref name.
+func resolveBackstopBaseCommit(ctx context.Context, worktreePath string, id gitIdentity, qw QueuedWork, res *Result) (string, bool) {
+	for _, candidate := range backstopBaseCandidates(worktreePath, qw, res) {
+		out, err := runGit(ctx, worktreePath, id, "rev-parse", "--verify", "--quiet", candidate+"^{commit}")
+		if err != nil {
+			continue
+		}
+		sha := strings.TrimSpace(out)
+		if headSHARE.MatchString(sha) {
+			return sha, true
+		}
+	}
+	return "", false
+}
+
+// commitsBeyondBase reports how many commits HEAD has beyond the session
+// branch's resolved base commit (`git rev-list --count <base>..HEAD`).
+// Returns (0, false) when the base commit cannot be resolved or git fails,
+// so callers fail open rather than misclassifying real work as no_changes.
+func commitsBeyondBase(ctx context.Context, worktreePath string, id gitIdentity, qw QueuedWork, res *Result) (int, bool) {
+	baseSHA, ok := resolveBackstopBaseCommit(ctx, worktreePath, id, qw, res)
+	if !ok {
+		return 0, false
+	}
+	out, err := runGit(ctx, worktreePath, id, "rev-list", "--count", baseSHA+"..HEAD")
+	if err != nil {
+		return 0, false
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil {
+		return 0, false
+	}
+	return count, true
+}
+
 // shouldExcludeFromBackstop reports whether a staged path should be
 // unstaged before the backstop commits. Verbatim port of
 // session-backstop.ts::shouldExcludeFromBackstop. Exported via
@@ -351,7 +496,7 @@ func shouldBackstopFor(res *Result, requiresPR bool) bool {
 		return false
 	}
 	switch res.FailureMode {
-	case FailureLostOwnership, FailureTimeout, FailureProviderResolve, FailureAgentBlocked, FailureOperatorCancelled:
+	case FailureLostOwnership, FailureTimeout, FailureProviderResolve, FailureAgentBlocked, FailureOperatorCancelled, FailureNoChanges:
 		// FailureContinuationsUnproductive and FailureContinuationsCeiling
 		// are deliberately absent: a session whose turn never finished
 		// still gets the open-PR attempt, so a real pull request the
@@ -677,6 +822,23 @@ func (r *Runner) runBackstop(ctx context.Context, qw QueuedWork, branch string, 
 		report.Diagnostics = "backstop refused to push from main/master"
 		return report
 	}
+
+	// 5b. Empty-diff gate: before pushing or calling the forge, verify that
+	// HEAD has at least one commit beyond the session's base (after any
+	// auto-commit above). Continue-mode runs own their own delivery check
+	// against the continued pull request's head and never open a new PR here.
+	if qw.ContinuePullRequest == nil {
+		if ahead, ok := commitsBeyondBase(ctx, worktreePath, id, qw, res); ok && ahead == 0 {
+			report.NoChanges = true
+			report.DeliveryOutcome = agent.DeliveryOutcomeNoChanges
+			report.Diagnostics = formatNoChangesMessage(res.Summary)
+			if r.logger != nil {
+				r.logger.Info("backstop skipped push and pull request creation: session branch has no commits beyond base",
+					"sessionId", qw.SessionID, "branch", branch)
+			}
+			return report
+		}
+	}
 	if cur, _ := runGit(ctx, worktreePath, id, "branch", "--show-current"); strings.TrimSpace(cur) != branch && r.logger != nil {
 		checkedOut := strings.TrimSpace(cur)
 		if checkedOut == "" {
@@ -785,6 +947,9 @@ func (r *Runner) runDeclaredBackstops(
 	repositoryPaths map[string]string,
 ) agent.BackstopReport {
 	aggregate := agent.BackstopReport{}
+	anyMutablePR := false
+	anyNoChanges := false
+	allMissingNoChanges := true
 	manifestByName := make(map[string]agent.TurnManifestRepository)
 	if res.Manifest != nil {
 		for _, repository := range manifestRepositoryEntries(res.Manifest) {
@@ -823,6 +988,15 @@ func (r *Runner) runDeclaredBackstops(
 		aggregate.PRCreated = aggregate.PRCreated || report.PRCreated
 		aggregate.ContinueDiverged = aggregate.ContinueDiverged || report.ContinueDiverged
 		aggregate.UnfilledFields = append(aggregate.UnfilledFields, report.UnfilledFields...)
+		if report.PRURL != "" {
+			anyMutablePR = true
+		} else {
+			if report.NoChanges {
+				anyNoChanges = true
+			} else {
+				allMissingNoChanges = false
+			}
+		}
 		if report.Diagnostics != "" {
 			if aggregate.Diagnostics != "" {
 				aggregate.Diagnostics += "; "
@@ -838,6 +1012,10 @@ func (r *Runner) runDeclaredBackstops(
 				aggregate.PullRequest = report.PullRequest
 			}
 		}
+	}
+	if !anyMutablePR && anyNoChanges && allMissingNoChanges {
+		aggregate.NoChanges = true
+		aggregate.DeliveryOutcome = agent.DeliveryOutcomeNoChanges
 	}
 	return aggregate
 }

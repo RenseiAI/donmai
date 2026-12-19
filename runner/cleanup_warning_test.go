@@ -85,6 +85,18 @@ func (h *cleanupWarningStopFailHandle) Inject(context.Context, string) error {
 
 func (h *cleanupWarningStopFailHandle) Stop(context.Context) error { return h.stopErr }
 
+type cleanupWarningWritingProvider struct {
+	*evidenceProvider
+	t *testing.T
+}
+
+func (p *cleanupWarningWritingProvider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, error) {
+	// Leave uncommitted work in the session checkout so the backstop has a
+	// real change to commit, push, and publish after the steering soft-fail.
+	writeFile(p.t, spec.Cwd, "src/fix.go", "package fix\n")
+	return p.evidenceProvider.Spawn(ctx, spec)
+}
+
 // A completed turn plus a cleanup warning on work that owes a pull request
 // reaches steering, whose stop-and-resume fails on the cached release error.
 // The runner must not flip the delivered work to failed: the steering error
@@ -118,9 +130,12 @@ func TestRun_SuccessWithCleanupWarningSteersToBackstop(t *testing.T) {
 	}
 	ch <- agent.ResultEvent{Success: true}
 	close(ch)
-	provider := &evidenceProvider{
-		HarnessProvider: hp,
-		spawnHandle:     &cleanupWarningStopFailHandle{events: ch, stopErr: errors.New("codex isolated MCP configuration cleanup failed")},
+	provider := &cleanupWarningWritingProvider{
+		evidenceProvider: &evidenceProvider{
+			HarnessProvider: hp,
+			spawnHandle:     &cleanupWarningStopFailHandle{events: ch, stopErr: errors.New("codex isolated MCP configuration cleanup failed")},
+		},
+		t: t,
 	}
 	reg := NewRegistry()
 	if err := reg.Register(provider); err != nil {

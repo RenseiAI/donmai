@@ -173,4 +173,13 @@ const (
 	// head" from "did nothing"; Result.Error wraps
 	// ErrContinuePullRequestDiverged.
 	FailureContinuePullRequestDiverged = "continue-pr-diverged"
+
+	// FailureNoChanges indicates a PR-requiring session finished with zero
+	// commits beyond its base branch after staging and auto-committing any
+	// eligible uncommitted changes. Neither git push nor forge pull request
+	// creation is attempted, and Result.Error carries the agent's final
+	// message text (truncated to a bounded length) so control planes and
+	// operators can distinguish "nothing to deliver" from a delivery or
+	// turn failure (FailureBackstop).
+	FailureNoChanges = "no_changes"
 )
