@@ -119,7 +119,10 @@ func (r *InProcessRunner) RegisterHarnessPID(pid int) {
 
 // Stop cancels the runner context and performs a bounded SIGTERM→grace→SIGKILL
 // teardown over every registered harness process group, never signalling this
-// process's own group.
+// process's own group. It waits until both Done is closed and every registered
+// harness process group is gone (or ctx expires) so callers that inspect
+// HarnessGroupsReaped immediately after Stop never race a reparented descendant
+// still being reaped after SIGKILL.
 func (r *InProcessRunner) Stop(ctx context.Context) error {
 	if r.cancel != nil {
 		r.cancel()
@@ -130,21 +133,14 @@ func (r *InProcessRunner) Stop(ctx context.Context) error {
 	if grace <= 0 {
 		grace = defaultInProcessStopGrace
 	}
-	if !r.waitDoneOrGroupsGone(ctx, grace) {
-		r.signalRegisteredGroups(syscall.SIGKILL)
-		select {
-		case <-r.done:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	select {
-	case <-r.done:
+	if r.waitDoneAndGroupsGone(ctx, grace) {
 		return nil
-	case <-ctx.Done():
+	}
+	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	r.signalRegisteredGroups(syscall.SIGKILL)
+	return r.waitDoneAndGroupsGoneUntilCtx(ctx)
 }
 
 // HarnessGroupsReaped reports whether every registered harness process group is
@@ -199,34 +195,63 @@ func (r *InProcessRunner) signalRegisteredGroups(sig syscall.Signal) {
 	}
 }
 
-func (r *InProcessRunner) waitDoneOrGroupsGone(ctx context.Context, grace time.Duration) bool {
-	if r.allRegisteredGroupsGone() {
-		select {
-		case <-r.done:
-			return true
-		default:
-		}
+func (r *InProcessRunner) isDone() bool {
+	select {
+	case <-r.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *InProcessRunner) waitDoneAndGroupsGone(ctx context.Context, grace time.Duration) bool {
+	if r.isDone() && r.allRegisteredGroupsGone() {
+		return true
 	}
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
-	ticker := time.NewTicker(25 * time.Millisecond)
+	ticker := time.NewTicker(15 * time.Millisecond)
 	defer ticker.Stop()
+	doneCh := r.done
 	for {
 		select {
-		case <-r.done:
-			return r.allRegisteredGroupsGone()
+		case <-doneCh:
+			doneCh = nil
+			if r.allRegisteredGroupsGone() {
+				return true
+			}
 		case <-ctx.Done():
 			return false
 		case <-timer.C:
-			return r.allRegisteredGroupsGone()
+			return r.isDone() && r.allRegisteredGroupsGone()
+		case <-ticker.C:
+			if r.isDone() && r.allRegisteredGroupsGone() {
+				return true
+			}
+		}
+	}
+}
+
+func (r *InProcessRunner) waitDoneAndGroupsGoneUntilCtx(ctx context.Context) error {
+	select {
+	case <-r.done:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if r.allRegisteredGroupsGone() {
+		return nil
+	}
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-ticker.C:
 			if r.allRegisteredGroupsGone() {
-				select {
-				case <-r.done:
-					return true
-				default:
-				}
+				return nil
 			}
+			r.signalRegisteredGroups(syscall.SIGKILL)
 		}
 	}
 }

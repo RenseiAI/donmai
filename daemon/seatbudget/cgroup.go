@@ -570,11 +570,18 @@ func DetectOwnBusCgroupClass(selfCgroup func() (string, error)) string {
 
 // ClassifyCgroupBusOwner maps a v2 cgroup path to its owning manager: a
 // path inside the per-user subtree belongs to the user manager, anything
-// else to the system manager. The check is textual, on the kernel's own
-// path — no bus dial, no exec — so the launch gate can consult it on every
-// spawn without paying a probe.
+// else to the system manager. Accepts both kernel-relative paths from
+// /proc/self/cgroup ("/user.slice/...") and cgroupfs-mounted paths from
+// SelfCgroupPath ("/sys/fs/cgroup/user.slice/..."). The check is textual,
+// on the kernel's own path — no bus dial, no exec — so the launch gate can
+// consult it on every spawn without paying a probe.
 func ClassifyCgroupBusOwner(path string) string {
 	normalized := "/" + strings.Trim(path, "/")
+	if normalized == "/sys/fs/cgroup" {
+		normalized = "/"
+	} else if rest, ok := strings.CutPrefix(normalized, "/sys/fs/cgroup/"); ok {
+		normalized = "/" + rest
+	}
 	if normalized == "/user.slice" || strings.HasPrefix(normalized, "/user.slice/") {
 		return "user"
 	}

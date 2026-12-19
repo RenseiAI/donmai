@@ -165,6 +165,44 @@ func TestInProcessRunnerStopNeverCallsKillOnOwnGroupEvenWithDirectHook(t *testin
 	}
 }
 
+func TestInProcessRunnerStopWaitsForHarnessGroupReapAfterDone(t *testing.T) {
+	t.Parallel()
+
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := NewInProcessRunner(cancel, WithStopGrace(30*time.Millisecond))
+
+	var sigkillSent atomic.Bool
+	var postKillChecks atomic.Int32
+	r.kill = func(_ int, sig syscall.Signal) error {
+		if sig == syscall.SIGKILL {
+			sigkillSent.Store(true)
+			r.Finish(RunnerExit{ExitCode: 1})
+		}
+		return nil
+	}
+	r.gone = func(int) (bool, error) {
+		if !sigkillSent.Load() {
+			return false, nil
+		}
+		// Simulate a reparented grandchild taking a few polls to be reaped
+		// after the leader exited and closed Done().
+		return postKillChecks.Add(1) >= 3, nil
+	}
+
+	fakePGID := syscall.Getpgrp() + 10000
+	r.RegisterHarnessPGID(fakePGID)
+
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stopCancel()
+	if err := r.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if reaped, err := r.HarnessGroupsReaped(); err != nil || !reaped {
+		t.Fatalf("HarnessGroupsReaped() immediately after Stop = (%v, %v), want (true, nil)", reaped, err)
+	}
+}
+
 func TestAdoptWithAdoptHeadlessAdoptsHeadlessShim(t *testing.T) {
 	t.Parallel()
 
