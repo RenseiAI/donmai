@@ -76,6 +76,7 @@ PTY-hosted dispatch (`dispatchInteractive`).
 | `lost-ownership` | Heartbeat 3-strike threshold tripped (or worktree retry detected ownership loss). |
 | `timeout` | `ctx` cancelled before terminal event. |
 | `backstop-failed` | Stage 2 of tail recovery ran but could not push or open a PR. |
+| `no_changes` | Stage 2 of tail recovery found zero commits beyond the base branch after staging/auto-committing any eligible uncommitted changes. Neither push nor forge PR creation is attempted; the terminal message carries the agent's last message text (bounded). |
 | `continuations-unproductive` | A turn still ended unfinished (no turn-result manifest, no PR, no verdict) after `TurnContinuationLimit` consecutive continuation prompts whose turns made no tool call. |
 | `continuations-ceiling` | A turn still ended unfinished after `TurnContinuationCeiling` continuation prompts in total, productive or not. |
 | `continue-pr-diverged` | A continue-mode run's push to the continued pull request's head branch was refused as a non-fast-forward: the head moved after dispatch, so the session's commits were not published. |
@@ -177,8 +178,9 @@ Backstop steps:
 3. Enumerate staged files via `git diff --cached --name-only`; unstage anything matching the path-exclude tables.
 4. Safety cap: abort when staged count > `backstopMaxFiles` (200) — likely indicates a cache or `node_modules` slipped through.
 5. `git commit -m "Backstop: <session-id> (<identifier>)"` (skipped when nothing remains staged).
-6. `git push -u origin <branch>` (with `--force-with-lease` retry on non-fast-forward).
-7. `gh pr create --title --body` — return the URL on `BackstopReport.PRURL`.
+6. Empty-diff check: verify `git rev-list --count <base>..HEAD` > 0 (skipped for continue-mode runs). If zero commits exist beyond the base, do not push and do not call the forge; record `no_changes` (`DeliveryOutcomeNoChanges` / `FailureNoChanges`) with the agent's bounded final message text.
+7. `git push origin HEAD:refs/heads/<session branch>` (never forced).
+8. `gh pr create --head <session branch> --title --body` — return the URL on `BackstopReport.PRURL`.
 
 ## Teardown never deletes unpublished work
 
