@@ -39,6 +39,14 @@ type SessionDetail struct {
 	// SessionID is the platform session UUID. Always populated.
 	SessionID string `json:"sessionId"`
 
+	// State is the additive live session state projected when the detail is
+	// served (e.g. "provisioning" while a launching worker is cloning or
+	// installing dependencies). Empty when no live override applies.
+	State SessionState `json:"state,omitempty"`
+	// Provisioning reports live provisioning phase and last-progress time
+	// while the session is in the provisioning state.
+	Provisioning *SessionProvisioningStatus `json:"provisioning,omitempty"`
+
 	// AgentCardID and AgentCardName identify the explicitly dispatched agent
 	// composition. Display annotations only; never inferred from work type,
 	// model profile, harness, or provider. Empty means not reported.

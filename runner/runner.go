@@ -23,6 +23,7 @@ import (
 	"github.com/RenseiAI/donmai/runtime/state"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
+	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 // activitySink is the per-session seam that pushes runner-observed
@@ -582,6 +583,17 @@ type Options struct {
 	// starts. Headless shim ownership uses this to track every harness group
 	// the runner started for bounded Stop teardown and reap verification.
 	OnHarnessProcessGroup func(pgid int)
+
+	// OnProvisioningProgress optionally observes pre-harness provisioning
+	// phase transitions (clone -> toolchain -> deps -> harness) and periodic
+	// progress heartbeats. Shim-launched workers also publish directly to the
+	// session-shim registry from their launch environment.
+	OnProvisioningProgress func(phase sessionshim.ProvisioningPhase, at time.Time)
+
+	// ProvisioningHeartbeatInterval overrides how often the runner refreshes
+	// its provisioning progress timestamp while provisioning is active. Zero
+	// uses the default (10s).
+	ProvisioningHeartbeatInterval time.Duration
 }
 
 // KitDetector resolves the ordered kit manifests that apply to a worktree
@@ -763,6 +775,9 @@ type Runner struct {
 
 	// platformMCPBridge is Options.PlatformMCPBridge (see its doc comment).
 	platformMCPBridge PlatformMCPBridgeFactory
+
+	onProvisioningProgress        func(phase sessionshim.ProvisioningPhase, at time.Time)
+	provisioningHeartbeatInterval time.Duration
 }
 
 // PlatformMCPBridgeFactory optionally substitutes an embedder-owned stdio
@@ -866,6 +881,8 @@ func New(opts Options) (*Runner, error) {
 		shimSeat:                          opts.ShimSeat,
 		onHarnessProcessGroup:             opts.OnHarnessProcessGroup,
 		platformMCPBridge:                 opts.PlatformMCPBridge,
+		onProvisioningProgress:            opts.OnProvisioningProgress,
+		provisioningHeartbeatInterval:     opts.ProvisioningHeartbeatInterval,
 	}
 	if r.envc == nil {
 		r.envc = env.NewComposer()

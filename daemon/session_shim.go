@@ -753,6 +753,17 @@ type SessionShimConfig struct {
 	// defaultShimLaunchTimeout.
 	LaunchTimeout time.Duration
 
+	// ProvisioningStallTimeout bounds how long a launching worker that has
+	// signalled provisioning may go without advancing its progress timestamp
+	// before being abandoned as provisioning_stalled. Zero defaults to twice
+	// liveDiscoveryTimeout().
+	ProvisioningStallTimeout time.Duration
+
+	// ProvisioningMaxTimeout is the overall ceiling on the provisioning phase
+	// even while progress continues to arrive. Zero uses
+	// defaultShimProvisioningMaxTimeout (30 minutes).
+	ProvisioningMaxTimeout time.Duration
+
 	// RegistryDir is where discovery records, sockets, and tombstones live.
 	// Empty resolves through the injected state-directory seam, so no
 	// install-specific path is compiled in.
@@ -1640,11 +1651,12 @@ type sessionShimState struct {
 	// honoured per lineage during a re-adoption window. It is bookkeeping the
 	// window itself does not read: without it, "the daemon extended the shim's
 	// clock" is a claim no test and no operator can check.
-	keepalives  map[sessionshim.Identity]sessionShimKeepaliveState
-	registry    *sessionshim.Registry
-	adopted     map[sessionshim.Identity]adoptedShim
-	quarantined []sessionshim.QuarantinedSession
-	tombstoned  []sessionshim.Tombstone
+	keepalives   map[sessionshim.Identity]sessionShimKeepaliveState
+	registry     *sessionshim.Registry
+	adopted      map[sessionshim.Identity]adoptedShim
+	provisioning map[sessionshim.Identity]SessionHandle
+	quarantined  []sessionshim.QuarantinedSession
+	tombstoned   []sessionshim.Tombstone
 	// reportingTerminal marks incarnations whose durable terminal handoff is in
 	// flight, already committed, or cooling off after a refusal, so the
 	// reconcile's many call sites cannot double-report one tombstone and a
@@ -1794,6 +1806,7 @@ func newSessionShimState() *sessionShimState {
 	recoveryCtx, recoveryCancel := context.WithCancel(context.Background())
 	return &sessionShimState{
 		adopted:              make(map[sessionshim.Identity]adoptedShim),
+		provisioning:         make(map[sessionshim.Identity]SessionHandle),
 		keepalives:           make(map[sessionshim.Identity]sessionShimKeepaliveState),
 		pendingHolds:         make(map[sessionshim.Identity]sessionShimPendingHold),
 		forwarded:            make(map[sessionshim.Identity]uint64),

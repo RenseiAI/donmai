@@ -32,6 +32,7 @@ import (
 	"github.com/RenseiAI/donmai/runtime/stepheartbeat"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
+	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 // kitLoadSkills is the seam used for Kit skill loading in the runner
@@ -517,6 +518,14 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		provisionBranch = ""
 		provisionSourceRef = ""
 	}
+	// 2. Provision worktree. Signal provisioning progress BEFORE Provision
+	// begins so the daemon suspends the harness discovery bound while the
+	// repository is being cloned, kit toolchains are installed, and
+	// dependencies are fetched.
+	provProgress := r.startProvisioningReporter()
+	defer provProgress.Stop()
+	provProgress.SetPhase(sessionshim.ProvisioningPhaseClone)
+
 	wpath, err := r.wt.Provision(ctx, worktree.ProvisionSpec{
 		SessionID:             qw.SessionID,
 		RepoURL:               qw.Repository,
@@ -800,6 +809,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	}
 
 	// 2b. Provision kit toolchain into the worktree (Seam 2 / 006).
+	provProgress.SetPhase(sessionshim.ProvisioningPhaseToolchain)
 	//
 	// Cloud sandboxes boot bare; the kit's [provide.toolchain_install.<os>]
 	// scripts + the post_acquire hook must run against the acquired
@@ -854,6 +864,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	}
 
 	// 2b-bis. Repository dependency install. After the kit toolchain
+	provProgress.SetPhase(sessionshim.ProvisioningPhaseDeps)
 	// (step 2b) and before spawn: a pnpm lockfile triggers
 	// `pnpm install --prefer-offline --frozen-lockfile`, a go.mod
 	// triggers `go mod download`. Bounded by one timeout; a failure is
@@ -1415,6 +1426,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	}
 
 	// 8. Spawn provider. Preparation ends here: everything above (provider
+	provProgress.Complete()
 	// resolution, worktree provisioning, kit toolchain, dependency installs,
 	// MCP config, prompt assembly and spec translation) ran before the agent
 	// started, and its whole-second duration is recorded on the result so

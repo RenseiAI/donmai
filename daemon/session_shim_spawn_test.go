@@ -878,6 +878,17 @@ const envDaemonShimHelperStartDelayMS = "DONMAI_TEST_SHIM_HELPER_START_DELAY_MS"
 // opposite, a worker that dies before publishing anything.
 const envDaemonShimHelperNeverPublishMS = "DONMAI_TEST_SHIM_HELPER_NEVER_PUBLISH_MS"
 
+// envDaemonShimHelperProvisionMS and envDaemonShimHelperProvisionStallMS are
+// test-only seams for runDaemonShimHelper:
+//   - ProvisionMS: publish provisioning progress heartbeats for this duration
+//     (cycling clone -> toolchain -> deps -> harness) before starting the shim.
+//   - ProvisionStallMS: publish one clone progress record and then sleep this
+//     long without sending further progress (simulating a stalled provisioner).
+const (
+	envDaemonShimHelperProvisionMS      = "DONMAI_TEST_SHIM_HELPER_PROVISION_MS"
+	envDaemonShimHelperProvisionStallMS = "DONMAI_TEST_SHIM_HELPER_PROVISION_STALL_MS"
+)
+
 // Linux installs a failure-only numeric snapshot; other platforms do nothing.
 var shimPTYFailureDiagnostic = func(error) {}
 
@@ -886,6 +897,49 @@ func runDaemonShimHelper() int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "daemon shim helper: launch env:", err)
 		return 1
+	}
+	if raw := os.Getenv(envDaemonShimHelperProvisionStallMS); raw != "" {
+		if ms, parseErr := strconv.Atoi(raw); parseErr == nil && ms > 0 {
+			reg, regErr := sessionshim.NewRegistry(launch.RegistryDir)
+			if regErr != nil {
+				fmt.Fprintln(os.Stderr, "daemon shim helper: open registry:", regErr)
+				return 1
+			}
+			self, _ := sessionshim.Self()
+			_ = reg.PutProvisioningProgress(sessionshim.NewProvisioningProgress(
+				launch.Identity, launch.ProcessEpoch, self, sessionshim.ProvisioningPhaseClone, time.Now(),
+			))
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+			return 0
+		}
+	}
+	if raw := os.Getenv(envDaemonShimHelperProvisionMS); raw != "" {
+		if ms, parseErr := strconv.Atoi(raw); parseErr == nil && ms > 0 {
+			reg, regErr := sessionshim.NewRegistry(launch.RegistryDir)
+			if regErr != nil {
+				fmt.Fprintln(os.Stderr, "daemon shim helper: open registry:", regErr)
+				return 1
+			}
+			self, _ := sessionshim.Self()
+			phases := []sessionshim.ProvisioningPhase{
+				sessionshim.ProvisioningPhaseClone,
+				sessionshim.ProvisioningPhaseToolchain,
+				sessionshim.ProvisioningPhaseDeps,
+			}
+			deadline := time.Now().Add(time.Duration(ms) * time.Millisecond)
+			step := 0
+			for time.Now().Before(deadline) {
+				phase := phases[min(step, len(phases)-1)]
+				_ = reg.PutProvisioningProgress(sessionshim.NewProvisioningProgress(
+					launch.Identity, launch.ProcessEpoch, self, phase, time.Now(),
+				))
+				step++
+				time.Sleep(35 * time.Millisecond)
+			}
+			_ = reg.PutProvisioningProgress(sessionshim.NewProvisioningProgress(
+				launch.Identity, launch.ProcessEpoch, self, sessionshim.ProvisioningPhaseHarness, time.Now(),
+			))
+		}
 	}
 	if raw := os.Getenv(envDaemonShimHelperStartDelayMS); raw != "" {
 		if ms, parseErr := strconv.Atoi(raw); parseErr == nil && ms > 0 {

@@ -449,19 +449,34 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.launchTimeout())
 	defer cancel()
+	defer d.clearProvisioningSession(id)
+	defer d.releaseSessionMirrorLeases(spec.SessionID)
 
 	launchProcess := d.shimLaunchProcessControl(started)
 	rec, err := awaitShimRecord(ctx, shimDiscoveryWait{
-		registry: registry, id: id, launch: launch, started: started,
-		process: launchProcess, liveBound: cfg.liveDiscoveryTimeout(),
+		registry:                 registry,
+		id:                       id,
+		launch:                   launch,
+		started:                  started,
+		process:                  launchProcess,
+		liveBound:                cfg.liveDiscoveryTimeout(),
+		provisioningStallTimeout: cfg.provisioningStallTimeout(),
+		provisioningMaxTimeout:   cfg.provisioningMaxTimeout(),
+		onProvisioningProgress: func(p sessionshim.ProvisioningProgress) {
+			d.updateProvisioningSession(id, spec, project, started.PID, workarea, layout.Root.String(), p)
+		},
 	})
+	if removeErr := registry.RemoveProvisioningProgress(id, launch.ProcessEpoch); removeErr != nil {
+		slog.Warn("session shim: remove the provisioning progress sidecar",
+			"session", id.String(), "error", removeErr)
+	}
 	if err != nil {
 		// The shim never announced itself — through the ordinary wait, the
-		// bounded post-deadline grace poll, or the longer bound the wait holds
-		// while the launched process is alive. Nothing is adopted and nothing is
-		// counted.
+		// bounded post-deadline grace poll, provisioning, or the longer bound
+		// the wait holds while the launched process is alive. Nothing is
+		// adopted and nothing is counted.
 		slog.Error("session shim: launched worker never published a discovery record",
-			"session", id.String(), "pid", started.PID, "error", err)
+			"session", id.String(), "pid", started.PID, "cause", shimDiscoveryAbortCause(err), "error", err)
 		if errors.Is(err, errShimDiscoveryAbandonedLiveProcess) {
 			// The process this daemon started is STILL RUNNING and can never be
 			// adopted — the launch never reached trackLaunchedShim, and a worker
@@ -2166,7 +2181,7 @@ func awaitShimRecord(ctx context.Context, wait shimDiscoveryWait) (sessionshim.R
 	// One addressable wait for the whole call: the probe-error log below is
 	// once-per-launch state, and a value copy per phase would reset it.
 	w := &wait
-	start := time.Now()
+	start := w.nowTime()
 	ticker := time.NewTicker(shimRecordPollInterval)
 	defer ticker.Stop()
 	var lastErr error
@@ -2176,10 +2191,16 @@ func awaitShimRecord(ctx context.Context, wait shimDiscoveryWait) (sessionshim.R
 			return rec, nil
 		}
 		lastErr = err
+		if progress, ok := w.readProvisioningProgress(); ok {
+			return w.awaitAfterProvisioningSignal(ctx, start, progress, lastErr)
+		}
 		select {
 		case <-ctx.Done():
 			if rec, ok := awaitShimRecordPostDeadlineGrace(w.registry, w.id, w.launch, w.started); ok {
 				return rec, nil
+			}
+			if progress, ok := w.readProvisioningProgress(); ok {
+				return w.awaitAfterProvisioningSignal(ctx, start, progress, lastErr)
 			}
 			return w.awaitWhileProcessLives(ctx, start, lastErr)
 		case <-ticker.C:
@@ -2210,10 +2231,22 @@ type shimDiscoveryWait struct {
 	launch   sessionshim.Launch
 	started  sessionshim.ProcessIdentity
 	process  shimLaunchProcess
-	// liveBound is the TOTAL discovery budget, measured from the start of the
-	// wait, for a launch whose process stays alive — not an extra budget added
-	// on top of the launch clock. See SessionShimConfig.liveDiscoveryTimeout.
+	// liveBound is the TOTAL discovery budget for harness start while the
+	// process stays alive, measured from provisioning completion (or from the
+	// start of the discovery wait when a worker never signals provisioning).
 	liveBound time.Duration
+	// provisioningStallTimeout bounds how long a provisioning worker may go
+	// without advancing its progress timestamp before being abandoned with
+	// errShimProvisioningStalled. Zero derives 2 × liveBound when liveBound > 0.
+	provisioningStallTimeout time.Duration
+	// provisioningMaxTimeout is the overall ceiling on the provisioning phase.
+	// Zero means no separate ceiling beyond the stall timeout.
+	provisioningMaxTimeout time.Duration
+	// onProvisioningProgress, when set, is called whenever matching
+	// provisioning progress is first observed or updated.
+	onProvisioningProgress func(sessionshim.ProvisioningProgress)
+	// now optionally overrides time.Now for deterministic tests.
+	now func() time.Time
 	// probeErrorLogged makes the "could not probe the launched process" warning
 	// once-per-launch rather than once-per-poll. Owned by the single goroutine
 	// running the wait; never read after it returns.
@@ -2229,6 +2262,224 @@ type shimDiscoveryWait struct {
 // wait with no liveness knowledge — has nothing left to stop, and must not be
 // reported as if it did.
 var errShimDiscoveryAbandonedLiveProcess = errors.New("the launched process was still alive at the discovery bound")
+
+// errShimProvisioningStalled classifies a live provisioning worker that
+// stopped sending progress for longer than the provisioning stall timeout.
+// It wraps errShimDiscoveryAbandonedLiveProcess so the abandon path stops and
+// reaps the process group while exposing the distinct cause
+// "provisioning_stalled".
+var errShimProvisioningStalled = fmt.Errorf("provisioning_stalled: %w", errShimDiscoveryAbandonedLiveProcess)
+
+func shimDiscoveryAbortCause(err error) string {
+	if errors.Is(err, errShimProvisioningStalled) {
+		return "provisioning_stalled"
+	}
+	return "discovery_bound_exceeded"
+}
+
+func (w *shimDiscoveryWait) nowTime() time.Time {
+	if w.now != nil {
+		return w.now()
+	}
+	return time.Now()
+}
+
+func (w *shimDiscoveryWait) effectiveProvisioningStallTimeout() time.Duration {
+	if w.provisioningStallTimeout > 0 {
+		return w.provisioningStallTimeout
+	}
+	if w.liveBound > 0 {
+		return shimProvisioningStallFactor * w.liveBound
+	}
+	return 0
+}
+
+func (w *shimDiscoveryWait) readProvisioningProgress() (sessionshim.ProvisioningProgress, bool) {
+	if w.registry == nil || w.launch.ProcessEpoch == 0 {
+		return sessionshim.ProvisioningProgress{}, false
+	}
+	p, ok, err := w.registry.ProvisioningProgress(w.id, w.launch.ProcessEpoch)
+	if err != nil || !ok {
+		return sessionshim.ProvisioningProgress{}, false
+	}
+	if !shimProvisioningMatchesLaunch(p, w.id, w.launch, w.started) {
+		return sessionshim.ProvisioningProgress{}, false
+	}
+	return p, true
+}
+
+func shimProvisioningMatchesLaunch(
+	p sessionshim.ProvisioningProgress,
+	id sessionshim.Identity,
+	launch sessionshim.Launch,
+	started sessionshim.ProcessIdentity,
+) bool {
+	if p.Identity() != id || p.ProcessEpoch != launch.ProcessEpoch {
+		return false
+	}
+	if p.PID > 0 && started.PID > 0 && p.PID != started.PID {
+		return false
+	}
+	if p.ProcessStartedAt > 0 && started.StartedAt > 0 {
+		return p.ProcessIdentity().Matches(started)
+	}
+	return true
+}
+
+func (w *shimDiscoveryWait) notifyProvisioningProgress(p sessionshim.ProvisioningProgress) {
+	if w.onProvisioningProgress != nil {
+		w.onProvisioningProgress(p)
+	}
+}
+
+// awaitAfterProvisioningSignal drives the two-phase discovery wait once the
+// worker has announced it is provisioning:
+//   - Phase 1 (provisioning): bounded by the stall timeout (no progress for N)
+//     and the optional overall provisioning ceiling, not by liveBound.
+//   - Phase 2 (harness start): once the worker signals provisioning complete
+//     (ProvisioningPhaseHarness), liveBound applies measured from completion.
+//
+// Process death ends the wait immediately in either phase, and a matching
+// discovery record adopts immediately in either phase.
+func (w *shimDiscoveryWait) awaitAfterProvisioningSignal(
+	ctx context.Context,
+	launchStart time.Time,
+	initial sessionshim.ProvisioningProgress,
+	lastErr error,
+) (sessionshim.Record, error) {
+	w.notifyProvisioningProgress(initial)
+	if initial.IsComplete() {
+		return w.awaitHarnessStartAfterProvisioning(ctx, launchStart, w.nowTime(), lastErr)
+	}
+
+	provisioningStart := w.nowTime()
+	lastProgressAt := provisioningStart
+	lastSeen := initial
+	stallTimeout := w.effectiveProvisioningStallTimeout()
+	maxTimeout := w.provisioningMaxTimeout
+
+	slog.Info("session shim: worker signalled provisioning; suspending harness discovery bound until provisioning completes",
+		"session", w.id.String(), "pid", w.started.PID,
+		"phase", string(initial.Phase), "stallTimeout", stallTimeout.String())
+
+	ticker := time.NewTicker(shimRecordPollInterval)
+	defer ticker.Stop()
+	for {
+		rec, err := w.registry.Get(w.id)
+		switch {
+		case err == nil && (ctx.Err() == nil || shimDiscoveryRecordMatchesLaunch(rec, w.id, w.launch, w.started)):
+			return rec, nil
+		case err == nil:
+			if w.processIsGone() {
+				return sessionshim.Record{}, w.exitedError(lastErr)
+			}
+			return sessionshim.Record{}, w.abandonedLiveError(launchStart, "a discovery record for a different incarnation")
+		default:
+			lastErr = err
+		}
+
+		if progress, ok := w.readProvisioningProgress(); ok {
+			if progress.UpdatedAtUnixNano > lastSeen.UpdatedAtUnixNano || progress.Phase != lastSeen.Phase {
+				lastSeen = progress
+				lastProgressAt = w.nowTime()
+				w.notifyProvisioningProgress(progress)
+				if progress.IsComplete() {
+					return w.awaitHarnessStartAfterProvisioning(ctx, launchStart, lastProgressAt, lastErr)
+				}
+			}
+		}
+
+		now := w.nowTime()
+		if stallTimeout > 0 && !now.Before(lastProgressAt.Add(stallTimeout)) {
+			if w.processIsGone() {
+				return sessionshim.Record{}, w.exitedError(lastErr)
+			}
+			return sessionshim.Record{}, w.stalledProvisioningError(launchStart, lastSeen, lastProgressAt)
+		}
+		if maxTimeout > 0 && !now.Before(provisioningStart.Add(maxTimeout)) {
+			if w.processIsGone() {
+				return sessionshim.Record{}, w.exitedError(lastErr)
+			}
+			return sessionshim.Record{}, w.abandonedLiveError(launchStart,
+				fmt.Sprintf("provisioning ceiling exceeded after %s (phase: %s)",
+					now.Sub(provisioningStart).Round(time.Millisecond), lastSeen.Phase))
+		}
+
+		<-ticker.C
+		if w.processIsGone() {
+			return sessionshim.Record{}, w.exitedError(lastErr)
+		}
+	}
+}
+
+// awaitHarnessStartAfterProvisioning applies liveBound measured from
+// provisioning completion.
+func (w *shimDiscoveryWait) awaitHarnessStartAfterProvisioning(
+	ctx context.Context,
+	launchStart time.Time,
+	harnessStart time.Time,
+	lastErr error,
+) (sessionshim.Record, error) {
+	if w.liveBound <= 0 {
+		if ctx.Err() != nil {
+			return sessionshim.Record{}, fmt.Errorf("waiting for discovery record after provisioning: %w (last read: %v)", ctx.Err(), lastErr)
+		}
+		<-ctx.Done()
+		if rec, err := w.registry.Get(w.id); err == nil {
+			return rec, nil
+		}
+		return sessionshim.Record{}, fmt.Errorf("waiting for discovery record after provisioning: %w (last read: %v)", ctx.Err(), lastErr)
+	}
+	deadline := harnessStart.Add(w.liveBound)
+	ticker := time.NewTicker(shimRecordPollInterval)
+	defer ticker.Stop()
+	for {
+		rec, err := w.registry.Get(w.id)
+		switch {
+		case err == nil && (ctx.Err() == nil || shimDiscoveryRecordMatchesLaunch(rec, w.id, w.launch, w.started)):
+			return rec, nil
+		case err == nil:
+			if w.processIsGone() {
+				return sessionshim.Record{}, w.exitedError(lastErr)
+			}
+			return sessionshim.Record{}, w.abandonedLiveError(launchStart, "a discovery record for a different incarnation")
+		default:
+			lastErr = err
+		}
+
+		if !w.nowTime().Before(deadline) {
+			if w.processIsGone() {
+				return sessionshim.Record{}, w.exitedError(lastErr)
+			}
+			if w.process == nil {
+				return sessionshim.Record{}, fmt.Errorf("waiting for discovery record after provisioning: timed out after %s (last read: %v)",
+					w.nowTime().Sub(harnessStart).Round(time.Millisecond), lastErr)
+			}
+			return sessionshim.Record{}, w.abandonedLiveError(harnessStart,
+				fmt.Sprintf("after provisioning completed; last read: %v", lastErr))
+		}
+
+		<-ticker.C
+		if w.processIsGone() {
+			return sessionshim.Record{}, w.exitedError(lastErr)
+		}
+	}
+}
+
+func (w *shimDiscoveryWait) stalledProvisioningError(
+	launchStart time.Time,
+	lastProgress sessionshim.ProvisioningProgress,
+	lastProgressAt time.Time,
+) error {
+	stalledFor := w.nowTime().Sub(lastProgressAt).Round(time.Millisecond)
+	elapsed := w.nowTime().Sub(launchStart).Round(time.Millisecond)
+	if w.process == nil {
+		return fmt.Errorf("waiting for discovery record: provisioning_stalled in phase %s (no progress for %s, total %s)",
+			lastProgress.Phase, stalledFor, elapsed)
+	}
+	return fmt.Errorf("waiting for discovery record: %w in phase %s (no progress for %s, total %s)",
+		errShimProvisioningStalled, lastProgress.Phase, stalledFor, elapsed)
+}
 
 // awaitWhileProcessLives is the extended wait: the launch clock has expired and
 // the bounded post-deadline grace poll found nothing, so the only question left
@@ -2246,7 +2497,7 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 	lastErr error,
 ) (sessionshim.Record, error) {
 	deadline := start.Add(w.liveBound)
-	if w.process == nil || w.liveBound <= 0 || !time.Now().Before(deadline) {
+	if w.process == nil || w.liveBound <= 0 || !w.nowTime().Before(deadline) {
 		return sessionshim.Record{}, fmt.Errorf("waiting for discovery record: %w (last read: %v)", ctx.Err(), lastErr)
 	}
 	if w.processIsGone() {
@@ -2258,7 +2509,7 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 	slog.Warn("session shim: still waiting for the discovery record; pid alive "+
 		"(shim-discovery-deadline-2026-09-02)",
 		"session", w.id.String(), "pid", w.started.PID,
-		"launchBoundElapsed", time.Since(start).String(), "liveBound", w.liveBound.String())
+		"launchBoundElapsed", w.nowTime().Sub(start).String(), "liveBound", w.liveBound.String())
 	ticker := time.NewTicker(shimRecordPollInterval)
 	defer ticker.Stop()
 	for {
@@ -2268,7 +2519,7 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 			slog.Warn("session shim: discovery record appeared past the launch timeout while the launched process stayed "+
 				"alive; adopting it rather than failing the accept (shim-discovery-deadline-2026-09-02)",
 				"session", w.id.String(), "pid", rec.PID, "processEpoch", rec.ProcessEpoch,
-				"elapsed", time.Since(start).String())
+				"elapsed", w.nowTime().Sub(start).String())
 			return rec, nil
 		case err == nil:
 			// A record exists but is not this launch's. Waiting longer cannot
@@ -2282,8 +2533,14 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 			return sessionshim.Record{}, w.abandonedLiveError(start, "a discovery record for a different incarnation")
 		default:
 			lastErr = err
+			if progress, ok := w.readProvisioningProgress(); ok {
+				return w.awaitAfterProvisioningSignal(ctx, start, progress, lastErr)
+			}
 		}
-		if !time.Now().Before(deadline) {
+		if !w.nowTime().Before(deadline) {
+			if w.processIsGone() {
+				return sessionshim.Record{}, w.exitedError(lastErr)
+			}
 			return sessionshim.Record{}, w.abandonedLiveError(start, fmt.Sprintf("last read: %v", lastErr))
 		}
 		<-ticker.C
@@ -2498,6 +2755,7 @@ func (d *Daemon) trackLaunchedShim(
 		carrierBoundAtUnixNano: d.shimNow().UnixNano(),
 	}
 	d.shims.mu.Lock()
+	delete(d.shims.provisioning, ctrl.Identity())
 	d.shims.adopted[ctrl.Identity()] = entry
 	d.shims.correlations[shimIncarnationFor(evidence)] = sessionShimAdoptionCorrelation{
 		evidence: evidence,
@@ -4629,6 +4887,18 @@ func (d *Daemon) sessionShimHandles() []SessionHandle {
 	// harnesses too: listing them keeps a pending host from reading as idle.
 	for _, id := range d.pendingSessionShimHoldsNotAdoptedLocked() {
 		out = append(out, d.heldSessionHandleLocked(id))
+	}
+	// Sessions currently provisioning before harness start report their live
+	// provisioning phase and last-progress timestamp on the session list.
+	for id, handle := range d.shims.provisioning {
+		if _, alreadyAdopted := d.shims.adopted[id]; alreadyAdopted {
+			continue
+		}
+		if handle.Provisioning != nil {
+			statusCopy := *handle.Provisioning
+			handle.Provisioning = &statusCopy
+		}
+		out = append(out, handle)
 	}
 	d.shims.mu.RUnlock()
 
