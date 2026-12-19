@@ -206,8 +206,8 @@ func TestSessionMirrorEndpoints_AuthAndCrossSessionIsolation(t *testing.T) {
 	d.mirrorLeases.acquireOverride = store.acquire
 	d.mirrorLeases.mu.Unlock()
 
-	d.sessionDetails.Set(&SessionDetail{SessionID: "sess-a"})
-	d.sessionDetails.Set(&SessionDetail{SessionID: "sess-b"})
+	d.sessionDetails.Set(&SessionDetail{SessionID: "sess-a", Repository: "https://example.test/org/repo.git"})
+	d.sessionDetails.Set(&SessionDetail{SessionID: "sess-b", Repository: "https://example.test/org/other.git"})
 	d.sessionDetails.mu.Lock()
 	d.sessionDetails.readTokens["sess-a"] = "token-a"
 	d.sessionDetails.readTokens["sess-b"] = "token-b"
@@ -298,7 +298,7 @@ func TestSessionMirrorAcquire_DegradesWhenKeeperDisabled(t *testing.T) {
 	})
 	defer cleanup()
 
-	d.sessionDetails.Set(&SessionDetail{SessionID: "sess-disabled"})
+	d.sessionDetails.Set(&SessionDetail{SessionID: "sess-disabled", Repository: "https://example.test/org/repo.git"})
 	reqBody, _ := json.Marshal(mirrorAcquireRequest{Remote: "https://example.test/org/repo.git"})
 	resp, err := http.Post("http://"+srv.Addr()+"/api/daemon/sessions/sess-disabled/mirror/acquire", "application/json", bytes.NewReader(reqBody)) //nolint:noctx // loopback test server
 	if err != nil {
@@ -311,5 +311,65 @@ func TestSessionMirrorAcquire_DegradesWhenKeeperDisabled(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusOK || out.OK {
 		t.Fatalf("disabled keeper mirror/acquire = status %d %+v, want 200 ok=false", resp.StatusCode, out)
+	}
+}
+
+// TestSessionMirrorAcquire_RefusesUnadmittedRemote proves the endpoint only
+// ever passes the daemon's own admitted SessionDetail repository URL to the
+// keeper and refuses any unadmitted or flag-shaped remote in the request body.
+func TestSessionMirrorAcquire_RefusesUnadmittedRemote(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	d, srv, cleanup := mustStartDaemon(t)
+	defer cleanup()
+
+	var seenRemotes []string
+	store := &countingMirrorStore{dir: "/tmp/fake-mirror-admitted", allow: true}
+	d.mirrorLeases.mu.Lock()
+	d.mirrorLeases.acquireOverride = func(ctx context.Context, remote string) (sessionMirrorLease, bool) {
+		seenRemotes = append(seenRemotes, remote)
+		return store.acquire(ctx, remote)
+	}
+	d.mirrorLeases.mu.Unlock()
+
+	const admitted = "https://example.test/org/admitted.git"
+	d.sessionDetails.Set(&SessionDetail{SessionID: "sess-trusted", Repository: admitted})
+
+	for _, bad := range []string{
+		"https://evil.example.test/other/repo.git",
+		"--upload-pack=sh",
+	} {
+		body, _ := json.Marshal(mirrorAcquireRequest{Remote: bad})
+		resp, err := http.Post("http://"+srv.Addr()+"/api/daemon/sessions/sess-trusted/mirror/acquire", "application/json", bytes.NewReader(body)) //nolint:noctx // loopback test server
+		if err != nil {
+			t.Fatalf("POST mirror/acquire(%q): %v", bad, err)
+		}
+		var out mirrorAcquireResponse
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || out.OK {
+			t.Fatalf("unadmitted remote %q returned status %d %+v, want 200 ok=false", bad, resp.StatusCode, out)
+		}
+	}
+	if len(seenRemotes) != 0 {
+		t.Fatalf("keeper acquire invoked for unadmitted remotes: %v", seenRemotes)
+	}
+
+	// Empty remote selects the daemon's admitted repository URL directly.
+	resp, err := http.Post("http://"+srv.Addr()+"/api/daemon/sessions/sess-trusted/mirror/acquire", "application/json", bytes.NewReader([]byte(`{}`))) //nolint:noctx // loopback test server
+	if err != nil {
+		t.Fatalf("POST mirror/acquire(empty): %v", err)
+	}
+	var out mirrorAcquireResponse
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !out.OK {
+		t.Fatalf("admitted empty-body acquire = status %d %+v, want 200 ok=true", resp.StatusCode, out)
+	}
+	if len(seenRemotes) != 1 || seenRemotes[0] != admitted {
+		t.Fatalf("keeper received remotes %v, want [%q]", seenRemotes, admitted)
+	}
+	d.releaseSessionMirrorLeases("sess-trusted")
+	if got := store.active.Load(); got != 0 {
+		t.Fatalf("active leases after release = %d, want 0", got)
 	}
 }

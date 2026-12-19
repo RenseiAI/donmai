@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -244,25 +246,57 @@ func sessionMirrorPath(path string) (sessionID, action string, ok bool) {
 	return "", "", false
 }
 
-func (s *Server) authenticateSessionMirrorRequest(w http.ResponseWriter, r *http.Request, id string) bool {
+func (s *Server) authenticateSessionMirrorRequest(w http.ResponseWriter, r *http.Request, id string) (*SessionDetail, bool) {
 	if local := s.daemon.localRuntime.Load(); local != nil {
-		if _, err := local.authenticate(r.Context(), id, localBearer(r)); err != nil {
+		projection, err := local.authenticate(r.Context(), id, localBearer(r))
+		if err != nil {
 			http.Error(w, "attempt authentication required", http.StatusUnauthorized)
-			return false
+			return nil, false
 		}
-		return true
+		detail, err := local.detail(projection)
+		if err != nil {
+			return nil, true
+		}
+		return detail, true
 	}
 	if !s.sessionDetailAuthenticated(r, id) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing or invalid session credential"})
-		return false
+		return nil, false
 	}
-	return true
+	detail, _ := s.daemon.SessionDetail(id)
+	return detail, true
+}
+
+// selectTrustedMirrorRemote selects the daemon-admitted repository URL from
+// detail that matches requested (or detail.Repository when requested is
+// empty). The returned string always comes from the daemon's own admitted
+// SessionDetail, never from the HTTP request body, preventing a worker from
+// steering the keeper or git toward an unadmitted remote.
+func selectTrustedMirrorRemote(detail *SessionDetail, requested string) (string, bool) {
+	if detail == nil {
+		return "", false
+	}
+	want := strings.TrimSpace(requested)
+	if admitted := strings.TrimSpace(detail.Repository); admitted != "" {
+		if want == "" || want == admitted {
+			return admitted, true
+		}
+	}
+	if detail.RepositoryDeclaration != nil && want != "" {
+		for _, repo := range detail.RepositoryDeclaration.Repositories {
+			if admitted := strings.TrimSpace(repo.Source.Repository); admitted != "" && want == admitted {
+				return admitted, true
+			}
+		}
+	}
+	return "", false
 }
 
 // handleSessionMirrorAcquire handles POST /api/daemon/sessions/<id>/mirror/acquire.
 // On keeper availability it returns {ok:true, leaseId, dir}; on any degradation
-// (keeper disabled, unready, revoked, over budget, or error) it returns
-// 200 OK with {ok:false} so the worker degrades cleanly to a plain clone.
+// (keeper disabled, unready, revoked, over budget, unadmitted remote, or error)
+// it returns 200 OK with {ok:false} so the worker degrades cleanly to a plain
+// clone.
 func (s *Server) handleSessionMirrorAcquire(w http.ResponseWriter, r *http.Request, id string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -272,12 +306,18 @@ func (s *Server) handleSessionMirrorAcquire(w http.ResponseWriter, r *http.Reque
 		http.NotFound(w, r)
 		return
 	}
-	if !s.authenticateSessionMirrorRequest(w, r, id) {
+	detail, authed := s.authenticateSessionMirrorRequest(w, r, id)
+	if !authed {
 		return
 	}
 	var req mirrorAcquireRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		http.Error(w, "invalid body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	trustedRemote, ok := selectTrustedMirrorRemote(detail, req.Remote)
+	if !ok {
+		writeJSON(w, http.StatusOK, mirrorAcquireResponse{OK: false})
 		return
 	}
 	// An initial bare mirror clone can exceed the control server's 30s default
@@ -285,7 +325,7 @@ func (s *Server) handleSessionMirrorAcquire(w http.ResponseWriter, r *http.Reque
 	// request context bound the wait.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 
-	leaseID, dir, ok := s.daemon.acquireSessionMirrorLease(r.Context(), id, req.Remote)
+	leaseID, dir, ok := s.daemon.acquireSessionMirrorLease(r.Context(), id, trustedRemote)
 	if !ok {
 		writeJSON(w, http.StatusOK, mirrorAcquireResponse{OK: false})
 		return
@@ -308,7 +348,7 @@ func (s *Server) handleSessionMirrorRelease(w http.ResponseWriter, r *http.Reque
 		http.NotFound(w, r)
 		return
 	}
-	if !s.authenticateSessionMirrorRequest(w, r, id) {
+	if _, authed := s.authenticateSessionMirrorRequest(w, r, id); !authed {
 		return
 	}
 	var req mirrorReleaseRequest
