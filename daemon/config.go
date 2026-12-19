@@ -747,11 +747,13 @@ type AntigravityHarnessConfig struct {
 	UsageReadIntervalSeconds *int64 `yaml:"usageReadIntervalSeconds,omitempty" json:"usageReadIntervalSeconds,omitempty"`
 }
 
-// RepoKeeperConfig configures the per-host repository keeper. The zero value
-// keeps the keeper disabled: nothing is created under repo-keeper/.
+// RepoKeeperConfig configures the per-host repository keeper. When Enabled is
+// absent (nil), the keeper is enabled by default; set enabled: false to turn
+// it off so nothing is created under repo-keeper/.
 type RepoKeeperConfig struct {
-	// Enabled gates keeper construction. Default off.
-	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Enabled gates keeper construction. Default on (nil means enabled);
+	// explicit false turns the keeper off.
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	// MaxDiskGb caps total mirror disk usage in GiB before budget eviction.
 	// 0 means no limit.
 	MaxDiskGb int64 `yaml:"maxDiskGb,omitempty" json:"maxDiskGb,omitempty"`
@@ -761,6 +763,11 @@ type RepoKeeperConfig struct {
 	// AuthorizationWindowSeconds bounds how long a resolved authorization
 	// is honored. 0 means the keeper default.
 	AuthorizationWindowSeconds int64 `yaml:"authorizationWindowSeconds,omitempty" json:"authorizationWindowSeconds,omitempty"`
+}
+
+// IsEnabled reports the effective setting: on unless explicitly false.
+func (c RepoKeeperConfig) IsEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
 }
 
 // DefaultRepoKeeperFetchIntervalSeconds is the keeper default when
@@ -787,7 +794,7 @@ func (c *Config) EffectiveRepoKeeperSettings() RepoKeeperSettings {
 		authorizationWindow = DefaultRepoKeeperAuthorizationWindowSeconds
 	}
 	return RepoKeeperSettings{
-		Enabled:             cfg.Enabled,
+		Enabled:             cfg.IsEnabled(),
 		MaxBytes:            cfg.MaxDiskGb * 1024 * 1024 * 1024,
 		FetchInterval:       time.Duration(fetchInterval) * time.Second,
 		AuthorizationWindow: time.Duration(authorizationWindow) * time.Second,

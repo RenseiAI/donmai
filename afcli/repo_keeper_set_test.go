@@ -14,12 +14,13 @@ func TestHostSetRepoKeeperKeys(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct{ key, value string }{
+		{"repoKeeper.enabled", "0"},
 		{"repoKeeper.enabled", "1"},
 		{"repoKeeper.maxDiskGb", "5"},
 		{"repoKeeper.fetchIntervalSeconds", "45"},
 		{"repoKeeper.authorizationWindowSeconds", "120"},
 	} {
-		t.Run(tc.key, func(t *testing.T) {
+		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
 			t.Parallel()
 			mock := &mockDaemon{setCapResp: &afclient.SetCapacityResponse{OK: true, Key: tc.key, Value: tc.value, Message: "persisted"}}
 			tmpDir := t.TempDir()
@@ -36,8 +37,9 @@ func TestHostSetRepoKeeperKeys(t *testing.T) {
 			}
 			switch tc.key {
 			case "repoKeeper.enabled":
-				if !cfg.RepoKeeper.Enabled {
-					t.Errorf("repoKeeper.enabled not persisted")
+				want := tc.value == "1"
+				if cfg.RepoKeeper.Enabled == nil || *cfg.RepoKeeper.Enabled != want {
+					t.Errorf("repoKeeper.enabled = %v, want explicit %v", cfg.RepoKeeper.Enabled, want)
 				}
 			case "repoKeeper.maxDiskGb":
 				if cfg.RepoKeeper.MaxDiskGb != 5 {
@@ -62,9 +64,13 @@ func TestApplyRepoKeeperSet(t *testing.T) {
 	t.Parallel()
 
 	cfg := &afclient.DaemonYAML{}
+	applyRepoKeeperSet(cfg, "repoKeeper.enabled", 0)
+	if cfg.RepoKeeper.Enabled == nil || *cfg.RepoKeeper.Enabled {
+		t.Error("enabled=0 not applied as explicit false")
+	}
 	applyRepoKeeperSet(cfg, "repoKeeper.enabled", 1)
-	if !cfg.RepoKeeper.Enabled {
-		t.Error("enabled not applied")
+	if cfg.RepoKeeper.Enabled == nil || !*cfg.RepoKeeper.Enabled {
+		t.Error("enabled=1 not applied as explicit true")
 	}
 	if cfg.Capacity.MaxConcurrentSessions != 0 {
 		t.Errorf("enabled leaked into capacity: %+v", cfg.Capacity)

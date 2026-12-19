@@ -109,11 +109,12 @@ type SessionState string
 
 // Session state constants.
 const (
-	SessionStarting   SessionState = "starting"
-	SessionRunning    SessionState = "running"
-	SessionCompleted  SessionState = "completed"
-	SessionFailed     SessionState = "failed"
-	SessionTerminated SessionState = "terminated"
+	SessionStarting     SessionState = "starting"
+	SessionProvisioning SessionState = "provisioning"
+	SessionRunning      SessionState = "running"
+	SessionCompleted    SessionState = "completed"
+	SessionFailed       SessionState = "failed"
+	SessionTerminated   SessionState = "terminated"
 )
 
 // interactiveRunMode is the SessionSpec.Mode value for a PTY-hosted interactive
@@ -285,6 +286,14 @@ type SessionSeatBudget struct {
 	Detail   string `json:"detail,omitempty"`
 }
 
+// SessionProvisioningStatus reports live pre-harness provisioning progress for
+// a session whose worker is cloning, installing toolchains, or fetching
+// dependencies before starting the harness.
+type SessionProvisioningStatus struct {
+	Phase          string `json:"phase"`
+	LastProgressAt string `json:"lastProgressAt"`
+}
+
 // SessionHandle is the daemon-side handle for an in-flight session.
 //
 // Wire shape (camelCase JSON) returned by GET /api/daemon/sessions. The
@@ -307,10 +316,11 @@ type SessionHandle struct {
 	AgentCardID   string `json:"agentCardId,omitempty"`
 	AgentCardName string `json:"agentCardName,omitempty"`
 
-	SessionID  string       `json:"sessionId"`
-	PID        int          `json:"pid"`
-	AcceptedAt string       `json:"acceptedAt"`
-	State      SessionState `json:"state"`
+	SessionID    string                     `json:"sessionId"`
+	PID          int                        `json:"pid"`
+	AcceptedAt   string                     `json:"acceptedAt"`
+	State        SessionState               `json:"state"`
+	Provisioning *SessionProvisioningStatus `json:"provisioning,omitempty"`
 
 	// Held marks a released session a starting successor daemon is keeping
 	// alive while it waits for authority to adopt it. A held session has no

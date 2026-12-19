@@ -58,11 +58,37 @@ type shimLaunchProcess interface {
 // failure shape it does not cover.
 const shimLiveDiscoveryExtensionFactor = 4
 
+// shimProvisioningStallFactor derives the default provisioning stall timeout
+// from the live discovery bound: 2 × liveDiscoveryTimeout(), which is 240s at
+// the shipped 30s launch timeout (120s live discovery bound).
+const shimProvisioningStallFactor = 2
+
+// defaultShimProvisioningMaxTimeout is the default overall ceiling on the
+// provisioning phase while progress continues to arrive.
+const defaultShimProvisioningMaxTimeout = 30 * time.Minute
+
 // liveDiscoveryTimeout is the TOTAL discovery budget for a launch whose process
 // stays alive, measured from the start of the discovery wait — not an extra
 // budget added after launchTimeout() expires.
 func (c SessionShimConfig) liveDiscoveryTimeout() time.Duration {
 	return shimLiveDiscoveryExtensionFactor * c.launchTimeout()
+}
+
+// provisioningStallTimeout returns how long a provisioning worker may go
+// without sending a progress update before being abandoned as stalled.
+func (c SessionShimConfig) provisioningStallTimeout() time.Duration {
+	if c.ProvisioningStallTimeout > 0 {
+		return c.ProvisioningStallTimeout
+	}
+	return shimProvisioningStallFactor * c.liveDiscoveryTimeout()
+}
+
+// provisioningMaxTimeout returns the overall ceiling on provisioning duration.
+func (c SessionShimConfig) provisioningMaxTimeout() time.Duration {
+	if c.ProvisioningMaxTimeout > 0 {
+		return c.ProvisioningMaxTimeout
+	}
+	return defaultShimProvisioningMaxTimeout
 }
 
 // shimLaunchProcessControl resolves the control for a freshly launched process,
@@ -170,13 +196,14 @@ func (d *Daemon) stopAbandonedShimLaunch(
 	if process == nil {
 		return
 	}
+	cause := shimDiscoveryAbortCause(causeErr)
 	if err := process.StopAndReap(); err != nil {
 		slog.Error("session shim: could not stop the worker this launch abandoned; it may keep running un-adopted "+
 			"(shim-discovery-deadline-2026-09-02)",
-			"session", id.String(), "pid", started.PID, "discoveryError", causeErr, "error", err)
+			"session", id.String(), "pid", started.PID, "cause", cause, "discoveryError", causeErr, "error", err)
 		return
 	}
 	slog.Warn("session shim: stopped and reaped the worker this launch abandoned, so the aborted spawn is true about this host "+
 		"(shim-discovery-deadline-2026-09-02)",
-		"session", id.String(), "pid", started.PID, "discoveryError", causeErr)
+		"session", id.String(), "pid", started.PID, "cause", cause, "discoveryError", causeErr)
 }

@@ -632,6 +632,11 @@ type Daemon struct {
 	// clone while it is nil, disabled, or still reconciling.
 	repoKeeper *RepoKeeper
 
+	// mirrorLeases tracks active repoKeeper mirror leases acquired by workers
+	// via the localhost mirror-lease endpoints, guaranteeing every lease is
+	// released when its launch or session ends.
+	mirrorLeases sessionMirrorLeaseRegistry
+
 	// quota is the subscription quota-snapshot cache behind the
 	// heartbeat quota field: one entry per signed-in account. Probes
 	// fire at most every 5 minutes per provider; failed probes keep
@@ -1146,6 +1151,10 @@ func (d *Daemon) Config() *Config {
 	if s := c.Harness.Antigravity.UsageReadIntervalSeconds; s != nil {
 		seconds := *s
 		c.Harness.Antigravity.UsageReadIntervalSeconds = &seconds
+	}
+	if e := c.RepoKeeper.Enabled; e != nil {
+		enabled := *e
+		c.RepoKeeper.Enabled = &enabled
 	}
 	return &c
 }
@@ -2134,6 +2143,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	d.spawner.On(func(ev SessionEvent) {
 		if ev.Kind == SessionEventEnded {
 			d.spawner.CleanupSessionTmpDir(ev.Spec.SessionID)
+			d.releaseSessionMirrorLeases(ev.Spec.SessionID)
 		}
 	})
 	// Retain the session's harness conversation and delete its declared
@@ -3151,6 +3161,10 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	if gw != nil {
 		_ = gw.Stop(ctx)
 	}
+	// Release any remaining worker mirror leases before closing the keeper
+	// store so no lease outlives daemon shutdown.
+	d.releaseAllSessionMirrorLeases()
+
 	// Release the keeper's store root handle. Outstanding leases stay
 	// valid until their own Release; no new Acquire can arrive after
 	// the state below publishes Stopped.
@@ -3805,6 +3819,9 @@ func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, per
 		}
 		if configReserved && !configLeaseTransferred && d.preflightConfigs != nil {
 			d.preflightConfigs.cleanupIfOwner(spec.SessionID, configGeneration)
+		}
+		if !detailTransferred {
+			d.releaseSessionMirrorLeases(spec.SessionID)
 		}
 	}()
 	if d.sessionShimReadinessWithdrawn.Load() {

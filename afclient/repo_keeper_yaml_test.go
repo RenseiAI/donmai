@@ -25,7 +25,7 @@ func TestRepoKeeperYAML_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDaemonYAML: %v", err)
 	}
-	if !cfg.RepoKeeper.Enabled || cfg.RepoKeeper.MaxDiskGb != 5 ||
+	if cfg.RepoKeeper.Enabled == nil || !*cfg.RepoKeeper.Enabled || cfg.RepoKeeper.MaxDiskGb != 5 ||
 		cfg.RepoKeeper.FetchIntervalSeconds != 45 || cfg.RepoKeeper.AuthorizationWindowSeconds != 120 {
 		t.Fatalf("repoKeeper = %+v, want the seeded values", cfg.RepoKeeper)
 	}
@@ -36,8 +36,76 @@ func TestRepoKeeperYAML_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDaemonYAML(reload): %v", err)
 	}
-	if reloaded.RepoKeeper != cfg.RepoKeeper {
+	if reloaded.RepoKeeper.Enabled == nil || *reloaded.RepoKeeper.Enabled != *cfg.RepoKeeper.Enabled ||
+		reloaded.RepoKeeper.MaxDiskGb != cfg.RepoKeeper.MaxDiskGb ||
+		reloaded.RepoKeeper.FetchIntervalSeconds != cfg.RepoKeeper.FetchIntervalSeconds ||
+		reloaded.RepoKeeper.AuthorizationWindowSeconds != cfg.RepoKeeper.AuthorizationWindowSeconds {
 		t.Errorf("reload repoKeeper = %+v, want %+v", reloaded.RepoKeeper, cfg.RepoKeeper)
+	}
+}
+
+// TestRepoKeeperYAML_DefaultAndExplicitFalseSurvivesRewrite proves that an
+// omitted repoKeeper block defaults to enabled, while an explicit
+// enabled: false disables it and survives WriteDaemonYAML rewrites.
+func TestRepoKeeperYAML_DefaultAndExplicitFalseSurvivesRewrite(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		yaml        string
+		wantEnabled bool
+		wantNil     bool
+	}{
+		{
+			name:        "unset defaults to enabled",
+			yaml:        "machine:\n    id: keeper-default\ncapacity:\n    maxConcurrentSessions: 2\n",
+			wantEnabled: true,
+			wantNil:     true,
+		},
+		{
+			name:        "explicit false disables and survives rewrite",
+			yaml:        "machine:\n    id: keeper-off\ncapacity:\n    maxConcurrentSessions: 2\nrepoKeeper:\n    enabled: false\n",
+			wantEnabled: false,
+			wantNil:     false,
+		},
+		{
+			name:        "explicit true enables and survives rewrite",
+			yaml:        "machine:\n    id: keeper-on\ncapacity:\n    maxConcurrentSessions: 2\nrepoKeeper:\n    enabled: true\n",
+			wantEnabled: true,
+			wantNil:     false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "daemon.yaml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			cfg, err := ReadDaemonYAML(path)
+			if err != nil {
+				t.Fatalf("ReadDaemonYAML: %v", err)
+			}
+			if cfg.RepoKeeper.IsEnabled() != tc.wantEnabled {
+				t.Fatalf("IsEnabled() = %v, want %v", cfg.RepoKeeper.IsEnabled(), tc.wantEnabled)
+			}
+			if (cfg.RepoKeeper.Enabled == nil) != tc.wantNil {
+				t.Fatalf("Enabled == nil is %v, want %v", cfg.RepoKeeper.Enabled == nil, tc.wantNil)
+			}
+			if err := WriteDaemonYAML(path, cfg); err != nil {
+				t.Fatalf("WriteDaemonYAML: %v", err)
+			}
+			reloaded, err := ReadDaemonYAML(path)
+			if err != nil {
+				t.Fatalf("ReadDaemonYAML(reload): %v", err)
+			}
+			if reloaded.RepoKeeper.IsEnabled() != tc.wantEnabled {
+				t.Fatalf("reloaded IsEnabled() = %v, want %v", reloaded.RepoKeeper.IsEnabled(), tc.wantEnabled)
+			}
+			if (reloaded.RepoKeeper.Enabled == nil) != tc.wantNil {
+				t.Fatalf("reloaded Enabled == nil is %v, want %v", reloaded.RepoKeeper.Enabled == nil, tc.wantNil)
+			}
+		})
 	}
 }
 
@@ -92,6 +160,7 @@ func TestWriteDaemonYAMLWithCapacity_RepoKeeperKeys(t *testing.T) {
 		key   string
 		value int
 	}{
+		{"repoKeeper.enabled", 0},
 		{"repoKeeper.enabled", 1},
 		{"repoKeeper.maxDiskGb", 5},
 		{"repoKeeper.fetchIntervalSeconds", 45},
@@ -119,22 +188,19 @@ func TestWriteDaemonYAMLWithCapacity_RepoKeeperKeys(t *testing.T) {
 				t.Errorf("capacity.maxConcurrentSessions = %d, want 2 (undisturbed)", reloaded.Capacity.MaxConcurrentSessions)
 			}
 			var got int64
-			var enabled bool
 			switch tc.key {
 			case "repoKeeper.enabled":
-				enabled = reloaded.RepoKeeper.Enabled
+				want := tc.value != 0
+				if reloaded.RepoKeeper.Enabled == nil || *reloaded.RepoKeeper.Enabled != want {
+					t.Errorf("repoKeeper.enabled = %v, want explicit %v", reloaded.RepoKeeper.Enabled, want)
+				}
+				return
 			case "repoKeeper.maxDiskGb":
 				got = reloaded.RepoKeeper.MaxDiskGb
 			case "repoKeeper.fetchIntervalSeconds":
 				got = reloaded.RepoKeeper.FetchIntervalSeconds
 			case "repoKeeper.authorizationWindowSeconds":
 				got = reloaded.RepoKeeper.AuthorizationWindowSeconds
-			}
-			if tc.key == "repoKeeper.enabled" {
-				if !enabled {
-					t.Errorf("repoKeeper.enabled not set by %s=%d", tc.key, tc.value)
-				}
-				return
 			}
 			if got != int64(tc.value) {
 				t.Errorf("%s = %d, want %d", tc.key, got, tc.value)
