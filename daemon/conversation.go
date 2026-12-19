@@ -1060,6 +1060,128 @@ func (d *Daemon) recordHarnessStateRetention(spec SessionSpec) {
 	}
 }
 
+// recordLaunchReceipt persists a minimal, credential-free launch identity
+// receipt and state locator for an admitted session (direct-owned or
+// shim-owned) so future orphaned transcripts remain provable if record.json
+// is absent. Write failures are logged and never abort a session launch.
+func (d *Daemon) recordLaunchReceipt(spec SessionSpec, detail *SessionDetail, handle *SessionHandle) {
+	store := d.conversationStore()
+	if store == nil || spec.SessionID == "" {
+		return
+	}
+	harness := spec.Harness
+	if harness == "" && detail != nil {
+		harness = detail.Harness
+		if harness == "" && detail.ModelProfile != nil {
+			harness = detail.ModelProfile.Harness
+		}
+		if harness == "" && detail.ResolvedProfile != nil {
+			harness = detail.ResolvedProfile.Harness
+		}
+	}
+	if harness == "" && handle != nil {
+		harness = handle.Harness
+	}
+	harness = conversation.NormalizeHarness(harness)
+	if harness == "" {
+		return
+	}
+
+	orgID := strings.TrimSpace(spec.OrganizationID)
+	if detail != nil && strings.TrimSpace(detail.OrganizationID) != "" {
+		orgID = strings.TrimSpace(detail.OrganizationID)
+	}
+
+	cwd := ""
+	if handle != nil {
+		cwd = strings.TrimSpace(handle.WorktreePath)
+	}
+	if cwd == "" && d.spawner != nil && d.spawner.opts.WorktreeParentDir != "" {
+		if layout, err := sessionWorkareaLayout(d.spawner.opts.WorktreeParentDir, spec); err == nil {
+			cwd = strings.TrimSpace(layout.Repository.String())
+		}
+	}
+	if cwd != "" {
+		if filepath.IsAbs(cwd) {
+			cwd = filepath.Clean(cwd)
+		} else {
+			cwd = ""
+		}
+	}
+
+	var branch string
+	switch {
+	case detail != nil && strings.TrimSpace(detail.Branch) != "":
+		branch = strings.TrimSpace(detail.Branch)
+	case detail != nil && strings.TrimSpace(detail.Ref) != "":
+		branch = strings.TrimSpace(detail.Ref)
+	default:
+		branch = strings.TrimSpace(spec.Ref)
+	}
+
+	var locator conversation.LaunchLocator
+	switch harness {
+	case conversation.HarnessClaude:
+		if cwd != "" {
+			locator.ClaudeProjectDir = conversation.ClaudeProjectDirName(cwd)
+		}
+		locator.ClaudeConfigDir = claudeLaunchConfigDir(spec.Env)
+	case conversation.HarnessCodex:
+		switch {
+		case detail != nil && detail.ResumeKey != nil && filepath.IsAbs(strings.TrimSpace(detail.ResumeKey.CodexHome)):
+			locator.CodexHome = filepath.Clean(strings.TrimSpace(detail.ResumeKey.CodexHome))
+		case spec.Resume != nil && spec.Resume.Adopt != nil && filepath.IsAbs(strings.TrimSpace(spec.Resume.Adopt.CodexHome)):
+			locator.CodexHome = filepath.Clean(strings.TrimSpace(spec.Resume.Adopt.CodexHome))
+		case filepath.IsAbs(strings.TrimSpace(spec.Env["CODEX_HOME"])):
+			locator.CodexHome = filepath.Clean(strings.TrimSpace(spec.Env["CODEX_HOME"]))
+		}
+	}
+
+	launchedAt := time.Now().UTC()
+	if handle != nil && handle.AcceptedAt != "" {
+		if parsed, err := time.Parse(time.RFC3339, handle.AcceptedAt); err == nil {
+			launchedAt = parsed.UTC()
+		}
+	}
+
+	retentionDays := cloneDays(spec.HarnessStateRetentionDays)
+	if retentionDays == nil && spec.Resume != nil && spec.Resume.RetentionDays != nil {
+		retentionDays = cloneDays(spec.Resume.RetentionDays)
+	} else if retentionDays == nil && detail != nil && detail.Resume != nil && detail.Resume.RetentionDays != nil {
+		retentionDays = cloneDays(detail.Resume.RetentionDays)
+	}
+
+	receipt := conversation.LaunchReceipt{
+		Version:        conversation.LaunchReceiptVersion,
+		SessionID:      spec.SessionID,
+		OrganizationID: orgID,
+		Harness:        harness,
+		Credential:     d.hostCredential(harness, spec.Env),
+		Cwd:            cwd,
+		Branch:         branch,
+		Locator:        locator,
+		LaunchedAt:     launchedAt,
+		RetentionDays:  retentionDays,
+	}
+	if err := store.WriteLaunchReceipt(receipt); err != nil {
+		slog.Warn("daemon: launch receipt not recorded", "session_id", spec.SessionID, "err", err) //nolint:gosec // G706: structured slog handler escapes values.
+	}
+}
+
+// claudeLaunchConfigDir returns the cleaned absolute Claude config directory
+// the launched session will read, or "" when none resolves.
+func claudeLaunchConfigDir(env map[string]string) string {
+	for _, candidate := range []string{env["CLAUDE_CONFIG_DIR"], os.Getenv("CLAUDE_CONFIG_DIR")} {
+		if dir := strings.TrimSpace(candidate); dir != "" && filepath.IsAbs(dir) {
+			return filepath.Clean(dir)
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+		return filepath.Join(filepath.Clean(home), ".claude")
+	}
+	return ""
+}
+
 // errClaimTargetsAnotherHost releases a claim pinned to another host.
 var errClaimTargetsAnotherHost = errors.New("claim targets another worker host")
 
