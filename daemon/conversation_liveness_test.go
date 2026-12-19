@@ -114,8 +114,21 @@ func TestRestartKilledInteractiveSessionIsProvenDead(t *testing.T) {
 			}
 			if tc.wantWhy == "" {
 				rec, _, _ := d.conversationStore().Get("pred")
+				if rec.Ended() {
+					t.Errorf("dry-run preflight mutated proven-dead record: %+v", rec)
+				}
+				d.opts.conversationHostCredential = func(string, map[string]string) conversation.Credential { return login }
+				detail := &SessionDetail{SessionID: "succ", Mode: "interactive"}
+				if _, err := d.admitResume(SessionSpec{
+					SessionID: "succ",
+					Harness:   conversation.HarnessCodex,
+					Resume:    &ResumeDirective{PredecessorSessionID: "pred", Mode: tc.mode},
+				}, detail); err != nil {
+					t.Fatalf("admitResume: %v", err)
+				}
+				rec, _, _ = d.conversationStore().Get("pred")
 				if rec.EndStatus != conversation.EndStatusFailed {
-					t.Errorf("proven-dead record = %+v, want closed as failed", rec)
+					t.Errorf("proven-dead record after claim = %+v, want closed as failed", rec)
 				}
 			}
 		})

@@ -16,6 +16,10 @@ import (
 // projectFunc mirrors newAgentCmd and scopes `session list` results to
 // a project when non-nil and returning a non-empty value.
 func newSessionCmd(ds func() afclient.DataSource, projectFunc func() string) *cobra.Command {
+	return newSessionCmdWithOrg(ds, projectFunc, nil)
+}
+
+func newSessionCmdWithOrg(ds func() afclient.DataSource, projectFunc func() string, orgFunc func() string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:          "session",
 		Short:        "Inspect and control agent sessions",
@@ -49,6 +53,7 @@ func newSessionCmd(ds func() afclient.DataSource, projectFunc func() string) *co
 	cmd.AddCommand(promptSub)
 	cmd.AddCommand(newSessionStreamCmd(ds))
 	cmd.AddCommand(newSessionResumeCmd(defaultSessionResumeClient))
+	cmd.AddCommand(newSessionDiagnoseCmd(orgFunc))
 
 	return cmd
 }

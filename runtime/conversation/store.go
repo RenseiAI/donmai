@@ -19,14 +19,50 @@ const (
 	// retainedDirName holds the retained copy of a session's conversation.
 	retainedDirName = "state"
 	// stagedDirName holds the copy a successor resumes from.
-	stagedDirName = "staged"
-	dirMode       = 0o700
-	fileMode      = 0o600
+	stagedDirName  = "staged"
+	dirMode        = 0o700
+	fileMode       = 0o600
+	maxRecordBytes = 1 << 20
 )
 
 // ErrInvalidSessionID refuses a session id that is not a plain path
 // segment.
 var ErrInvalidSessionID = errors.New("conversation: invalid session id")
+
+// ErrRecordCorrupt reports a conversation record file whose contents cannot
+// be decoded or lack required fields.
+var ErrRecordCorrupt = errors.New("conversation: corrupt record")
+
+// ErrRecordUnreadable reports a conversation record file that exists on
+// disk (or whose directory cannot be inspected) but cannot be safely read
+// (for example permission denied, non-regular file, or symlink).
+var ErrRecordUnreadable = errors.New("conversation: unreadable record")
+
+// RecordState classifies the state of a session's durable record on disk.
+type RecordState string
+
+// Durable record classification states returned by Store.Inspect.
+const (
+	RecordStateAbsent     RecordState = "absent"
+	RecordStateValid      RecordState = "valid"
+	RecordStateCorrupt    RecordState = "corrupt"
+	RecordStateUnreadable RecordState = "unreadable"
+	RecordStateExpired    RecordState = "expired"
+)
+
+// FinalizeOptions controls how a conversation record is closed and retained.
+type FinalizeOptions struct {
+	Status string
+	Reason string
+	// EndedAt is the original session end time. When zero, time.Now() is used.
+	EndedAt time.Time
+	// Retention is the configured retention period applied from EndedAt.
+	Retention time.Duration
+	// RetainUntil, when non-zero, imposes an upper bound on the retention
+	// deadline: the stricter (earlier) of EndedAt+Retention and RetainUntil
+	// is kept so clocks are never restarted forward.
+	RetainUntil time.Time
+}
 
 // Store keeps one directory per session under root:
 //
@@ -74,21 +110,62 @@ func (s *Store) Get(id string) (Record, bool, error) {
 	return s.getLocked(id)
 }
 
+// Inspect reads and classifies a session's durable record at now,
+// distinguishing absent, valid, expired, corrupt, and unreadable records
+// without mutating disk state.
+func (s *Store) Inspect(id string, now time.Time) (Record, RecordState, error) {
+	rec, found, err := s.Get(id)
+	switch {
+	case errors.Is(err, ErrRecordCorrupt):
+		return Record{}, RecordStateCorrupt, err
+	case errors.Is(err, ErrRecordUnreadable), errors.Is(err, ErrInvalidSessionID), err != nil:
+		return Record{}, RecordStateUnreadable, err
+	case !found:
+		return Record{}, RecordStateAbsent, nil
+	case rec.Expired(now):
+		return rec, RecordStateExpired, nil
+	default:
+		return rec, RecordStateValid, nil
+	}
+}
+
 func (s *Store) getLocked(id string) (Record, bool, error) {
 	dir, err := s.sessionDir(id)
 	if err != nil {
 		return Record{}, false, err
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, recordFileName)) //nolint:gosec // G304: dir is this store's own root joined with a validated session id.
+	path := filepath.Join(dir, recordFileName)
+	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return Record{}, false, nil
 	}
 	if err != nil {
-		return Record{}, false, fmt.Errorf("conversation: read record: %w", err)
+		return Record{}, false, fmt.Errorf("%w: stat record: %w", ErrRecordUnreadable, err)
+	}
+	if !info.Mode().IsRegular() {
+		return Record{}, false, fmt.Errorf("%w: record is not a regular file", ErrRecordUnreadable)
+	}
+	if info.Size() > maxRecordBytes {
+		return Record{}, false, fmt.Errorf("%w: record exceeds %d bytes", ErrRecordCorrupt, maxRecordBytes)
+	}
+	f, err := os.Open(path) //nolint:gosec // G304: dir is this store's own root joined with a validated session id.
+	if err != nil {
+		return Record{}, false, fmt.Errorf("%w: open record: %w", ErrRecordUnreadable, err)
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(f, maxRecordBytes+1))
+	cerr := f.Close()
+	if err := errors.Join(rerr, cerr); err != nil {
+		return Record{}, false, fmt.Errorf("%w: read record: %w", ErrRecordUnreadable, err)
+	}
+	if len(raw) > maxRecordBytes {
+		return Record{}, false, fmt.Errorf("%w: record exceeds %d bytes", ErrRecordCorrupt, maxRecordBytes)
 	}
 	var rec Record
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return Record{}, false, fmt.Errorf("conversation: decode record: %w", err)
+		return Record{}, false, fmt.Errorf("%w: decode record: %w", ErrRecordCorrupt, err)
+	}
+	if strings.TrimSpace(rec.SessionID) == "" || strings.TrimSpace(rec.Harness) == "" || strings.TrimSpace(rec.ConversationID) == "" {
+		return Record{}, false, fmt.Errorf("%w: record missing required fields", ErrRecordCorrupt)
 	}
 	return rec, true, nil
 }
@@ -152,10 +229,24 @@ func (s *Store) Capture(id string, c Capture, now time.Time) (Record, error) {
 
 // Finalize closes a session's record: it copies the harness conversation
 // into retention, deletes the declared credential files from the harness
-// state location, and stamps the end and the retention deadline. It is
-// idempotent: a record that already ended is returned unchanged. A session
-// with no record has nothing to retain and returns found=false.
+// state location only after retention succeeds, and stamps the end and the
+// retention deadline. It is idempotent: a record that already ended is
+// returned unchanged. A session with no record has nothing to retain and
+// returns found=false.
 func (s *Store) Finalize(id, status, reason string, now time.Time, retention time.Duration) (Record, bool, error) {
+	return s.FinalizeWith(id, FinalizeOptions{
+		Status:    status,
+		Reason:    reason,
+		EndedAt:   now,
+		Retention: retention,
+	})
+}
+
+// FinalizeWith closes a session's record using explicit end time and
+// stricter expiry options. If copying conversation files into retention
+// fails, declared credential files are NOT deleted and the record is NOT
+// marked ended, preserving both the transcript and account proof for retry.
+func (s *Store) FinalizeWith(id string, opts FinalizeOptions) (Record, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, found, err := s.getLocked(id)
@@ -165,13 +256,10 @@ func (s *Store) Finalize(id, status, reason string, now time.Time, retention tim
 	if rec.Ended() {
 		return rec, true, nil
 	}
-	retained, rerr := s.retainLocked(rec)
-	rec.RetainedFiles = retained
-	rec.Retained = retained > 0
 	// A record that names no account yet (an adopted or pre-ship home)
 	// takes it from the login file in its own state location, and that is
-	// recorded durably BEFORE the file is deleted: once it is gone the
-	// account can never be proven again.
+	// recorded durably BEFORE anything deletes credentials: once deleted
+	// the account can never be proven again.
 	if !rec.Credential.Known() && len(rec.CredentialFiles) > 0 {
 		if cred := StateCredential(rec.Capture); cred.Known() {
 			rec.Credential = cred
@@ -180,44 +268,127 @@ func (s *Store) Finalize(id, status, reason string, now time.Time, retention tim
 			}
 		}
 	}
-	// Credentials go whether or not the copy succeeded: a credential is
-	// never kept for the sake of a conversation.
+	retained, rerr := s.retainLocked(rec)
+	if rerr != nil {
+		// Never delete credential files or seal the record when copying
+		// state failed: the source transcript and its credential proof must
+		// survive for a retry.
+		return rec, true, rerr
+	}
+	rec.RetainedFiles = retained
+	rec.Retained = retained > 0
 	deleted, derr := deleteCredentialFiles(rec.Capture)
 	rec.CredentialsDeleted = deleted
-	end := now
-	until := now.Add(retention)
-	rec.EndedAt, rec.EndStatus, rec.EndReason, rec.RetainUntil = &end, status, reason, &until
+	end := opts.EndedAt
+	if end.IsZero() {
+		end = time.Now()
+	}
+	until := end.Add(opts.Retention)
+	if !opts.RetainUntil.IsZero() && opts.RetainUntil.Before(until) {
+		until = opts.RetainUntil
+	}
+	if rec.RetainUntil != nil && rec.RetainUntil.Before(until) {
+		until = *rec.RetainUntil
+	}
+	rec.EndedAt, rec.EndStatus, rec.EndReason, rec.RetainUntil = &end, opts.Status, opts.Reason, &until
 	if err := s.putLocked(rec); err != nil {
 		return rec, true, err
 	}
-	return rec, true, errors.Join(rerr, derr)
+	return rec, true, derr
 }
 
 // retainLocked copies the conversation named by rec into the session's
-// retention directory and reports how many files it copied.
+// retention directory atomically via a temporary sibling directory, so a
+// mid-copy failure or crash never leaves partial state or destroys a prior
+// retained copy.
 func (s *Store) retainLocked(rec Record) (int, error) {
+	dir, err := s.sessionDir(rec.SessionID)
+	if err != nil {
+		return 0, err
+	}
 	dst, err := s.RetainedPath(rec.SessionID)
 	if err != nil {
 		return 0, err
 	}
-	if err := os.RemoveAll(dst); err != nil {
-		return 0, fmt.Errorf("conversation: reset retained copy: %w", err)
+	if err := os.MkdirAll(dir, dirMode); err != nil {
+		return 0, fmt.Errorf("conversation: create session dir: %w", err)
 	}
 	files, err := conversationFiles(rec.Capture)
 	if err != nil {
 		return 0, err
 	}
+	tmpDir, err := os.MkdirTemp(dir, ".state-tmp-*")
+	if err != nil {
+		return 0, fmt.Errorf("conversation: create temp retained dir: %w", err)
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
 	copied := 0
 	for _, f := range files {
-		if err := copyFile(f.src, filepath.Join(dst, f.rel)); err != nil {
-			return copied, err
+		if err := copyFile(f.src, filepath.Join(tmpDir, f.rel)); err != nil {
+			return 0, err
 		}
 		copied++
+	}
+	// Swap into place safely: move any previous retained dir aside first so
+	// a failure renaming tmpDir into dst restores the previous copy.
+	var backup string
+	if _, err := os.Lstat(dst); err == nil {
+		backup = dst + ".old"
+		_ = os.RemoveAll(backup)
+		if err := os.Rename(dst, backup); err != nil {
+			return 0, fmt.Errorf("conversation: rotate previous retained copy: %w", err)
+		}
+	}
+	if err := os.Rename(tmpDir, dst); err != nil {
+		if backup != "" {
+			_ = os.Rename(backup, dst)
+		}
+		return 0, fmt.Errorf("conversation: publish retained copy: %w", err)
+	}
+	cleanupTmp = false
+	if backup != "" {
+		_ = os.RemoveAll(backup)
 	}
 	return copied, nil
 }
 
 type stateFile struct{ src, rel string }
+
+// forbiddenRetainedFiles are raw credential/login filenames that must never
+// enter a retained conversation copy even if omitted from CredentialFiles.
+var forbiddenRetainedFiles = map[string]bool{
+	CodexLoginFile:                true,
+	"mcp-gateway-fallback-bearer": true,
+	claudeAccountFile:             true,
+	".credentials.json":           true,
+}
+
+// CaptureReadable reports whether at least one regular, readable
+// conversation file named by c currently exists on disk. It performs zero
+// writes and is used by read-only previews of unended proven-dead records.
+func CaptureReadable(c Capture) bool {
+	files, err := conversationFiles(c)
+	if err != nil || len(files) == 0 {
+		return false
+	}
+	for _, f := range files {
+		info, err := os.Lstat(f.src)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		file, err := os.Open(f.src) //nolint:gosec // G304: verified regular file inside capture state path.
+		if err == nil {
+			_ = file.Close()
+			return true
+		}
+	}
+	return false
+}
 
 // conversationFiles lists the harness files that make up the conversation,
 // each with its path relative to the retained copy's root. The retained
@@ -226,9 +397,15 @@ type stateFile struct{ src, rel string }
 func conversationFiles(c Capture) ([]stateFile, error) {
 	var out []stateFile
 	add := func(path string) error {
+		if forbiddenRetainedFiles[filepath.Base(path)] {
+			return nil
+		}
 		rel, err := filepath.Rel(c.StatePath, path)
 		if err != nil {
 			return fmt.Errorf("conversation: relative path: %w", err)
+		}
+		if filepath.IsAbs(rel) || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("conversation: path %q escapes state root", path)
 		}
 		for _, cred := range c.CredentialFiles {
 			if filepath.Clean(cred) == filepath.Clean(path) {
@@ -243,12 +420,26 @@ func conversationFiles(c Capture) ([]stateFile, error) {
 		// Only the rollout files of this thread: an ambient home holds every
 		// other conversation too, and none of them is this session's.
 		root := filepath.Join(c.StatePath, "sessions")
+		if info, err := os.Lstat(root); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return out, nil
+			}
+			return nil, fmt.Errorf("conversation: inspect codex sessions: %w", err)
+		} else if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return nil, errors.New("conversation: codex sessions path is not a regular directory")
+		}
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
 					return nil
 				}
 				return err
+			}
+			if d.Type()&fs.ModeSymlink != 0 {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
 			}
 			if d.Type().IsRegular() && strings.Contains(d.Name(), c.ConversationID) {
 				return add(path)
@@ -265,7 +456,7 @@ func conversationFiles(c Capture) ([]stateFile, error) {
 			return nil, fmt.Errorf("conversation: list claude projects: %w", err)
 		}
 		for _, project := range entries {
-			if !project.IsDir() {
+			if !project.IsDir() || project.Type()&fs.ModeSymlink != 0 {
 				continue
 			}
 			transcript := filepath.Join(projects, project.Name(), c.ConversationID+".jsonl")
@@ -278,6 +469,9 @@ func conversationFiles(c Capture) ([]stateFile, error) {
 			_ = filepath.WalkDir(side, func(path string, d fs.DirEntry, err error) error {
 				if err != nil {
 					return nil //nolint:nilerr // an absent sidechain directory is normal
+				}
+				if d.Type()&fs.ModeSymlink != 0 {
+					return nil
 				}
 				if d.Type().IsRegular() {
 					return add(path)

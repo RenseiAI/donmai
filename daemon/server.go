@@ -1041,6 +1041,14 @@ func (s *Server) handleSessionSubroute(w http.ResponseWriter, r *http.Request) {
 		s.handleSessionUsage(w, r, id)
 		return
 	}
+	if id, ok := conversationPath(r.URL.Path, "conversation/diagnose"); ok {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleConversationDiagnose(w, r, id)
+		return
+	}
 	if id, ok := conversationPath(r.URL.Path, "conversation"); ok {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
