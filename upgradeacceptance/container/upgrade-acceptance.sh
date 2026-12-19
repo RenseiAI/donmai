@@ -91,6 +91,13 @@ red() {
 unit_diagnostics() {
   systemctl --user status "${UNIT:-none}" --no-pager -n 40 2>&1 | tail -40 || true
   journalctl --user -u "${UNIT:-none}" --no-pager -n 40 2>&1 | tail -40 || true
+  if [ -d "${HOME}/.donmai/session-shims" ]; then
+    ls -la "${HOME}/.donmai/session-shims" 2>&1 || true
+    for f in "${HOME}/.donmai/session-shims"/*.log; do
+      [ -f "${f}" ] && echo "--- ${f} ---" && tail -40 "${f}" 2>&1 || true
+    done
+  fi
+  [ -f "${WORK}/stuborchestrator.log" ] && echo "--- stuborchestrator.log ---" && tail -40 "${WORK}/stuborchestrator.log" 2>&1 || true
 }
 
 # status_json prints the daemon's status projection, or fails when no daemon
@@ -292,7 +299,7 @@ projects:
     repository: file://${WORK}/repo.git
 orchestrator:
   url: ${ORCH_URL}
-  authToken: acceptance-registration-token
+  authToken: rsp_live_acceptance
 sessionShim:
   enableAdoption: true
   enableOwnership: true
@@ -376,7 +383,10 @@ SESSION_COMMITS="$(jq -r --arg sid "${SEAT_SESSION_ID}" '.terminalCommitsBySessi
 checkpoint terminal_commit "commits=${SESSION_COMMITS}"
 
 # --- 6. Record probe and green verdict -----------------------------------------
-(cd /src/upgradeacceptance && "${WORK}/acceptance.test" -test.run '^TestRecordProbe$' -test.count=1 \
+# Run the record probe inside the user manager's own cgroup (user.slice), the
+# same bus/cgroup context the installed daemon user unit runs under.
+(cd /src/upgradeacceptance && systemd-run --user --scope --quiet --collect \
+  "${WORK}/acceptance.test" -test.run '^TestRecordProbe$' -test.count=1 \
   -acceptance.record-probe="${WORK}/probe.json" >"${WORK}/probe.log" 2>&1) \
   || infra probe_failed "$(tail -20 "${WORK}/probe.log")"
 PROBE="$(jq -c . "${WORK}/probe.json")" || infra probe_failed "unreadable probe output"

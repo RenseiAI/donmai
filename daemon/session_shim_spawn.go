@@ -316,6 +316,14 @@ func (d *Daemon) raiseShimSeatEpochFloor(registry *sessionshim.Registry, id sess
 // for a posture the daemon has since left.
 func (d *Daemon) SessionShimOwnsSession(spec SessionSpec) bool { return d.shimOwnsSession(spec) }
 
+// SessionShimHeadlessKillScopeAvailable reports whether this host satisfies
+// the kill-scope requirement for shim-owned headless seats (a reachable
+// transient systemd scope on Linux whose bus matches this daemon's cgroup, or
+// launchd on macOS).
+func (d *Daemon) SessionShimHeadlessKillScopeAvailable() bool {
+	return d.headlessShimKillScopeAvailable()
+}
+
 // shimScopeGateError is the launch refusal when the scope placement is
 // unavailable. It names the missing backend rather than failing the accept
 // silently: the operator's next move is the install, not the session. On a

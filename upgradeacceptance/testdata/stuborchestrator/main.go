@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type storedTerminal struct {
@@ -53,10 +54,11 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	n := s.registrations
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"workerId":          "worker-acceptance-" + strconv.Itoa(n),
-		"runtimeToken":      "runtime-token-acceptance-" + strconv.Itoa(n),
-		"heartbeatInterval": 5000,
-		"pollInterval":      500,
+		"workerId":              "worker-acceptance-" + strconv.Itoa(n),
+		"runtimeToken":          "runtime-token-acceptance-" + strconv.Itoa(n),
+		"runtimeTokenExpiresAt": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+		"heartbeatInterval":     5000,
+		"pollInterval":          1000,
 	})
 }
 

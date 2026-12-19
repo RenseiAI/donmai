@@ -3,27 +3,18 @@ package upgradeacceptance
 import (
 	"context"
 	"os"
-	"runtime"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/daemon"
-	"github.com/RenseiAI/donmai/daemon/seatbudget"
 	"github.com/RenseiAI/donmai/provider/harness/pi"
 )
 
 // hostHeadlessKillScopeAvailable reports whether this host satisfies the
-// kill-scope requirement for shim-owned headless seats: launchd on macOS, or
-// a usable transient systemd scope on Linux.
+// kill-scope requirement for shim-owned headless seats by querying the
+// daemon's own production kill-scope predicate directly.
 func hostHeadlessKillScopeAvailable() bool {
-	switch runtime.GOOS {
-	case "darwin":
-		return true
-	case "linux":
-		return seatbudget.HostPlacement() == seatbudget.PlacementSystemd
-	default:
-		return false
-	}
+	return defaultAdoptionProbeDaemon().SessionShimHeadlessKillScopeAvailable()
 }
 
 // headlessShimLaunchEnabled reports whether this build launches a headless

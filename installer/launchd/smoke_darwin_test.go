@@ -87,10 +87,11 @@ func (o *smokeOrchestrator) handleWorkers(w http.ResponseWriter, r *http.Request
 		n := o.registrations
 		o.mu.Unlock()
 		writeSmokeJSON(w, http.StatusOK, map[string]any{
-			"workerId":          "worker-launchd-smoke-" + strconv.Itoa(n),
-			"runtimeToken":      "token-launchd-smoke-" + strconv.Itoa(n),
-			"heartbeatInterval": 5000,
-			"pollInterval":      500,
+			"workerId":              "worker-launchd-smoke-" + strconv.Itoa(n),
+			"runtimeToken":          "token-launchd-smoke-" + strconv.Itoa(n),
+			"runtimeTokenExpiresAt": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			"heartbeatInterval":     5000,
+			"pollInterval":          1000,
 		})
 		return
 	}
@@ -192,10 +193,10 @@ func (o *smokeOrchestrator) handleSessions(w http.ResponseWriter, r *http.Reques
 	}
 }
 
-func (o *smokeOrchestrator) commits() int {
+func (o *smokeOrchestrator) snapshot() (registrations int, dispatched bool, commits int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.commitCount
+	return o.registrations, o.dispatched, o.commitCount
 }
 
 func writeSmokeJSON(w http.ResponseWriter, code int, v any) {
@@ -324,7 +325,7 @@ projects:
     repository: %s
 orchestrator:
   url: %s
-  authToken: launchd-smoke-token
+  authToken: rsp_live_launchd_smoke
 sessionShim:
   enableAdoption: true
   enableOwnership: true
@@ -386,7 +387,21 @@ sessionShim:
 	dumpLogs := func() string {
 		outLog, _ := os.ReadFile(logPath)
 		errLog, _ := os.ReadFile(errLogPath)
-		return fmt.Sprintf("daemon.log:\n%s\ndaemon-error.log:\n%s", outLog, errLog)
+		regs, disp, commits := orch.snapshot()
+		var sb strings.Builder
+		_, _ = fmt.Fprintf(&sb, "orchestrator: registrations=%d dispatched=%v commits=%d\n", regs, disp, commits)
+		_, _ = fmt.Fprintf(&sb, "daemon.log:\n%s\ndaemon-error.log:\n%s\n", outLog, errLog)
+		shimDir := filepath.Join(donmaiDir, "session-shims")
+		if entries, readErr := os.ReadDir(shimDir); readErr == nil {
+			for _, e := range entries {
+				_, _ = fmt.Fprintf(&sb, "shim-registry entry: %s\n", e.Name())
+				if strings.HasSuffix(e.Name(), ".log") {
+					raw, _ := os.ReadFile(filepath.Join(shimDir, e.Name()))
+					_, _ = fmt.Fprintf(&sb, "--- %s ---\n%s\n", e.Name(), raw)
+				}
+			}
+		}
+		return sb.String()
 	}
 
 	// Wait for daemon N to launch and adopt the headless seat.
@@ -484,7 +499,8 @@ sessionShim:
 	}
 	deadline = time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
-		if orch.commits() >= 1 {
+		_, _, commits := orch.snapshot()
+		if commits >= 1 {
 			if st, err := fetchSmokeStatus(client, statusURL); err == nil && len(st.SessionShim.Adopted) == 0 {
 				break
 			}
@@ -492,7 +508,7 @@ sessionShim:
 		time.Sleep(250 * time.Millisecond)
 	}
 	time.Sleep(500 * time.Millisecond)
-	if got := orch.commits(); got != 1 {
+	if _, _, got := orch.snapshot(); got != 1 {
 		t.Fatalf("terminal commits after trigger = %d, want 1\n%s", got, dumpLogs())
 	}
 }
