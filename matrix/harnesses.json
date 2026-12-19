@@ -22,7 +22,7 @@
         "toolPermissionFormat": "claude",
         "streamingTransport": "ndjson",
         "serviceSpeed": false,
-        "interactivePty": false,
+        "interactivePty": true,
         "noticeDelivery": "acp",
         "noticeDeliveryEvidence": "approximated",
         "drives": [
@@ -41,6 +41,16 @@
       ],
       "promptDelivery": [
         {
+          "id": "antigravity/acp/interactive-prompt-v1",
+          "mode": "human_controlled",
+          "systemDelivery": "acp_session_system_prompt_append",
+          "baseAppendDelivery": "acp_session_system_prompt_append",
+          "baseReplaceDelivery": "unsupported",
+          "contextDelivery": "unsupported",
+          "userDelivery": "acp_session_prompt",
+          "amendmentDelivery": "acp_session_prompt"
+        },
+        {
           "id": "antigravity/acp/prompt-v1",
           "mode": "autonomous",
           "systemDelivery": "acp_session_system_prompt_append",
@@ -52,6 +62,45 @@
         }
       ],
       "toolLifecycle": [
+        {
+          "id": "antigravity/acp/interactive-tool-lifecycle-v1",
+          "mode": "human_controlled",
+          "toolPluginDelivery": "unsupported",
+          "mcpDelivery": "acp_session_new_mcp",
+          "nativeToolPolicyDelivery": "acp_permission_answers",
+          "permissionConfigDelivery": "acp_permission_answers",
+          "mcpToolPolicyDelivery": "unsupported",
+          "toolHookDelivery": "unsupported",
+          "lifecycleDelivery": "structured_provider_events",
+          "lifecycleFidelity": "structured",
+          "lifecycleEvents": [
+            "init",
+            "system",
+            "assistant_text",
+            "reasoning",
+            "tool_use",
+            "tool_result",
+            "plan",
+            "subagent",
+            "result"
+          ],
+          "replayDelivery": "structured_event_replay",
+          "replayFidelity": "structured",
+          "replayEvents": [
+            "init",
+            "system",
+            "assistant_text",
+            "reasoning",
+            "tool_use",
+            "tool_result",
+            "plan",
+            "subagent",
+            "result"
+          ],
+          "cleanupDelivery": "handle_stop_and_resource_cleanup",
+          "evidenceTier": "unit_verified",
+          "productionEligible": false
+        },
         {
           "id": "antigravity/acp/tool-lifecycle-v1",
           "mode": "autonomous",
@@ -95,6 +144,11 @@
       "executionSecurity": [
         {
           "mode": "autonomous",
+          "toolDenyBaseline": "best_effort",
+          "networkDenyBaseline": "unavailable"
+        },
+        {
+          "mode": "human_controlled",
           "toolDenyBaseline": "best_effort",
           "networkDenyBaseline": "unavailable"
         }

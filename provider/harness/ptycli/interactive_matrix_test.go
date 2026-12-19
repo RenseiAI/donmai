@@ -23,6 +23,8 @@ import (
 	"github.com/RenseiAI/donmai/attachwire"
 	"github.com/RenseiAI/donmai/internal/testexec"
 	"github.com/RenseiAI/donmai/matrix"
+	"github.com/RenseiAI/donmai/provider/acp"
+	"github.com/RenseiAI/donmai/provider/harness/antigravity"
 	"github.com/RenseiAI/donmai/provider/harness/claude"
 	"github.com/RenseiAI/donmai/provider/harness/codex"
 	"github.com/RenseiAI/donmai/provider/harness/muse"
@@ -155,6 +157,29 @@ var terminalEnvCases = []terminalEnvCase{
 // harness must add a table entry in the same change.
 func spawnTable() map[agent.HarnessName]spawnFn {
 	return map[agent.HarnessName]spawnFn{
+		agent.HarnessAntigravity: func(t *testing.T, bin string, spec agent.Spec) (agent.Handle, error) {
+			// antigravity's interactive mode runs donmai's own hidden console
+			// subcommand under the PTY (never the `agy` program itself). Point
+			// ConsoleCommand at the fake shim (the same substitution stub
+			// makes) and give BinaryPath a valid placeholder file named `agy`
+			// outside spec.Cwd.
+			agyPath := filepath.Join(t.TempDir(), "agy")
+			if err := os.WriteFile(agyPath, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+				t.Fatalf("write fake agy: %v", err)
+			}
+			if err := os.Chmod(agyPath, 0o700); err != nil { //nolint:gosec // test fixture
+				t.Fatalf("chmod fake agy: %v", err)
+			}
+			p, err := antigravity.New(antigravity.Options{
+				ClientInfo:     acp.Implementation{Name: "donmai", Version: "0.0.0-test"},
+				BinaryPath:     agyPath,
+				ConsoleCommand: []string{bin},
+			})
+			if err != nil {
+				t.Fatalf("antigravity.New(fake): %v", err)
+			}
+			return p.Spawn(context.Background(), spec)
+		},
 		agent.HarnessClaudeCode: func(t *testing.T, bin string, spec agent.Spec) (agent.Handle, error) {
 			// An interactive claude Spawn seeds the CLI's workspace-trust
 			// record; point it at a throwaway config home, never the real one.

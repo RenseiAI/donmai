@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 
 	"github.com/RenseiAI/donmai/attachwire"
@@ -248,4 +249,26 @@ type InteractiveSubscription interface {
 
 	// Close releases the subscription. Idempotent.
 	Close() error
+}
+
+// InteractiveACPNotifier is the OPTIONAL capability a Handle implements when
+// its interactive session exposes an ACP control channel for runner-authored
+// notices (NoticeDeliveryACP). Callers type-assert on the Handle; absence
+// means the interactive session exposes no ACP control channel and notices
+// fail closed.
+//
+// Delivery honors the three-way ACP notice contract:
+//   - nil: confirmed inside the running turn or started a new turn at idle;
+//   - ErrNoTurnRunning: nothing was sent to the program (transient; safe to
+//     retry);
+//   - ErrDeliveryUnknown: sent to the program and not confirmed before the
+//     turn ended or the channel closed (final; never retry automatically).
+type InteractiveACPNotifier interface {
+	Handle
+
+	// DeliverACPNotice sends a runner notice over the session's ACP control
+	// channel. A notice arriving while a person is composing a line in the
+	// console is held until the line is submitted or cleared, never mixed
+	// into their input.
+	DeliverACPNotice(ctx context.Context, text string) error
 }

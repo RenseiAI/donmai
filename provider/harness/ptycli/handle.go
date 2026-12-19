@@ -116,6 +116,11 @@ type SpawnOptions struct {
 	// launched with, when the caller pinned one. It rides the InitEvent and
 	// SessionID so the runner records it; empty keeps the bare InitEvent.
 	ConversationID string
+
+	// ExtraFiles specifies additional open files inherited by the PTY child
+	// (os/exec.Cmd.ExtraFiles: entry i becomes descriptor 3+i in the child).
+	// Nil keeps the default (only the PTY slave on descriptors 0-2).
+	ExtraFiles []*os.File
 }
 
 // SpawnWithOptions is Spawn with the optional per-spawn controls in opts.
@@ -143,6 +148,7 @@ func SpawnWithOptions(ctx context.Context, binary string, argv []string, spec ag
 		// harnesses declare it, and that set must stay derivable from the
 		// registry rather than restated here as a literal.
 		NoticeDelivery: manifest.Caps.NoticeDelivery,
+		ExtraFiles:     opts.ExtraFiles,
 	}
 
 	workareaRoot := ""

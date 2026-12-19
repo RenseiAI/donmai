@@ -713,3 +713,77 @@ func TestRule9_BypassFlagOnlyAtBypass(t *testing.T) {
 		})
 	}
 }
+
+// TestRule1_InteractiveConsoleNeverRunsProgramInTTY enforces AC 2:
+//   - the PTY child's argv[0] is the embedding binary, never the resolved
+//     program path;
+//   - the installed program is started only with "acp" as its first argument;
+//   - the program's stdin, stdout and stderr are pipes, never a TTY.
+func TestRule1_InteractiveConsoleNeverRunsProgramInTTY(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, nil)
+
+	ptyBin, ptyArgv, custom, err := f.provider.consoleExec()
+	if err != nil {
+		t.Fatalf("consoleExec: %v", err)
+	}
+	if custom {
+		t.Fatal("default provider reported custom console")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	if ptyBin != self {
+		t.Errorf("PTY child binary = %q, want embedding binary %q", ptyBin, self)
+	}
+	if ptyBin == f.program {
+		t.Errorf("PTY child binary equals the installed program path %q", f.program)
+	}
+	if !slices.Equal(ptyArgv, []string{ConsoleCommand, ConsoleSubcommandAntigravity}) {
+		t.Errorf("PTY child argv = %v, want [%s %s]", ptyArgv, ConsoleCommand, ConsoleSubcommandAntigravity)
+	}
+
+	h, sess := f.spawnInteractive(f.interactiveSpec("", "echo pipe-check"))
+	col := startCollector(t, sess)
+	col.waitPromptAfter(t, "pipe-check")
+	writePTY(t, sess, "\x04")
+	drain(t, h)
+	col.waitDone(t)
+
+	r := f.readReport()
+	if r.Argv0 != f.program {
+		t.Errorf("program argv[0] = %q, want %q", r.Argv0, f.program)
+	}
+	if len(r.Argv) == 0 || r.Argv[0] != "acp" {
+		t.Errorf("program argv = %v, want first argument \"acp\"", r.Argv)
+	}
+	for i, isTTY := range r.IsTTY {
+		if isTTY {
+			t.Errorf("program fd %d is a TTY (isTTY=%v); the program must run strictly over pipes", i, r.IsTTY)
+		}
+	}
+}
+
+// TestRule2And3_ConsoleCommandSourceClean extends the static source checks
+// of Rules 1, 2 and 3 to the hidden console subcommand in afcli.
+func TestRule2And3_ConsoleCommandSourceClean(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join("..", "..", "..", "afcli", "harness_console.go")
+	b, err := os.ReadFile(path) //nolint:gosec // G304: fixed repo-relative source file.
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	src := string(b)
+	lower := strings.ToLower(src)
+	for _, word := range []string{"googleapis", "google.com", "cloudcode", "://", "www.", "oauth", "token", "keyring", "keychain", "client_secret", "refresh_token", "userhomedir", "homedir", ".gemini", "$home", `getenv("home")`} {
+		if strings.Contains(lower, word) {
+			t.Errorf("%s contains forbidden identifier %q", path, word)
+		}
+	}
+	for _, call := range []string{"os.WriteFile", "os.Create", "os.Chmod", "os.Rename", "os.Remove", "os.Link", "os.Symlink", "os.Chtimes", "OpenFile"} {
+		if strings.Contains(src, call) {
+			t.Errorf("%s calls %s", path, call)
+		}
+	}
+}

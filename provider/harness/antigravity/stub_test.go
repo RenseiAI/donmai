@@ -116,6 +116,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/term"
 )
 
 const (
@@ -134,7 +136,9 @@ var stubWatchedEnv = []string{
 }
 
 type stubReport struct {
+	Argv0         string            `json:"argv0"`
 	Argv          []string          `json:"argv"`
+	IsTTY         [3]bool           `json:"isTTY"`
 	Env           map[string]bool   `json:"env"`
 	AgyPrefixed   []string          `json:"agyPrefixed"`
 	ClientInfo    map[string]string `json:"clientInfo"`
@@ -256,7 +260,13 @@ func runStubAgent(script string) int {
 	for _, f := range strings.Split(script, ",") {
 		a.flags[f] = true
 	}
+	a.report.Argv0 = os.Args[0]
 	a.report.Argv = append([]string{}, os.Args[1:]...)
+	isTTY := func(f *os.File) bool {
+		fd, ok := fileFDInt(f)
+		return ok && term.IsTerminal(fd)
+	}
+	a.report.IsTTY = [3]bool{isTTY(os.Stdin), isTTY(os.Stdout), isTTY(os.Stderr)}
 	a.report.Env = map[string]bool{}
 	for _, k := range stubWatchedEnv {
 		_, a.report.Env[k] = os.LookupEnv(k)
@@ -751,6 +761,13 @@ func (a *stubAgent) prompt(m stubMsg) {
 	case text == "crash":
 		a.chunk(sid, "m1", "about to exit")
 		os.Exit(3)
+	case text == "cost-usd":
+		a.update(sid, map[string]any{"sessionUpdate": "usage_update", "used": 1000, "size": 100000, "cost": map[string]any{"amount": 0.42, "currency": "USD"}})
+		a.chunk(sid, "m1", "priced")
+		end("end_turn")
+	case text == "hostile":
+		a.chunk(sid, "m1", "safe \x1b]52;c;cHduZWQ=\x07\x1b]2;evil-title\x07\x1b[?1049htext")
+		end("end_turn")
 	default:
 		a.chunk(sid, "m1", text)
 		end("end_turn")

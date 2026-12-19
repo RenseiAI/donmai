@@ -96,23 +96,29 @@ func interactiveChatReadiness(
 	isess agent.InteractiveSession,
 	nch agent.NoticeChannel,
 	queueBusy bool,
+	acpExposed ...bool,
 ) agent.ChatReadiness {
 	declared := channel.Declared()
 	driven := noticeChannelDrivenByRunner(channel)
 	pull := noticeChannelIsPull(channel)
+	isACP := noticeChannelIsACP(channel)
 
 	exposed := false
-	if pull {
+	switch {
+	case pull:
 		exposed = nch != nil
-	} else if channel == agent.NoticeDeliveryPTYNotice {
+	case isACP:
+		exposed = len(acpExposed) > 0 && acpExposed[0]
+	case channel == agent.NoticeDeliveryPTYNotice:
 		_, exposed = isess.(agent.InteractiveNotifier)
 	}
 
+	touchesTerminal := !pull && !isACP
 	state := agent.ChatStateIdle
 	switch {
 	case isInteractiveSessionEnded(isess):
 		state = agent.ChatStateEnded
-	case !pull && isAlternateScreenActive(isess):
+	case touchesTerminal && isAlternateScreenActive(isess):
 		state = agent.ChatStateModal
 	case queueBusy:
 		state = agent.ChatStateBusy

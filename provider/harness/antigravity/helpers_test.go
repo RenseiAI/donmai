@@ -16,6 +16,12 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if len(os.Args) >= 3 && os.Args[1] == ConsoleCommand && os.Args[2] == ConsoleSubcommandAntigravity {
+		cfgR := os.NewFile(ConsoleConfigFD, "console-config")
+		evW := os.NewFile(ConsoleEventsFD, "console-events")
+		ctrlR := os.NewFile(ConsoleControlFD, "console-control")
+		os.Exit(RunConsole(context.Background(), os.Stdin, os.Stdout, cfgR, evW, ctrlR))
+	}
 	if script, ok := os.LookupEnv(stubScriptEnv); ok {
 		os.Exit(runStubAgent(script))
 	}

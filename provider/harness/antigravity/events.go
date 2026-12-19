@@ -170,6 +170,29 @@ func (m *mapper) finish() []agent.Event {
 	return m.flushAll()
 }
 
+// beginTurn resets per-turn notice-classification counters before starting
+// a new turn in a multi-turn interactive session. Root session identity,
+// sub-agent tracking, tool names and cumulative cost stay intact.
+func (m *mapper) beginTurn() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.messages = 0
+	m.other = false
+	m.lastText = ""
+}
+
+// costUSD returns a copy of the latest valid cumulative USD cost reported
+// by the root session, or nil when unknown.
+func (m *mapper) costUSD() *float64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cost.usd == nil {
+		return nil
+	}
+	v := *m.cost.usd
+	return &v
+}
+
 // turnSummary describes the turn once finish has run.
 type turnSummary struct {
 	messages int

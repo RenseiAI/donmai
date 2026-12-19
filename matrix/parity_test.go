@@ -464,8 +464,8 @@ func TestParity_AntigravityOnlyUnderItsContractName(t *testing.T) {
 			continue
 		}
 		harvested = true
-		if h.Caps.SupportsOneShot || h.Caps.SupportsInteractivePTY || h.Caps.Transport != agent.TransportSubprocessRPC {
-			t.Errorf("antigravity row = oneShot %v interactivePty %v transport %q; want an ACP session harness only",
+		if h.Caps.SupportsOneShot || !h.Caps.SupportsInteractivePTY || h.Caps.Transport != agent.TransportSubprocessRPC {
+			t.Errorf("antigravity row = oneShot %v interactivePty %v transport %q; want an ACP session harness with donmai-hosted interactive console",
 				h.Caps.SupportsOneShot, h.Caps.SupportsInteractivePTY, h.Caps.Transport)
 		}
 	}

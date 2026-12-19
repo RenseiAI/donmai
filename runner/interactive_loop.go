@@ -88,7 +88,8 @@ func interactiveInitialPromptLimit(manifest agent.HarnessManifest) int {
 	if profile, ok := manifest.PromptProfile(agent.PromptModeHumanControlled); ok {
 		switch profile.UserDelivery {
 		case agent.PromptDeliveryClaudePTYSeed, agent.PromptDeliveryCodexPTYSeed,
-			agent.PromptDeliveryPiPTYSeed, agent.PromptDeliveryMusePTYSeed:
+			agent.PromptDeliveryPiPTYSeed, agent.PromptDeliveryMusePTYSeed,
+			agent.PromptDeliveryACPSessionPrompt:
 			return maxArgvSeedPromptBytes
 		}
 	}
@@ -438,7 +439,23 @@ func (r *Runner) dispatchInteractive(
 	if nc, ok := handle.(agent.NoticeChannelCapable); ok {
 		noticeChannel = nc.NoticeChannel()
 	}
-	notices := &interactiveNoticeQueue{channel: noticeDelivery, sink: pulser}
+	var acpNotifier agent.InteractiveACPNotifier
+	if an, ok := handle.(agent.InteractiveACPNotifier); ok {
+		acpNotifier = an
+	}
+	notices := &interactiveNoticeQueue{
+		channel:    noticeDelivery,
+		sink:       pulser,
+		acpExposed: acpNotifier != nil,
+	}
+	acpDoneCh := make(chan error, 1)
+	acpCtx, acpCancel := context.WithCancel(interactiveCtx)
+	defer acpCancel()
+	startACPNotice := func(text string) {
+		go func() {
+			acpDoneCh <- acpNotifier.DeliverACPNotice(acpCtx, text)
+		}()
+	}
 	retry := r.noticeRetryClock().NewTimer(interactiveNoticeRetry)
 	retry.Stop()
 	defer retry.Stop()
@@ -537,17 +554,24 @@ func (r *Runner) dispatchInteractive(
 				continue
 			}
 			notices.hold(p.Text, p.DeliveryID)
-			if notices.attempt(r, qw, res, isess, noticeChannel) == noticeHeld {
+			if notices.attemptWithACP(r, qw, res, isess, noticeChannel, acpNotifier, startACPNotice) == noticeHeld && !notices.acpInFlight {
+				retry.Reset(interactiveNoticeRetry)
+			}
+			chatReporter.maybeReport(chatCtx, notices.readiness(isess, noticeChannel))
+			continue
+
+		case err := <-acpDoneCh:
+			if notices.settleACP(r, qw, res, err) == noticeHeld {
 				retry.Reset(interactiveNoticeRetry)
 			}
 			chatReporter.maybeReport(chatCtx, notices.readiness(isess, noticeChannel))
 			continue
 
 		case <-retry.Chan():
-			if notices.idle() {
+			if notices.idle() || notices.acpInFlight {
 				continue
 			}
-			if notices.attempt(r, qw, res, isess, noticeChannel) == noticeHeld {
+			if notices.attemptWithACP(r, qw, res, isess, noticeChannel, acpNotifier, startACPNotice) == noticeHeld && !notices.acpInFlight {
 				retry.Reset(interactiveNoticeRetry)
 			}
 			chatReporter.maybeReport(chatCtx, notices.readiness(isess, noticeChannel))

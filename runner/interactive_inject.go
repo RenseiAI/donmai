@@ -204,6 +204,12 @@ const (
 	// while noticeDeadNotConsumed means the session stayed busy past the
 	// long cap without ever collecting the offer.
 	noticeDeadNeedsOperator = "needs-operator"
+
+	// noticeDeadDeliveryUnknown — an ACP notice was written to the session's
+	// control channel and was not confirmed before the turn ended or the
+	// channel closed. Per the three-way ACP contract this outcome is final:
+	// the message must never be retried automatically.
+	noticeDeadDeliveryUnknown = "delivery-unknown"
 )
 
 // noticeChannelDrivenByRunner reports whether THIS build can actually push a
@@ -225,13 +231,27 @@ const (
 //     through agent.NoticeChannel: the runner offers, the harness's Stop hook
 //     collects, and the ack waits on the harness's own transcript. Nothing is
 //     typed at the terminal on this path.
+//   - agent.NoticeDeliveryACP (antigravity, interactive) is driven through
+//     agent.InteractiveACPNotifier over the console's control descriptor:
+//     idle sessions start a turn, active turns steer via session/prompt, and
+//     mid-composition notices are held until the line is submitted or cleared.
+//     Outcomes follow the three-way ACP contract (confirmed -> ack,
+//     ErrNoTurnRunning -> hold/retry, ErrDeliveryUnknown -> dead-letter).
 //   - agent.NoticeDeliveryMCPRPC (codex app-server), NoticeDeliveryHTTPSession
-//     (opencode serve), NoticeDeliveryRPCSteer (pi), NoticeDeliveryACP,
+//     (opencode serve), NoticeDeliveryRPCSteer (pi),
 //     NoticeDeliveryResumeInject and NoticeDeliveryInBoxLoop are not driven by
 //     THIS leg — the headless/interview legs reach some of them through
 //     Handle.Inject, which is a different rail with a different seam.
 func noticeChannelDrivenByRunner(nd agent.NoticeDelivery) bool {
-	return nd == agent.NoticeDeliveryPTYNotice || nd == agent.NoticeDeliveryHook
+	return nd == agent.NoticeDeliveryPTYNotice ||
+		nd == agent.NoticeDeliveryHook ||
+		nd == agent.NoticeDeliveryACP
+}
+
+// noticeChannelIsACP reports whether the declared mechanism delivers over an
+// interactive console's ACP control descriptor (agent.InteractiveACPNotifier).
+func noticeChannelIsACP(nd agent.NoticeDelivery) bool {
+	return nd == agent.NoticeDeliveryACP
 }
 
 // noticeChannelIsPull reports whether the declared mechanism delivers by being
@@ -451,6 +471,12 @@ type interactiveNoticeQueue struct {
 	claimPolls  int
 	claimReason string
 
+	// acpExposed reports whether the handle implements
+	// agent.InteractiveACPNotifier; acpInFlight is true while one async ACP
+	// control-descriptor delivery is running for the held slot.
+	acpExposed  bool
+	acpInFlight bool
+
 	warned bool // hard write error surfaced on the Result once
 }
 
@@ -475,6 +501,7 @@ func (q *interactiveNoticeQueue) hold(text, deliveryID string) {
 	q.text, q.deliveryID = text, deliveryID
 	q.attempts, q.polls, q.idlePolls, q.offered = 0, 0, 0, false
 	q.claimed, q.claimPolls, q.claimReason = false, 0, ""
+	q.acpInFlight = false
 }
 
 // clear frees the slot. Outstanding-tool state survives across delivery:
@@ -487,6 +514,7 @@ func (q *interactiveNoticeQueue) clear() {
 	q.text, q.deliveryID = "", ""
 	q.attempts, q.polls, q.idlePolls, q.offered = 0, 0, 0, false
 	q.claimed, q.claimPolls, q.claimReason = false, 0, ""
+	q.acpInFlight = false
 }
 
 // noteActivity records one sign of session life while a notice is held: a
@@ -549,14 +577,16 @@ func (q *interactiveNoticeQueue) hasActiveTools() bool {
 // the shell runs, not a turn the agent takes.
 func (q *interactiveNoticeQueue) readiness(isess agent.InteractiveSession, nch agent.NoticeChannel) agent.ChatReadiness {
 	busy := false
+	acpExposed := false
 	if q != nil {
 		busy = !q.idle()
+		acpExposed = q.acpExposed
 	}
 	var channel agent.NoticeDelivery
 	if q != nil {
 		channel = q.channel
 	}
-	return interactiveChatReadiness(channel, isess, nch, busy)
+	return interactiveChatReadiness(channel, isess, nch, busy, acpExposed)
 }
 
 // deadLetter reports the held payload as undeliverable and frees the slot.
@@ -590,14 +620,24 @@ func (q *interactiveNoticeQueue) attempt(
 	r *Runner, qw QueuedWork, res *Result,
 	isess agent.InteractiveSession, nch agent.NoticeChannel,
 ) noticeOutcome {
+	return q.attemptWithACP(r, qw, res, isess, nch, nil, nil)
+}
+
+func (q *interactiveNoticeQueue) attemptWithACP(
+	r *Runner, qw QueuedWork, res *Result,
+	isess agent.InteractiveSession, nch agent.NoticeChannel,
+	acpNotifier agent.InteractiveACPNotifier,
+	startACP func(text string),
+) noticeOutcome {
 	if q.idle() {
 		return noticeDelivered
 	}
 
 	// Policy first: a notice reaches the agent either by the Stop-hook pull
-	// channel or by a PTY write, and both start a turn the person did not
-	// type, so wake_inject gates the whole queue. A refusal is permanent for
-	// the notice: it is dead-lettered back to its producer.
+	// channel, the ACP control descriptor, or by a PTY write, and all start a
+	// turn the person did not type, so wake_inject gates the whole queue. A
+	// refusal is permanent for the notice: it is dead-lettered back to its
+	// producer.
 	if !qw.allow(context.Background(), agent.SwitchWakeInject) {
 		return q.deadLetter(r, qw, res, noticeDeadPolicyRefused,
 			"provider policy does not allow wake_inject for this session")
@@ -613,10 +653,81 @@ func (q *interactiveNoticeQueue) attempt(
 				declaredOrUndeclared(q.channel)))
 	}
 
+	if noticeChannelIsACP(q.channel) {
+		return q.attemptACP(r, qw, res, acpNotifier, startACP)
+	}
 	if noticeChannelIsPull(q.channel) {
 		return q.attemptPull(r, qw, res, nch)
 	}
 	return q.attemptPush(r, qw, res, isess)
+}
+
+// attemptACP hands the held notice to the console's ACP control descriptor
+// asynchronously so the supervisor loop stays responsive while the console
+// waits for program confirmation or holds a mid-composition notice.
+func (q *interactiveNoticeQueue) attemptACP(
+	r *Runner, qw QueuedWork, res *Result,
+	acpNotifier agent.InteractiveACPNotifier,
+	startACP func(text string),
+) noticeOutcome {
+	if acpNotifier == nil || startACP == nil {
+		return q.deadLetter(r, qw, res, noticeDeadChannelAbsent,
+			fmt.Sprintf("harness declares notice delivery %q but this session exposed no ACP control channel; "+
+				"live-turn delivery is unavailable for its lifetime and the message stays with its producer",
+				declaredOrUndeclared(q.channel)))
+	}
+	if q.acpInFlight {
+		return noticeHeld
+	}
+	q.acpInFlight = true
+	startACP(q.text)
+	return noticeHeld
+}
+
+// settleACP completes one in-flight ACP control-descriptor delivery using
+// the three-way ACP contract: nil -> ack; ErrDeliveryUnknown -> final
+// dead-letter (never retry); ErrNoTurnRunning -> transient hold/retry;
+// bare ErrUnsupported -> structural channel-absent dead-letter.
+func (q *interactiveNoticeQueue) settleACP(
+	r *Runner, qw QueuedWork, res *Result, err error,
+) noticeOutcome {
+	q.acpInFlight = false
+	if q.idle() {
+		return noticeDelivered
+	}
+	switch {
+	case err == nil:
+		r.logger.Info("[interactive] ACP notice delivered and confirmed",
+			"sessionId", qw.SessionID, "deliveryId", q.deliveryID,
+			"noticeDelivery", string(q.channel))
+		if q.sink != nil {
+			q.sink.AckInject(q.deliveryID)
+		}
+		q.clear()
+		return noticeDelivered
+
+	case errors.Is(err, agent.ErrDeliveryUnknown):
+		return q.deadLetter(r, qw, res, noticeDeadDeliveryUnknown,
+			fmt.Sprintf("ACP notice was sent and not confirmed before the turn ended (final, not retried): %v", err))
+
+	case errors.Is(err, agent.ErrNoTurnRunning):
+		q.attempts++
+		r.logger.Debug("[interactive] ACP notice not sent (no turn running) — holding for retry",
+			"sessionId", qw.SessionID, "deliveryId", q.deliveryID,
+			"attempt", q.attempts, "err", err)
+		return q.holdOrDeadLetter(r, qw, res, err.Error())
+
+	case errors.Is(err, agent.ErrUnsupported):
+		return q.deadLetter(r, qw, res, noticeDeadChannelAbsent, err.Error())
+
+	default:
+		q.attempts++
+		q.warnOnce(res, fmt.Sprintf("interactive ACP notice failed (held for retry): %v", err))
+		r.logger.Warn("[interactive] ACP notice failed — holding for retry",
+			"sessionId", qw.SessionID, "deliveryId", q.deliveryID,
+			"attempt", q.attempts, "err", err)
+		return q.holdOrDeadLetter(r, qw, res, err.Error())
+	}
 }
 
 // attemptPull drives one poll of a collect-from channel: offer once, then ask
