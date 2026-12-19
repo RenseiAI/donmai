@@ -521,13 +521,20 @@ mutator and its closed command protocol live in
 
 `POST /api/daemon/drain` closes admission and waits for directly-owned
 sessions to finish on their own. Its optional body is
-`{"timeoutSeconds": N}`. `N > 0` is an explicit terminate-after deadline: once
-it elapses, the sessions still running are asked to stop (SIGTERM, then SIGKILL
-after the cooperative window). A zero or missing `timeoutSeconds` has no
-deadline: the drain waits for as long as the sessions run and never terminates
-anything. The wait is bound to the request only for the response. A client that
-disconnects ends its own wait, the daemon stays draining, and no session is
-terminated. While a drain waits, the lifecycle accepts these transitions:
+`{"mode": "all" | "direct_owned", "timeoutSeconds": N}`. Omitting `mode` or
+passing `"all"` closes all new admission. Passing `mode: "direct_owned"`
+rejects `timeoutSeconds > 0` with 400, never terminates sessions, reports
+`drainMode: "direct_owned"` in `GET /api/daemon/status`, keeps admitting
+shim-selected launches while refusing direct-path launches with a retryable
+admission error, and returns 200 once direct-owned sessions and direct-path
+spawn reservations are empty (ignoring shim-owned sessions). In `"all"` mode,
+`N > 0` is an explicit terminate-after deadline: once it elapses, the sessions
+still running are asked to stop (SIGTERM, then SIGKILL after the cooperative
+window). A zero or missing `timeoutSeconds` has no deadline: the drain waits
+for as long as the sessions run and never terminates anything. The wait is
+bound to the request only for the response. A client that disconnects ends its
+own wait, the daemon stays draining, and no session is terminated. While a
+drain waits, the lifecycle accepts these transitions:
 
 | From | Request | To | Effect on the waiting drain |
 |------|---------|----|-----------------------------|
@@ -538,8 +545,21 @@ terminated. While a drain waits, the lifecycle accepts these transitions:
 | draining | `restart/prepare`, `update` | draining | wait ends; that operation owns draining and the drain deadline never fires |
 
 `POST /api/daemon/update` crosses the same preflight synchronously before it
-reports that an update was initiated. Update success, failure, or absence leaves
+reports that an update was initiated. If preflight refuses with
+`direct_owned_sessions`, both `POST /api/daemon/restart/prepare` and
+`POST /api/daemon/update` restore the prior admission state and report
+`directOwnedSessions` plus up to 50 sorted `blockingSessions` entries
+(`{sessionId, mode, directOwnershipReason}`). Scheduled auto-updates deferred
+by direct-owned sessions hold `direct_owned` drain, report `since` and
+`blockingSessions` on `autoUpdateDeferral`, retry when the residual set empties
+or on the next tick, and yield immediately to operator `pause`/`resume` or
+release withdrawal. Update success, failure, or absence after preflight leaves
 the daemon draining until that explicit resume path runs.
+
+`GET /api/daemon/sessions` reports `ownership` (`"shim"` or `"direct"`) on
+every active session handle and, for direct-owned sessions, the closed
+`directOwnershipReason` recorded at launch (`ownership_disabled`,
+`composition_pending`, `mode_not_eligible`, or `legacy_launcher_declined`).
 
 Both `GET /api/daemon/status` and `GET /api/daemon/doctor` carry the same
 additive `sessionShim` diagnostic: configured ownership mode, adoption

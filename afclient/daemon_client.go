@@ -117,16 +117,72 @@ type DaemonStatusResponse struct {
 	// and why not when it proves a partial one. Nil against a daemon
 	// older than this field.
 	Confinement *ConfinementStatus `json:"confinement,omitempty"`
+	// DrainMode is the active drain sub-mode when Status is draining
+	// ("all" or "direct_owned"). Omitted when not draining or against an
+	// older daemon.
+	DrainMode DrainMode `json:"drainMode,omitempty"`
 	// AutoUpdateDeferral reports a scheduled update deferred by active direct-owned sessions.
 	AutoUpdateDeferral *DaemonAutoUpdateDeferral `json:"autoUpdateDeferral,omitempty"`
 	// Timestamp is the RFC3339 time of this snapshot.
 	Timestamp string `json:"timestamp"`
 }
 
+// Session ownership values reported on SessionHandle / DaemonSessionHandle.
+const (
+	// SessionOwnershipShim means the session is supervised by a per-session shim
+	// and survives planned daemon restarts.
+	SessionOwnershipShim = "shim"
+	// SessionOwnershipDirect means the session is a direct child of the daemon
+	// process and blocks planned daemon restarts while running.
+	SessionOwnershipDirect = "direct"
+)
+
+// Closed set of directOwnershipReason values recorded at launch selection time.
+const (
+	// DirectOwnershipReasonOwnershipDisabled means session-shim ownership was
+	// disabled in daemon configuration when the session launched.
+	DirectOwnershipReasonOwnershipDisabled = "ownership_disabled"
+	// DirectOwnershipReasonCompositionPending means the session-shim composition
+	// was not yet live when the session launched.
+	DirectOwnershipReasonCompositionPending = "composition_pending"
+	// DirectOwnershipReasonModeNotEligible means the session run mode was not
+	// eligible for session-shim ownership on this host at launch.
+	DirectOwnershipReasonModeNotEligible = "mode_not_eligible"
+	// DirectOwnershipReasonLegacyLauncherDeclined means a legacy combined-decision
+	// shim launcher returned (nil, nil) and fell back to the direct path.
+	DirectOwnershipReasonLegacyLauncherDeclined = "legacy_launcher_declined"
+)
+
+// MaxBlockingSessions is the maximum number of blocking sessions included in a
+// direct_owned_sessions preflight refusal or auto-update deferral.
+const MaxBlockingSessions = 50
+
+// DaemonBlockingSession identifies one direct-owned session blocking a planned
+// restart or scheduled update. Secret-free: carries only session identity, run
+// mode, and the direct-ownership reason recorded at launch.
+type DaemonBlockingSession struct {
+	SessionID             string `json:"sessionId"`
+	Mode                  string `json:"mode"`
+	DirectOwnershipReason string `json:"directOwnershipReason,omitempty"`
+}
+
+// DrainMode selects which launches a drain request blocks.
+type DrainMode string
+
+const (
+	// DrainModeAll closes all new session admission (default when omitted).
+	DrainModeAll DrainMode = "all"
+	// DrainModeDirectOwned blocks only launches that would take the direct-owned
+	// path while continuing to admit shim-selected launches. Never terminates.
+	DrainModeDirectOwned DrainMode = "direct_owned"
+)
+
 // DaemonAutoUpdateDeferral describes why the latest scheduled update was deferred.
 type DaemonAutoUpdateDeferral struct {
-	Cause               string `json:"cause"`
-	DirectOwnedSessions int    `json:"directOwnedSessions"`
+	Cause               string                  `json:"cause"`
+	DirectOwnedSessions int                     `json:"directOwnedSessions"`
+	Since               string                  `json:"since,omitempty"`
+	BlockingSessions    []DaemonBlockingSession `json:"blockingSessions,omitempty"`
 }
 
 // ConfinementStatus is the additive OS-confinement posture for status and
@@ -424,6 +480,12 @@ type DaemonRestartPreflightRefusal struct {
 	// registry). It discriminates WHICH preflight stage refused while Code stays
 	// the single closed top-level discriminator. Older daemons omit it.
 	Cause string `json:"cause,omitempty"`
+	// DirectOwnedSessions is the total number of direct-owned sessions blocking
+	// the restart when Cause is direct_owned_sessions.
+	DirectOwnedSessions int `json:"directOwnedSessions,omitempty"`
+	// BlockingSessions lists up to MaxBlockingSessions direct-owned sessions
+	// blocking the restart, sorted by sessionId.
+	BlockingSessions []DaemonBlockingSession `json:"blockingSessions,omitempty"`
 }
 
 // The closed refusal-cause token registry for
@@ -453,9 +515,11 @@ const (
 // DaemonRestartPreflightRefusalError preserves the typed refusal for callers
 // while remaining compatible with errors.Is checks for ErrConflict.
 type DaemonRestartPreflightRefusalError struct {
-	Code    string
-	Cause   string
-	Message string
+	Code                string
+	Cause               string
+	Message             string
+	DirectOwnedSessions int
+	BlockingSessions    []DaemonBlockingSession
 }
 
 func (e *DaemonRestartPreflightRefusalError) Error() string {
@@ -485,8 +549,12 @@ type DaemonDrainRequest struct {
 	// TimeoutSeconds is an explicit terminate-after deadline: when > 0, the
 	// sessions still running once it elapses are stopped. 0 (or omitted)
 	// means no deadline: the daemon waits for sessions to finish on their own
-	// and never terminates them.
+	// and never terminates them. Rejected with 400 when Mode is "direct_owned".
 	TimeoutSeconds int `json:"timeoutSeconds,omitempty"`
+	// Mode selects which launches are blocked while draining: "" or "all"
+	// closes all admission; "direct_owned" blocks only direct-path launches
+	// while keeping shim-selected launches open and never terminates sessions.
+	Mode DrainMode `json:"mode,omitempty"`
 }
 
 // DaemonSessionHandle is the client-side mirror of the daemon's
@@ -563,6 +631,15 @@ type DaemonSessionHandle struct {
 	// posture (enforced | best-effort | none) with the values. Nil when
 	// budgeting is off on this host, or against an older daemon.
 	SeatBudget *SeatBudgetStatus `json:"seatBudget,omitempty"`
+
+	// Ownership reports how this session is supervised on this host ("shim" or
+	// "direct"). Omitted only by older daemons or legacy embedders that cannot
+	// report ownership.
+	Ownership string `json:"ownership,omitempty"`
+
+	// DirectOwnershipReason is the closed reason a direct-owned session took
+	// the direct path at launch. Empty for shim-owned sessions.
+	DirectOwnershipReason string `json:"directOwnershipReason,omitempty"`
 }
 
 // ── DaemonClient ─────────────────────────────────────────────────────────────
@@ -790,11 +867,16 @@ func (c *DaemonClient) Drain(timeoutSeconds int) (*DaemonActionResponse, error) 
 // timeoutSeconds has the same meaning as for Drain. Ending ctx (a disconnect)
 // never terminates sessions; the daemon stays draining.
 func (c *DaemonClient) DrainContext(ctx context.Context, timeoutSeconds int) (*DaemonActionResponse, error) {
+	return c.DrainWithRequest(ctx, DaemonDrainRequest{TimeoutSeconds: timeoutSeconds})
+}
+
+// DrainWithRequest initiates a drain with explicit request options (mode and
+// optional terminate-after deadline). Ending ctx never terminates sessions.
+func (c *DaemonClient) DrainWithRequest(ctx context.Context, req DaemonDrainRequest) (*DaemonActionResponse, error) {
 	httpClient := *c.httpClient
 	httpClient.Timeout = 0
 
 	var resp DaemonActionResponse
-	req := DaemonDrainRequest{TimeoutSeconds: timeoutSeconds}
 	if err := c.postContext(ctx, &httpClient, "/api/daemon/drain", req, &resp); err != nil {
 		return nil, fmt.Errorf("daemon drain: %w", err)
 	}
@@ -803,11 +885,34 @@ func (c *DaemonClient) DrainContext(ctx context.Context, timeoutSeconds int) (*D
 
 // Update triggers a manual daemon update check.
 func (c *DaemonClient) Update() (*DaemonActionResponse, error) {
-	var resp DaemonActionResponse
-	if err := c.post("/api/daemon/update", nil, &resp); err != nil {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, c.baseURL+"/api/daemon/update", http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("daemon update: create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.controlToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.controlToken)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("daemon update: request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusConflict {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
+		if refusalErr, ok := decodeRestartPreflightRefusal(bytes.NewReader(raw)); ok {
+			return nil, fmt.Errorf("daemon update: %w", refusalErr)
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+	}
+	if err := daemonStatusToError(resp, "/api/daemon/update"); err != nil {
 		return nil, fmt.Errorf("daemon update: %w", err)
 	}
-	return &resp, nil
+	var result DaemonActionResponse
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("daemon update: %w", err)
+	}
+	return &result, nil
 }
 
 // PrepareRestart asks the daemon to enter draining and durably prepare its one
@@ -841,12 +946,11 @@ func (c *DaemonClient) prepareRestart(ctx context.Context, httpClient *http.Clie
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusConflict {
-		var refusal DaemonRestartPreflightRefusal
-		dec := json.NewDecoder(io.LimitReader(resp.Body, 8192))
-		dec.DisallowUnknownFields()
-		if decodeErr := dec.Decode(&refusal); decodeErr == nil && refusal.Code == DaemonRestartPreflightRefusalCode {
-			return nil, &DaemonRestartPreflightRefusalError{Code: refusal.Code, Cause: refusal.Cause, Message: refusal.Error}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
+		if refusalErr, ok := decodeRestartPreflightRefusal(bytes.NewReader(raw)); ok {
+			return nil, refusalErr
 		}
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
 	}
 	if err := daemonStatusToError(resp, "/api/daemon/restart/prepare"); err != nil {
 		return nil, fmt.Errorf("daemon restart prepare: %w", err)
@@ -875,6 +979,22 @@ func (c *DaemonClient) prepareRestart(ctx context.Context, httpClient *http.Clie
 		return nil, err
 	}
 	return &result, nil
+}
+
+func decodeRestartPreflightRefusal(body io.Reader) (*DaemonRestartPreflightRefusalError, bool) {
+	var refusal DaemonRestartPreflightRefusal
+	dec := json.NewDecoder(io.LimitReader(body, 65536))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&refusal); err != nil || refusal.Code != DaemonRestartPreflightRefusalCode {
+		return nil, false
+	}
+	return &DaemonRestartPreflightRefusalError{
+		Code:                refusal.Code,
+		Cause:               refusal.Cause,
+		Message:             refusal.Error,
+		DirectOwnedSessions: refusal.DirectOwnedSessions,
+		BlockingSessions:    refusal.BlockingSessions,
+	}, true
 }
 
 func validateDaemonRestartPreflightResponse(result DaemonRestartPreflightResponse) error {

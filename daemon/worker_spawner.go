@@ -181,6 +181,11 @@ type SpawnerOptions struct {
 	// otherwise a direct fallback invokes credential/resource acquisition twice.
 	ShimOwns func(spec SessionSpec) bool
 
+	// ShimOwnershipDecision, when non-nil, is the stable ownership selector
+	// that also returns the closed directOwnershipReason when declining shim
+	// ownership. When set, it takes precedence over ShimOwns.
+	ShimOwnershipDecision func(spec SessionSpec) (shimOwned bool, directReason string)
+
 	// ShimSpawn, when non-nil, is consulted for selected sessions BEFORE the
 	// ordinary direct-child spawn (ADR-2026-08-17 §D1/§D11).
 	//
@@ -331,8 +336,9 @@ type WorkerSpawner struct {
 	sessionTmpRecordMu     sync.Mutex
 	sessionHistory         map[string]struct{}
 	sessionHistoryOrder    []string
-	accepting              bool
+	admission              spawnerAdmissionMode
 	spawnReservations      map[string]struct{}
+	shimSpawnReservations  map[string]struct{}
 	extraProjects          []ProjectConfig // satellite/additional org projects; never clobbered by SetProjects
 	extraEnabledProjectIDs map[string]struct{}
 	terminateProcessGroup  func(*exec.Cmd) error
@@ -364,6 +370,19 @@ type WorkerSpawner struct {
 }
 
 const sessionHistoryLimit = 4096
+
+// spawnerAdmissionMode represents the spawner's admission posture.
+type spawnerAdmissionMode uint8
+
+const (
+	// spawnerAdmissionAll admits both shim-selected and direct-owned launches.
+	spawnerAdmissionAll spawnerAdmissionMode = iota
+	// spawnerAdmissionDirectOwnedDrain admits shim-selected launches and refuses
+	// direct-path launches with *DirectOwnedDrainAdmissionError.
+	spawnerAdmissionDirectOwnedDrain
+	// spawnerAdmissionClosed refuses all new launches (paused or full drain).
+	spawnerAdmissionClosed
+)
 
 // groupTerminationOwner atomically resolves whether operator cancellation or
 // natural reaping owns process-group termination for one live generation.
@@ -405,8 +424,9 @@ func NewWorkerSpawner(opts SpawnerOptions) *WorkerSpawner {
 		seatQoS:                opts.SeatQoS,
 		sessions:               make(map[string]*spawnedSession),
 		spawnReservations:      make(map[string]struct{}),
+		shimSpawnReservations:  make(map[string]struct{}),
 		sessionHistory:         make(map[string]struct{}),
-		accepting:              true,
+		admission:              spawnerAdmissionAll,
 		extraEnabledProjectIDs: make(map[string]struct{}),
 		terminateProcessGroup:  terminateSessionProcessGroup,
 		killProcessGroup:       killSessionProcessGroup,
@@ -475,11 +495,26 @@ func (s *WorkerSpawner) ActiveSessionCounts() (active, activeInteractive int) {
 	return active, activeInteractive
 }
 
-// IsAccepting reports whether the spawner is currently accepting work.
+// IsAccepting reports whether the spawner is currently accepting all work
+// (neither paused/closed nor draining direct-owned sessions).
 func (s *WorkerSpawner) IsAccepting() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.accepting
+	return s.admission == spawnerAdmissionAll
+}
+
+// admissionMode returns the spawner's current admission posture.
+func (s *WorkerSpawner) admissionMode() spawnerAdmissionMode {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.admission
+}
+
+// setAdmissionMode sets the spawner's admission posture directly.
+func (s *WorkerSpawner) setAdmissionMode(mode spawnerAdmissionMode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.admission = mode
 }
 
 // ActiveSessions returns a snapshot of the current session handles.
@@ -488,9 +523,51 @@ func (s *WorkerSpawner) ActiveSessions() []SessionHandle {
 	defer s.mu.Unlock()
 	out := make([]SessionHandle, 0, len(s.sessions))
 	for _, ss := range s.sessions {
-		out = append(out, ss.handle)
+		h := ss.handle
+		if h.Ownership == "" {
+			h.Ownership = afclient.SessionOwnershipDirect
+		}
+		out = append(out, h)
 	}
 	return out
+}
+
+// normalizeBlockingSessionMode renders SessionSpec.Mode for operator-facing
+// blocking-session reports; an empty mode is headless.
+func normalizeBlockingSessionMode(mode string) string {
+	if mode == "" {
+		return "headless"
+	}
+	return mode
+}
+
+// DirectOwnedBlockingSessions returns the total count of direct-owned sessions
+// and a secret-free list sorted by sessionId and capped at
+// afclient.MaxBlockingSessions (50).
+func (s *WorkerSpawner) DirectOwnedBlockingSessions() (int, []afclient.DaemonBlockingSession) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	total := len(s.sessions)
+	if total == 0 {
+		return 0, nil
+	}
+	list := make([]afclient.DaemonBlockingSession, 0, total)
+	for id, ss := range s.sessions {
+		sessionID := ss.handle.SessionID
+		if sessionID == "" {
+			sessionID = id
+		}
+		list = append(list, afclient.DaemonBlockingSession{
+			SessionID:             sessionID,
+			Mode:                  normalizeBlockingSessionMode(ss.spec.Mode),
+			DirectOwnershipReason: ss.handle.DirectOwnershipReason,
+		})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].SessionID < list[j].SessionID })
+	if len(list) > afclient.MaxBlockingSessions {
+		list = list[:afclient.MaxBlockingSessions]
+	}
+	return total, list
 }
 
 // ActiveSeat is one in-flight spawner seat with the admitted run mode the
@@ -696,7 +773,7 @@ func (s *WorkerSpawner) ActiveWorkareasStrictV1() ([]afclient.WorkareaSummaryV1,
 func (s *WorkerSpawner) Pause() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.accepting = false
+	s.admission = spawnerAdmissionClosed
 }
 
 // pauseAndWaitSpawnReservations closes admission and waits until every claim
@@ -729,7 +806,7 @@ func (s *WorkerSpawner) pauseAndWaitSpawnReservations(ctx context.Context) error
 func (s *WorkerSpawner) Resume() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.accepting = true
+	s.admission = spawnerAdmissionAll
 }
 
 // SetMaxConcurrentSessions updates the local session capacity used for future
@@ -973,7 +1050,7 @@ func (s *WorkerSpawner) AllEnabledProjectIDs() []string {
 // AcceptWork validates the spec, spawns a worker, and returns its handle.
 func (s *WorkerSpawner) AcceptWork(spec SessionSpec) (*SessionHandle, error) {
 	s.mu.Lock()
-	if !s.accepting {
+	if s.admission == spawnerAdmissionClosed {
 		s.mu.Unlock()
 		return nil, errors.New("not accepting new work (paused or draining)")
 	}
@@ -1328,6 +1405,7 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 		}
 		s.mu.Lock()
 		delete(s.spawnReservations, spec.SessionID)
+		delete(s.shimSpawnReservations, spec.SessionID)
 		s.mu.Unlock()
 	}()
 	layout, err := sessionWorkareaLayout(s.opts.WorktreeParentDir, spec)
@@ -1361,21 +1439,54 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 	// §D1: shim ownership is decided before any daemon-owned process exists. Once
 	// the direct path has created a pipe or an exec.Cmd, the daemon is already
 	// the owner this design exists to stop it from being.
-	shimSelected := false
-	if s.opts.ShimOwns != nil {
+	var (
+		shimSelected   bool
+		explicitSelect bool
+		directReason   string
+	)
+	switch {
+	case s.opts.ShimOwnershipDecision != nil:
+		explicitSelect = true
+		shimSelected, directReason = s.opts.ShimOwnershipDecision(spec)
+		if shimSelected && s.opts.ShimSpawn == nil {
+			return nil, errors.New("session shim selector chose ownership but no launcher is configured")
+		}
+		if !shimSelected && directReason == "" {
+			directReason = afclient.DirectOwnershipReasonOwnershipDisabled
+		}
+	case s.opts.ShimOwns != nil:
+		explicitSelect = true
 		shimSelected = s.opts.ShimOwns(spec)
 		if shimSelected && s.opts.ShimSpawn == nil {
 			return nil, errors.New("session shim selector chose ownership but no launcher is configured")
 		}
-	} else {
+		if !shimSelected {
+			if s.opts.ShimSpawn == nil {
+				directReason = afclient.DirectOwnershipReasonOwnershipDisabled
+			} else {
+				directReason = afclient.DirectOwnershipReasonModeNotEligible
+			}
+		}
+	case s.opts.ShimSpawn != nil:
 		// Legacy embedders keep the combined-decision contract: a configured
 		// launcher is offered every session and may decline with (nil, nil).
-		shimSelected = s.opts.ShimSpawn != nil
+		shimSelected = true
+	default:
+		directReason = afclient.DirectOwnershipReasonOwnershipDisabled
 	}
+	legacyDeclinedAfterPreSpawn := false
 	if shimSelected {
+		if explicitSelect {
+			s.mu.Lock()
+			if s.shimSpawnReservations == nil {
+				s.shimSpawnReservations = make(map[string]struct{})
+			}
+			s.shimSpawnReservations[spec.SessionID] = struct{}{}
+			s.mu.Unlock()
+		}
 		handle, claim, handled, err := s.spawnThroughShim(spec, project)
 		sessionTmp = claim
-		if s.opts.ShimOwns != nil && !handled && err == nil {
+		if explicitSelect && !handled && err == nil {
 			err = errors.New("session shim selector chose ownership but launcher returned no handle")
 			if s.opts.OnSpawnAborted != nil && s.opts.OnPreSpawn != nil {
 				s.opts.OnSpawnAborted(spec, err)
@@ -1388,14 +1499,37 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 			// The spawner keeps no process bookkeeping for shim-owned
 			// sessions; terminal cleanup of the scratch directory rides
 			// the session-end listener via CleanupSessionTmpDir.
+			if handle.Ownership == "" {
+				handle.Ownership = afclient.SessionOwnershipShim
+			}
+			handle.DirectOwnershipReason = ""
 			sessionTmpCommitted = true
 			return handle, nil
 		}
 		// Legacy combined-decision callback declined ownership. Release the
 		// scratch directory the offer prepared — the direct path runs the
-		// hook again and binds its own — and continue exactly as before.
+		// hook again and binds its own — and record the closed reason.
 		s.cleanupSessionTmpClaim(spec.SessionID, sessionTmp)
 		sessionTmp = sessionTmpClaim{}
+		directReason = afclient.DirectOwnershipReasonLegacyLauncherDeclined
+		legacyDeclinedAfterPreSpawn = s.opts.OnPreSpawn != nil
+	}
+
+	// Residual-only drain admission check: block any launch that would take the
+	// direct-owned path before pipes, OnPreSpawn, or exec.Cmd are created, and
+	// return a typed retryable error so the claim can be placed elsewhere.
+	s.mu.Lock()
+	directDrainActive := s.admission == spawnerAdmissionDirectOwnedDrain
+	s.mu.Unlock()
+	if directDrainActive {
+		refusalErr := &DirectOwnedDrainAdmissionError{
+			SessionID:             spec.SessionID,
+			DirectOwnershipReason: directReason,
+		}
+		if legacyDeclinedAfterPreSpawn && s.opts.OnSpawnAborted != nil {
+			s.opts.OnSpawnAborted(spec, refusalErr)
+		}
+		return nil, refusalErr
 	}
 
 	command := s.opts.WorkerCommand
@@ -1515,23 +1649,25 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 	}
 
 	handle := SessionHandle{
-		SessionID:        spec.SessionID,
-		PID:              pid,
-		AcceptedAt:       s.opts.Now().UTC().Format(time.RFC3339),
-		State:            SessionRunning,
-		ProjectName:      project.ID,
-		Repository:       spec.Repository,
-		Harness:          spec.Harness,
-		AgentCardID:      spec.AgentCardID,
-		AgentCardName:    spec.AgentCardName,
-		Model:            spec.Model,
-		ModelProvider:    sessionDisplaySurface(spec),
-		ModelAuthor:      sessionDisplayAxis(spec.ModelAuthor),
-		EndpointOperator: sessionDisplayAxis(spec.EndpointOperator),
-		Protocol:         sessionDisplayAxis(spec.Protocol),
-		WorkType:         spec.WorkType,
-		WorkTypeRole:     spec.WorkTypeRole,
-		SeatBudget:       sessionSeatBudgetReport(seatBudget, seatBudgetOK, seatbudget.HostPlacement()),
+		SessionID:             spec.SessionID,
+		PID:                   pid,
+		AcceptedAt:            s.opts.Now().UTC().Format(time.RFC3339),
+		State:                 SessionRunning,
+		Ownership:             afclient.SessionOwnershipDirect,
+		DirectOwnershipReason: directReason,
+		ProjectName:           project.ID,
+		Repository:            spec.Repository,
+		Harness:               spec.Harness,
+		AgentCardID:           spec.AgentCardID,
+		AgentCardName:         spec.AgentCardName,
+		Model:                 spec.Model,
+		ModelProvider:         sessionDisplaySurface(spec),
+		ModelAuthor:           sessionDisplayAxis(spec.ModelAuthor),
+		EndpointOperator:      sessionDisplayAxis(spec.EndpointOperator),
+		Protocol:              sessionDisplayAxis(spec.Protocol),
+		WorkType:              spec.WorkType,
+		WorkTypeRole:          spec.WorkTypeRole,
+		SeatBudget:            sessionSeatBudgetReport(seatBudget, seatBudgetOK, seatbudget.HostPlacement()),
 	}
 	// Publish the worktree path so GET /api/daemon/sessions is
 	// self-sufficient for a local reader (host-watch). The worker resolves
@@ -1557,6 +1693,7 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 	// registry under one lock. AcceptWork reserves ids before leaving the lock,
 	// so a duplicate cannot overwrite this session while cmd.Start is in flight.
 	delete(s.spawnReservations, spec.SessionID)
+	delete(s.shimSpawnReservations, spec.SessionID)
 	s.sessions[spec.SessionID] = ss
 	s.rememberSessionLocked(spec.SessionID)
 	reservationTransferred = true
@@ -2032,6 +2169,132 @@ func (s *WorkerSpawner) rememberSessionLocked(id string) {
 	delete(s.sessionHistory, oldest)
 }
 
+// ErrDirectOwnedDrainAdmissionRefused is wrapped by
+// DirectOwnedDrainAdmissionError when a direct-path launch is refused while
+// direct_owned drain mode is active.
+var ErrDirectOwnedDrainAdmissionRefused = errors.New("daemon is draining direct-owned sessions; direct-path launch refused (retryable)")
+
+// DirectOwnedDrainAdmissionError reports a retryable admission refusal for a
+// launch that would take the direct-owned path while direct_owned drain mode
+// is active.
+type DirectOwnedDrainAdmissionError struct {
+	SessionID             string
+	DirectOwnershipReason string
+}
+
+func (e *DirectOwnedDrainAdmissionError) Error() string {
+	if e == nil {
+		return ErrDirectOwnedDrainAdmissionRefused.Error()
+	}
+	if e.DirectOwnershipReason != "" {
+		return fmt.Sprintf("direct-owned drain active: refusing direct-path launch for session %q (%s); retryable", e.SessionID, e.DirectOwnershipReason)
+	}
+	return fmt.Sprintf("direct-owned drain active: refusing direct-path launch for session %q; retryable", e.SessionID)
+}
+
+func (e *DirectOwnedDrainAdmissionError) Unwrap() error {
+	return ErrDirectOwnedDrainAdmissionRefused
+}
+
+// Retryable reports that the refused work was not lost and can be placed on
+// another host.
+func (e *DirectOwnedDrainAdmissionError) Retryable() bool {
+	return true
+}
+
+// DrainDirectOwned restricts admission to shim-selected launches only, refusing
+// direct-path launches with *DirectOwnedDrainAdmissionError. It never signals
+// or terminates any session.
+func (s *WorkerSpawner) DrainDirectOwned() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.admission = spawnerAdmissionDirectOwnedDrain
+}
+
+// IsDrainingDirectOwned reports whether the spawner is currently in
+// direct_owned drain mode.
+func (s *WorkerSpawner) IsDrainingDirectOwned() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.admission == spawnerAdmissionDirectOwnedDrain
+}
+
+// directSpawnReservationsLocked counts spawn reservations that are not known
+// shim-selected launches. Caller holds s.mu.
+func (s *WorkerSpawner) directSpawnReservationsLocked() int {
+	n := 0
+	for id := range s.spawnReservations {
+		if _, isShim := s.shimSpawnReservations[id]; !isShim {
+			n++
+		}
+	}
+	return n
+}
+
+// awaitDirectOwnedDrained enters direct_owned drain mode and waits until no
+// direct-owned sessions or direct-path spawn reservations remain. Shim-owned
+// sessions and shim-selected reservations are ignored. Never terminates any
+// session.
+func (s *WorkerSpawner) awaitDirectOwnedDrained(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.mu.Lock()
+	s.admission = spawnerAdmissionDirectOwnedDrain
+	if len(s.sessions) == 0 && s.directSpawnReservationsLocked() == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+
+	return s.waitForDirectOwnedEmpty(ctx)
+}
+
+// waitForDirectOwnedEmpty waits without modifying admission until all
+// direct-owned sessions and non-shim spawn reservations are empty, or ctx ends.
+func (s *WorkerSpawner) waitForDirectOwnedEmpty(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	if len(s.sessions) == 0 && s.directSpawnReservationsLocked() == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		s.mu.Lock()
+		pending := len(s.sessions) + s.directSpawnReservationsLocked()
+		s.mu.Unlock()
+		if pending == 0 {
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			if s.drainBeforeContextSnapshot != nil {
+				s.drainBeforeContextSnapshot()
+			}
+			s.mu.Lock()
+			sessions, reservations := len(s.sessions), s.directSpawnReservationsLocked()
+			s.mu.Unlock()
+			if sessions == 0 && reservations == 0 {
+				return nil
+			}
+			return &DrainIncompleteError{
+				Cause:             context.Cause(ctx),
+				ActiveSessions:    sessions,
+				SpawnReservations: reservations,
+			}
+		case <-ticker.C:
+		}
+	}
+}
+
 // DrainIncompleteError reports a drain that could not prove every admitted
 // spawn has either registered or completed its synchronous abort cleanup.
 // Callers should use errors.As and inspect the counts rather than parsing Error.
@@ -2083,7 +2346,7 @@ func (s *WorkerSpawner) awaitDrained(ctx context.Context) error {
 	}
 
 	s.mu.Lock()
-	s.accepting = false
+	s.admission = spawnerAdmissionClosed
 	if len(s.sessions) == 0 && len(s.spawnReservations) == 0 {
 		s.mu.Unlock()
 		return nil

@@ -765,6 +765,18 @@ type Daemon struct {
 	// while it waits, so Pause, Resume, and a newer drain can cancel it.
 	manualDrain *manualDrainGeneration
 
+	// drainMode records the active drain sub-mode ("all" or "direct_owned")
+	// while State is StateDraining. Written under lifecycleMu (or cleared by
+	// setState when leaving StateDraining); read lock-free via DrainMode.
+	drainMode atomic.Value // afclient.DrainMode
+
+	// schedulerDrainActive is true while the auto-update scheduler owns a
+	// direct_owned drain waiting for residual direct-owned sessions to exit.
+	// Guarded by lifecycleMu. Operator actions (Pause, Resume, manual Drain,
+	// Stop) cancel it and always win over the scheduler.
+	schedulerDrainActive bool
+	schedulerDrainCancel context.CancelFunc
+
 	// stopAttemptBeforeRelease is a package-private test seam. Production leaves
 	// it nil; tests use it to prove a completed incomplete attempt cannot race a
 	// later Stop attempt's terminal publication.
@@ -951,7 +963,31 @@ func (d *Daemon) EffectiveVersion() string {
 }
 
 func (d *Daemon) setState(s State) {
+	if s != StateDraining {
+		d.drainMode.Store(afclient.DrainMode(""))
+	}
 	d.state.Store(s)
+}
+
+func (d *Daemon) setDrainMode(mode afclient.DrainMode) {
+	d.drainMode.Store(mode)
+}
+
+// DrainMode returns the active drain sub-mode when the daemon is in
+// StateDraining ("all" or "direct_owned"), or empty otherwise.
+func (d *Daemon) DrainMode() afclient.DrainMode {
+	if d == nil || d.State() != StateDraining {
+		return ""
+	}
+	mode, _ := d.drainMode.Load().(afclient.DrainMode)
+	if mode == "" {
+		return afclient.DrainModeAll
+	}
+	return mode
+}
+
+func (d *Daemon) isDirectOwnedDrain() bool {
+	return d.DrainMode() == afclient.DrainModeDirectOwned
 }
 
 // claimLifecycle waits for the current lifecycle owner to release its lease,
@@ -1306,7 +1342,9 @@ func (d *Daemon) claimSuspended() (bool, string) {
 		case StateStopped:
 			return true, claimSuspendedReasonStopped
 		case StateDraining:
-			return true, claimSuspendedReasonDraining
+			if !d.isDirectOwnedDrain() {
+				return true, claimSuspendedReasonDraining
+			}
 		case StatePaused:
 			return true, claimSuspendedReasonPaused
 		case StateRecovering:
@@ -1319,7 +1357,9 @@ func (d *Daemon) claimSuspended() (bool, string) {
 	} else {
 		switch d.State() {
 		case StateDraining:
-			return true, claimSuspendedReasonDraining
+			if !d.isDirectOwnedDrain() {
+				return true, claimSuspendedReasonDraining
+			}
 		case StatePaused:
 			return true, claimSuspendedReasonPaused
 		case StateRecovering:
@@ -2110,6 +2150,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 	if spawnerOpts.ShimSpawn == nil {
 		if spawnerOpts.ShimOwns == nil {
 			spawnerOpts.ShimOwns = d.shimOwnsSession
+			if spawnerOpts.ShimOwnershipDecision == nil {
+				spawnerOpts.ShimOwnershipDecision = d.shimOwnershipDecision
+			}
 		}
 		spawnerOpts.ShimSpawn = d.launchSessionShim
 	}
@@ -3019,6 +3062,8 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	// generation exists, even if a previous attempt was incomplete. Stop owns
 	// termination from here; an operator drain wait ends without terminating.
 	d.cancelManualDrainLocked(errDrainSuperseded)
+	d.cancelSchedulerDrainLocked(false)
+	d.setDrainMode(afclient.DrainModeAll)
 	d.setState(StateDraining)
 	// Recovery attempts are daemon-owned work. Stop cancels them at drain start
 	// rather than leaving an admitted network prepare to outlive the daemon.
@@ -3231,6 +3276,65 @@ func waitCompletionContext(ctx context.Context, done <-chan struct{}) error {
 	}
 }
 
+// NormalizeDrainMode validates and normalizes a drain mode string: empty or
+// "all" returns DrainModeAll, "direct_owned" returns DrainModeDirectOwned, and
+// any other value returns an error.
+func NormalizeDrainMode(mode afclient.DrainMode) (afclient.DrainMode, error) {
+	switch mode {
+	case "", afclient.DrainModeAll:
+		return afclient.DrainModeAll, nil
+	case afclient.DrainModeDirectOwned:
+		return afclient.DrainModeDirectOwned, nil
+	default:
+		return "", fmt.Errorf("invalid drain mode %q (want %q or %q)", mode, afclient.DrainModeAll, afclient.DrainModeDirectOwned)
+	}
+}
+
+// DrainWithMode initiates a drain with the selected mode and optional
+// terminate-after deadline.
+//
+// In DrainModeAll (or empty), behavior is identical to DrainTerminateAfter.
+// In DrainModeDirectOwned, terminateAfter > 0 is rejected, shim-selected
+// launches remain admitted, direct-path launches are refused with a typed
+// retryable admission error, no session is ever terminated, and the call
+// returns once direct-owned sessions and direct-path spawn reservations are
+// empty.
+func (d *Daemon) DrainWithMode(ctx context.Context, mode afclient.DrainMode, terminateAfter time.Duration) error {
+	normalized, err := NormalizeDrainMode(mode)
+	if err != nil {
+		return err
+	}
+	if normalized == afclient.DrainModeDirectOwned {
+		if terminateAfter > 0 {
+			return errors.New("direct_owned drain mode never terminates sessions and rejects timeoutSeconds > 0")
+		}
+		return d.drainDirectOwned(ctx)
+	}
+	return d.DrainTerminateAfter(ctx, terminateAfter)
+}
+
+func (d *Daemon) drainDirectOwned(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	gen, spawner, err := d.beginManualDrainWithMode(ctx, afclient.DrainModeDirectOwned)
+	if err != nil {
+		return err
+	}
+	defer d.endManualDrain(gen)
+	if spawner == nil {
+		return nil
+	}
+
+	waitCtx, cancelWait := context.WithCancelCause(gen.ctx)
+	defer cancelWait(errDrainFinished)
+	stopCallerWatch := context.AfterFunc(ctx, func() { cancelWait(context.Cause(ctx)) })
+	defer stopCallerWatch()
+
+	// direct_owned drain never sets a terminate timer and never calls stopAllSessions.
+	return spawner.awaitDirectOwnedDrained(waitCtx)
+}
+
 // Drain manually closes admission while retaining a resumable daemon and waits
 // for in-flight sessions to finish on their own. It never terminates a session:
 // ctx bounds only how long the caller waits, and ending it leaves the daemon
@@ -3302,6 +3406,10 @@ func (d *Daemon) DrainTerminateAfter(ctx context.Context, terminateAfter time.Du
 // a fresh drain generation (superseding any earlier wait), and closes admission,
 // all under the lifecycle lease. The lease is released before the caller waits.
 func (d *Daemon) beginManualDrain(ctx context.Context) (*manualDrainGeneration, *WorkerSpawner, error) {
+	return d.beginManualDrainWithMode(ctx, afclient.DrainModeAll)
+}
+
+func (d *Daemon) beginManualDrainWithMode(ctx context.Context, mode afclient.DrainMode) (*manualDrainGeneration, *WorkerSpawner, error) {
 	lease, err := d.claimLifecycle(ctx, lifecycleDrain)
 	if err != nil {
 		return nil, nil, err
@@ -3320,14 +3428,20 @@ func (d *Daemon) beginManualDrain(ctx context.Context) (*manualDrainGeneration, 
 		return nil, nil, fmt.Errorf("cannot drain — current state %q", state)
 	}
 	d.cancelManualDrainLocked(errDrainSuperseded)
+	d.cancelSchedulerDrainLocked(false)
 	genCtx, cancel := context.WithCancelCause(context.Background())
 	gen := &manualDrainGeneration{ctx: genCtx, cancel: cancel}
 	d.manualDrain = gen
 	spawner := d.spawner
+	d.setDrainMode(mode)
 	d.setState(StateDraining)
 	d.lifecycleMu.Unlock()
 	if spawner != nil {
-		spawner.Pause()
+		if mode == afclient.DrainModeDirectOwned {
+			spawner.DrainDirectOwned()
+		} else {
+			spawner.Pause()
+		}
 	}
 	return gen, spawner, nil
 }
@@ -3350,6 +3464,104 @@ func (d *Daemon) cancelManualDrainLocked(cause error) {
 	}
 	d.manualDrain.cancel(cause)
 	d.manualDrain = nil
+}
+
+// cancelSchedulerDrainLocked stops any active scheduler-owned direct_owned
+// drain watcher. When byOperator is true, it also notifies the scheduler that
+// an operator action cancelled the wait and clears the deferral for that
+// release. Callers hold lifecycleMu.
+func (d *Daemon) cancelSchedulerDrainLocked(byOperator bool) {
+	hadDrain := d.schedulerDrainActive
+	d.schedulerDrainActive = false
+	if d.schedulerDrainCancel != nil {
+		d.schedulerDrainCancel()
+		d.schedulerDrainCancel = nil
+	}
+	if byOperator && d.autoUpdateScheduler != nil {
+		d.autoUpdateScheduler.onOperatorCancel(hadDrain)
+	}
+}
+
+// enterSchedulerDirectOwnedDrain transitions a running daemon into
+// scheduler-owned direct_owned drain mode and returns a context cancelled when
+// the scheduler drain ends (by completion, withdrawal, or operator action).
+// If the daemon is already in the scheduler's direct_owned drain, it returns
+// (nil, true). If the daemon is paused or in an operator drain, it leaves
+// operator state untouched and returns (nil, false).
+func (d *Daemon) enterSchedulerDirectOwnedDrain(parentCtx context.Context) (context.Context, bool) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	lease, err := d.claimLifecycle(parentCtx, lifecycleDrain)
+	if err != nil {
+		return nil, false
+	}
+	defer d.releaseLifecycle(lease)
+
+	d.lifecycleMu.Lock()
+	if d.stopGen != nil || d.sessionShimReadinessWithdrawn.Load() || d.updateSwapApplied.Load() {
+		d.lifecycleMu.Unlock()
+		return nil, false
+	}
+	if d.State() == StateDraining && d.schedulerDrainActive && d.DrainMode() == afclient.DrainModeDirectOwned {
+		d.lifecycleMu.Unlock()
+		return nil, true
+	}
+	if d.State() != StateRunning {
+		d.lifecycleMu.Unlock()
+		return nil, false
+	}
+	spawner := d.spawner
+	if spawner != nil && !spawner.IsAccepting() {
+		d.lifecycleMu.Unlock()
+		return nil, false
+	}
+	drainCtx, cancel := context.WithCancel(parentCtx)
+	d.schedulerDrainActive = true
+	d.schedulerDrainCancel = cancel
+	d.setDrainMode(afclient.DrainModeDirectOwned)
+	d.setState(StateDraining)
+	d.lifecycleMu.Unlock()
+	if spawner != nil {
+		spawner.DrainDirectOwned()
+	}
+	return drainCtx, true
+}
+
+// leaveSchedulerDirectOwnedDrain reopens full admission when the scheduler's
+// own direct_owned drain is still active (for example when a deferred release
+// is withdrawn). It never overrides an operator-initiated pause or drain.
+func (d *Daemon) leaveSchedulerDirectOwnedDrain() {
+	lease, ok := d.tryClaimLifecycle(lifecycleResume)
+	if !ok {
+		return
+	}
+	defer d.releaseLifecycle(lease)
+
+	if !d.shims.publicationMu.TryLock() {
+		return
+	}
+	defer d.shims.publicationMu.Unlock()
+
+	d.lifecycleMu.Lock()
+	if !d.ownsLifecycleLocked(lease) || !d.schedulerDrainActive ||
+		d.stopGen != nil || d.State() != StateDraining ||
+		d.DrainMode() != afclient.DrainModeDirectOwned ||
+		d.sessionShimReadinessWithdrawn.Load() || d.updateSwapApplied.Load() {
+		d.lifecycleMu.Unlock()
+		return
+	}
+	d.cancelSchedulerDrainLocked(false)
+	spawner := d.spawner
+	d.lifecycleMu.Unlock()
+	if spawner != nil {
+		spawner.Resume()
+	}
+	d.lifecycleMu.Lock()
+	if d.ownsLifecycleLocked(lease) && d.stopGen == nil && d.State() == StateDraining {
+		d.setState(StateRunning)
+	}
+	d.lifecycleMu.Unlock()
 }
 
 // commitDrainTermination is the single linearization point between an elapsed
@@ -3644,6 +3856,7 @@ func (d *Daemon) Pause() bool {
 	// daemon stays draining with every session still running.
 	fromDrain := d.State() == StateDraining
 	d.cancelManualDrainLocked(errDrainCanceledByPause)
+	d.cancelSchedulerDrainLocked(true)
 	spawner := d.spawner
 	d.lifecycleMu.Unlock()
 	if spawner != nil {
@@ -3663,15 +3876,15 @@ func (d *Daemon) Pause() bool {
 }
 
 // pausableLocked reports whether Pause may transition from the current state:
-// running, or draining while an operator drain is waiting. Draining entered by
-// restart preparation, an update, or Stop is not pausable. Callers hold
-// lifecycleMu.
+// running, or draining while an operator drain is waiting or the auto-update
+// scheduler holds direct_owned drain. Draining entered by restart preparation,
+// an update, or Stop is not pausable. Callers hold lifecycleMu.
 func (d *Daemon) pausableLocked() bool {
 	switch d.State() {
 	case StateRunning:
 		return true
 	case StateDraining:
-		return d.manualDrain != nil
+		return d.manualDrain != nil || d.schedulerDrainActive
 	default:
 		return false
 	}
@@ -3713,6 +3926,7 @@ func (d *Daemon) ResumeContext(ctx context.Context) error {
 	// Withdraw a pending drain termination before anything that can fail: a
 	// failed Resume leaves the daemon draining with every session running.
 	d.cancelManualDrainLocked(errDrainCanceledByResume)
+	d.cancelSchedulerDrainLocked(true)
 	spawner := d.spawner
 	d.lifecycleMu.Unlock()
 	if err := d.abandonRestartPreparation(ctx); err != nil {
@@ -3850,8 +4064,8 @@ func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, per
 			return nil, fmt.Errorf("new-work claim suspended: %s", reason)
 		}
 	}
-	if d.State() != StateRunning {
-		return nil, fmt.Errorf("daemon is not running (state %q)", d.State())
+	if state := d.State(); state != StateRunning && !(state == StateDraining && d.isDirectOwnedDrain()) {
+		return nil, fmt.Errorf("daemon is not running (state %q)", state)
 	}
 	if d.spawner == nil {
 		return nil, errors.New("spawner not initialised")
@@ -4589,18 +4803,12 @@ type updateAttempt struct {
 	lease  *lifecycleLease
 }
 
-func (d *Daemon) beginUpdate(ctx context.Context, scheduled bool) (*updateAttempt, error) {
+func (d *Daemon) beginUpdate(ctx context.Context, _ bool) (*updateAttempt, error) {
 	lease, err := d.claimLifecycle(ctx, lifecycleUpdate)
 	if err != nil {
 		return nil, err
 	}
-	d.lifecycleMu.Lock()
-	wasAccepting := scheduled && d.State() == StateRunning && d.spawner != nil && d.spawner.IsAccepting()
-	d.lifecycleMu.Unlock()
 	if _, err := d.prepareRestartWithLease(ctx, lease); err != nil {
-		if wasAccepting && directOwnedSessionRefusalCount(err) > 0 {
-			d.rollbackScheduledUpdateDrain(lease)
-		}
 		d.releaseLifecycle(lease)
 		return nil, fmt.Errorf("prepare restart before update: %w", err)
 	}
@@ -4616,26 +4824,6 @@ func (d *Daemon) beginUpdate(ctx context.Context, scheduled bool) (*updateAttemp
 	return &updateAttempt{daemon: d, lease: lease}, nil
 }
 
-// rollbackScheduledUpdateDrain restores only admission the scheduled attempt
-// itself closed. The direct-owned check precedes all preparation or fence
-// writes, so there is no stop permission to abandon. Keep the update lease
-// until after rollback so a newer lifecycle operation cannot be undone.
-func (d *Daemon) rollbackScheduledUpdateDrain(lease *lifecycleLease) {
-	// A concurrent shim publication can independently close admission.
-	if !d.shims.publicationMu.TryLock() {
-		return
-	}
-	defer d.shims.publicationMu.Unlock()
-	d.lifecycleMu.Lock()
-	defer d.lifecycleMu.Unlock()
-	if !d.ownsLifecycleLocked(lease) || d.stopGen != nil || d.State() != StateDraining ||
-		d.sessionShimReadinessWithdrawn.Load() || d.updateSwapApplied.Load() {
-		return
-	}
-	d.spawner.Resume()
-	d.setState(StateRunning)
-}
-
 func (a *updateAttempt) finish() {
 	if a == nil || a.daemon == nil {
 		return
@@ -4643,6 +4831,7 @@ func (a *updateAttempt) finish() {
 	d := a.daemon
 	d.lifecycleMu.Lock()
 	if d.ownsLifecycleLocked(a.lease) && d.stopGen == nil && d.State() == StateUpdating {
+		d.setDrainMode(afclient.DrainModeAll)
 		d.setState(StateDraining)
 	}
 	d.lifecycleMu.Unlock()

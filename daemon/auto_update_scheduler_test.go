@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/afclient"
 )
 
 // manualUpdateClock is a controllable updateClock: After returns a channel
@@ -665,16 +667,48 @@ func TestAutoUpdateScheduler_NewerReleaseReachesRealUpdateFailsClosed(t *testing
 
 func TestAutoUpdateScheduler_PreflightRefusal(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		initial      State
-		count        int
-		otherRefusal bool
-		want         State
+		name             string
+		initial          State
+		count            int
+		otherRefusal     bool
+		want             State
+		wantAccepting    bool
+		wantDrainMode    afclient.DrainMode
+		wantRetryApplies bool
 	}{
-		{name: "direct sessions resume and retry", initial: StateRunning, count: 2, want: StateRunning},
-		{name: "existing drain stays closed", initial: StateDraining, count: 1, want: StateDraining},
-		{name: "existing pause stays closed", initial: StatePaused, count: 1, want: StateDraining},
-		{name: "other refusal stays closed", initial: StateRunning, otherRefusal: true, want: StateDraining},
+		{
+			name:             "direct sessions enter direct_owned drain and retry",
+			initial:          StateRunning,
+			count:            2,
+			want:             StateDraining,
+			wantAccepting:    false,
+			wantDrainMode:    afclient.DrainModeDirectOwned,
+			wantRetryApplies: true,
+		},
+		{
+			name:          "existing drain stays closed",
+			initial:       StateDraining,
+			count:         1,
+			want:          StateDraining,
+			wantAccepting: false,
+			wantDrainMode: afclient.DrainModeAll,
+		},
+		{
+			name:          "existing pause stays closed",
+			initial:       StatePaused,
+			count:         1,
+			want:          StatePaused,
+			wantAccepting: false,
+			wantDrainMode: "",
+		},
+		{
+			name:          "other refusal stays closed",
+			initial:       StateRunning,
+			otherRefusal:  true,
+			want:          StateDraining,
+			wantAccepting: false,
+			wantDrainMode: afclient.DrainModeAll,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			probe := newUpdateProbeServer(t, "9.9.9", []byte("new-binary"), "not-a-bundle")
@@ -691,7 +725,10 @@ func TestAutoUpdateScheduler_PreflightRefusal(t *testing.T) {
 			}
 			for i := range tc.count {
 				id := fmt.Sprintf("direct-%d", i)
-				d.spawner.sessions[id] = &spawnedSession{handle: SessionHandle{SessionID: id}, spec: SessionSpec{SessionID: id}}
+				d.spawner.sessions[id] = &spawnedSession{
+					handle: SessionHandle{SessionID: id, Ownership: afclient.SessionOwnershipDirect, DirectOwnershipReason: afclient.DirectOwnershipReasonModeNotEligible},
+					spec:   SessionSpec{SessionID: id},
+				}
 			}
 			if tc.otherRefusal {
 				d.shims.restartID = func() (string, error) { return "", errors.New("entropy unavailable") }
@@ -712,19 +749,17 @@ func TestAutoUpdateScheduler_PreflightRefusal(t *testing.T) {
 			if got := d.State(); got != tc.want {
 				t.Errorf("state after refusal = %q, want %q", got, tc.want)
 			}
-			if got := d.spawner.IsAccepting(); got != (tc.want == StateRunning) {
-				t.Errorf("accepting after refusal = %t, want %t", got, tc.want == StateRunning)
+			if got := d.spawner.IsAccepting(); got != tc.wantAccepting {
+				t.Errorf("accepting after refusal = %t, want %t", got, tc.wantAccepting)
+			}
+			if got := d.DrainMode(); got != tc.wantDrainMode {
+				t.Errorf("drainMode after refusal = %q, want %q", got, tc.wantDrainMode)
 			}
 			checkStatus := func(wantCount int) {
 				t.Helper()
 				rec := httptest.NewRecorder()
 				NewServer(d).httpd.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/daemon/status", nil))
-				var status struct {
-					AutoUpdateDeferral *struct {
-						Cause               string
-						DirectOwnedSessions int
-					}
-				}
+				var status afclient.DaemonStatusResponse
 				if err := json.Unmarshal(rec.Body.Bytes(), &status); rec.Code != http.StatusOK || err != nil {
 					t.Fatalf("status = %d, decode error = %v", rec.Code, err)
 				}
@@ -733,8 +768,8 @@ func TestAutoUpdateScheduler_PreflightRefusal(t *testing.T) {
 					if got != nil {
 						t.Errorf("unexpected auto-update deferral: %+v", got)
 					}
-				} else if got == nil || got.Cause != "direct_owned_sessions" || got.DirectOwnedSessions != wantCount {
-					t.Errorf("auto-update deferral = %+v, want direct_owned_sessions with count %d", got, wantCount)
+				} else if got == nil || got.Cause != "direct_owned_sessions" || got.DirectOwnedSessions != wantCount || got.Since == "" || len(got.BlockingSessions) != wantCount {
+					t.Errorf("auto-update deferral = %+v, want direct_owned_sessions with count %d, since, and blockingSessions", got, wantCount)
 				}
 			}
 			checkStatus(tc.count)
@@ -745,7 +780,7 @@ func TestAutoUpdateScheduler_PreflightRefusal(t *testing.T) {
 					}
 				}
 			}
-			if tc.want == StateRunning {
+			if tc.wantRetryApplies {
 				clear(d.spawner.sessions)
 				s.attemptOnce()
 				if got := probe.binaryHits.Load(); got != 1 {
@@ -929,4 +964,213 @@ func TestUpdate_ForwardsConfiguredOriginToProductionUpdater(t *testing.T) {
 	if got := probe.binaryHits.Load(); got != 1 {
 		t.Fatalf("binary downloads = %d, want 1 (full Update ran)", got)
 	}
+}
+
+func TestAutoUpdateScheduler_DirectOwnedDrainConvergence(t *testing.T) {
+	t.Parallel()
+
+	newScheduledDaemon := func(t *testing.T, manifestVersion *atomic.Value, clk *manualUpdateClock) (*Daemon, *atomic.Int32, *atomic.Int32) {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/latest.json") {
+				ver, _ := manifestVersion.Load().(string)
+				_ = json.NewEncoder(w).Encode(VersionManifest{Version: ver, SHA256: hexSHA256([]byte("bin"))})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		d := newRestartTestDaemon(t, nil)
+		d.opts.Version = "0.1.0"
+		d.autoUpdateClock = clk
+		d.config = &Config{AutoUpdate: AutoUpdateConfig{
+			Channel: ChannelStable, Schedule: ScheduleOnRelease, Scheduled: true, DrainTimeoutSeconds: 1,
+			CDNBase: srv.URL,
+			Signers: []UpdateSigner{{SAN: "releases@example.com", Issuer: "https://issuer.example"}},
+		}}
+		project := ProjectConfig{ID: "p", Repository: "github.com/a/b"}
+		d.spawner.SetProjects([]ProjectConfig{project})
+		d.spawner.opts.ShimOwnershipDecision = func(spec SessionSpec) (bool, string) {
+			if spec.Mode == interactiveRunMode {
+				return true, ""
+			}
+			return false, afclient.DirectOwnershipReasonModeNotEligible
+		}
+		d.spawner.opts.ShimSpawn = func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
+			return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning, Ownership: afclient.SessionOwnershipShim}, nil
+		}
+		var updates atomic.Int32
+		var restarts atomic.Int32
+		d.runPreparedUpdate = func(context.Context, AutoUpdateConfig, string) (*UpdateResult, error) {
+			updates.Add(1)
+			ver, _ := manifestVersion.Load().(string)
+			return &UpdateResult{Updated: true, Version: ver, Reason: "applied"}, nil
+		}
+		d.autoUpdateRestartHook = func() { restarts.Add(1) }
+		d.spawner.mu.Lock()
+		d.spawner.sessions["long-direct"] = &spawnedSession{
+			handle: SessionHandle{
+				SessionID:             "long-direct",
+				State:                 SessionRunning,
+				Ownership:             afclient.SessionOwnershipDirect,
+				DirectOwnershipReason: afclient.DirectOwnershipReasonModeNotEligible,
+			},
+			spec: SessionSpec{SessionID: "long-direct", Mode: ""},
+		}
+		d.spawner.mu.Unlock()
+		d.startAutoUpdateScheduler()
+		t.Cleanup(d.stopAutoUpdateScheduler)
+		waitForUpdateCondition(t, 2*time.Second, "scheduler waiting for first tick", func() bool {
+			return clk.waiterCount() > 0
+		})
+		return d, &updates, &restarts
+	}
+
+	t.Run("holds direct_owned drain and applies when residual session ends", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+		clk := newManualUpdateClock(t0)
+		var ver atomic.Value
+		ver.Store("9.9.9")
+		d, updates, restarts := newScheduledDaemon(t, &ver, clk)
+
+		// Tick 1: deferred by long-direct -> enters direct_owned drain with since & blockingSessions.
+		clk.fire()
+		waitForUpdateCondition(t, 2*time.Second, "scheduler enters direct_owned drain", func() bool {
+			return d.State() == StateDraining && d.DrainMode() == afclient.DrainModeDirectOwned && d.autoUpdateDeferral() != nil
+		})
+		firstDef := d.autoUpdateDeferral()
+		if firstDef.Since != t0.Format(time.RFC3339) {
+			t.Fatalf("deferral.Since = %q, want %q", firstDef.Since, t0.Format(time.RFC3339))
+		}
+		if firstDef.DirectOwnedSessions != 1 || len(firstDef.BlockingSessions) != 1 || firstDef.BlockingSessions[0].SessionID != "long-direct" {
+			t.Fatalf("deferral = %+v, want 1 blocking session long-direct", firstDef)
+		}
+
+		// While waiting: new shim work is admitted, new direct work is refused.
+		if _, err := d.AcceptWork(SessionSpec{SessionID: "new-shim", Repository: "github.com/a/b", Mode: interactiveRunMode}); err != nil {
+			t.Fatalf("AcceptWork(shim) during scheduled direct_owned drain: %v", err)
+		}
+		if _, err := d.AcceptWork(SessionSpec{SessionID: "new-direct", Repository: "github.com/a/b"}); !errors.Is(err, ErrDirectOwnedDrainAdmissionRefused) {
+			t.Fatalf("AcceptWork(direct) during scheduled direct_owned drain = %v, want ErrDirectOwnedDrainAdmissionRefused", err)
+		}
+
+		// Tick 2 at a later time while still blocked preserves the original Since.
+		clk.mu.Lock()
+		clk.now = t0.Add(time.Hour)
+		clk.mu.Unlock()
+		waitForUpdateCondition(t, 2*time.Second, "scheduler waiting for tick 2", func() bool {
+			return clk.waiterCount() > 0
+		})
+		clk.fire()
+		waitForUpdateCondition(t, 2*time.Second, "scheduler waiting after tick 2", func() bool {
+			return clk.waiterCount() > 0
+		})
+		if got := d.autoUpdateDeferral(); got == nil || got.Since != t0.Format(time.RFC3339) {
+			t.Fatalf("deferral.Since after tick 2 = %+v, want preserved %q", got, t0.Format(time.RFC3339))
+		}
+		if updates.Load() != 0 {
+			t.Fatalf("updates while direct session running = %d, want 0", updates.Load())
+		}
+
+		// Direct session finishes -> scheduler applies automatically without waiting for another tick.
+		d.spawner.mu.Lock()
+		delete(d.spawner.sessions, "long-direct")
+		d.spawner.mu.Unlock()
+		waitForUpdateCondition(t, 2*time.Second, "scheduled update applied after direct session ended", func() bool {
+			return updates.Load() == 1 && restarts.Load() == 1 && d.autoUpdateDeferral() == nil
+		})
+	})
+
+	for _, op := range []struct {
+		name      string
+		action    func(*testing.T, *Daemon)
+		wantState State
+		wantAcc   bool
+	}{
+		{
+			name: "operator Resume cancels scheduler drain and survives later tick",
+			action: func(t *testing.T, d *Daemon) {
+				if err := d.ResumeContext(context.Background()); err != nil {
+					t.Fatalf("ResumeContext: %v", err)
+				}
+			},
+			wantState: StateRunning,
+			wantAcc:   true,
+		},
+		{
+			name: "operator Pause cancels scheduler drain and survives later tick",
+			action: func(t *testing.T, d *Daemon) {
+				if !d.Pause() {
+					t.Fatal("Pause during scheduler drain returned false")
+				}
+			},
+			wantState: StatePaused,
+			wantAcc:   false,
+		},
+	} {
+		t.Run(op.name, func(t *testing.T) {
+			t.Parallel()
+			clk := newManualUpdateClock(time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC))
+			var ver atomic.Value
+			ver.Store("9.9.9")
+			d, updates, _ := newScheduledDaemon(t, &ver, clk)
+
+			clk.fire()
+			waitForUpdateCondition(t, 2*time.Second, "scheduler enters direct_owned drain", func() bool {
+				return d.State() == StateDraining && d.DrainMode() == afclient.DrainModeDirectOwned && d.autoUpdateDeferral() != nil
+			})
+			waitForUpdateCondition(t, 2*time.Second, "scheduler waiting for next tick", func() bool {
+				return clk.waiterCount() > 0
+			})
+
+			op.action(t, d)
+			if d.State() != op.wantState || d.spawner.IsAccepting() != op.wantAcc || d.DrainMode() != "" {
+				t.Fatalf("after operator action: state=%q accepting=%v drainMode=%q", d.State(), d.spawner.IsAccepting(), d.DrainMode())
+			}
+			if d.autoUpdateDeferral() != nil {
+				t.Fatalf("deferral after operator action = %+v, want nil", d.autoUpdateDeferral())
+			}
+
+			// Later tick for the SAME deferred release must not undo the operator's action.
+			clk.fire()
+			waitForUpdateCondition(t, 2*time.Second, "scheduler settled after later tick", func() bool {
+				return clk.waiterCount() > 0
+			})
+			if d.State() != op.wantState || d.spawner.IsAccepting() != op.wantAcc || d.DrainMode() != "" {
+				t.Fatalf("after later tick: state=%q accepting=%v drainMode=%q, want (%q, %v, empty)",
+					d.State(), d.spawner.IsAccepting(), d.DrainMode(), op.wantState, op.wantAcc)
+			}
+			if d.autoUpdateDeferral() != nil {
+				t.Fatalf("deferral returned after later tick for cancelled release: %+v", d.autoUpdateDeferral())
+			}
+			if updates.Load() != 0 {
+				t.Fatalf("updates = %d, want 0 after operator cancellation", updates.Load())
+			}
+		})
+	}
+
+	t.Run("release withdrawn leaves scheduler drain and clears deferral", func(t *testing.T) {
+		t.Parallel()
+		clk := newManualUpdateClock(time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC))
+		var ver atomic.Value
+		ver.Store("9.9.9")
+		d, _, _ := newScheduledDaemon(t, &ver, clk)
+
+		clk.fire()
+		waitForUpdateCondition(t, 2*time.Second, "scheduler enters direct_owned drain", func() bool {
+			return d.State() == StateDraining && d.DrainMode() == afclient.DrainModeDirectOwned && d.autoUpdateDeferral() != nil
+		})
+		waitForUpdateCondition(t, 2*time.Second, "scheduler waiting for next tick", func() bool {
+			return clk.waiterCount() > 0
+		})
+
+		// Release withdrawn (manifest returns current version -> up-to-date).
+		ver.Store("0.1.0")
+		clk.fire()
+		waitForUpdateCondition(t, 2*time.Second, "scheduler leaves drain after withdrawal", func() bool {
+			return d.State() == StateRunning && d.spawner.IsAccepting() && d.DrainMode() == "" && d.autoUpdateDeferral() == nil
+		})
+	})
 }

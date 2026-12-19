@@ -18,6 +18,7 @@ import (
 
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/installer/servicepriority"
+	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 func mustStartDaemon(t *testing.T) (*Daemon, *Server, func()) {
@@ -1152,5 +1153,149 @@ func TestServer_DrainAndResumeReportActualAdmissionState(t *testing.T) {
 	}
 	if d.State() != StateRunning || !d.spawner.IsAccepting() {
 		t.Fatalf("after resume state/admission = (%q, %v), want running/true", d.State(), d.spawner.IsAccepting())
+	}
+}
+
+func TestServer_HandleDrain_ModeValidation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		body           string
+		wantStatus     int
+		wantDrainMode  afclient.DrainMode
+		wantStateAfter State
+	}{
+		{
+			name:           "empty body defaults to all",
+			body:           ``,
+			wantStatus:     http.StatusOK,
+			wantDrainMode:  afclient.DrainModeAll,
+			wantStateAfter: StateDraining,
+		},
+		{
+			name:           "explicit all mode",
+			body:           `{"mode":"all"}`,
+			wantStatus:     http.StatusOK,
+			wantDrainMode:  afclient.DrainModeAll,
+			wantStateAfter: StateDraining,
+		},
+		{
+			name:           "direct_owned mode with omitted timeout",
+			body:           `{"mode":"direct_owned"}`,
+			wantStatus:     http.StatusOK,
+			wantDrainMode:  afclient.DrainModeDirectOwned,
+			wantStateAfter: StateDraining,
+		},
+		{
+			name:           "direct_owned mode with zero timeout",
+			body:           `{"mode":"direct_owned","timeoutSeconds":0}`,
+			wantStatus:     http.StatusOK,
+			wantDrainMode:  afclient.DrainModeDirectOwned,
+			wantStateAfter: StateDraining,
+		},
+		{
+			name:           "direct_owned mode rejects positive timeoutSeconds with 400",
+			body:           `{"mode":"direct_owned","timeoutSeconds":5}`,
+			wantStatus:     http.StatusBadRequest,
+			wantDrainMode:  "",
+			wantStateAfter: StateRunning,
+		},
+		{
+			name:           "unknown mode rejected with 400",
+			body:           `{"mode":"partial"}`,
+			wantStatus:     http.StatusBadRequest,
+			wantDrainMode:  "",
+			wantStateAfter: StateRunning,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := New(Options{SkipRegistration: true})
+			d.spawner = NewWorkerSpawner(SpawnerOptions{})
+			d.setState(StateRunning)
+			srv := NewServer(d)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/api/daemon/drain", strings.NewReader(tc.body))
+			srv.handleDrain(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("handleDrain(%s) status = %d (%s), want %d", tc.body, rec.Code, rec.Body.String(), tc.wantStatus)
+			}
+			if d.State() != tc.wantStateAfter {
+				t.Fatalf("state after handleDrain(%s) = %q, want %q", tc.body, d.State(), tc.wantStateAfter)
+			}
+			if d.DrainMode() != tc.wantDrainMode {
+				t.Fatalf("drainMode after handleDrain(%s) = %q, want %q", tc.body, d.DrainMode(), tc.wantDrainMode)
+			}
+		})
+	}
+}
+
+func TestServer_SessionsOwnershipAndPreflightBlockingJSON(t *testing.T) {
+	t.Parallel()
+	d := newRestartTestDaemon(t, nil, sessionshim.Identity{OrgID: "org", SessionID: "shim-sess"})
+	d.spawner.mu.Lock()
+	d.spawner.sessions["direct-sess"] = &spawnedSession{
+		handle: SessionHandle{
+			SessionID:             "direct-sess",
+			State:                 SessionRunning,
+			Ownership:             afclient.SessionOwnershipDirect,
+			DirectOwnershipReason: afclient.DirectOwnershipReasonModeNotEligible,
+		},
+		spec: SessionSpec{SessionID: "direct-sess", Mode: ""},
+	}
+	d.spawner.mu.Unlock()
+
+	srv := NewServer(d)
+
+	// GET /api/daemon/sessions reports ownership for every session and
+	// directOwnershipReason for direct-owned sessions.
+	sessRec := httptest.NewRecorder()
+	srv.handleSessions(sessRec, httptest.NewRequest(http.MethodGet, "/api/daemon/sessions", nil))
+	if sessRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/daemon/sessions = %d (%s), want 200", sessRec.Code, sessRec.Body.String())
+	}
+	var rawSessions []map[string]any
+	if err := json.Unmarshal(sessRec.Body.Bytes(), &rawSessions); err != nil {
+		t.Fatalf("decode raw sessions: %v", err)
+	}
+	byID := map[string]map[string]any{}
+	for _, row := range rawSessions {
+		if id, ok := row["sessionId"].(string); ok {
+			byID[id] = row
+		}
+	}
+	directRow := byID["direct-sess"]
+	if directRow == nil || directRow["ownership"] != "direct" || directRow["directOwnershipReason"] != "mode_not_eligible" {
+		t.Fatalf("direct session JSON = %+v, want ownership=direct and directOwnershipReason=mode_not_eligible", directRow)
+	}
+	shimRow := byID["shim-sess"]
+	if shimRow == nil || shimRow["ownership"] != "shim" {
+		t.Fatalf("shim session JSON = %+v, want ownership=shim", shimRow)
+	}
+	if _, hasReason := shimRow["directOwnershipReason"]; hasReason {
+		t.Fatalf("shim session JSON unexpectedly included directOwnershipReason: %+v", shimRow)
+	}
+
+	// POST /api/daemon/restart/prepare refusal JSON carries directOwnedSessions
+	// and blockingSessions with exact field names.
+	prepRec := httptest.NewRecorder()
+	srv.handleRestartPrepare(prepRec, httptest.NewRequest(http.MethodPost, "/api/daemon/restart/prepare", nil))
+	if prepRec.Code != http.StatusConflict {
+		t.Fatalf("POST /api/daemon/restart/prepare = %d (%s), want 409", prepRec.Code, prepRec.Body.String())
+	}
+	var rawRefusal map[string]any
+	if err := json.Unmarshal(prepRec.Body.Bytes(), &rawRefusal); err != nil {
+		t.Fatalf("decode raw refusal: %v", err)
+	}
+	if rawRefusal["cause"] != "direct_owned_sessions" || rawRefusal["directOwnedSessions"] != float64(1) {
+		t.Fatalf("refusal JSON = %+v, want cause=direct_owned_sessions directOwnedSessions=1", rawRefusal)
+	}
+	blocking, ok := rawRefusal["blockingSessions"].([]any)
+	if !ok || len(blocking) != 1 {
+		t.Fatalf("refusal blockingSessions = %+v, want 1 entry", rawRefusal["blockingSessions"])
+	}
+	entry, _ := blocking[0].(map[string]any)
+	if entry["sessionId"] != "direct-sess" || entry["mode"] != "headless" || entry["directOwnershipReason"] != "mode_not_eligible" {
+		t.Fatalf("blockingSessions[0] = %+v, want {direct-sess, headless, mode_not_eligible}", entry)
 	}
 }

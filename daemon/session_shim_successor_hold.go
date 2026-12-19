@@ -787,7 +787,7 @@ func (d *Daemon) heldSessionHandles() []SessionHandle {
 // heldSessionHandleLocked projects one held session. d.shims.mu must be held.
 func (d *Daemon) heldSessionHandleLocked(id sessionshim.Identity) SessionHandle {
 	hold := d.shims.pendingHolds[id]
-	handle := SessionHandle{SessionID: id.SessionID, State: SessionRunning, Held: true, WorktreePath: hold.hello.WorkareaPath}
+	handle := SessionHandle{SessionID: id.SessionID, State: SessionRunning, Held: true, WorktreePath: hold.hello.WorkareaPath, Ownership: afclient.SessionOwnershipShim}
 	if !hold.heldSince.IsZero() {
 		handle.AcceptedAt = hold.heldSince.UTC().Format(time.RFC3339)
 	}
