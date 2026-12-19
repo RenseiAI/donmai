@@ -566,7 +566,8 @@ preflight leaves the daemon draining until that explicit resume path runs.
 `GET /api/daemon/sessions` reports `ownership` (`"shim"` or `"direct"`) on
 every active session handle and, for direct-owned sessions, the closed
 `directOwnershipReason` recorded at launch (`ownership_disabled`,
-`composition_pending`, `mode_not_eligible`, or `legacy_launcher_declined`).
+`composition_pending`, `mode_not_eligible`, `kill_scope_unavailable`, or
+`legacy_launcher_declined`).
 
 Both `GET /api/daemon/status` and `GET /api/daemon/doctor` carry the same
 additive `sessionShim` diagnostic: configured ownership mode, adoption

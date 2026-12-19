@@ -523,26 +523,17 @@ Loop:
 	}
 }
 
-// TestUpgradeAcceptanceRed records the acceptance case red on current main:
-// headless seats are direct-owned children of the daemon, so a daemon
-// restart would end a headless seat instead of adopting it. No seat is
-// dispatched yet — the red is read from the selection rule, never from a
-// seat the restart ended. The failure cause is the selection rule:
-// shimOwnsSession covers interactive sessions only, and the local runtime
-// holds (rather than adopts) a recovered session whose shim it adopted.
-// This test goes green once those slices land; until then it pins the red
-// with the cause attached.
+// TestUpgradeAcceptanceGreen replaces the former red record now that headless
+// seats launch shim-owned behind the per-host switch:
 //
-// The gate follows the production selection predicate (headlessShimLaunch-
-// Enabled asks the daemon's own SessionShimOwnsSession about a headless
-// spec), so the record flips exactly when the rule flips — an edit that
-// hard-codes the gate green fails the probe-consistency test below, and a
-// landed behaviour with a stale red record fails here.
-func TestUpgradeAcceptanceRed(t *testing.T) {
+//   - The failure matrix still enumerates both live and adoption-gated cases.
+//   - With the switch off (default), headless seats remain direct-owned.
+//   - With the switch on, the production selection rule owns headless seats on
+//     every host whose kill-scope requirement is satisfied (macOS/launchd or
+//     Linux/systemd with a reachable transient scope) and falls back to direct
+//     ownership where no kill scope exists.
+func TestUpgradeAcceptanceGreen(t *testing.T) {
 	t.Parallel()
-	// The matrix must keep listing the live-seat cases even though this
-	// build cannot pass them: dropping a row would turn the red into a
-	// silent gap.
 	live := 0
 	adopt := 0
 	for _, c := range failureMatrix {
@@ -554,33 +545,41 @@ func TestUpgradeAcceptanceRed(t *testing.T) {
 		}
 	}
 	if live == 0 || adopt == 0 {
-		t.Fatalf("matrix lists %d live and %d adoption-gated cases; the red record needs both", live, adopt)
+		t.Fatalf("matrix lists %d live and %d adoption-gated cases; the acceptance record needs both", live, adopt)
 	}
-	// Cause, kept in sync with the container driver's red report: headless
-	// shim launch is off (the selection rule owns interactive sessions
-	// only) so the upgrade path under test does not exist yet in this
-	// build. If a future change enables it, this test must be replaced by
-	// the green acceptance assertion, not deleted.
-	if headlessShimLaunchEnabled() {
-		t.Fatal("headless shim launch is enabled; replace this red record with the green acceptance assertion")
+
+	// Default-off guard: EnableAdoption + EnableOwnership without
+	// EnableHeadlessOwnership must keep headless seats direct-owned.
+	defaultOff := daemon.New(daemon.Options{
+		SkipRegistration: true,
+		SessionShim:      daemon.SessionShimConfig{EnableAdoption: true, EnableOwnership: true},
+	})
+	if defaultOff.SessionShimOwnsSession(daemon.SessionSpec{SessionID: "acceptance-probe-headless"}) {
+		t.Fatal("headless shim launch is enabled with EnableHeadlessOwnership off; the switch must default off")
+	}
+
+	// Switch-on green assertion: follows the host kill-scope predicate.
+	want := hostHeadlessKillScopeAvailable()
+	if got := headlessShimLaunchEnabled(); got != want {
+		t.Fatalf("headlessShimLaunchEnabled() = %v, want %v for host kill-scope availability", got, want)
 	}
 }
 
-// TestHeadlessLaunchProbeFollowsTheSelectionRule pins the B3 contract both
-// ways: the probe the red record and the container driver follow reports
-// the production selection rule's own answer for a headless spec, with an
-// interactive control proving the rule discriminates. On current main the
-// headless answer is false while the interactive answer is true; once the
-// adoption slices flip the rule, the headless answer flips with it and the
-// red record above must become the green acceptance assertion.
+// TestHeadlessLaunchProbeFollowsTheSelectionRule pins that the probe the
+// acceptance record and container driver follow reads the production selection
+// rule directly for both headless and interactive specs.
 func TestHeadlessLaunchProbeFollowsTheSelectionRule(t *testing.T) {
 	t.Parallel()
 	probe := adoptionProbeForHeadlessSpec(defaultAdoptionProbeDaemon())
-	if probe.ownsHeadless {
-		t.Fatal("production selection rule owns the headless probe spec; replace the red record with the green acceptance assertion")
+	wantHeadless := hostHeadlessKillScopeAvailable()
+	if probe.ownsHeadless != wantHeadless {
+		t.Fatalf("production selection rule ownsHeadless = %v, want %v", probe.ownsHeadless, wantHeadless)
 	}
 	if !probe.ownsControl {
 		t.Fatal("production selection rule does not own the interactive control spec; the probe is not reading the rule")
+	}
+	if !probe.headlessOwnershipEnabled {
+		t.Fatal("probe posture did not report EnableHeadlessOwnership enabled")
 	}
 	if headlessShimLaunchEnabled() != probe.ownsHeadless {
 		t.Fatalf("headlessShimLaunchEnabled() = %v, production rule = %v; the gate must follow the rule",
@@ -588,24 +587,29 @@ func TestHeadlessLaunchProbeFollowsTheSelectionRule(t *testing.T) {
 	}
 }
 
-// TestHeadlessLaunchProbeTurnsGreenWithTheRule proves the green arm is
-// reachable without an edit to the gate: the probe predicate already
-// answers true for the session class the rule owns, so flipping the rule
-// to cover headless seats flips the probe with it. A red record whose gate
-// could never turn green — a dead green arm — fails here.
+// TestHeadlessLaunchProbeTurnsGreenWithTheRule proves the switch transitions
+// headless ownership from false (switch off) to host-kill-scope-gated true
+// (switch on) while keeping interactive ownership unchanged.
 func TestHeadlessLaunchProbeTurnsGreenWithTheRule(t *testing.T) {
 	t.Parallel()
-	d := daemon.New(daemon.Options{
+	off := daemon.New(daemon.Options{
 		SkipRegistration: true,
 		SessionShim:      daemon.SessionShimConfig{EnableAdoption: true, EnableOwnership: true},
 	})
-	if got := d.SessionShimOwnsSession(daemon.SessionSpec{SessionID: "acceptance-probe-interactive", Mode: "interactive"}); !got {
-		t.Fatalf("SessionShimOwnsSession(interactive) with ownership enabled = %v, want true; "+
-			"without a reachable green arm the driver's green branch is dead text", got)
+	if got := off.SessionShimOwnsSession(daemon.SessionSpec{SessionID: "acceptance-probe-interactive", Mode: "interactive"}); !got {
+		t.Fatalf("SessionShimOwnsSession(interactive) with ownership enabled = %v, want true", got)
 	}
-	if got := d.SessionShimOwnsSession(daemon.SessionSpec{SessionID: "acceptance-probe-headless"}); got {
-		t.Fatalf("SessionShimOwnsSession(headless) with ownership enabled = %v, want false "+
-			"until the adoption slices flip the rule; the red record pins this false", got)
+	if got := off.SessionShimOwnsSession(daemon.SessionSpec{SessionID: "acceptance-probe-headless"}); got {
+		t.Fatalf("SessionShimOwnsSession(headless) with headless switch off = %v, want false", got)
+	}
+
+	on := defaultAdoptionProbeDaemon()
+	if got := on.SessionShimOwnsSession(daemon.SessionSpec{SessionID: "acceptance-probe-interactive", Mode: "interactive"}); !got {
+		t.Fatalf("SessionShimOwnsSession(interactive) with headless switch on = %v, want true", got)
+	}
+	wantHeadless := hostHeadlessKillScopeAvailable()
+	if got := on.SessionShimOwnsSession(daemon.SessionSpec{SessionID: "acceptance-probe-headless"}); got != wantHeadless {
+		t.Fatalf("SessionShimOwnsSession(headless) with headless switch on = %v, want %v", got, wantHeadless)
 	}
 }
 

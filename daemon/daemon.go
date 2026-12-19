@@ -1793,6 +1793,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	d.config = cfg
 	d.startedAt = time.Now().UTC()
 	d.mu.Unlock()
+	d.applyConfigSessionShim(cfg)
 	// A refused startup founding stands the composition down before this gate
 	// runs: the daemon no longer presents a composed attestation, so the gate
 	// is a no-op and startup continues as a host that does not do durable

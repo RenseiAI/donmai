@@ -149,6 +149,10 @@ type Config struct {
 	// conversations (see SessionConversationConfig). Optional; absent
 	// keeps them for DefaultSessionConversationRetentionDays.
 	SessionConversation SessionConversationConfig `yaml:"sessionConversation,omitempty" json:"sessionConversation,omitempty"`
+	// SessionShim holds per-host session-shim switches loaded from
+	// daemon.yaml. Optional; the zero value keeps every switch off and
+	// preserves existing behaviour unchanged.
+	SessionShim SessionShimFileConfig `yaml:"sessionShim,omitempty" json:"sessionShim,omitempty"`
 	// unknownFields holds top-level daemon.yaml keys the Config struct
 	// does not declare, captured verbatim at load time and merged back
 	// at write time so embedding binaries can share the file without
@@ -172,6 +176,28 @@ type Config struct {
 // DefaultSessionConversationRetentionDays is the retention of an ended
 // session's harness conversation when daemon.yaml sets none.
 const DefaultSessionConversationRetentionDays = 30
+
+// SessionShimFileConfig holds the per-host session-shim switches exposed in
+// daemon.yaml. Every field defaults to false so an omitted block preserves
+// today's direct-owned behaviour unchanged.
+type SessionShimFileConfig struct {
+	// EnableAdoption turns on the startup adoption pass for surviving shims.
+	EnableAdoption bool `yaml:"enableAdoption,omitempty" json:"enableAdoption,omitempty"`
+	// EnableOwnership enables launching interactive sessions under per-session
+	// shim ownership.
+	EnableOwnership bool `yaml:"enableOwnership,omitempty" json:"enableOwnership,omitempty"`
+	// EnableHeadlessOwnership enables launching non-interactive (headless,
+	// dispatched) seats under per-session shim ownership when EnableOwnership
+	// is also true and the host meets the kill-scope requirement (a reachable
+	// transient systemd scope on Linux, or launchd on macOS).
+	//
+	// Rollout guard: this switch MUST stay off on any host whose control plane
+	// has not yet deployed the consumer side:
+	//   - terminal-status idempotency;
+	//   - lease and terminal acceptance from a replacement registration;
+	//   - fence consumption over headless rows.
+	EnableHeadlessOwnership bool `yaml:"enableHeadlessOwnership,omitempty" json:"enableHeadlessOwnership,omitempty"`
+}
 
 // SessionConversationConfig is how long the daemon keeps an ended
 // session's harness conversation (the conversation files only; credentials

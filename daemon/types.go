@@ -391,8 +391,9 @@ type SessionHandle struct {
 
 	// DirectOwnershipReason is the closed reason a direct-owned session took
 	// the direct path at launch (ownership_disabled, composition_pending,
-	// mode_not_eligible, legacy_launcher_declined). Recorded once at launch
-	// selection time and never recomputed; empty for shim-owned sessions.
+	// mode_not_eligible, kill_scope_unavailable, legacy_launcher_declined).
+	// Recorded once at launch selection time and never recomputed; empty for
+	// shim-owned sessions.
 	DirectOwnershipReason string `json:"directOwnershipReason,omitempty"`
 }
 

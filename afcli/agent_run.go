@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -46,6 +47,7 @@ import (
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runner"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
+	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/stagewire"
@@ -136,6 +138,79 @@ var shimSeatFromEnv = func() *runner.ShimSeatConfig {
 		return nil
 	}
 	return &runner.ShimSeatConfig{Attempt: shimTerminalAttempt}
+}
+
+// launchFromEnvForAgentRun decodes the per-session shim launch contract from
+// the process environment. Replaced in tests so the headless shim path can be
+// driven without mutating process env.
+var launchFromEnvForAgentRun = func() (sessionshim.Launch, error) {
+	return sessionshim.LaunchFromEnv(os.Getenv)
+}
+
+// startHeadlessShimForAgentRun starts the in-process headless session shim.
+// Replaced in tests to inspect whether and how StartHeadless is invoked.
+var startHeadlessShimForAgentRun = sessionshim.StartHeadless
+
+// headlessShimFinalizeMargin adds scheduling slack on top of the shim's own
+// FinalizeBound, matching ptycli's shimFinalizeMargin.
+const headlessShimFinalizeMargin = 2 * time.Second
+
+func awaitHeadlessShimTerminal(shim *sessionshim.Shim, logger *slog.Logger) {
+	if shim == nil {
+		return
+	}
+	grace := shim.FinalizeBound() + headlessShimFinalizeMargin
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-shim.TerminalDone():
+	case <-timer.C:
+		if logger != nil {
+			logger.Warn("headless shim did not finalize its terminal observation within the grace window",
+				"session", shim.Identity().String(), "grace", grace)
+		}
+	}
+}
+
+func resolveHeadlessWorkareaLayout(parentDir, sessionID string, detail *daemon.SessionDetail) (workareaPath, workareaRoot string, err error) {
+	if parentDir == "" {
+		return "", "", nil
+	}
+	if detail != nil && detail.WorkareaMode == "shared" {
+		if detail.ParentWorkareaID == "" || detail.RepositoryDeclaration == nil {
+			return "", "", errors.New("shared workarea requires parentWorkareaId and repositoryDeclaration")
+		}
+		store, err := workarea.NewAcquisitionStore(parentDir, nil)
+		if err != nil {
+			return "", "", err
+		}
+		record, err := store.RecordForWorkareaID(detail.ParentWorkareaID)
+		if err != nil {
+			return "", "", err
+		}
+		declaration, err := workarea.ReadDeclaration(workarea.RootPath(record.FinalRoot))
+		if err != nil {
+			return "", "", err
+		}
+		selected, err := declaration.ResolveOne(detail.RepositoryFilter)
+		if err != nil {
+			return "", "", err
+		}
+		return filepath.Join(record.FinalRoot, selected.Leaf), record.FinalRoot, nil
+	}
+	selectedLeaf := ""
+	if detail != nil && detail.RepositoryDeclaration != nil {
+		normalized, err := detail.RepositoryDeclaration.Normalize()
+		if err != nil {
+			return "", "", err
+		}
+		selectedLeaf = normalized.Selected.Leaf
+	}
+	layout, _, err := workarea.DiscoverLayout(parentDir, sessionID, selectedLeaf)
+	if err != nil {
+		return "", "", err
+	}
+	return layout.Repository.String(), layout.Root.String(), nil
 }
 
 // gatewayHarnessIdentity projects the canonical loop-driver identity already
@@ -365,6 +440,20 @@ func localPosterAuthToken(detail *daemon.SessionDetail, daemonToken string, loca
 // Cobra-free; takes opts directly so tests can drive it with a fake
 // daemon HTTP server.
 func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) error {
+	launch, launchErr := launchFromEnvForAgentRun()
+	hasShimLaunch := false
+	switch {
+	case launchErr == nil:
+		hasShimLaunch = true
+	case errors.Is(launchErr, sessionshim.ErrNoLaunch):
+		// Absent launch contract: byte-for-byte today's direct path.
+	default:
+		// The controller told this process to be a shim and the contract was
+		// unusable. Fail closed without running the harness and without
+		// falling back to direct ownership.
+		return fmt.Errorf("session shim launch: %w", launchErr)
+	}
+
 	if opts.localRuntimeContract != "" && (!opts.localRuntime || opts.localRuntimeContract != string(runner.RuntimeTransportLocalV2)) {
 		return preflightErr("unsupported local worker transport contract")
 	}
@@ -620,6 +709,16 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 		kitTargetOS = kit.OSLinux
 	}
 
+	shimSeat := shimSeatFromEnv()
+	if hasShimLaunch && shimSeat == nil {
+		shimSeat = &runner.ShimSeatConfig{Attempt: shimTerminalAttempt}
+	}
+
+	var inProcRunner *sessionshim.InProcessRunner
+	if hasShimLaunch && detail.Mode != prompt.InteractiveRunMode {
+		inProcRunner = sessionshim.NewInProcessRunner(cancel)
+	}
+
 	runnerOptions := runner.Options{
 		HTTPClient:                callbackClient,
 		Registry:                  reg,
@@ -668,7 +767,13 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 		// process's environment is what makes this seat shim-owned, and
 		// its monotonic process epoch is the outbox attempt. Absent the
 		// contract this stays nil and the runner behaves exactly as before.
-		ShimSeat: shimSeatFromEnv(),
+		ShimSeat: shimSeat,
+		OnHarnessProcessGroup: func() func(int) {
+			if inProcRunner == nil {
+				return nil
+			}
+			return inProcRunner.RegisterHarnessPGID
+		}(),
 		// Runtime memory-inject (v2) needs NO worker config: the runner always
 		// wires the inject handler when the provider supports injection, and the
 		// PLATFORM decides per-session whether to deliver (per-project memory
@@ -694,6 +799,65 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 	r, err := runner.New(runnerOptions)
 	if err != nil {
 		return preflightErr(fmt.Sprintf("runner: %v", err))
+	}
+
+	// Headless "become the shim" branch: when this worker was launched under
+	// the shim launch contract for a non-interactive session, host the headless
+	// shim in process before starting the harness. Interactive sessions keep
+	// their existing PTY shim ownership inside ptycli.spawnSessionOwned.
+	var (
+		headlessShim       *sessionshim.Shim
+		headlessOutboxKey  string
+		headlessFinishOnce sync.Once
+	)
+	finishHeadlessShim := func(exitCode uint64) {
+		if headlessShim == nil || inProcRunner == nil {
+			return
+		}
+		headlessFinishOnce.Do(func() {
+			if headlessOutboxKey != "" && shimSeat != nil && shimSeat.Attempt > 0 {
+				if loaded, loadErr := wm.LoadStandaloneTerminalOutbox(context.Background(), sessionID, shimSeat.Attempt); loadErr == nil &&
+					loaded.Record.DeliveryState == workarea.TerminalStatusDelivered {
+					headlessShim.SetHeadlessOutbox(headlessOutboxKey, sessionshim.HeadlessOutboxDelivered)
+				}
+			}
+			inProcRunner.Finish(sessionshim.RunnerExit{ExitCode: exitCode})
+			awaitHeadlessShimTerminal(headlessShim, logger)
+			_ = headlessShim.Close()
+		})
+	}
+	if inProcRunner != nil {
+		workareaPath, workareaRoot, layoutErr := resolveHeadlessWorkareaLayout(wtParent, sessionID, detail)
+		if layoutErr != nil {
+			return fmt.Errorf("session shim workarea: %w", layoutErr)
+		}
+		shimRegistry, regErr := sessionshim.NewRegistry(launch.RegistryDir)
+		if regErr != nil {
+			return fmt.Errorf("session shim registry: %w", regErr)
+		}
+		var outboxState sessionshim.HeadlessOutboxState
+		if shimSeat != nil && shimSeat.Attempt > 0 {
+			headlessOutboxKey = workarea.StandaloneOutboxKey(launch.Identity.SessionID, shimSeat.Attempt)
+			outboxState = sessionshim.HeadlessOutboxPending
+		}
+		headlessShim, err = startHeadlessShimForAgentRun(sessionshim.HeadlessOptions{
+			Identity:     launch.Identity,
+			Registry:     shimRegistry,
+			Runner:       inProcRunner,
+			WorkareaPath: workareaPath,
+			WorkareaRoot: workareaRoot,
+			OutboxKey:    headlessOutboxKey,
+			OutboxState:  outboxState,
+			Orphan:       launch.Orphan,
+			ProcessEpoch: launch.ProcessEpoch,
+			Logger:       logger,
+		})
+		if err != nil {
+			return fmt.Errorf("session shim start: %w", err)
+		}
+		defer finishHeadlessShim(1)
+		logger.Info("headless worker: session is shim-owned",
+			"session", launch.Identity.String(), "shimId", headlessShim.ShimID(), "socket", headlessShim.SocketPath())
 	}
 
 	// 5b. Worker-local gateway binding (08 §5/§9 M1). When the resolved cell is
@@ -759,6 +923,12 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 			logger.Warn("donmai agent run: emit result json failed", "err", err)
 		}
 	}
+
+	headlessExitCode := uint64(0)
+	if runErr != nil || (res != nil && res.Status != "completed") {
+		headlessExitCode = 1
+	}
+	finishHeadlessShim(headlessExitCode)
 
 	// Business completion (including its terminal post/JSON) has already happened.
 	// Keep only this command's shim transport owners alive for the final screen;

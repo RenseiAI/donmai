@@ -53,6 +53,9 @@ func (r *Runner) recordSessionProcessGroup(statePath, sessionID string, pid int,
 	if pgid <= 0 {
 		return
 	}
+	if r.onHarnessProcessGroup != nil {
+		r.onHarnessProcessGroup(pgid)
+	}
 	if guardDir != "" {
 		if werr := os.WriteFile(filepath.Join(guardDir, signalGuardPGIDFileName), []byte(strconv.Itoa(pgid)+"\n"), 0o600); werr != nil { //nolint:gosec // G306: the pgid file is session-readable by design; the guard runs as the session user.
 			r.logger.Warn("session process-group file write failed; guards use the worktree leg only",

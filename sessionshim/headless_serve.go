@@ -206,6 +206,18 @@ func (s *Shim) finishHeadless(runner RunnerProcess, ln *net.UnixListener, harnes
 	return s
 }
 
+// SetHeadlessOutbox updates the outbox key and delivery state carried by the
+// headless terminal observation when the runner exits. Safe to call
+// concurrently before Runner.Done closes.
+func (s *Shim) SetHeadlessOutbox(key string, state HeadlessOutboxState) {
+	if s == nil {
+		return
+	}
+	s.recordMu.Lock()
+	s.headlessOutbox = headlessOutbox{key: key, state: state}
+	s.recordMu.Unlock()
+}
+
 // WorkloadOf reports the profile this shim serves.
 func (s *Shim) WorkloadOf() Workload {
 	if s.workload == "" {

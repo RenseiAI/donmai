@@ -103,6 +103,12 @@ type AdoptOptions struct {
 	// selected-v3 raw HostFrame consumption when the peer also supports v3.
 	RequireFullHostFrames bool
 
+	// AdoptHeadless opts the pass into adopting WorkloadHeadless discovery
+	// records using the headless [6,6] profile. False (the default) keeps the
+	// pass interactive-only so older/default callers quarantine headless
+	// records as protocol_mismatch.
+	AdoptHeadless bool
+
 	Logger *slog.Logger
 	Now    func() time.Time
 }
@@ -439,11 +445,15 @@ func Adopt(ctx context.Context, opts AdoptOptions) (AdoptionResult, error) {
 		// Range overlap is checked from the RECORD before dialling, so a plainly
 		// incompatible shim is classified without a connection attempt. The live
 		// handshake re-checks against what the shim actually says.
-		if _, negErr := shimwire.Negotiate(rec.ProtocolMin, rec.ProtocolMax, shimwire.ProtocolMin, shimwire.ProtocolMax); negErr != nil {
+		recordMin, recordMax := shimwire.ProtocolMin, shimwire.ProtocolMax
+		if opts.AdoptHeadless && rec.Workload == WorkloadHeadless {
+			recordMin, recordMax = shimwire.HeadlessMin, shimwire.HeadlessMax
+		}
+		if _, negErr := shimwire.Negotiate(rec.ProtocolMin, rec.ProtocolMax, recordMin, recordMax); negErr != nil {
 			result.Quarantined = append(result.Quarantined,
 				NewQuarantinedSession(rec, QuarantineProtocolMismatch,
 					fmt.Sprintf("shim speaks [%d,%d], this daemon speaks [%d,%d]",
-						rec.ProtocolMin, rec.ProtocolMax, shimwire.ProtocolMin, shimwire.ProtocolMax), now))
+						rec.ProtocolMin, rec.ProtocolMax, recordMin, recordMax), now))
 			log.Warn("sessionshim: quarantined protocol-incompatible shim (not killed)",
 				"session", id.String(), "shimRange", fmt.Sprintf("[%d,%d]", rec.ProtocolMin, rec.ProtocolMax))
 			continue
@@ -648,8 +658,16 @@ func (o AdoptOptions) ResolvedEventBacklogDropBound() time.Duration {
 
 func dialForAdoption(ctx context.Context, rec Record, opts AdoptOptions) (*Controller, error) {
 	id := rec.Identity()
+	workload := WorkloadInteractive
+	protocolMin, protocolMax := opts.ProtocolMin, opts.ProtocolMax
+	if opts.AdoptHeadless && rec.Workload == WorkloadHeadless {
+		workload = WorkloadHeadless
+		protocolMin, protocolMax = 0, 0
+	}
 	probe := ControllerOptions{
-		ProtocolMin: opts.ProtocolMin, ProtocolMax: opts.ProtocolMax,
+		Workload:              workload,
+		ProtocolMin:           protocolMin,
+		ProtocolMax:           protocolMax,
 		RequireFullHostFrames: opts.RequireFullHostFrames,
 	}
 	localMin, localMax, rangeErr := probe.protocolRange()
@@ -707,6 +725,7 @@ func dialForAdoption(ctx context.Context, rec Record, opts AdoptOptions) (*Contr
 	}
 
 	copts := ControllerOptions{
+		Workload:                   workload,
 		ControllerID:               opts.ControllerID,
 		ResumeFrom:                 resume,
 		LocalResumeFrom:            localResumeFrom,
@@ -720,8 +739,8 @@ func dialForAdoption(ctx context.Context, rec Record, opts AdoptOptions) (*Contr
 		ExpectedWorkareaRoot:       expectedRoot,
 		DialTimeout:                opts.DialTimeout,
 		Logger:                     opts.Logger,
-		ProtocolMin:                opts.ProtocolMin,
-		ProtocolMax:                opts.ProtocolMax,
+		ProtocolMin:                protocolMin,
+		ProtocolMax:                protocolMax,
 		RequireFullHostFrames:      opts.RequireFullHostFrames,
 	}
 	if opts.NextGeneration != nil {

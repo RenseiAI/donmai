@@ -85,7 +85,7 @@ release:
 # GOWORK=off mirrors the OSS-standalone lane and keeps this runnable from a
 # linked worktree the org go.work does not enumerate.
 test-tagged:
-	GOWORK=off go vet -tags "f28_integration,runner_integration,runtime_integration,integration,codex_integration,stophookspike,pi_scale_load" ./...
+	GOWORK=off go vet -tags "f28_integration,runner_integration,runtime_integration,integration,codex_integration,stophookspike,pi_scale_load,launchd_smoke" ./...
 
 # Builds shim sides from the released v0.68.1 (selected v1) and v0.68.2
 # (selected v2) source commits in isolated modules, then drives both with this

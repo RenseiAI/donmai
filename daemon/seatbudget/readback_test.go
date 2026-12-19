@@ -338,6 +338,8 @@ func TestClassifyCgroupBusOwner(t *testing.T) {
 		"/user.slice/user-1000.slice/user@1000.service/app.slice/donmai.service",
 		"user.slice/user-1000.slice/session-3.scope",
 		"/user.slice",
+		"/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/donmai-daemon.service",
+		"/sys/fs/cgroup/user.slice",
 	} {
 		if got := ClassifyCgroupBusOwner(path); got != "user" {
 			t.Errorf("ClassifyCgroupBusOwner(%q) = %q; want user", path, got)
@@ -349,6 +351,11 @@ func TestClassifyCgroupBusOwner(t *testing.T) {
 		"/",
 		"/user.slice.evil/session.scope",
 		"/system.slice/user.slice",
+		"/sys/fs/cgroup/system.slice/donmai.service",
+		"/sys/fs/cgroup",
+		"/sys/fs/cgroup/user.slice.evil/session.scope",
+		"/sys/fs/cgroup/system.slice/user.slice",
+		"/sys/fs/cgroup2/user.slice/session.scope",
 	} {
 		if got := ClassifyCgroupBusOwner(path); got != "system" {
 			t.Errorf("ClassifyCgroupBusOwner(%q) = %q; want system", path, got)
@@ -359,5 +366,10 @@ func TestClassifyCgroupBusOwner(t *testing.T) {
 	}
 	if got := DetectOwnBusCgroupClass(func() (string, error) { return "/system.slice/donmai.service", nil }); got != "system" {
 		t.Errorf("DetectOwnBusCgroupClass(system path) = %q; want system", got)
+	}
+	if got := DetectOwnBusCgroupClass(func() (string, error) {
+		return "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/donmai-daemon.service", nil
+	}); got != "user" {
+		t.Errorf("DetectOwnBusCgroupClass(cgroupfs user path) = %q; want user", got)
 	}
 }
