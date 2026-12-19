@@ -154,6 +154,7 @@ func TestQuarantineProjectionAlwaysConsumesCapacity(t *testing.T) {
 		QuarantineProtocolMismatch, QuarantineRecordMalformed, QuarantineDuplicateIdentity,
 		QuarantineIdentityMismatch, QuarantineUnauthenticated, QuarantinePhaseUnknown,
 		QuarantineGenerationNotAdvanced, QuarantineSocketUnreachable, QuarantineAdoptionFailed,
+		QuarantineLineageConflict,
 	} {
 		q := NewQuarantinedSession(rec, reason, "detail", now)
 		if !q.ConsumesCapacity {

@@ -454,6 +454,7 @@ func Adopt(ctx context.Context, opts AdoptOptions) (AdoptionResult, error) {
 			if errors.Is(adoptErr, ErrAdoptionPreparation) {
 				if opts.QuarantinePreparationFailure != nil && opts.QuarantinePreparationFailure(adoptErr) {
 					quarantined := NewQuarantinedSession(rec, QuarantineAdoptionFailed, adoptErr.Error(), now)
+					quarantined.Cause = adoptErr
 					if generation, ok := authenticatedHelloGeneration(adoptErr); ok {
 						quarantined.ControllerGeneration = uint64(generation)
 					}
@@ -467,6 +468,7 @@ func Adopt(ctx context.Context, opts AdoptOptions) (AdoptionResult, error) {
 			}
 			reason, detail := classifyAdoptionFailure(adoptErr)
 			quarantined := NewQuarantinedSession(rec, reason, detail, now)
+			quarantined.Cause = adoptErr
 			if generation, ok := authenticatedHelloGeneration(adoptErr); ok {
 				quarantined.ControllerGeneration = uint64(generation)
 			}
