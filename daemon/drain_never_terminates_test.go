@@ -576,3 +576,135 @@ func TestDrainDirectOwned_LifecycleTable(t *testing.T) {
 		})
 	}
 }
+
+func TestPollClaimGate_DirectOwnedDrain(t *testing.T) {
+	t.Parallel()
+
+	markShimReady := func(d *Daemon) {
+		d.shims.mu.Lock()
+		d.shims.adoptionComplete = true
+		d.shims.carrierActivationComplete = true
+		d.shims.mu.Unlock()
+	}
+
+	for _, tc := range []struct {
+		name        string
+		build       func() *Daemon
+		wantBlocked bool
+		wantReason  string
+	}{
+		{
+			name: "ownership disabled in direct_owned drain blocks polling",
+			build: func() *Daemon {
+				d := New(Options{})
+				d.setDrainMode(afclient.DrainModeDirectOwned)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: true,
+			wantReason:  "daemon is draining direct-owned sessions",
+		},
+		{
+			name: "adoption_only (ownership disabled) in direct_owned drain blocks polling",
+			build: func() *Daemon {
+				d := New(Options{SessionShim: SessionShimConfig{EnableAdoption: true, EnableOwnership: false}})
+				markShimReady(d)
+				d.setDrainMode(afclient.DrainModeDirectOwned)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: true,
+			wantReason:  "daemon is draining direct-owned sessions",
+		},
+		{
+			name: "composition pending in direct_owned drain blocks polling",
+			build: func() *Daemon {
+				d := New(Options{SessionShim: SessionShimConfig{EnableOwnership: true}})
+				markShimReady(d)
+				id := *d.shimIdentity()
+				id.pendingComposition = true
+				d.shimIdentityRef.Store(&id)
+				d.setDrainMode(afclient.DrainModeDirectOwned)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: true,
+			wantReason:  "daemon is draining direct-owned sessions",
+		},
+		{
+			name: "ownership enabled but headless not shim-eligible blocks polling",
+			build: func() *Daemon {
+				d := New(Options{SessionShim: SessionShimConfig{EnableOwnership: true}})
+				markShimReady(d)
+				d.spawner = NewWorkerSpawner(SpawnerOptions{
+					ShimOwnershipDecision: d.shimOwnershipDecision,
+				})
+				d.setDrainMode(afclient.DrainModeDirectOwned)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: true,
+			wantReason:  "daemon is draining direct-owned sessions",
+		},
+		{
+			name: "ownership enabled and both headless and interactive shim-eligible allows polling",
+			build: func() *Daemon {
+				d := New(Options{SessionShim: SessionShimConfig{EnableOwnership: true}})
+				markShimReady(d)
+				d.spawner = NewWorkerSpawner(SpawnerOptions{
+					ShimOwnershipDecision: func(SessionSpec) (bool, string) { return true, "" },
+				})
+				d.setDrainMode(afclient.DrainModeDirectOwned)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: false,
+			wantReason:  "",
+		},
+		{
+			name: "all drain mode blocks polling with draining reason",
+			build: func() *Daemon {
+				d := New(Options{})
+				d.setDrainMode(afclient.DrainModeAll)
+				d.setState(StateDraining)
+				return d
+			},
+			wantBlocked: true,
+			wantReason:  claimSuspendedReasonDraining,
+		},
+		{
+			name: "running state allows polling",
+			build: func() *Daemon {
+				d := New(Options{})
+				d.setState(StateRunning)
+				return d
+			},
+			wantBlocked: false,
+			wantReason:  "",
+		},
+		{
+			name: "scheduler direct_owned drain with ownership disabled blocks polling",
+			build: func() *Daemon {
+				d := New(Options{})
+				d.spawner = NewWorkerSpawner(SpawnerOptions{})
+				d.setState(StateRunning)
+				if _, entered := d.enterSchedulerDirectOwnedDrain(context.Background()); !entered {
+					t.Fatal("enterSchedulerDirectOwnedDrain returned false")
+				}
+				return d
+			},
+			wantBlocked: true,
+			wantReason:  "daemon is draining direct-owned sessions",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := tc.build()
+			blocked, reason := d.PollClaimGate()()
+			if blocked != tc.wantBlocked || reason != tc.wantReason {
+				t.Fatalf("PollClaimGate()() = (blocked=%v, reason=%q), want (blocked=%v, reason=%q)",
+					blocked, reason, tc.wantBlocked, tc.wantReason)
+			}
+		})
+	}
+}

@@ -1234,6 +1234,10 @@ const (
 	// claimSuspendedReasonDraining suspends every scope while the operator
 	// drains this host.
 	claimSuspendedReasonDraining = "daemon is draining"
+	// claimSuspendedReasonDirectOwnedDrain suspends polling while
+	// direct_owned drain is active on a host where polled work could still
+	// take the direct-owned path (preventing claim-then-NACK churn).
+	claimSuspendedReasonDirectOwnedDrain = "daemon is draining direct-owned sessions"
 	// claimSuspendedReasonPaused suspends every scope while the operator
 	// pauses this host.
 	claimSuspendedReasonPaused = "daemon is paused"
@@ -1342,7 +1346,11 @@ func (d *Daemon) claimSuspended() (bool, string) {
 		case StateStopped:
 			return true, claimSuspendedReasonStopped
 		case StateDraining:
-			if !d.isDirectOwnedDrain() {
+			if d.isDirectOwnedDrain() {
+				if !d.pollSafeDuringDirectOwnedDrain() {
+					return true, claimSuspendedReasonDirectOwnedDrain
+				}
+			} else {
 				return true, claimSuspendedReasonDraining
 			}
 		case StatePaused:
@@ -1357,7 +1365,11 @@ func (d *Daemon) claimSuspended() (bool, string) {
 	} else {
 		switch d.State() {
 		case StateDraining:
-			if !d.isDirectOwnedDrain() {
+			if d.isDirectOwnedDrain() {
+				if !d.pollSafeDuringDirectOwnedDrain() {
+					return true, claimSuspendedReasonDirectOwnedDrain
+				}
+			} else {
 				return true, claimSuspendedReasonDraining
 			}
 		case StatePaused:
@@ -1384,6 +1396,30 @@ func (d *Daemon) claimSuspended() (bool, string) {
 		return true, reason
 	}
 	return false, ""
+}
+
+// pollSafeDuringDirectOwnedDrain reports whether the poll loop can safely
+// claim queued work while direct_owned drain is active without claim-then-NACK
+// churn. Because GET /api/workers/<id>/poll carries no run-mode filter and may
+// claim headless work, polling may stay open only when shim ownership is live
+// (enabled and composition not pending) and both headless and interactive run
+// modes are shim-owned on this host.
+func (d *Daemon) pollSafeDuringDirectOwnedDrain() bool {
+	identity := d.shimIdentity()
+	if identity.pendingComposition || !identity.config.EnableOwnership {
+		return false
+	}
+	if d.spawner != nil {
+		if d.spawner.opts.ShimOwnershipDecision != nil {
+			headlessOK, _ := d.spawner.opts.ShimOwnershipDecision(SessionSpec{})
+			interactiveOK, _ := d.spawner.opts.ShimOwnershipDecision(SessionSpec{Mode: interactiveRunMode})
+			return headlessOK && interactiveOK
+		}
+		if d.spawner.opts.ShimOwns != nil {
+			return d.spawner.opts.ShimOwns(SessionSpec{}) && d.spawner.opts.ShimOwns(SessionSpec{Mode: interactiveRunMode})
+		}
+	}
+	return d.shimOwnsSession(SessionSpec{}) && d.shimOwnsSession(SessionSpec{Mode: interactiveRunMode})
 }
 
 // PollClaimGate is the per-tick new-work admission predicate consumed by

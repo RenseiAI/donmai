@@ -526,8 +526,10 @@ passing `"all"` closes all new admission. Passing `mode: "direct_owned"`
 rejects `timeoutSeconds > 0` with 400, never terminates sessions, reports
 `drainMode: "direct_owned"` in `GET /api/daemon/status`, keeps admitting
 shim-selected launches while refusing direct-path launches with a retryable
-admission error, and returns 200 once direct-owned sessions and direct-path
-spawn reservations are empty (ignoring shim-owned sessions). In `"all"` mode,
+admission error, keeps the poll claim gate closed unless shim ownership is
+live for both headless and interactive work (avoiding claim-then-NACK churn),
+and returns 200 once direct-owned sessions and direct-path spawn reservations
+are empty (ignoring shim-owned sessions). In `"all"` mode,
 `N > 0` is an explicit terminate-after deadline: once it elapses, the sessions
 still running are asked to stop (SIGTERM, then SIGKILL after the cooperative
 window). A zero or missing `timeoutSeconds` has no deadline: the drain waits
@@ -553,8 +555,13 @@ reports that an update was initiated. If preflight refuses with
 by direct-owned sessions hold `direct_owned` drain, report `since` and
 `blockingSessions` on `autoUpdateDeferral`, retry when the residual set empties
 or on the next tick, and yield immediately to operator `pause`/`resume` or
-release withdrawal. Update success, failure, or absence after preflight leaves
-the daemon draining until that explicit resume path runs.
+release withdrawal. Once an operator cancels a deferred update via `pause` or
+`resume`, that deferred release version stays suppressed on subsequent
+scheduled ticks so the scheduler does not undo the operator's action; scheduled
+updates re-arm automatically when a newer release appears in the manifest (or
+after the release is withdrawn), or the operator can apply the release directly
+via `POST /api/daemon/update`. Update success, failure, or absence after
+preflight leaves the daemon draining until that explicit resume path runs.
 
 `GET /api/daemon/sessions` reports `ownership` (`"shim"` or `"direct"`) on
 every active session handle and, for direct-owned sessions, the closed
