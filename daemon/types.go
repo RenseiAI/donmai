@@ -109,12 +109,29 @@ type SessionState string
 
 // Session state constants.
 const (
-	SessionStarting   SessionState = "starting"
-	SessionRunning    SessionState = "running"
-	SessionCompleted  SessionState = "completed"
-	SessionFailed     SessionState = "failed"
-	SessionTerminated SessionState = "terminated"
+	SessionStarting           SessionState = "starting"
+	SessionPreparingWorkspace SessionState = "preparing_workspace"
+	SessionRunning            SessionState = "running"
+	SessionCompleted          SessionState = "completed"
+	SessionFailed             SessionState = "failed"
+	SessionTerminated         SessionState = "terminated"
 )
+
+// SessionStatusReasonPreparingWorkspace is the operator-facing status reason
+// projected while a launching worker is preparing its workspace (cloning,
+// fetching, adding a worktree, or running setup commands).
+const SessionStatusReasonPreparingWorkspace = "preparing workspace"
+
+// SessionWorkspacePrepStatus is the additive live progress view projected on a
+// session handle and session detail while workspace preparation is running.
+type SessionWorkspacePrepStatus struct {
+	Phase          string `json:"phase,omitempty"`
+	Detail         string `json:"detail,omitempty"`
+	ProgressSeq    uint64 `json:"progressSeq,omitempty"`
+	BytesObserved  uint64 `json:"bytesObserved,omitempty"`
+	StartedAt      string `json:"startedAt,omitempty"`
+	LastProgressAt string `json:"lastProgressAt,omitempty"`
+}
 
 // interactiveRunMode is the SessionSpec.Mode value for a PTY-hosted interactive
 // session. It is distinct from the "interview" turn-taking mode.
@@ -395,6 +412,15 @@ type SessionHandle struct {
 	// Recorded once at launch selection time and never recomputed; empty for
 	// shim-owned sessions.
 	DirectOwnershipReason string `json:"directOwnershipReason,omitempty"`
+
+	// StatusReason is an optional human-readable reason qualifying State
+	// (for example "preparing workspace" while cloning or running setup).
+	// Additive and omitted when empty.
+	StatusReason string `json:"statusReason,omitempty"`
+
+	// WorkspacePrep carries bounded live workspace-preparation progress while
+	// State is SessionPreparingWorkspace. Nil once preparation completes.
+	WorkspacePrep *SessionWorkspacePrepStatus `json:"workspacePrep,omitempty"`
 }
 
 // ── Heartbeat payload ──────────────────────────────────────────────────────

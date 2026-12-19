@@ -260,10 +260,13 @@ type Manager struct {
 	logger                  *slog.Logger
 	prober                  OwnershipProber
 	runner                  CommandRunner
+	customRunner            bool
 	publicationCustomRunner bool
 	publicationGitPath      string
 	envRunner               EnvCommandRunner
+	customEnvRunner         bool
 	gitAuth                 GitAuth
+	progressObserver        ProgressObserver
 	baseFetchTimeout        time.Duration
 	delay                   time.Duration
 	credentialRetryDelays   []time.Duration
@@ -294,9 +297,10 @@ var parentWorktreeLocks = struct {
 }{locks: make(map[string]*parentWorktreeLock)}
 
 type baseFetchFlight struct {
-	done chan struct{}
-	info baseFetchInfo
-	err  error
+	done      chan struct{}
+	info      baseFetchInfo
+	err       error
+	observers []ProgressObserver
 }
 
 var baseFetchFlights = struct {
@@ -396,6 +400,9 @@ type Options struct {
 	LifecycleHook func(stage string)
 	// BaseFetchTimeout bounds refreshing a base ref. Zero uses one minute.
 	BaseFetchTimeout time.Duration
+	// ProgressObserver receives real observed progress updates during git clone,
+	// git fetch, and git worktree add. Nil keeps all git invocations identical.
+	ProgressObserver ProgressObserver
 }
 
 // NewManager returns a Manager configured by opts.
@@ -468,10 +475,13 @@ func NewManager(opts Options) (*Manager, error) {
 		logger:                  logger,
 		prober:                  opts.OwnershipProber,
 		runner:                  runner,
+		customRunner:            opts.CommandRunner != nil,
 		publicationCustomRunner: opts.CommandRunner != nil,
 		publicationGitPath:      publicationGitPath,
 		envRunner:               envRunner,
+		customEnvRunner:         opts.EnvCommandRunner != nil,
 		gitAuth:                 opts.GitAuth,
+		progressObserver:        opts.ProgressObserver,
 		baseFetchTimeout:        baseFetchTimeout,
 		delay:                   delay,
 		credentialRetryDelays:   opts.CredentialPropagationRetryDelays,
@@ -723,6 +733,9 @@ type ProvisionSpec struct {
 	// checking it out at its verified tip, or requiring an explicit clean-base
 	// choice when the branch is absent. Nil preserves ordinary provisioning.
 	ResumeWorkspace *ResumeWorkspaceSpec
+	// OnProgress optionally overrides Options.ProgressObserver for this
+	// Provision call. Not serialized.
+	OnProgress ProgressObserver `json:"-"`
 }
 
 // Provision creates a worktree for the session, retrying up to
@@ -1889,6 +1902,7 @@ func (m *Manager) provisionLayoutOnce(
 				SessionID: spec.SessionID, RepoURL: repository.Source.Repository,
 				Branch: repository.Source.Ref, Strategy: StrategyClone,
 				SparsePaths: append([]string(nil), repository.Source.Paths...),
+				OnProgress:  spec.OnProgress,
 			})
 		})
 		if seedErr != nil {
@@ -1964,6 +1978,7 @@ func (m *Manager) provisionLayoutOnce(
 			Branch:      repository.Source.Ref,
 			Strategy:    StrategyClone,
 			SparsePaths: append([]string(nil), repository.Source.Paths...),
+			OnProgress:  spec.OnProgress,
 		}
 		var repoResumePrep *preparedResumeWorkspace
 		if resumePrep != nil && repository.Name == declaration.Selected.Name {
@@ -2143,12 +2158,18 @@ func (m *Manager) refreshBase(ctx context.Context, parent string, spec Provision
 	if spec.RequireBranchBase {
 		key += "\x00refs-heads-only"
 	}
+	observer := m.progressObserverFor(spec)
 	baseFetchFlights.Lock()
 	flight := baseFetchFlights.flights[key]
 	if flight == nil {
 		flight = &baseFetchFlight{done: make(chan struct{})}
+		if observer != nil {
+			flight.observers = append(flight.observers, observer)
+		}
 		baseFetchFlights.flights[key] = flight
 		go m.runBaseFetch(context.WithoutCancel(ctx), key, parent, ref, spec.RepoURL, spec.RequireBranchBase, flight)
+	} else if observer != nil {
+		flight.observers = append(flight.observers, observer)
 	}
 	baseFetchFlights.Unlock()
 	select {
@@ -2175,7 +2196,21 @@ func (m *Manager) runBaseFetch(ctx context.Context, key, parent, ref, repoURL st
 	var out []byte
 	fetchUnlock, err := acquireParentWorktreeFetchLock(fetchCtx, parent)
 	if err == nil {
-		out, err = m.runGit(fetchCtx, repoURL, args...)
+		baseFetchFlights.Lock()
+		hasObservers := len(flight.observers) > 0
+		baseFetchFlights.Unlock()
+		var fanout ProgressObserver
+		if hasObservers {
+			fanout = func(ev ProgressEvent) {
+				baseFetchFlights.Lock()
+				obs := append([]ProgressObserver(nil), flight.observers...)
+				baseFetchFlights.Unlock()
+				for _, fn := range obs {
+					fn(ev)
+				}
+			}
+		}
+		out, err = m.runGitWithProgress(fetchCtx, repoURL, ProgressPhaseFetch, true, fanout, args...)
 	}
 	info := baseFetchInfo{Ref: ref, Duration: time.Since(started), Fetched: true}
 	if err == nil && branchOnly {
@@ -2287,12 +2322,13 @@ func (m *Manager) provisionOnceWithReference(ctx context.Context, dst string, sp
 		}
 		args = append(args, cloneURL, dst)
 		cloneArgs := append([]string(nil), args...)
+		observer := m.progressObserverFor(spec)
 		out, err := m.runRemoteWithCredentialRetry(ctx, spec.SessionID, "clone", m.credentialPropagationDelays(), func() ([]byte, error) {
 			// A failed clone can leave a partial destination behind; remove
 			// it before the next attempt so the retry starts from a clean
 			// directory instead of failing on "already exists".
 			_ = os.RemoveAll(dst)
-			out, err := m.runGit(ctx, spec.RepoURL, cloneArgs...)
+			out, err := m.runGitWithProgress(ctx, spec.RepoURL, ProgressPhaseClone, true, observer, cloneArgs...)
 			if err != nil && isCredentialPropagationError(out) {
 				err = fmt.Errorf("%w: %w (%s)", ErrCredentialPropagation, err, strings.TrimSpace(string(out)))
 			}
@@ -2353,7 +2389,7 @@ func (m *Manager) provisionOnceWithReference(ctx context.Context, dst string, sp
 			}
 		}
 		worktreeUnlock := acquireParentWorktreeLock(parent)
-		out, err := m.runGit(ctx, spec.RepoURL, args...)
+		out, err := m.runGitWithProgress(ctx, spec.RepoURL, ProgressPhaseWorktreeAdd, false, m.progressObserverFor(spec), args...)
 		worktreeUnlock()
 		if err != nil {
 			return fmt.Errorf("git worktree add: %w (%s)", err, strings.TrimSpace(string(out)))

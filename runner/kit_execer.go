@@ -30,6 +30,9 @@ type shellExecer struct {
 	// The per-command env passed to Exec (demand.Env) is overlaid on top
 	// so a kit can pin e.g. PATH=$HOME/.cargo/bin:$PATH.
 	baseEnv map[string]string
+	// onProgress, when non-nil, receives real stdout/stderr output byte counts
+	// emitted by setup commands. Raw command output text is never forwarded.
+	onProgress func(bytesDelta int)
 }
 
 // Exec runs command in dir via `sh -c`, returning the process exit code.
@@ -40,6 +43,10 @@ func (e shellExecer) Exec(ctx context.Context, dir, command string, env map[stri
 	cmd := exec.CommandContext(ctx, "sh", "-c", command) //nolint:gosec // operator-installed kit install scripts; trust-gated upstream
 	cmd.Dir = dir
 	cmd.Env = mergeExecEnv(e.baseEnv, env)
+	if e.onProgress != nil {
+		w := &progressCallbackWriter{onProgress: e.onProgress}
+		cmd.Stdout, cmd.Stderr = w, w
+	}
 	if err := cmd.Run(); err != nil {
 		// exec.ExitError carries the non-zero exit code of a command that
 		// ran but failed — surface the code with a nil error so the

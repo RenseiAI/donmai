@@ -108,3 +108,52 @@ func TestDaemonClient_GetSessions_DisplayMetadata(t *testing.T) {
 		t.Errorf("old-daemon handle must decode absent fields as empty: %+v", o)
 	}
 }
+
+func TestDaemonClient_GetSessions_PreparingWorkspace(t *testing.T) {
+	t.Parallel()
+	fixture := []DaemonSessionHandle{
+		{
+			SessionID:    "sess-prep",
+			PID:          5151,
+			AcceptedAt:   "2026-12-19T14:00:00Z",
+			State:        SessionStatePreparingWorkspace,
+			StatusReason: SessionStatusReasonPreparingWorkspace,
+			WorkspacePrep: &DaemonSessionWorkspacePrepStatus{
+				Phase:          "clone",
+				Detail:         "Receiving objects: 42%",
+				ProgressSeq:    3,
+				BytesObserved:  8192,
+				StartedAt:      "2026-12-19T14:00:01Z",
+				LastProgressAt: "2026-12-19T14:00:05Z",
+			},
+		},
+		{SessionID: "sess-old", State: "running"},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/daemon/sessions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(fixture)
+	}))
+	t.Cleanup(srv.Close)
+
+	got, err := NewDaemonClientFromURL(srv.URL).GetSessions()
+	if err != nil {
+		t.Fatalf("GetSessions: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len(got) = %d, want 2", len(got))
+	}
+	if got[0].State != SessionStatePreparingWorkspace || got[0].StatusReason != SessionStatusReasonPreparingWorkspace {
+		t.Fatalf("got[0] state/reason = (%q, %q), want (%q, %q)",
+			got[0].State, got[0].StatusReason, SessionStatePreparingWorkspace, SessionStatusReasonPreparingWorkspace)
+	}
+	if got[0].WorkspacePrep == nil || got[0].WorkspacePrep.Phase != "clone" || got[0].WorkspacePrep.BytesObserved != 8192 {
+		t.Fatalf("got[0].WorkspacePrep = %+v, want clone/8192", got[0].WorkspacePrep)
+	}
+	if got[1].StatusReason != "" || got[1].WorkspacePrep != nil {
+		t.Fatalf("old-daemon handle must decode absent prep fields as empty/nil: %+v", got[1])
+	}
+}

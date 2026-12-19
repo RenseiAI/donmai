@@ -59,10 +59,43 @@ type shimLaunchProcess interface {
 const shimLiveDiscoveryExtensionFactor = 4
 
 // liveDiscoveryTimeout is the TOTAL discovery budget for a launch whose process
-// stays alive, measured from the start of the discovery wait — not an extra
-// budget added after launchTimeout() expires.
+// stays alive, measured from the start of the discovery wait — or from
+// workspace-preparation completion when the worker reports preparation — not an
+// extra budget added after launchTimeout() expires.
 func (c SessionShimConfig) liveDiscoveryTimeout() time.Duration {
 	return shimLiveDiscoveryExtensionFactor * c.launchTimeout()
+}
+
+// shimWorkspacePrepStallFactor derives the default workspace-preparation stall
+// timeout from liveDiscoveryTimeout(): 2 × liveDiscoveryTimeout(), which is 4m
+// at the shipped 30s LaunchTimeout (2m live discovery bound).
+const shimWorkspacePrepStallFactor = 2
+
+// defaultWorkspacePrepMaxTimeout is the default upper ceiling on total
+// workspace preparation time even when progress keeps arriving.
+const defaultWorkspacePrepMaxTimeout = 30 * time.Minute
+
+// workspacePrepStallTimeout bounds how long workspace preparation may go
+// without new observed progress before the worker is abandoned and reaped as
+// workspace_prep_stalled.
+func (c SessionShimConfig) workspacePrepStallTimeout() time.Duration {
+	if c.WorkspacePrepStallTimeout > 0 {
+		return c.WorkspacePrepStallTimeout
+	}
+	return shimWorkspacePrepStallFactor * c.liveDiscoveryTimeout()
+}
+
+// workspacePrepMaxTimeout bounds the total duration of workspace preparation
+// even when progress keeps arriving.
+func (c SessionShimConfig) workspacePrepMaxTimeout() time.Duration {
+	if c.WorkspacePrepMaxTimeout > 0 {
+		return c.WorkspacePrepMaxTimeout
+	}
+	stall := c.workspacePrepStallTimeout()
+	if stall > defaultWorkspacePrepMaxTimeout {
+		return stall
+	}
+	return defaultWorkspacePrepMaxTimeout
 }
 
 // shimLaunchProcessControl resolves the control for a freshly launched process,
@@ -170,13 +203,14 @@ func (d *Daemon) stopAbandonedShimLaunch(
 	if process == nil {
 		return
 	}
+	reason := shimDiscoveryAbandonReason(causeErr)
 	if err := process.StopAndReap(); err != nil {
 		slog.Error("session shim: could not stop the worker this launch abandoned; it may keep running un-adopted "+
 			"(shim-discovery-deadline-2026-09-02)",
-			"session", id.String(), "pid", started.PID, "discoveryError", causeErr, "error", err)
+			"session", id.String(), "pid", started.PID, "reason", reason, "discoveryError", causeErr, "error", err)
 		return
 	}
 	slog.Warn("session shim: stopped and reaped the worker this launch abandoned, so the aborted spawn is true about this host "+
 		"(shim-discovery-deadline-2026-09-02)",
-		"session", id.String(), "pid", started.PID, "discoveryError", causeErr)
+		"session", id.String(), "pid", started.PID, "reason", reason, "discoveryError", causeErr)
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
+	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 // Sibling context repositories (ADR-2026-07-07-sibling-context-repos, as
@@ -188,6 +189,9 @@ func (r *Runner) provisionSiblings(ctx context.Context, qw QueuedWork, wpath str
 	spec := siblingReposSpec(qw)
 	if spec == "" {
 		return
+	}
+	if r.prepObserver != nil {
+		_ = r.prepObserver.Progress(sessionshim.WorkspacePrepPhaseClone, 0, "cloning sibling repositories")
 	}
 	provisionSiblingRepos(ctx, r.logger, spec, wpath)
 }

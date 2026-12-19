@@ -878,6 +878,21 @@ const envDaemonShimHelperStartDelayMS = "DONMAI_TEST_SHIM_HELPER_START_DELAY_MS"
 // opposite, a worker that dies before publishing anything.
 const envDaemonShimHelperNeverPublishMS = "DONMAI_TEST_SHIM_HELPER_NEVER_PUBLISH_MS"
 
+// envDaemonShimHelperPrepMode is a TEST-ONLY seam that scripts workspace-prep
+// sidecar updates before sessionshim.StartFromEnv in the real helper process:
+//   - "slow_clone": emits real progress chunks every 40ms for PREP_DURATION_MS
+//     (outliving liveBound), then calls Complete() and starts the shim.
+//   - "hung_clone": emits Begin("clone") once and then blocks silently with zero
+//     further progress until killed.
+//   - "post_prep_hang": emits Begin + progress + Complete(), then hangs forever
+//     without publishing a discovery record.
+//   - "die_mid_prep": emits Begin("clone"), writes an error line to stderr, and
+//     exits non-zero immediately.
+const (
+	envDaemonShimHelperPrepMode       = "DONMAI_TEST_SHIM_HELPER_PREP_MODE"
+	envDaemonShimHelperPrepDurationMS = "DONMAI_TEST_SHIM_HELPER_PREP_DURATION_MS"
+)
+
 // Linux installs a failure-only numeric snapshot; other platforms do nothing.
 var shimPTYFailureDiagnostic = func(error) {}
 
@@ -886,6 +901,11 @@ func runDaemonShimHelper() int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "daemon shim helper: launch env:", err)
 		return 1
+	}
+	if mode := os.Getenv(envDaemonShimHelperPrepMode); mode != "" {
+		if code, done := runDaemonShimHelperPrep(launch, mode); done {
+			return code
+		}
 	}
 	if raw := os.Getenv(envDaemonShimHelperStartDelayMS); raw != "" {
 		if ms, parseErr := strconv.Atoi(raw); parseErr == nil && ms > 0 {

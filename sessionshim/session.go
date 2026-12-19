@@ -200,5 +200,8 @@ func (r *Registry) RemoveSessionSidecar(id Identity, processEpoch uint64) error 
 	if err := root.Remove(sessionSidecarName(id, processEpoch)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return errors.New("sessionshim: remove session sidecar")
 	}
+	if err := r.RemoveWorkspacePrep(id, processEpoch); err != nil {
+		return err
+	}
 	return r.removeSessionDetailSidecar(id, processEpoch)
 }

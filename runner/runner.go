@@ -582,6 +582,12 @@ type Options struct {
 	// starts. Headless shim ownership uses this to track every harness group
 	// the runner started for bounded Stop teardown and reap verification.
 	OnHarnessProcessGroup func(pgid int)
+
+	// WorkspacePrepObserver receives real workspace-preparation progress
+	// updates (clone, fetch, worktree add, kit toolchain, dependency install)
+	// and a completion transition immediately before harness spawn. Nil
+	// disables reporting.
+	WorkspacePrepObserver WorkspacePrepObserver
 }
 
 // KitDetector resolves the ordered kit manifests that apply to a worktree
@@ -761,6 +767,9 @@ type Runner struct {
 	// onHarnessProcessGroup is Options.OnHarnessProcessGroup.
 	onHarnessProcessGroup func(pgid int)
 
+	// prepObserver is Options.WorkspacePrepObserver.
+	prepObserver WorkspacePrepObserver
+
 	// platformMCPBridge is Options.PlatformMCPBridge (see its doc comment).
 	platformMCPBridge PlatformMCPBridgeFactory
 }
@@ -865,6 +874,7 @@ func New(opts Options) (*Runner, error) {
 		interactiveUsage:                  map[string]*interactiveUsageTotals{},
 		shimSeat:                          opts.ShimSeat,
 		onHarnessProcessGroup:             opts.OnHarnessProcessGroup,
+		prepObserver:                      opts.WorkspacePrepObserver,
 		platformMCPBridge:                 opts.PlatformMCPBridge,
 	}
 	if r.envc == nil {
