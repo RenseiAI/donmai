@@ -1,11 +1,14 @@
 package codex
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/RenseiAI/donmai/agent"
@@ -345,5 +348,127 @@ func TestAppendActivityHooksRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "mcp_servers = {}") {
 		t.Fatalf("append clobbered the baseline config:\n%s", raw)
+	}
+}
+
+func TestWrapActivityHandle_HealsDeletedRelayMidSession(t *testing.T) {
+	t.Parallel()
+	relay, err := activityrelay.New()
+	if err != nil {
+		t.Fatalf("activityrelay.New: %v", err)
+	}
+	t.Cleanup(func() { _ = relay.Close() })
+
+	innerEvents := make(chan agent.Event, 8)
+	inner := &interactiveConversationHandle{events: innerEvents}
+	wrapped := wrapActivityHandle(inner, relay)
+	t.Cleanup(func() {
+		close(innerEvents)
+		for ev := range wrapped.Events() {
+			_ = ev
+		}
+	})
+
+	// Atomically move the relay directory out of the way so we never race
+	// with the background healer writing a script mid-RemoveAll.
+	movedDir := relay.Dir() + ".removed"
+	if err := os.Rename(relay.Dir(), movedDir); err != nil {
+		t.Fatalf("rename relay dir away: %v", err)
+	}
+	_ = os.RemoveAll(movedDir)
+
+	// Wait up to 2 * RelayPollInterval (+ small scheduling slack) for self-healing.
+	deadline := time.Now().Add(2*activityrelay.RelayPollInterval + 500*time.Millisecond)
+	healed := false
+	for time.Now().Before(deadline) {
+		if info, err := os.Lstat(relay.ScriptPath()); err == nil && info.Mode().IsRegular() {
+			healed = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !healed {
+		t.Fatalf("relay script %s was not recreated within 2*RelayPollInterval", relay.ScriptPath())
+	}
+
+	// Invoke the healed relay script and assert the lifecycle event arrives on the same handle.
+	cmd := exec.Command("/bin/sh", relay.ScriptPath(), "stop") //nolint:gosec // test executes its own temp relay script
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("healed relay script failed: %v (out=%q)", err, out)
+	}
+
+	waitTimer := time.NewTimer(2*activityrelay.RelayPollInterval + 500*time.Millisecond)
+	defer waitTimer.Stop()
+	for {
+		select {
+		case ev, ok := <-wrapped.Events():
+			if !ok {
+				t.Fatal("events channel closed before lifecycle event arrived")
+			}
+			if sys, ok := ev.(agent.SystemEvent); ok && sys.Subtype == agent.SystemSubtypeHarnessLifecycle && sys.Message == agent.HarnessLifecycleStop {
+				if wrapped.interactiveConversationHandle != inner {
+					t.Fatal("inner handle pointer changed; expected no relaunch")
+				}
+				return
+			}
+		case <-waitTimer.C:
+			t.Fatal("timed out waiting for harness_lifecycle/stop after relay healing")
+		}
+	}
+}
+
+func TestWrapActivityHandle_SymlinkEmitsUnrecoverableHealth(t *testing.T) {
+	t.Parallel()
+	relay, err := activityrelay.New()
+	if err != nil {
+		t.Fatalf("activityrelay.New: %v", err)
+	}
+	target := t.TempDir()
+	t.Cleanup(func() { _ = os.Remove(relay.Dir()) })
+
+	innerEvents := make(chan agent.Event, 8)
+	inner := &interactiveConversationHandle{events: innerEvents}
+	wrapped := wrapActivityHandle(inner, relay)
+	t.Cleanup(func() {
+		close(innerEvents)
+		for ev := range wrapped.Events() {
+			_ = ev
+		}
+	})
+
+	// Atomically swap the relay directory with a symlink (retrying once if
+	// a tick recreated the dir between Rename and Symlink).
+	for attempt := range 5 {
+		movedDir := fmt.Sprintf("%s.moved-%d", relay.Dir(), attempt)
+		if err := os.Rename(relay.Dir(), movedDir); err != nil && !os.IsNotExist(err) {
+			t.Fatalf("rename relay dir away: %v", err)
+		}
+		_ = os.RemoveAll(movedDir)
+		err := os.Symlink(target, relay.Dir())
+		if err == nil {
+			break
+		}
+		if !os.IsExist(err) || attempt == 4 {
+			t.Fatalf("symlink relay dir: %v", err)
+		}
+	}
+
+	waitTimer := time.NewTimer(2*activityrelay.RelayPollInterval + 500*time.Millisecond)
+	defer waitTimer.Stop()
+	for {
+		select {
+		case ev, ok := <-wrapped.Events():
+			if !ok {
+				t.Fatal("events channel closed before capture_health event arrived")
+			}
+			if sys, ok := ev.(agent.SystemEvent); ok && sys.Subtype == agent.SystemSubtypeCaptureHealth && sys.Message == agent.CaptureHealthRelayUnrecoverable {
+				if _, err := os.Stat(filepath.Join(target, "activity-relay.sh")); !os.IsNotExist(err) {
+					t.Fatalf("heal followed symlink into target: err=%v", err)
+				}
+				return
+			}
+		case <-waitTimer.C:
+			t.Fatal("timed out waiting for capture_health/relay_unrecoverable event")
+		}
 	}
 }

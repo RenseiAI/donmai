@@ -224,6 +224,28 @@ func HarnessLifecycleEvent(moment string) SystemEvent {
 	return SystemEvent{Subtype: SystemSubtypeHarnessLifecycle, Message: moment}
 }
 
+// SystemSubtypeCaptureHealth is the SystemEvent subtype a harness tailer
+// emits when an interactive capture channel degrades or recovers (for example,
+// when a hook relay path cannot be recreated or a previously readable
+// transcript becomes unreadable). Message carries one of the fixed
+// CaptureHealth* tokens. It is runner-internal health telemetry consumed by
+// the session capture-health tracker and is never forwarded raw.
+const SystemSubtypeCaptureHealth = "capture_health"
+
+// Fixed-vocabulary capture-health tokens carried on SystemSubtypeCaptureHealth.
+const (
+	CaptureHealthOK                   = "ok"
+	CaptureHealthRelayMissing         = "relay_missing"
+	CaptureHealthRelayUnrecoverable   = "relay_unrecoverable"
+	CaptureHealthTranscriptUnreadable = "transcript_unreadable"
+)
+
+// CaptureHealthEvent builds a SystemSubtypeCaptureHealth event carrying one
+// of the fixed CaptureHealth* tokens.
+func CaptureHealthEvent(status string) SystemEvent {
+	return SystemEvent{Subtype: SystemSubtypeCaptureHealth, Message: status}
+}
+
 // ToolCallBoundsEvent builds the SystemSubtypeToolCallBounds event for the
 // per-tool-call timeout bound a session was spawned with, in seconds.
 // A non-positive bound means no bound is enforced.

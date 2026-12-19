@@ -113,6 +113,12 @@ type Config struct {
 	// (degrade + keep beating + auto-resume) instead of closing
 	// LostOwnership — see the SessionClassInteractive doc.
 	SessionClass string
+	// LivenessProvider returns the interactive session's activity-capture
+	// and input-state snapshot to include on each lock-refresh request.
+	// Ignored for non-interactive sessions so headless and interview wires
+	// remain byte-identical. May also be bound after Start via
+	// [Pulser.SetLivenessProvider].
+	LivenessProvider func() LivenessSnapshot
 	// CredentialProvider returns the latest worker id + runtime token.
 	// When set, every heartbeat tick calls it before posting so child
 	// runners can pick up daemon-side runtime-token refreshes mid-session.
@@ -280,11 +286,29 @@ func (c Config) credentials(ctx context.Context) RuntimeCredentials {
 	return creds
 }
 
+// CaptureState reports the session's activity-capture health on interactive
+// lock-refresh heartbeats.
+type CaptureState struct {
+	State  string `json:"state"`
+	Since  string `json:"since,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// LivenessSnapshot carries the optional interactive activity-capture and
+// input-state fields stamped onto lock-refresh bodies for interactive
+// sessions. Non-interactive sessions never populate these fields.
+type LivenessSnapshot struct {
+	LastActivityAt  string
+	ActivityCapture *CaptureState
+	InputState      string
+}
+
 // Pulser drives the heartbeat loop for one session. Construct via New
 // then call Start; Stop releases resources.
 type Pulser struct {
-	cfg            Config
-	onHeartbeatAck func(int64)
+	cfg              Config
+	onHeartbeatAck   func(int64)
+	livenessProvider func() LivenessSnapshot
 
 	mu       sync.Mutex
 	stopped  bool
@@ -478,7 +502,7 @@ func New(cfg Config) (*Pulser, error) {
 	if cfg.BaseURL == "" {
 		return nil, errors.New("runtime/heartbeat: BaseURL required")
 	}
-	return &Pulser{cfg: cfg}, nil
+	return &Pulser{cfg: cfg, livenessProvider: cfg.LivenessProvider}, nil
 }
 
 // NewWithAckObserver constructs a pulser that also reports successful session
@@ -508,6 +532,24 @@ func (p *Pulser) SetAckObserver(observer func(int64)) {
 	p.mu.Lock()
 	p.onHeartbeatAck = observer
 	p.mu.Unlock()
+}
+
+// SetLivenessProvider binds or clears the interactive liveness snapshot
+// callback (see Config.LivenessProvider). Safe to call from any goroutine;
+// a nil receiver is a no-op. Ignored on non-interactive pulsers.
+func (p *Pulser) SetLivenessProvider(provider func() LivenessSnapshot) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.livenessProvider = provider
+	p.mu.Unlock()
+}
+
+func (p *Pulser) livenessProviderFn() func() LivenessSnapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.livenessProvider
 }
 
 // LostOwnership returns a channel that closes when the platform has
@@ -934,6 +976,13 @@ type refreshRequest struct {
 	// keys the interactive-session reaper exemption off). Empty for headless
 	// / interview sessions; omitempty keeps the wire byte-identical for them.
 	SessionClass string `json:"sessionClass,omitempty"`
+	// LastActivityAt, ActivityCapture, and InputState carry interactive
+	// capture-health and input-state liveness. Populated for interactive
+	// sessions only; omitempty keeps headless and interview wires
+	// byte-identical.
+	LastActivityAt  string        `json:"lastActivityAt,omitempty"`
+	ActivityCapture *CaptureState `json:"activityCapture,omitempty"`
+	InputState      string        `json:"inputState,omitempty"`
 }
 
 // refreshResponse is the body shape returned by lock-refresh. The
@@ -977,13 +1026,22 @@ func (e *lockRefreshStatusError) Error() string { return e.msg }
 // but there is nothing to decode.
 func (p *Pulser) postRefresh(ctx context.Context, ack string, dead []DeadLetteredInject) (*refreshResponse, error) {
 	creds := p.cfg.credentials(ctx)
-	body, err := json.Marshal(refreshRequest{
+	reqBody := refreshRequest{
 		WorkerID:            creds.WorkerID,
 		IssueID:             p.cfg.IssueID,
 		AckedInject:         ack,
 		DeadLetteredInjects: dead,
 		SessionClass:        p.cfg.SessionClass,
-	})
+	}
+	if p.cfg.interactiveClass() {
+		if lp := p.livenessProviderFn(); lp != nil {
+			snap := lp()
+			reqBody.LastActivityAt = snap.LastActivityAt
+			reqBody.ActivityCapture = snap.ActivityCapture
+			reqBody.InputState = snap.InputState
+		}
+	}
+	body, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("marshal: %w", err)
 	}

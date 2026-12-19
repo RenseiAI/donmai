@@ -2096,3 +2096,106 @@ func TestRepeatedCredentialRejectionIsLoggedOnceAtError(t *testing.T) {
 		})
 	}
 }
+
+func TestHeartbeatLivenessWireBySessionClass(t *testing.T) {
+	t.Parallel()
+
+	sampleLiveness := func() heartbeat.LivenessSnapshot {
+		return heartbeat.LivenessSnapshot{
+			LastActivityAt: "2026-12-19T12:00:00Z",
+			ActivityCapture: &heartbeat.CaptureState{
+				State:  "stale",
+				Since:  "2026-12-19T12:05:00Z",
+				Reason: "delivery_failing",
+			},
+			InputState: "unknown",
+		}
+	}
+
+	tests := []struct {
+		name             string
+		sessionClass     string
+		livenessProvider func() heartbeat.LivenessSnapshot
+		wantGolden       string
+	}{
+		{
+			name:             "headless session wire is byte-identical even with provider",
+			sessionClass:     "",
+			livenessProvider: sampleLiveness,
+			wantGolden:       `{"workerId":"w-1","issueId":"iss-1"}`,
+		},
+		{
+			name:             "interview session wire is byte-identical even with provider",
+			sessionClass:     "interview",
+			livenessProvider: sampleLiveness,
+			wantGolden:       `{"workerId":"w-1","issueId":"iss-1","sessionClass":"interview"}`,
+		},
+		{
+			name:         "interactive live session includes liveness fields",
+			sessionClass: heartbeat.SessionClassInteractive,
+			livenessProvider: func() heartbeat.LivenessSnapshot {
+				return heartbeat.LivenessSnapshot{
+					LastActivityAt: "2026-12-19T12:00:00Z",
+					ActivityCapture: &heartbeat.CaptureState{
+						State: "live",
+						Since: "2026-12-19T11:55:00Z",
+					},
+					InputState: "working",
+				}
+			},
+			wantGolden: `{"workerId":"w-1","issueId":"iss-1","sessionClass":"interactive","lastActivityAt":"2026-12-19T12:00:00Z","activityCapture":{"state":"live","since":"2026-12-19T11:55:00Z"},"inputState":"working"}`,
+		},
+		{
+			name:             "interactive stale session includes stale reason and preserved lastActivityAt",
+			sessionClass:     heartbeat.SessionClassInteractive,
+			livenessProvider: sampleLiveness,
+			wantGolden:       `{"workerId":"w-1","issueId":"iss-1","sessionClass":"interactive","lastActivityAt":"2026-12-19T12:00:00Z","activityCapture":{"state":"stale","since":"2026-12-19T12:05:00Z","reason":"delivery_failing"},"inputState":"unknown"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				mu      sync.Mutex
+				rawBody string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				if rawBody == "" {
+					rawBody = string(b)
+				}
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"refreshed":true}`))
+			}))
+			t.Cleanup(srv.Close)
+
+			p, err := heartbeat.New(heartbeat.Config{
+				SessionID:        "sess-1",
+				WorkerID:         "w-1",
+				IssueID:          "iss-1",
+				BaseURL:          srv.URL,
+				SessionClass:     tt.sessionClass,
+				LivenessProvider: tt.livenessProvider,
+				Interval:         time.Hour,
+				HTTPClient:       srv.Client(),
+			})
+			if err != nil {
+				t.Fatalf("heartbeat.New: %v", err)
+			}
+			if err := p.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(func() { _ = p.Stop() })
+
+			mu.Lock()
+			got := rawBody
+			mu.Unlock()
+			if got != tt.wantGolden {
+				t.Fatalf("heartbeat wire bytes =\n  %s\nwant exact golden:\n  %s", got, tt.wantGolden)
+			}
+		})
+	}
+}
