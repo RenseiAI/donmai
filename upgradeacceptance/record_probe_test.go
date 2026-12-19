@@ -28,13 +28,14 @@ var recordProbePath = flag.String("acceptance.record-probe", "",
 // configuration, which the driver cross-checks against the posture the
 // green slices would settle in.
 type recordProbe struct {
-	HeadlessOwned      bool              `json:"headlessOwned"`
-	InteractiveOwned   bool              `json:"interactiveOwned"`
-	CompositionPending bool              `json:"compositionPending"`
-	OwnershipEnabled   bool              `json:"ownershipEnabled"`
-	AdoptionEnabled    bool              `json:"adoptionEnabled"`
-	LiveCases          []recordProbeCase `json:"liveCases"`
-	LiveHalves         []recordProbeHalf `json:"liveHalves"`
+	HeadlessOwned            bool              `json:"headlessOwned"`
+	InteractiveOwned         bool              `json:"interactiveOwned"`
+	CompositionPending       bool              `json:"compositionPending"`
+	OwnershipEnabled         bool              `json:"ownershipEnabled"`
+	AdoptionEnabled          bool              `json:"adoptionEnabled"`
+	HeadlessOwnershipEnabled bool              `json:"headlessOwnershipEnabled"`
+	LiveCases                []recordProbeCase `json:"liveCases"`
+	LiveHalves               []recordProbeHalf `json:"liveHalves"`
 }
 
 type recordProbeCase struct {
@@ -71,11 +72,12 @@ func TestRecordProbe(t *testing.T) {
 	t.Parallel()
 	probe := adoptionProbeForHeadlessSpec(defaultAdoptionProbeDaemon())
 	rec := recordProbe{
-		HeadlessOwned:      probe.ownsHeadless,
-		InteractiveOwned:   probe.ownsControl,
-		CompositionPending: probe.compositionPending,
-		OwnershipEnabled:   probe.ownershipEnabled,
-		AdoptionEnabled:    probe.adoptionEnabled,
+		HeadlessOwned:            probe.ownsHeadless,
+		InteractiveOwned:         probe.ownsControl,
+		CompositionPending:       probe.compositionPending,
+		OwnershipEnabled:         probe.ownershipEnabled,
+		AdoptionEnabled:          probe.adoptionEnabled,
+		HeadlessOwnershipEnabled: probe.headlessOwnershipEnabled,
 	}
 	for _, c := range failureMatrix {
 		if !c.local {
@@ -106,8 +108,12 @@ func TestRecordProbe(t *testing.T) {
 	if rec.CompositionPending {
 		t.Fatal("the probe daemon's composition is pending; the selection-rule reading was taken under a posture the green slices would never settle in")
 	}
-	if !rec.OwnershipEnabled || !rec.AdoptionEnabled {
-		t.Fatalf("probe posture ownership=%v adoption=%v, want both enabled: the stale check must read the posture, not just the rule", rec.OwnershipEnabled, rec.AdoptionEnabled)
+	if !rec.OwnershipEnabled || !rec.AdoptionEnabled || !rec.HeadlessOwnershipEnabled {
+		t.Fatalf("probe posture ownership=%v adoption=%v headless=%v, want all enabled",
+			rec.OwnershipEnabled, rec.AdoptionEnabled, rec.HeadlessOwnershipEnabled)
+	}
+	if wantHeadless := hostHeadlessKillScopeAvailable(); rec.HeadlessOwned != wantHeadless {
+		t.Fatalf("probe headlessOwned = %v, want %v for host kill-scope availability", rec.HeadlessOwned, wantHeadless)
 	}
 	if len(rec.LiveCases) == 0 || rec.LiveCases[0].Name != "seat-survives-upgrade" {
 		t.Fatalf("live cases = %+v, want seat-survives-upgrade first: the container records it as the red case", rec.LiveCases)
@@ -125,19 +131,20 @@ func TestRecordProbe(t *testing.T) {
 
 // TestOwnershipModeIsNotAHeadlessLaunchSignal pins why the container driver
 // decides its record from the selection rule and never from the status
-// route's sessionShim.ownershipMode: the projection is derived from the two
-// configuration flags alone, so a daemon configured for adoption and
-// ownership reports adoption_and_ownership while its selection rule still
-// refuses headless seats. A driver that branched on the projection would
-// record the live cases green on a build where the restart would still
-// end the headless seat.
+// route's sessionShim.ownershipMode: the projection is derived from
+// EnableAdoption and EnableOwnership alone, so a daemon with those two flags
+// set and EnableHeadlessOwnership off still reports adoption_and_ownership
+// while its selection rule refuses headless seats.
 func TestOwnershipModeIsNotAHeadlessLaunchSignal(t *testing.T) {
 	t.Parallel()
-	d := defaultAdoptionProbeDaemon()
+	d := daemon.New(daemon.Options{
+		SkipRegistration: true,
+		SessionShim:      daemon.SessionShimConfig{EnableAdoption: true, EnableOwnership: true},
+	})
 	if mode := d.SessionShimDiagnostics().OwnershipMode; mode != afclient.DaemonSessionShimAdoptionAndOwnership {
 		t.Fatalf("ownershipMode = %q, want %q for a daemon configured for adoption and ownership", mode, afclient.DaemonSessionShimAdoptionAndOwnership)
 	}
 	if d.SessionShimOwnsSession(daemon.SessionSpec{SessionID: "acceptance-probe-headless"}) {
-		t.Fatal("the selection rule owns the headless probe spec; replace the red record with the green acceptance assertion")
+		t.Fatal("the selection rule owns the headless probe spec without EnableHeadlessOwnership")
 	}
 }

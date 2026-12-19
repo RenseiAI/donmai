@@ -168,5 +168,49 @@ changed file has no matching patch section, or a legacy arch shim is selected.
 It keeps exit code 1 for a triggered drift gate and 0 for a completed ungated
 assessment. It requires GitHub access, but no other service or account.
 
+## Headless session-shim ownership (`daemon.yaml`)
+
+By default, non-interactive (headless, dispatched) seats run as direct children
+of the daemon. An operator can opt a host into shim-owned headless seats in
+`daemon.yaml`:
+
+```yaml
+sessionShim:
+  enableAdoption: true
+  enableOwnership: true
+  enableHeadlessOwnership: true
+```
+
+All three switches default to `false`. When `enableHeadlessOwnership` is `false`
+(the default), headless seats take the direct spawn path unchanged with no
+additional launch contract, files, or goroutines.
+
+When both `enableOwnership` and `enableHeadlessOwnership` are `true`:
+
+- **Linux (systemd):** a headless seat launches under the headless shim profile
+  only when the host can create a transient systemd scope (`systemd-run
+  --scope`). If no transient-scope placement is available, the seat falls back
+  to direct ownership rather than failing to launch.
+- **macOS (launchd):** a headless seat launches under the headless shim profile
+  when the switch is enabled (enabling the switch acknowledges that the host's
+  launchd plist carries `AbandonProcessGroup=true` and passes the launchd
+  smoke).
+- **Other operating systems or service managers:** headless seats always use
+  direct ownership.
+
+### Rollout guard
+
+Keep `sessionShim.enableHeadlessOwnership` **off** (`false`) on any host whose
+control plane has not yet deployed the consumer side for shim-owned headless
+seats:
+
+- terminal-status idempotency;
+- lease and terminal acceptance from a replacement registration;
+- fence consumption over headless rows.
+
+Enabling the switch before those control-plane capabilities are deployed can
+leave surviving headless seats unable to renew leases or finalize cleanly across
+a daemon replacement.
+
 For provider credentials, see [standalone credentials](agents/CREDENTIALS-STANDALONE.md).
 For daemon configuration and its control API, see the [daemon manual](../daemon/README.md).

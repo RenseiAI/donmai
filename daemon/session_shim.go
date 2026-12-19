@@ -622,6 +622,20 @@ type SessionShimConfig struct {
 	// shims no daemon in the fleet knows how to adopt.
 	EnableOwnership bool
 
+	// EnableHeadlessOwnership makes this daemon LAUNCH new non-interactive
+	// (headless, dispatched) seats under per-session shim ownership when
+	// EnableOwnership is also on and the host meets the kill-scope requirement
+	// (a reachable transient systemd scope on Linux, or launchd on macOS). Off
+	// by default; the zero value preserves direct-owned headless seats
+	// byte-for-byte.
+	//
+	// Rollout guard: this switch MUST stay off on any host whose control plane
+	// has not yet deployed the consumer side:
+	//   - terminal-status idempotency;
+	//   - lease and terminal acceptance from a replacement registration;
+	//   - fence consumption over headless rows.
+	EnableHeadlessOwnership bool
+
 	// ControllerID optionally overrides the opaque process-scoped controller
 	// correlation. Empty generates one high-entropy id once in daemon.New.
 	ControllerID string
@@ -2606,6 +2620,7 @@ func (d *Daemon) sessionShimAdoptOptions(
 		DurableAckAmbiguityBound:  cfg.durableAckAmbiguityBound(),
 		EventBacklogDropBound:     cfg.EventBacklogDropBound,
 		RequireFullHostFrames:     cfg.RequireAuthoritativeSnapshot && d.sessionShimEnabled(),
+		AdoptHeadless:             cfg.EnableAdoption,
 		Logger:                    slog.Default(),
 	}
 	preparations := &sessionShimAdoptionPreparations{
@@ -3728,6 +3743,9 @@ func (d *Daemon) sessionShimAdoptionEvidenceForGate(
 }
 
 func sessionShimCarrierCompatibility(cfg SessionShimConfig, ctrl *sessionshim.Controller) (bool, SessionShimCarrierIncompatibility) {
+	if ctrl != nil && ctrl.Workload() == sessionshim.WorkloadHeadless {
+		return true, SessionShimCarrierCompatible
+	}
 	if !cfg.RequireAuthoritativeSnapshot {
 		return true, SessionShimCarrierCompatible
 	}
@@ -4943,6 +4961,13 @@ func (d *Daemon) SessionShimAdoptionComplete() bool {
 // stale, never red.
 func (d *Daemon) SessionShimOwnershipEnabled() bool {
 	return d.sessionShimConfig().EnableOwnership
+}
+
+// SessionShimHeadlessOwnershipEnabled reports whether this daemon's resolved
+// session-shim configuration enables launching non-interactive (headless)
+// seats under per-session shim ownership.
+func (d *Daemon) SessionShimHeadlessOwnershipEnabled() bool {
+	return d.sessionShimConfig().EnableHeadlessOwnership
 }
 
 // SessionShimAdoptionEnabled reports whether this daemon's resolved

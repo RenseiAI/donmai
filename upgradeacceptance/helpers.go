@@ -3,20 +3,33 @@ package upgradeacceptance
 import (
 	"context"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/daemon"
+	"github.com/RenseiAI/donmai/daemon/seatbudget"
 	"github.com/RenseiAI/donmai/provider/harness/pi"
 )
 
-// headlessShimLaunchEnabled reports whether this build can launch a headless
-// seat under shim ownership. It is false on current main: the daemon's
-// selection rule owns interactive sessions only, and the local runtime
-// holds rather than adopts a recovered session. The red acceptance record
-// (TestUpgradeAcceptanceRed) pins this false; the green slices flip the
-// production rule, and this helper must follow it — never the other way
-// around — so the red cannot be edited green without the behaviour.
+// hostHeadlessKillScopeAvailable reports whether this host satisfies the
+// kill-scope requirement for shim-owned headless seats: launchd on macOS, or
+// a usable transient systemd scope on Linux.
+func hostHeadlessKillScopeAvailable() bool {
+	switch runtime.GOOS {
+	case "darwin":
+		return true
+	case "linux":
+		return seatbudget.HostPlacement() == seatbudget.PlacementSystemd
+	default:
+		return false
+	}
+}
+
+// headlessShimLaunchEnabled reports whether this build launches a headless
+// seat under shim ownership when the per-host switch is on. It follows the
+// daemon's own SessionShimOwnsSession predicate directly so the acceptance
+// suite and container record probe always read the production selection rule.
 func headlessShimLaunchEnabled() bool {
 	return adoptionProbeForHeadlessSpec(defaultAdoptionProbeDaemon()).ownsHeadless
 }
@@ -98,42 +111,45 @@ func resumeFakeHarness(ctx context.Context, provider *pi.Provider, dir, sessionI
 // headless seats, and the lane must hear that as loudly as a flipped
 // rule.
 type adoptionProbeResult struct {
-	ownsHeadless       bool
-	ownsControl        bool
-	compositionPending bool
-	ownershipEnabled   bool
-	adoptionEnabled    bool
+	ownsHeadless             bool
+	ownsControl              bool
+	compositionPending       bool
+	ownershipEnabled         bool
+	adoptionEnabled          bool
+	headlessOwnershipEnabled bool
 }
 
 // defaultAdoptionProbeDaemon builds the daemon the acceptance probe asks
-// its selection question of: shim ownership plus adoption enabled (the
-// posture the green slices land in daemon.yaml), no registration, so the
-// probe is hermetic — it never touches the network or the host unit.
+// its selection question of: shim adoption, ownership, and headless ownership
+// enabled (the posture the green acceptance lane runs in daemon.yaml), with
+// no registration so the probe is hermetic and never touches the network or
+// the host unit.
 func defaultAdoptionProbeDaemon() *daemon.Daemon {
 	return daemon.New(daemon.Options{
 		SkipRegistration: true,
-		SessionShim:      daemon.SessionShimConfig{EnableAdoption: true, EnableOwnership: true},
+		SessionShim: daemon.SessionShimConfig{
+			EnableAdoption:          true,
+			EnableOwnership:         true,
+			EnableHeadlessOwnership: true,
+		},
 	})
 }
 
-// adoptionProbeForHeadlessSpec asks the production §D11 selection rule
-// whether a headless seat — the seat class the N→N+1 driver upgrades —
-// launches under shim ownership, with an interactive control alongside so
-// a blanket-false rule cannot pass as the red record. It also reports the
-// posture the answer was read under: whether the probe daemon's
-// composition is still pending and whether ownership and adoption are
-// enabled. The container driver's green/red branch and the in-repo red
-// record both follow this probe: flipping the production rule flips the
-// record, never an edit — and a reading taken under a posture the green
-// slices would never settle in is reported stale, never red.
+// adoptionProbeForHeadlessSpec asks the production selection rule whether a
+// headless seat — the seat class the N→N+1 driver upgrades — launches under
+// shim ownership, with an interactive control alongside so a blanket-false
+// rule cannot pass as green. It also reports the posture the answer was read
+// under: whether composition is still pending and whether adoption, ownership,
+// and headless ownership are enabled.
 func adoptionProbeForHeadlessSpec(d *daemon.Daemon) adoptionProbeResult {
 	headless := daemon.SessionSpec{SessionID: "acceptance-probe-headless"}
 	control := daemon.SessionSpec{SessionID: "acceptance-probe-interactive", Mode: "interactive"}
 	return adoptionProbeResult{
-		ownsHeadless:       d.SessionShimOwnsSession(headless),
-		ownsControl:        d.SessionShimOwnsSession(control),
-		compositionPending: d.SessionShimCompositionPending(),
-		ownershipEnabled:   d.SessionShimOwnershipEnabled(),
-		adoptionEnabled:    d.SessionShimAdoptionEnabled(),
+		ownsHeadless:             d.SessionShimOwnsSession(headless),
+		ownsControl:              d.SessionShimOwnsSession(control),
+		compositionPending:       d.SessionShimCompositionPending(),
+		ownershipEnabled:         d.SessionShimOwnershipEnabled(),
+		adoptionEnabled:          d.SessionShimAdoptionEnabled(),
+		headlessOwnershipEnabled: d.SessionShimHeadlessOwnershipEnabled(),
 	}
 }

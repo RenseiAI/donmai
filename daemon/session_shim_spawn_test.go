@@ -843,6 +843,12 @@ func TestMain(m *testing.M) {
 	if os.Getenv(interactiveHarnessEchoEnv) == "1" {
 		os.Exit(runDaemonShimEcho())
 	}
+	if os.Getenv(envDaemonHeadlessShimHelper) == "1" {
+		os.Exit(runDaemonHeadlessShimHelper())
+	}
+	if os.Getenv(envDaemonHeadlessLauncherHelper) == "1" {
+		os.Exit(runDaemonHeadlessLauncherHelper())
+	}
 	if os.Getenv(envDaemonShimHelper) == "1" {
 		os.Exit(runDaemonShimHelper())
 	}

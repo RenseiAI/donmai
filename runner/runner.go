@@ -576,6 +576,12 @@ type Options struct {
 	// launch contract in its own environment; the library itself stays
 	// env-free.
 	ShimSeat *ShimSeatConfig
+
+	// OnHarnessProcessGroup, when non-nil, is invoked with each spawned
+	// harness subprocess's resolved process group id (pgid) once the harness
+	// starts. Headless shim ownership uses this to track every harness group
+	// the runner started for bounded Stop teardown and reap verification.
+	OnHarnessProcessGroup func(pgid int)
 }
 
 // KitDetector resolves the ordered kit manifests that apply to a worktree
@@ -752,6 +758,9 @@ type Runner struct {
 	// status body before the first send.
 	shimSeat *ShimSeatConfig
 
+	// onHarnessProcessGroup is Options.OnHarnessProcessGroup.
+	onHarnessProcessGroup func(pgid int)
+
 	// platformMCPBridge is Options.PlatformMCPBridge (see its doc comment).
 	platformMCPBridge PlatformMCPBridgeFactory
 }
@@ -855,6 +864,7 @@ func New(opts Options) (*Runner, error) {
 		quotaReporters:                    map[string]*QuotaReporter{},
 		interactiveUsage:                  map[string]*interactiveUsageTotals{},
 		shimSeat:                          opts.ShimSeat,
+		onHarnessProcessGroup:             opts.OnHarnessProcessGroup,
 		platformMCPBridge:                 opts.PlatformMCPBridge,
 	}
 	if r.envc == nil {

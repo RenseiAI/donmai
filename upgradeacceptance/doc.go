@@ -17,37 +17,37 @@
 //     throughout, lease refresh succeeding, and exactly one terminal commit
 //     after the trigger is touched.
 //
-// Today the flow goes red: headless seats are direct-owned children of the
-// daemon, so a restart would end a headless seat instead of adopting it.
-// No seat is dispatched yet — the red is read from the selection rule —
-// and it goes green once the adoption slices land (headless shim
-// ownership, credential push, outbox-before-send, and the local runtime
-// adopting rather than holding a recovered session).
+// With the per-host headless shim switch enabled (sessionShim.enableHeadlessOwnership),
+// the container lane dispatches a live headless seat on the scripted fake harness,
+// replaces daemon N with N+1 through systemd, and records green: worker PID and
+// start identity unchanged, controller generation advanced by exactly one, and
+// exactly one terminal commit after the trigger file is touched.
 //
 // Layout:
 //
 //   - testdata/fakeharness — the scripted fake harness binary (pi RPC line
 //     protocol, trigger-file gating with distinct release, abort and
 //     timeout verdicts, session-owned transcript variant, start marker).
-//   - stubreceiver.go — the stub hosted receiver (lease refresh, step
-//     heartbeat, terminal status with exact replay; worker id rotation on
+//   - testdata/stuborchestrator — the localhost stub orchestrator/receiver
+//     process used by the container driver to dispatch one live headless seat
+//     and verify exact-once terminal commit.
+//   - stubreceiver.go — the in-process stub hosted receiver (lease refresh,
+//     step heartbeat, terminal status with exact replay; worker id rotation on
 //     re-registration, with or without an overlap window).
-//   - failurematrix.go — the D6 failure matrix as table-driven cases; every
+//   - failurematrix.go — the failure matrix as table-driven cases; every
 //     local row names its in-repo driver.
 //   - container/Containerfile, container/run-lane.sh and
 //     container/upgrade-acceptance.sh — the systemd user-manager image, the
 //     host-side lane runner, and the N→N+1 driver.
 //   - accept_test.go and record_probe_test.go — the in-repo suite driving
-//     the production entry points, the red record, and the record probe the
+//     the production entry points, the green assertion, and the record probe the
 //     container driver runs from the N+1 tree.
 //
 // The container lane (.github/workflows/upgrade-acceptance.yml) asserts the
 // flow's infrastructure for real — systemd as PID 1, the user manager and
 // its delegated controllers, the toolchain go.mod requires, both artifacts,
-// the generated unit, the restart preflight, and the upgrade served from a
-// new PID — and then records the acceptance case from the N+1 selection
-// rule. On current main that record is red (headless_shim_launch_off) and
-// the lane requires exactly it: an infrastructure failure, another cause,
-// or a stale record (the rule flipped without the live-seat assertions)
-// fails the lane.
+// the generated unit, the live headless seat dispatch and restart preflight,
+// the N→N+1 replacement through systemd, surviving worker identity and
+// controller generation advancement, and exact-once terminal commit after
+// trigger release — and records green.
 package upgradeacceptance

@@ -142,16 +142,17 @@ var (
 	shimRecordDiscoveryGraceBaseDelay = 100 * time.Millisecond
 )
 
-// shimOwnsSession is the §D11 SELECTION rule: which sessions this daemon
-// launches under per-session shim ownership.
+// shimOwnsSession is the selection rule: which sessions this daemon launches
+// under per-session shim ownership.
 //
-// Two conditions, both required. Ownership must be enabled — §D11 sequences
-// shipping the protocol (step 1) ahead of taking ownership of live terminals
-// (step 2), and an operator has to be able to roll the release out before it
-// changes who owns a PTY. And the session must be INTERACTIVE: the first
-// delivery is interactive-only, because that is the session class whose value is
-// destroyed by a daemon restart. A headless worker that dies with its daemon is
-// re-dispatched; a human's terminal is not.
+// Interactive sessions require EnableOwnership (and no pending composition).
+// Non-interactive (headless, dispatched) seats additionally require
+// EnableHeadlessOwnership and a usable host kill scope:
+//   - Linux/systemd: a transient-scope placement is available (the same probe
+//     startShimProcess uses). When unavailable, return false so the seat takes
+//     the direct path rather than failing to launch.
+//   - macOS/launchd: allowed when the switch is on.
+//   - Any other OS or service manager: always false.
 func (d *Daemon) shimOwnsSession(spec SessionSpec) bool {
 	owned, _ := d.shimOwnershipDecision(spec)
 	return owned
@@ -174,10 +175,66 @@ func (d *Daemon) shimOwnershipDecision(spec SessionSpec) (bool, string) {
 	if !identity.config.EnableOwnership {
 		return false, afclient.DirectOwnershipReasonOwnershipDisabled
 	}
-	if spec.Mode != interactiveRunMode {
+	if spec.Mode == interactiveRunMode {
+		return true, ""
+	}
+	if !identity.config.EnableHeadlessOwnership {
+		return false, afclient.DirectOwnershipReasonModeNotEligible
+	}
+	if !d.headlessShimKillScopeAvailable() {
 		return false, afclient.DirectOwnershipReasonModeNotEligible
 	}
 	return true, ""
+}
+
+// headlessShimKillScopeAvailable reports whether the host satisfies the
+// kill-scope requirement for shim-owned headless seats: a usable transient
+// systemd scope on Linux, or launchd on macOS (acknowledged by enabling the
+// switch). Every other OS or service manager returns false so the seat falls
+// back to direct ownership rather than failing to launch.
+func (d *Daemon) headlessShimKillScopeAvailable() bool {
+	switch d.shimScope.hostGOOS() {
+	case "linux":
+		placement := d.shimScope.hostPlacement()
+		if placement != seatbudget.PlacementSystemd {
+			return false
+		}
+		return d.checkShimScopeBus(placement) == nil
+	case "darwin":
+		return true
+	default:
+		return false
+	}
+}
+
+// applyConfigSessionShim merges per-host session-shim switches loaded from
+// daemon.yaml onto this daemon's resolved session-shim identity. A zero-value
+// SessionShimFileConfig leaves the existing identity untouched.
+func (d *Daemon) applyConfigSessionShim(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	fc := cfg.SessionShim
+	if !fc.EnableAdoption && !fc.EnableOwnership && !fc.EnableHeadlessOwnership {
+		return
+	}
+	current := d.shimIdentity()
+	merged := *current.config
+	if fc.EnableAdoption {
+		merged.EnableAdoption = true
+	}
+	if fc.EnableOwnership {
+		merged.EnableOwnership = true
+	}
+	if fc.EnableHeadlessOwnership {
+		merged.EnableHeadlessOwnership = true
+	}
+	if merged.ControllerID == "" && current.controllerID != "" {
+		merged.ControllerID = current.controllerID
+	}
+	next := newSessionShimIdentity(&merged, d.opts.SessionShimStandDown)
+	next.pendingComposition = current.pendingComposition
+	d.shimIdentityRef.Store(next)
 }
 
 // nextShimProcessEpoch resolves the launch contract's process epoch for one
@@ -454,6 +511,9 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 		preparedHostID string
 	)
 	baseControllerOpts := d.sessionShimLaunchControllerOptions(cfg, workarea, layout.Root.String())
+	if rec.Workload == sessionshim.WorkloadHeadless {
+		baseControllerOpts.Workload = sessionshim.WorkloadHeadless
+	}
 	// One options value per dial attempt: the preparation carries the attempt
 	// number, and it runs on that attempt's own context rather than on a launch
 	// clock an earlier unanswered ask may already have spent. See
@@ -706,8 +766,9 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 	}
 	publicationSucceeded = true
 	ringPostActivationHeartbeat = heartbeatBarrier
-	slog.Info("session shim: launched and adopted an interactive session",
-		"session", id.String(), "shimId", ctrl.Hello().ShimID,
+	slog.Info("session shim: launched and adopted a session",
+		"session", id.String(), "workload", string(ctrl.Workload()),
+		"shimId", ctrl.Hello().ShimID,
 		"generation", ctrl.Generation(), "harnessPid", ctrl.HarnessIdentity().PID)
 	return &handle, nil
 }
@@ -2717,6 +2778,23 @@ func (d *Daemon) consumeShimEventsGated(ctrl *sessionshim.Controller, gate *shim
 					return
 				}
 				d.finishAdoptedShim(id, ev.Exit)
+			case sessionshim.EventHeadlessExit:
+				slog.Info("session shim: headless terminal observation received",
+					"session", id.String(), "cause", string(ev.HeadlessExit.Cause),
+					"exitCode", ev.HeadlessExit.ExitCode, "signal", ev.HeadlessExit.Signal)
+				ackCtx, ackCancel := d.sessionShimCallbackContext(context.Background())
+				if ackErr := ctrl.AcknowledgeHeadlessExit(ackCtx); ackErr != nil {
+					slog.Warn("session shim: headless terminal acknowledgement failed",
+						"session", id.String(), "error", ackErr)
+				}
+				ackCancel()
+				if !gate.await() {
+					return
+				}
+				d.finishAdoptedShim(id, shimwire.ExitMsg{
+					ExitCode: ev.HeadlessExit.ExitCode,
+					Signal:   ev.HeadlessExit.Signal,
+				})
 			case sessionshim.EventError:
 				slog.Warn("session shim: error frame",
 					"session", id.String(), "code", ev.Err.Code, "detail", ev.Err.Detail)
