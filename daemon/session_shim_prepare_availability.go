@@ -170,6 +170,7 @@ func isSessionShimPrepareBranchConflictText(msg string) bool {
 func classifySessionShimPrepareFailure(err error) error {
 	if err == nil ||
 		errors.Is(err, ErrSessionShimAdoptionPrepareConflict) ||
+		errors.Is(err, ErrSessionShimLineageConflict) ||
 		errors.Is(err, ErrSessionShimAdoptionPrepareUnavailable) {
 		return err
 	}

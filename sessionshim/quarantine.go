@@ -78,6 +78,14 @@ const (
 	// was too slow for too long", which calls for a different response than
 	// "the socket is gone".
 	QuarantineDurableAckTimeout QuarantineReason = "durable_ack_timeout"
+	// QuarantineLineageConflict: the composing authority permanently refused
+	// this exact lineage (ErrSessionShimLineageConflict). Re-presenting the
+	// same shim, process epoch, and controller can never change the answer.
+	// Like every other quarantine reason here, controller authority is
+	// withdrawn without killing the shim, the lineage remains visible and
+	// capacity-charged, and the shim's own orphan deadline decides the
+	// harness's fate.
+	QuarantineLineageConflict QuarantineReason = "lineage_conflict"
 )
 
 // Known reports whether r is an assigned v1 quarantine reason.
@@ -87,7 +95,8 @@ func (r QuarantineReason) Known() bool {
 		QuarantineIdentityMismatch, QuarantineUnauthenticated, QuarantinePhaseUnknown,
 		QuarantineGenerationNotAdvanced, QuarantineSocketUnreachable, QuarantineAdoptionFailed,
 		QuarantineGroupReapUnproven, QuarantineAuthoritativeSnapshotUnsupported,
-		QuarantineDurableHostFrameUnsupported, QuarantineDurableAckTimeout:
+		QuarantineDurableHostFrameUnsupported, QuarantineDurableAckTimeout,
+		QuarantineLineageConflict:
 		return true
 	default:
 		return false
@@ -119,6 +128,10 @@ type QuarantinedSession struct {
 	Reason QuarantineReason `json:"reason"`
 	// Detail is display-only. It is never parsed and never carries a secret.
 	Detail string `json:"detail,omitempty"`
+	// Cause preserves the original adoption error chain in-process so callers
+	// can classify typed sentinels with errors.Is/errors.As without parsing
+	// Detail. It is never serialized.
+	Cause error `json:"-"`
 
 	// AgeSeconds is how long the quarantined shim has existed, from its record's
 	// creation time.

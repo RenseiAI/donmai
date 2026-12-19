@@ -2123,6 +2123,13 @@ var ErrSessionShimReadoptionPolicy = errors.New("session shim: invalid re-adopti
 // released or ended for this lineage.
 var ErrSessionShimLineageReleased = errors.New("session shim: lineage released by the control plane")
 
+// ErrSessionShimLineageConflict is how a composing authority says a refusal
+// is permanent for this exact lineage: re-presenting the same shim, process
+// epoch and controller can never change the answer. Composers wrap their
+// typed refusal with %w. It may be combined with
+// ErrSessionShimAdoptionPrepareConflict; this sentinel is the stronger fact.
+var ErrSessionShimLineageConflict = errors.New("session shim: lineage refused by the composing authority")
+
 // ErrSessionShimCredentialExpired reports that a credential the hold may not
 // extend has expired on its own schedule. A hold never grants anything new
 // and never extends credential lifetime: an expired credential ends the hold
@@ -2628,12 +2635,14 @@ func (d *Daemon) sessionShimAdoptOptions(
 			preparations.inputs[evidence.Identity] = evidence
 			return prepared.PreparedAdoption, nil
 		}
-		// A composing authority's typed 409 is a decisive fact about this exact
-		// authenticated lineage. Keep it visible and capacity-consuming so the
-		// complete quarantine batch and restart fence can reconcile it. Every
+		// A composing authority's typed conflict (temporary or permanent for
+		// this lineage) is a decisive fact about this exact authenticated
+		// lineage. Keep it visible and capacity-consuming so the complete
+		// quarantine batch and restart fence can reconcile it. Every
 		// unanswered or malformed preparation remains host-wide fatal.
 		opts.QuarantinePreparationFailure = func(err error) bool {
-			return errors.Is(err, ErrSessionShimAdoptionPrepareConflict)
+			return errors.Is(err, ErrSessionShimAdoptionPrepareConflict) ||
+				errors.Is(err, ErrSessionShimLineageConflict)
 		}
 	}
 	if cfg.ResumeFrom != nil {

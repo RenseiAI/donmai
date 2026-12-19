@@ -28,6 +28,7 @@ var errTestConflict409 = fmt.Errorf("prepare adoption: %w", afclient.ErrConflict
 func TestSessionShimPrepareFailureClassification(t *testing.T) {
 	t.Parallel()
 	conflict := fmt.Errorf("authority says no: %w", ErrSessionShimAdoptionPrepareConflict)
+	lineageConflict := fmt.Errorf("stale handoff: %w", ErrSessionShimLineageConflict)
 	for name, tc := range map[string]struct {
 		err             error
 		wantUnavailable bool
@@ -39,6 +40,9 @@ func TestSessionShimPrepareFailureClassification(t *testing.T) {
 		},
 		"a typed conflict is an answer and is returned unchanged": {
 			err: conflict, wantSame: true, wantConflict: true,
+		},
+		"a permanent lineage conflict is an answer and is returned unchanged": {
+			err: lineageConflict, wantSame: true,
 		},
 		"a converting-branch 409 is the same refusal in transport clothing": {
 			err:          errors.New("post adoption preparation: HTTP 409: branch converting-branch is converting"),
@@ -114,14 +118,16 @@ func TestSessionShimAdoptOptionsQuarantinesOnlyTypedPreparationConflict(t *testi
 		t.Fatal("typed preparation classifier is absent")
 	}
 	conflict := fmt.Errorf("platform refusal: %w", ErrSessionShimAdoptionPrepareConflict)
+	lineageConflict := fmt.Errorf("permanent refusal: %w", ErrSessionShimLineageConflict)
 	for name, tc := range map[string]struct {
 		err  error
 		want bool
 	}{
-		"typed conflict":       {err: conflict, want: true},
-		"unavailable":          {err: ErrSessionShimAdoptionPrepareUnavailable},
-		"deadline":             {err: context.DeadlineExceeded},
-		"untyped refusal text": {err: errors.New("conflict")},
+		"typed conflict":            {err: conflict, want: true},
+		"permanent lineage refusal": {err: lineageConflict, want: true},
+		"unavailable":               {err: ErrSessionShimAdoptionPrepareUnavailable},
+		"deadline":                  {err: context.DeadlineExceeded},
+		"untyped refusal text":      {err: errors.New("conflict")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
