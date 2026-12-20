@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -357,6 +361,246 @@ func TestResumeExistingNamedThreadWithRequest_EmptyNameFailsClosed(t *testing.T)
 	}
 	if err := resumeExistingNamedThreadWithRequest(context.Background(), agent.Spec{}, request, time.Second); err == nil {
 		t.Fatal("expected an error")
+	}
+}
+
+func TestResumeExistingNamedThreadWithRequest_ErrorClassification(t *testing.T) {
+	t.Parallel()
+
+	readLimitErr := errors.New("failed to read: websocket: message too big: read limited at 32769 bytes")
+	backendRPCErr := &RPCError{Method: "thread/resume", Code: -32000, Message: "app-server unreachable"}
+	notFoundRPCErr := &RPCError{
+		Method:  "thread/resume",
+		Code:    -32600,
+		Message: "no rollout found for thread id " + testThreadUUID,
+	}
+
+	cases := []struct {
+		name               string
+		reqErr             error
+		wantSessionMissing bool
+		wantCause          error
+		wantContains       string
+	}{
+		{
+			name:               "rpc missing rollout maps to ErrSessionNotFound",
+			reqErr:             notFoundRPCErr,
+			wantSessionMissing: true,
+			wantCause:          notFoundRPCErr,
+			wantContains:       testThreadUUID,
+		},
+		{
+			name:               "websocket message too big stays transport error",
+			reqErr:             readLimitErr,
+			wantSessionMissing: false,
+			wantCause:          readLimitErr,
+			wantContains:       "message too big",
+		},
+		{
+			name:               "eof stays transport error",
+			reqErr:             io.EOF,
+			wantSessionMissing: false,
+			wantCause:          io.EOF,
+			wantContains:       "transport",
+		},
+		{
+			name:               "deadline exceeded stays transport error",
+			reqErr:             context.DeadlineExceeded,
+			wantSessionMissing: false,
+			wantCause:          context.DeadlineExceeded,
+			wantContains:       "transport",
+		},
+		{
+			name:               "non-not-found rpc error does not map to ErrSessionNotFound",
+			reqErr:             backendRPCErr,
+			wantSessionMissing: false,
+			wantCause:          backendRPCErr,
+			wantContains:       "app-server unreachable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			request := func(context.Context, string, map[string]any, time.Duration) (json.RawMessage, error) {
+				return nil, tc.reqErr
+			}
+			err := resumeExistingNamedThreadWithRequest(
+				context.Background(),
+				agent.Spec{SessionName: testThreadUUID},
+				request,
+				time.Second,
+			)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if got := errors.Is(err, agent.ErrSessionNotFound); got != tc.wantSessionMissing {
+				t.Fatalf("errors.Is(err, ErrSessionNotFound) = %v, want %v (err=%v)", got, tc.wantSessionMissing, err)
+			}
+			if got := agent.IsNoConversationFound(err); got != tc.wantSessionMissing {
+				t.Fatalf("agent.IsNoConversationFound(err) = %v, want %v (err=%v)", got, tc.wantSessionMissing, err)
+			}
+			if !errors.Is(err, tc.wantCause) {
+				t.Fatalf("error %v does not wrap original cause %v", err, tc.wantCause)
+			}
+			if !strings.Contains(err.Error(), tc.wantContains) {
+				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantContains)
+			}
+		})
+	}
+}
+
+func startFakeInteractiveWSAppServer(
+	t *testing.T,
+	handleResume func(ctx context.Context, conn *websocket.Conn, id json.RawMessage),
+) string {
+	t.Helper()
+	socketDir, err := os.MkdirTemp("", "codex-ws-test-*")
+	if err != nil {
+		t.Fatalf("create socket temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	socketPath := filepath.Join(socketDir, "app.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen unix socket: %v", err)
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+			ctx := r.Context()
+			for {
+				_, raw, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				var inbound rpcInbound
+				if err := json.Unmarshal(raw, &inbound); err != nil {
+					return
+				}
+				if inbound.Method == "thread/resume" {
+					handleResume(ctx, conn, inbound.ID)
+				}
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(listener) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+	return socketPath
+}
+
+// TestDialInteractiveWebSocket_ResumeLargeReply verifies that the interactive
+// bootstrap WebSocket raises the per-message read limit above coder/websocket's
+// 32 KiB default so thread/resume succeeds on long conversations whose reply
+// exceeds 32 KiB.
+func TestDialInteractiveWebSocket_ResumeLargeReply(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain sockets are used on unix platforms only")
+	}
+	t.Parallel()
+
+	// Exceed coder/websocket's default 32 KiB read limit comfortably.
+	const payloadBytes = 128 * 1024
+	largeHistory := strings.Repeat("x", payloadBytes)
+	socketPath := startFakeInteractiveWSAppServer(t, func(ctx context.Context, conn *websocket.Conn, id json.RawMessage) {
+		result, err := json.Marshal(map[string]any{
+			"thread": map[string]any{
+				"id":      testThreadUUID,
+				"history": largeHistory,
+			},
+		})
+		if err != nil {
+			return
+		}
+		body, err := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: id, Result: result})
+		if err != nil {
+			return
+		}
+		_ = conn.Write(ctx, websocket.MessageText, body)
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := dialInteractiveWebSocket(ctx, socketPath)
+	if err != nil {
+		t.Fatalf("dialInteractiveWebSocket: %v", err)
+	}
+	defer func() { _ = client.close() }()
+
+	err = resumeExistingNamedThreadWithRequest(
+		ctx,
+		agent.Spec{SessionName: testThreadUUID},
+		client.request,
+		5*time.Second,
+	)
+	if err != nil {
+		t.Fatalf("resumeExistingNamedThreadWithRequest failed on >32 KiB reply: %v", err)
+	}
+}
+
+// TestDialInteractiveWebSocket_OversizeReplySurfacesTransportError verifies
+// that a real WebSocket read-limit error from coder/websocket is surfaced with
+// its actual cause rather than misclassified as agent.ErrSessionNotFound.
+func TestDialInteractiveWebSocket_OversizeReplySurfacesTransportError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain sockets are used on unix platforms only")
+	}
+	t.Parallel()
+
+	socketPath := startFakeInteractiveWSAppServer(t, func(ctx context.Context, conn *websocket.Conn, id json.RawMessage) {
+		result, err := json.Marshal(map[string]any{
+			"thread": map[string]any{
+				"id":      testThreadUUID,
+				"history": strings.Repeat("y", 4096),
+			},
+		})
+		if err != nil {
+			return
+		}
+		body, err := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: id, Result: result})
+		if err != nil {
+			return
+		}
+		_ = conn.Write(ctx, websocket.MessageText, body)
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := dialInteractiveWebSocket(ctx, socketPath)
+	if err != nil {
+		t.Fatalf("dialInteractiveWebSocket: %v", err)
+	}
+	defer func() { _ = client.close() }()
+	// Lower the limit on this single test connection so we can trigger a real
+	// read-limit failure without allocating >64 MiB in a unit test.
+	client.conn.SetReadLimit(1024)
+
+	err = resumeExistingNamedThreadWithRequest(
+		ctx,
+		agent.Spec{SessionName: testThreadUUID},
+		client.request,
+		5*time.Second,
+	)
+	if err == nil {
+		t.Fatal("expected read-limit error")
+	}
+	if errors.Is(err, agent.ErrSessionNotFound) {
+		t.Fatalf("read-limit error was misclassified as agent.ErrSessionNotFound: %v", err)
+	}
+	if agent.IsNoConversationFound(err) {
+		t.Fatalf("read-limit error was misclassified as no conversation found: %v", err)
+	}
+	if !strings.Contains(err.Error(), "message too big") {
+		t.Fatalf("expected underlying websocket read-limit cause, got: %v", err)
 	}
 }
 

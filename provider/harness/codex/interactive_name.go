@@ -475,14 +475,17 @@ var ErrResumeRequiresThreadID = errors.New("codex: resume-by-name is not support
 // error, not a "doesn't exist" error). A non-id-shaped name instead fails
 // closed with ErrResumeRequiresThreadID before any RPC is attempted.
 //
-// A properly-shaped id that thread/resume rejects (including one for a
-// thread that has taken no turn yet — a real codex-cli 0.151.0 probe
-// confirmed thread/resume itself accepts a still-live, never-turned thread
-// by id; it is only the `codex resume` CLI subcommand's own separate
-// rollout-file lookup, used by the fresh-session path's PTY attach, that
-// requires persistence) returns agent.ErrSessionNotFound naming the
-// session — never a silent fallback that could spawn a PTY against a
-// different (freshly created) thread.
+// A properly-shaped id that thread/resume rejects as missing (matching
+// isThreadNotFoundResumeError — including a thread that has taken no turn
+// yet; a real codex-cli 0.151.0 probe confirmed thread/resume itself accepts
+// a still-live, never-turned thread by id, while the `codex resume` CLI
+// subcommand's own separate rollout-file lookup used by the fresh-session
+// path's PTY attach requires persistence) returns agent.ErrSessionNotFound
+// naming the session — never a silent fallback that could spawn a PTY against
+// a different (freshly created) thread. Other RPC rejections and WebSocket
+// read/transport errors are returned without wrapping agent.ErrSessionNotFound
+// so the real failure surfaces and restore does not misclassify them as a
+// missing conversation.
 func resumeExistingNamedThreadWithRequest(
 	ctx context.Context,
 	spec agent.Spec,
@@ -498,10 +501,24 @@ func resumeExistingNamedThreadWithRequest(
 	params := map[string]any{"threadId": spec.SessionName}
 	serviceTierParam(params, spec)
 	if _, err := request(ctx, "thread/resume", params, timeout); err != nil {
-		return fmt.Errorf("%w: codex interactive session %q does not exist or has no resumable history: %w", agent.ErrSessionNotFound, spec.SessionName, err)
+		if isThreadNotFoundResumeError(err) {
+			return fmt.Errorf("%w: codex interactive session %q does not exist or has no resumable history: %w", agent.ErrSessionNotFound, spec.SessionName, err)
+		}
+		var rpcErr *RPCError
+		if errors.As(err, &rpcErr) {
+			return fmt.Errorf("codex interactive session %q: thread/resume rpc error: %w", spec.SessionName, err)
+		}
+		return fmt.Errorf("codex interactive session %q: thread/resume transport error: %w", spec.SessionName, err)
 	}
 	return nil
 }
+
+// interactiveWebSocketReadLimit caps the size of a single WebSocket message
+// read from the local interactive bootstrap app-server. coder/websocket
+// defaults to 32 KiB, which trips on thread/resume replies for long
+// conversations whose serialized rollout can reach tens of MiB. 64 MiB leaves
+// headroom for large rollouts while still bounding per-message memory.
+const interactiveWebSocketReadLimit int64 = 64 << 20 // 64 MiB
 
 type interactiveWebSocketClient struct {
 	conn      *websocket.Conn
@@ -522,6 +539,7 @@ func dialInteractiveWebSocket(ctx context.Context, socketPath string) (*interact
 		transport.CloseIdleConnections()
 		return nil, fmt.Errorf("connect codex interactive websocket: %w", err)
 	}
+	conn.SetReadLimit(interactiveWebSocketReadLimit)
 	return &interactiveWebSocketClient{conn: conn, transport: transport}, nil
 }
 
