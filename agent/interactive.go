@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
 )
@@ -32,6 +33,12 @@ var ErrRingMiss = errors.New("agent: interactive ring miss — resume seq evicte
 const (
 	MarkerApprovalPending  = "approval-pending"
 	MarkerApprovalResolved = "approval-resolved"
+	// MarkerMoveStarting notifies attached PTY viewers that the session is
+	// preparing to move, input is frozen, and unsent typed text will be lost.
+	MarkerMoveStarting = "session-move-starting"
+	// MarkerMoveRefused notifies attached PTY viewers that a pending session
+	// move was refused and input has been unfrozen.
+	MarkerMoveRefused = "session-move-refused"
 )
 
 // InteractiveSpec is the additive Spawn input that requests
@@ -271,4 +278,34 @@ type InteractiveACPNotifier interface {
 	// console is held until the line is submitted or cleared, never mixed
 	// into their input.
 	DeliverACPNotice(ctx context.Context, text string) error
+}
+
+// InteractiveMoveController is the optional capability an InteractiveSession
+// implements to support cooperative session-move stops: observing terminal
+// quiet intervals, freezing/unfreezing viewer input, and writing harness
+// clean-exit commands while viewer input is frozen.
+type InteractiveMoveController interface {
+	// FreezeInput freezes viewer input writes and notifies attached viewers
+	// that the session is about to move (unsent text is lost).
+	FreezeInput() error
+
+	// UnfreezeInput restores viewer input writes after a refused move and
+	// notifies attached viewers.
+	UnfreezeInput() error
+
+	// InputFrozen reports whether viewer input is currently frozen.
+	InputFrozen() bool
+
+	// LastOutputAt returns the timestamp of the most recent PTY output bytes
+	// (or spawn time before any output).
+	LastOutputAt() time.Time
+
+	// WaitQuiet waits until no PTY output has arrived for quietInterval,
+	// returning nil when the quiet safe point is reached, or ctx.Err() if
+	// ctx expires first.
+	WaitQuiet(ctx context.Context, quietInterval time.Duration) error
+
+	// WriteCleanExit writes clean-exit input bytes directly to the PTY master
+	// even while viewer input is frozen.
+	WriteCleanExit(p []byte) (int, error)
 }

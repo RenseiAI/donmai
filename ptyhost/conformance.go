@@ -7,7 +7,8 @@ import "github.com/RenseiAI/donmai/agent"
 // agent.InteractiveSubscription. Importing agent here is acyclic — agent imports
 // only attachwire, never ptyhost.
 var (
-	_ agent.InteractiveSession      = (*Session)(nil)
-	_ agent.InteractiveNotifier     = (*Session)(nil)
-	_ agent.InteractiveSubscription = (*subscription)(nil)
+	_ agent.InteractiveSession        = (*Session)(nil)
+	_ agent.InteractiveNotifier       = (*Session)(nil)
+	_ agent.InteractiveMoveController = (*Session)(nil)
+	_ agent.InteractiveSubscription   = (*subscription)(nil)
 )

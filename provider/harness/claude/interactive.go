@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/provider/harness/activityrelay"
 	"github.com/RenseiAI/donmai/provider/harness/clijsonl"
 	"github.com/RenseiAI/donmai/provider/harness/ptycli"
+	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/google/uuid"
 )
 
@@ -278,8 +280,20 @@ func wrapInteractiveHandle(h *ptycli.Handle, hook *stopHookChannel, relay *activ
 			since = hook.createdAt
 		}
 		tailer := newInteractiveConversationTailer(hook, since)
-		tailer.run(session.Done(), emit)
+		tailer.run(session.Done(), func(ev agent.Event) {
+			w.hadTailEvents.Store(true)
+			emit(ev)
+		})
 	}()
+	if shim := h.Shim(); shim != nil {
+		shim.SetPTYMoveHooks(sessionshim.PTYMoveHooks{
+			CleanExitBytes:  []byte("/exit\r"),
+			ActivityFlushed: w.ActivityFlushed,
+			SupportsRead:    true,
+			ReadTranscript:  w.ReadTranscript,
+			HadTailEvents:   w.hadTailEvents.Load,
+		})
+	}
 	go func() {
 		tailsWg.Wait()
 		if relay != nil {
@@ -341,13 +355,15 @@ type interactiveHandle struct {
 	activityFlushed chan struct{}
 	// finished closes after events is closed, i.e. once every helper
 	// goroutine has returned.
-	finished chan struct{}
+	finished      chan struct{}
+	hadTailEvents atomic.Bool
 }
 
 var (
 	_ agent.InteractiveCapable         = (*interactiveHandle)(nil)
 	_ agent.NoticeChannelCapable       = (*interactiveHandle)(nil)
 	_ agent.InteractiveActivityFlusher = (*interactiveHandle)(nil)
+	_ agent.TranscriptReader           = (*interactiveHandle)(nil)
 )
 
 // NoticeChannel returns this session's Stop-hook channel, or nil when the
@@ -393,6 +409,17 @@ func (h *interactiveHandle) Events() <-chan agent.Event { return h.events }
 // ActivityFlushed implements agent.InteractiveActivityFlusher: it closes once
 // the session's final transcript usage has been enqueued on Events.
 func (h *interactiveHandle) ActivityFlushed() <-chan struct{} { return h.activityFlushed }
+
+// ReadTranscript implements agent.TranscriptReader: reads every session-owned
+// JSONL transcript from byte 0 and normalizes it into agent.Event records with
+// explicit completeness (complete | partial | none).
+func (h *interactiveHandle) ReadTranscript(ctx context.Context) (agent.TranscriptReadResult, error) {
+	if h == nil || h.notices == nil {
+		return agent.TranscriptReadResult{Completeness: agent.TranscriptCompletenessNone}, nil
+	}
+	tailer := newInteractiveConversationTailer(h.notices, h.notices.createdAt)
+	return tailer.readFull(ctx)
+}
 
 // interactiveArgs builds the argv for claude's own interactive REPL.
 //

@@ -219,12 +219,19 @@ type Shim struct {
 	// adoption or replaced by a later controller-loss episode. orphanExpiring
 	// records that a matching deadline already won the lifecycle race, before
 	// its bounded terminalization starts.
-	orphanEpisode    uint64
-	orphanExpiring   bool
-	tombstoned       bool
-	closed           bool
-	stopped          bool
-	finalScreenTimer *time.Timer
+	orphanEpisode      uint64
+	orphanExpiring     bool
+	tombstoned         bool
+	closed             bool
+	stopped            bool
+	finalScreenTimer   *time.Timer
+	ptyMoveHooks       *PTYMoveHooks
+	headlessMovePrep   *HeadlessMovePrepareResult
+	movePrepared       bool
+	movePreparedGen    uint64
+	movePrepareTimer   *time.Timer
+	movePrepareTimeout time.Duration
+	moveCommitCancel   context.CancelFunc
 
 	closeOnce                sync.Once
 	stopOnce                 sync.Once
@@ -1080,7 +1087,11 @@ func (s *Shim) loseController(ctrl *controllerConn) {
 	s.ctrl = nil
 	exited := s.phase == shimwire.PhaseExited
 	deadline, episode, armed := s.armOrphanLocked()
+	abortPrepared := s.takePreparedMoveAbortLocked()
 	s.mu.Unlock()
+	if abortPrepared != nil {
+		abortPrepared()
+	}
 	if exited {
 		_ = s.Close()
 		return
@@ -2107,6 +2118,9 @@ func (s *Shim) dispatch(ctrl *controllerConn, msg shimwire.Message) error {
 		heartbeat, err := shimwire.DecodeHeartbeat(msg.Body)
 		if err != nil {
 			return sendError(ctrl.w, shimwire.CodeMalformed, "heartbeat did not decode")
+		}
+		if heartbeat.MoveControl != nil {
+			return s.dispatchPTYMoveControl(ctrl, heartbeat)
 		}
 		return s.persistHeartbeatAck(ctrl, heartbeat)
 	case shimwire.TypeError:

@@ -177,6 +177,11 @@ func SpawnWithOptions(ctx context.Context, binary string, argv []string, spec ag
 		terminalCost:   opts.TerminalCost,
 		conversationID: opts.ConversationID,
 	}
+	if shim != nil {
+		shim.SetPTYMoveHooks(sessionshim.PTYMoveHooks{
+			CleanExitBytes: []byte{0x04},
+		})
+	}
 	// The session is up the instant ptyhost.Spawn returns (pty.StartWithSize
 	// blocks until fork+exec completes) — emit InitEvent synchronously,
 	// before run()/watchCtx() start, so it is queued before the Handle is
@@ -188,6 +193,15 @@ func SpawnWithOptions(ctx context.Context, binary string, argv []string, spec ag
 	go h.watchCtx(ctx)
 
 	return h, nil
+}
+
+// Shim returns the per-session shim owning this PTY handle, or nil when
+// spawned directly without a shim launch contract.
+func (h *Handle) Shim() *sessionshim.Shim {
+	if h == nil {
+		return nil
+	}
+	return h.shim
 }
 
 // run waits for the PTY child to exit, maps its terminal Exit payload onto a

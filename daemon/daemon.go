@@ -658,6 +658,11 @@ type Daemon struct {
 	// stopped by Stop.
 	quotaPoller *quotaPoller
 
+	// moveSessions tracks live cooperative session-move bindings keyed by
+	// session ID (ADR-2026-11-23 D2 step 3, D5, D10).
+	moveSessionsMu sync.Mutex
+	moveSessions   map[string]*MoveSessionBinding
+
 	// observationScan bounds host-observation rescans and remembers the
 	// last two completed scans for the new marks.
 	observationScan observationScanner

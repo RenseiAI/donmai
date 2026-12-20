@@ -27,6 +27,10 @@ const stopGrace = 5 * time.Second
 // (§12.2: no host frames follow Exit).
 var errExited = errors.New("ptyhost: session has exited")
 
+// ErrInputFrozen is returned by viewer/notice input writes while viewer input
+// is frozen during a cooperative session-move stop.
+var ErrInputFrozen = errors.New("ptyhost: input frozen for session move")
+
 // Session is the live interactive surface of one PTY-hosted process. It
 // satisfies agent.InteractiveSession (see conformance.go) and is safe for
 // concurrent use.
@@ -84,6 +88,18 @@ type Session struct {
 	// behind the output path, the exact coupling writeMu exists to avoid.
 	// Written only from onOutput, immediately after the VT is fed.
 	altActive atomic.Bool
+
+	// inputFrozen blocks viewer and notice writes during a cooperative
+	// session-move stop. Mutations synchronize through writeMu so FreezeInput
+	// forms a clean barrier with any in-flight WriteInput call.
+	inputFrozen atomic.Bool
+
+	// lastOutputNano tracks the Unix-nanosecond timestamp of the most recent
+	// PTY output bytes (initialized to spawnAt) for terminal-quiet safe-point
+	// detection during a cooperative session-move stop.
+	lastOutputNano atomic.Int64
+	outputNotifyMu sync.Mutex
+	outputNotifyCh chan struct{}
 
 	// sequenceBarrier is the selected-v3 adoption output barrier. Every path
 	// that allocates a positive host sequence takes the read side. A replacement
@@ -166,22 +182,24 @@ func Spawn(spec Spec) (*Session, error) {
 	replyW := newReplyWriter(ptmx, spec.logger())
 
 	s := &Session{
-		cmd:      cmd,
-		ptmx:     ptmx,
-		replyW:   replyW,
-		spawnAt:  spawnAt,
-		epoch:    spec.Epoch,
-		notice:   spec.NoticeDelivery,
-		logger:   spec.logger(),
-		vt:       newVTHost(int(cols), int(rows), spec.scrollback(), replyW, spec.logger()),
-		rec:      rec,
-		nextSeq:  attachwire.HostSeqStart,
-		flow:     newOutputGate(spec.OutputFlowControl, spec.logger()),
-		ring:     newRing(spec.ringBytes()),
-		subs:     make(map[*subscription]struct{}),
-		shutdown: make(chan struct{}),
-		done:     make(chan struct{}),
+		cmd:            cmd,
+		ptmx:           ptmx,
+		replyW:         replyW,
+		spawnAt:        spawnAt,
+		epoch:          spec.Epoch,
+		notice:         spec.NoticeDelivery,
+		logger:         spec.logger(),
+		vt:             newVTHost(int(cols), int(rows), spec.scrollback(), replyW, spec.logger()),
+		rec:            rec,
+		nextSeq:        attachwire.HostSeqStart,
+		flow:           newOutputGate(spec.OutputFlowControl, spec.logger()),
+		ring:           newRing(spec.ringBytes()),
+		subs:           make(map[*subscription]struct{}),
+		outputNotifyCh: make(chan struct{}),
+		shutdown:       make(chan struct{}),
+		done:           make(chan struct{}),
 	}
+	s.lastOutputNano.Store(spawnAt.UnixNano())
 	go s.run()
 	return s, nil
 }
@@ -222,6 +240,7 @@ func (s *Session) run() {
 // onOutput feeds one read chunk to the VT (which may synthesize query answers to
 // the master) then publishes it as Output frame(s), split to maxOutputFrame.
 func (s *Session) onOutput(data []byte) {
+	s.notifyOutput()
 	s.sequenceBarrier.RLock()
 	defer s.sequenceBarrier.RUnlock()
 	s.mu.Lock()
@@ -391,6 +410,9 @@ func (s *Session) WriteInput(p []byte) (int, error) {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.inputFrozen.Load() {
+		return 0, ErrInputFrozen
+	}
 	return s.writeInputLocked(p)
 }
 
@@ -419,6 +441,9 @@ func (s *Session) WriteAttributedInput(userID, p []byte) (int, error) {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.inputFrozen.Load() {
+		return 0, ErrInputFrozen
+	}
 	if !isSystemAttributedInput(userID) {
 		return s.writeInputLocked(p)
 	}
@@ -531,6 +556,9 @@ func (s *Session) TryWriteNotice(p []byte) (bool, error) {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.inputFrozen.Load() {
+		return false, ErrInputFrozen
+	}
 	if s.compose.pending() {
 		return false, nil
 	}

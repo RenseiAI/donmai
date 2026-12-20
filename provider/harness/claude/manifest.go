@@ -51,6 +51,7 @@ func (*Provider) Manifest() agent.HarnessManifest {
 			SetsParentToolUseID:     true, // stream-json parent_tool_use_id is mapped onto ParentToolUseID
 			SupportsReasoningEffort: true,
 			SupportsServiceSpeed:    true, // fast via "fastMode": true on --settings, both lanes (speed.go)
+			SupportsTranscriptRead:  true, // interactiveHandle.ReadTranscript normalizes session JSONL at stop
 			SupportsOneShot:         true,
 			NativeJSONMode:          false,
 			ToolPermissionFormat:    "claude",

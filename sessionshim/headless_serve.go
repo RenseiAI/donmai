@@ -58,6 +58,13 @@ type RunnerProcess interface {
 	HarnessGroupsReaped() (bool, error)
 }
 
+// HeadlessMoveStopper is an optional extension implemented by a HeadlessRunner
+// that distinguishes cooperative stop reasons (such as
+// shimwire.StopReasonSessionMove) from ordinary termination.
+type HeadlessMoveStopper interface {
+	StopWithReason(ctx context.Context, reason shimwire.StopReason) error
+}
+
 // RunnerExit is a runner's terminal exit: the process exit code and, when the
 // process died on a signal, that signal's name.
 type RunnerExit struct {
@@ -262,8 +269,8 @@ func (s *Shim) terminateHeadlessOrphan(ctx context.Context) error {
 // exit would: the outbox record the tombstone names carries the runner's
 // terminal state, so the cause stays completed rather than recording which
 // side asked first.
-func (s *Shim) terminateHeadlessStop(ctx context.Context) error {
-	if err := s.terminateRunner(ctx); err != nil {
+func (s *Shim) terminateHeadlessStop(ctx context.Context, reason shimwire.StopReason) error {
+	if err := s.terminateRunnerWithReason(ctx, reason); err != nil {
 		return err
 	}
 	<-s.runner.Done()
@@ -272,9 +279,21 @@ func (s *Shim) terminateHeadlessStop(ctx context.Context) error {
 
 // terminateRunner runs the bounded teardown of the owned runner process group.
 func (s *Shim) terminateRunner(ctx context.Context) error {
+	return s.terminateRunnerWithReason(ctx, "")
+}
+
+func (s *Shim) terminateRunnerWithReason(ctx context.Context, reason shimwire.StopReason) error {
 	stopCtx, cancel := context.WithTimeout(ctx, s.orphan.TerminationGrace+2*time.Second)
 	defer cancel()
-	_ = s.runner.Stop(stopCtx)
+	if reason != "" {
+		if stopper, ok := s.runner.(HeadlessMoveStopper); ok {
+			_ = stopper.StopWithReason(stopCtx, reason)
+		} else {
+			_ = s.runner.Stop(stopCtx)
+		}
+	} else {
+		_ = s.runner.Stop(stopCtx)
+	}
 	select {
 	case <-s.runner.Done():
 	case <-stopCtx.Done():
@@ -454,7 +473,7 @@ func (s *Shim) dispatchHeadless(ctrl *controllerConn, msg shimwire.Message) (end
 			// tombstone names carries the runner's terminal state.
 			ctx, cancel := context.WithTimeout(context.Background(), s.orphan.TerminationGrace+5*time.Second)
 			defer cancel()
-			if err := s.terminateHeadlessStop(ctx); err != nil {
+			if err := s.terminateHeadlessStop(ctx, st.Reason); err != nil {
 				s.logger.Error("sessionshim: headless stop", "session", s.id.String(), "error", err)
 			}
 		}()
@@ -463,6 +482,9 @@ func (s *Shim) dispatchHeadless(ctrl *controllerConn, msg shimwire.Message) (end
 		heartbeat, err := shimwire.DecodeHeartbeat(msg.Body)
 		if err != nil {
 			return sendError(ctrl.w, shimwire.CodeMalformed, "heartbeat did not decode") != nil
+		}
+		if heartbeat.MoveControl != nil {
+			return s.dispatchHeadlessMoveControl(ctrl, heartbeat) != nil
 		}
 		return s.persistHeadlessHeartbeatAck(ctrl, heartbeat) != nil
 	case shimwire.TypeCredentialUpdate:

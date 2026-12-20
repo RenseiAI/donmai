@@ -38,6 +38,8 @@ func (p *provider) Manifest() agent.HarnessManifest {
 			// normalized ParentToolUseID field stays empty by contract.
 			SetsParentToolUseID:     false,
 			SupportsReasoningEffort: c.SupportsReasoningEffort,
+			SupportsInterrupt:       c.SupportsInterrupt,
+			SupportsTranscriptRead:  c.SupportsTranscriptRead,
 			SupportsOneShot:         true,
 			NativeJSONMode:          true,
 			ToolPermissionFormat:    c.ToolPermissionFormat,

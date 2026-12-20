@@ -700,6 +700,12 @@ func validateNarrowing(key CellKey, o *CapsOverride, h agent.HarnessCaps) error 
 	if err := check("serviceSpeed", o.SupportsServiceSpeed, h.SupportsServiceSpeed); err != nil {
 		return err
 	}
+	if err := check("interrupt", o.SupportsInterrupt, h.SupportsInterrupt); err != nil {
+		return err
+	}
+	if err := check("transcriptRead", o.SupportsTranscriptRead, h.SupportsTranscriptRead); err != nil {
+		return err
+	}
 	return nil
 }
 
