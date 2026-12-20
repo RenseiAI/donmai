@@ -875,11 +875,12 @@ func (d *Daemon) executeHostUpgrade(ctx context.Context) (*UpdateResult, error) 
 		return &UpdateResult{Updated: false, Version: d.EffectiveVersion(), Reason: "update-source-not-configured"}, fmt.Errorf("host.upgrade refused: update source is not configured")
 	}
 	updater := NewUpdater(UpdaterOptions{
-		CurrentVersion: d.EffectiveVersion(),
-		Config:         effective,
-		CDNBase:        cdnBase,
-		Verifier:       d.managedUpdateVerifier(effective),
-		SkipExit:       true,
+		CurrentVersion:       d.EffectiveVersion(),
+		Config:               effective,
+		CDNBase:              cdnBase,
+		Verifier:             d.managedUpdateVerifier(effective),
+		SkipExit:             true,
+		LiveHeadlessSessions: d.LiveHeadlessSessions,
 	})
 	return updater.RunUpdate(ctx)
 }

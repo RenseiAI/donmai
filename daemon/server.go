@@ -772,19 +772,57 @@ func (s *Server) handleDrain(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
+	var body afclient.DaemonUpdateRequest
+	if r.Body != nil {
+		dec := json.NewDecoder(io.LimitReader(r.Body, 65536))
+		if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "invalid update request body: " + err.Error(),
+			})
+			return
+		}
+	}
+	updateOpts := UpdateOptions{
+		TargetVersion: body.TargetVersion,
+		AllowRollback: body.AllowRollback,
+		RollbackOverride: HeadlessRollbackOverride{
+			Allow:          body.AllowStrandHeadless,
+			StrandSessions: body.StrandHeadlessSessions,
+		},
+	}
 	// The route crosses the durable preflight synchronously. A 2xx response may
 	// say "update initiated" only after the exact planned-stop authorization is
 	// already safe; an asynchronous preflight would let the caller race a swap or
 	// service-manager action ahead of durability.
-	attempt, err := s.daemon.beginUpdate(r.Context(), false)
+	attempt, err := s.daemon.beginUpdateWithOptions(r.Context(), false, updateOpts)
 	if err != nil {
+		var guardErr *HeadlessRollbackGuardError
+		if errors.As(err, &guardErr) {
+			slog.Warn("daemon update rollback guard refused",
+				"targetVersion", guardErr.TargetVersion,
+				"minVersion", guardErr.MinVersion,
+				"liveSessions", guardErr.LiveSessions,
+				"missingSessions", guardErr.MissingSessions,
+				"overrideRequested", guardErr.OverrideRequested,
+			)
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"ok":              false,
+				"error":           guardErr.Error(),
+				"targetVersion":   guardErr.TargetVersion,
+				"minVersion":      guardErr.MinVersion,
+				"liveSessions":    guardErr.LiveSessions,
+				"missingSessions": guardErr.MissingSessions,
+			})
+			return
+		}
 		writeRestartPreflightRefusal(w, err)
 		return
 	}
 	updateCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Minute)
 	go func() {
 		defer cancel()
-		if _, err := attempt.run(updateCtx); err != nil {
+		if _, err := attempt.runWithOptions(updateCtx, updateOpts); err != nil {
 			slog.Warn("daemon update failed; daemon remains draining", "err", err)
 		}
 	}()

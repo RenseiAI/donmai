@@ -77,6 +77,8 @@ type mockDaemon struct {
 	statsErr      error
 	actionResp    *afclient.DaemonActionResponse
 	actionErr     error
+	updateCalls   int
+	updateReq     *afclient.DaemonUpdateRequest
 	drainCalls    int
 	drainSecs     int
 	poolStatsResp *afclient.WorkareaPoolStats
@@ -117,6 +119,14 @@ func (m *mockDaemon) Drain(secs int) (*afclient.DaemonActionResponse, error) {
 }
 
 func (m *mockDaemon) Update() (*afclient.DaemonActionResponse, error) {
+	m.updateCalls++
+	return m.actionResp, m.actionErr
+}
+
+func (m *mockDaemon) UpdateWithOptions(req afclient.DaemonUpdateRequest) (*afclient.DaemonActionResponse, error) {
+	m.updateCalls++
+	reqCopy := req
+	m.updateReq = &reqCopy
 	return m.actionResp, m.actionErr
 }
 
@@ -931,6 +941,73 @@ func TestDaemonUpdateSuccess(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "update") {
 		t.Errorf("output missing 'update'; got:\n%s", buf.String())
+	}
+	if mock.updateReq != nil {
+		t.Errorf("plain update unexpectedly sent options: %+v", mock.updateReq)
+	}
+}
+
+func TestDaemonUpdateFlags(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		args []string
+		want afclient.DaemonUpdateRequest
+	}{
+		{
+			name: "allow rollback with target version",
+			args: []string{"update", "--allow-rollback", "--version", "v0.73.37"},
+			want: afclient.DaemonUpdateRequest{
+				TargetVersion: "v0.73.37",
+				AllowRollback: true,
+			},
+		},
+		{
+			name: "override flag without named sessions",
+			args: []string{"update", "--allow-rollback", "--allow-strand-headless"},
+			want: afclient.DaemonUpdateRequest{
+				AllowRollback:       true,
+				AllowStrandHeadless: true,
+			},
+		},
+		{
+			name: "override flag with repeated strand-session flags",
+			args: []string{"update", "--allow-rollback", "--allow-strand-headless", "--strand-session", "sess-1", "--strand-session", "sess-2"},
+			want: afclient.DaemonUpdateRequest{
+				AllowRollback:          true,
+				AllowStrandHeadless:    true,
+				StrandHeadlessSessions: []string{"sess-1", "sess-2"},
+			},
+		},
+		{
+			name: "override flag with comma-separated strand-session values",
+			args: []string{"update", "--allow-rollback", "--allow-strand-headless", "--strand-session", "sess-1,sess-2"},
+			want: afclient.DaemonUpdateRequest{
+				AllowRollback:          true,
+				AllowStrandHeadless:    true,
+				StrandHeadlessSessions: []string{"sess-1", "sess-2"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mock := &mockDaemon{actionResp: fixtureActionResp()}
+			if _, err := newTestHostCmd(mock, tc.args); err != nil {
+				t.Fatalf("execute %v: %v", tc.args, err)
+			}
+			if mock.updateReq == nil {
+				t.Fatalf("expected UpdateWithOptions call for args %v", tc.args)
+			}
+			if mock.updateReq.TargetVersion != tc.want.TargetVersion ||
+				mock.updateReq.AllowRollback != tc.want.AllowRollback ||
+				mock.updateReq.AllowStrandHeadless != tc.want.AllowStrandHeadless ||
+				strings.Join(mock.updateReq.StrandHeadlessSessions, ",") != strings.Join(tc.want.StrandHeadlessSessions, ",") {
+				t.Fatalf("updateReq = %+v, want %+v", *mock.updateReq, tc.want)
+			}
+		})
 	}
 }
 

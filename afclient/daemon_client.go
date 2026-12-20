@@ -918,9 +918,31 @@ func (c *DaemonClient) DrainWithRequest(ctx context.Context, req DaemonDrainRequ
 	return &resp, nil
 }
 
+// DaemonUpdateRequest configures an explicit manual daemon update or rollback.
+type DaemonUpdateRequest struct {
+	TargetVersion          string   `json:"targetVersion,omitempty"`
+	AllowRollback          bool     `json:"allowRollback,omitempty"`
+	AllowStrandHeadless    bool     `json:"allowStrandHeadless,omitempty"`
+	StrandHeadlessSessions []string `json:"strandHeadlessSessions,omitempty"`
+}
+
 // Update triggers a manual daemon update check.
 func (c *DaemonClient) Update() (*DaemonActionResponse, error) {
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, c.baseURL+"/api/daemon/update", http.NoBody)
+	return c.UpdateWithOptions(DaemonUpdateRequest{})
+}
+
+// UpdateWithOptions triggers a manual daemon update or rollback with optional
+// target version, rollback flag, and headless-adoption rollback guard override.
+func (c *DaemonClient) UpdateWithOptions(updateReq DaemonUpdateRequest) (*DaemonActionResponse, error) {
+	var body io.Reader = http.NoBody
+	if updateReq.TargetVersion != "" || updateReq.AllowRollback || updateReq.AllowStrandHeadless || len(updateReq.StrandHeadlessSessions) > 0 {
+		encoded, err := json.Marshal(updateReq)
+		if err != nil {
+			return nil, fmt.Errorf("daemon update: encode request: %w", err)
+		}
+		body = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, c.baseURL+"/api/daemon/update", body)
 	if err != nil {
 		return nil, fmt.Errorf("daemon update: create request: %w", err)
 	}

@@ -1476,6 +1476,11 @@ func defaultShimRegistryDir() string {
 type adoptedShim struct {
 	controller *sessionshim.Controller
 	shimID     string
+	// workload records the shim workload (interactive or headless) for
+	// inspection even when a test constructs an adoptedShim without a live
+	// controller. When controller is non-nil, controller.Workload() is
+	// authoritative.
+	workload sessionshim.Workload
 	// carrierActivationResolved records only that this exact adopted entry's
 	// remote carrier receipt resolved the pending Snapshot or consumed recovery
 	// and its cursor persisted. Local viewer-mutation authority stays held until
