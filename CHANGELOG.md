@@ -10,6 +10,12 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 No unreleased changes.
 
+## v0.73.39 — 2026-12-20
+
+### Chores
+
+- Raise interactive websocket read limit and classify resume errors
+
 ## v0.73.37 — 2026-12-18
 
 ### Chores
