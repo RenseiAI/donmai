@@ -35,6 +35,11 @@ func TestDaemonClientResumeSessionPreflight(t *testing.T) {
 				Mode:                 "native",
 				DryRun:               true,
 				Branch:               "agent/pred-1",
+				InheritedFrom:        "pred-0",
+				ConversationLogin:    &SessionResumeCredential{Kind: "host-login", Fingerprint: "fp-a"},
+				CurrentLogin:         &SessionResumeCredential{Kind: "host-login", Fingerprint: "fp-a"},
+				LoginStatus:          "match",
+				SavedStateAvailable:  true,
 				Predecessor:          "ended",
 				PredecessorEvidence:  "recorded_end",
 				Workspace: &SessionResumeWorkspaceOutcome{
@@ -135,6 +140,13 @@ func TestDaemonClientResumeSessionPreflight(t *testing.T) {
 			}
 			if resp.Workspace == nil || resp.Workspace.Status != tc.wantStatus {
 				t.Fatalf("Workspace = %+v, want status %q", resp.Workspace, tc.wantStatus)
+			}
+			if tc.sessionID == "pred-1" {
+				if resp.InheritedFrom != "pred-0" || !resp.SavedStateAvailable || resp.LoginStatus != "match" ||
+					resp.ConversationLogin == nil || resp.ConversationLogin.Fingerprint != "fp-a" ||
+					resp.CurrentLogin == nil || resp.CurrentLogin.Fingerprint != "fp-a" {
+					t.Fatalf("decoded login/inheritance fields = %+v, want inheritedFrom=pred-0 savedStateAvailable=true loginStatus=match fp-a", resp)
+				}
 			}
 			if tc.wantReasonCode != "" {
 				if len(resp.Reasons) == 0 || resp.Reasons[0].Code != tc.wantReasonCode {

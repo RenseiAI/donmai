@@ -90,9 +90,11 @@ type DiagnosticWorkspace struct {
 // identity, current identity, liveness, retention, and workspace.
 type ConversationDiagnoseResponse struct {
 	SessionID          string                `json:"sessionId"`
+	InheritedFrom      string                `json:"inheritedFrom,omitempty"`
 	OrganizationID     string                `json:"organizationId,omitempty"`
 	Mode               string                `json:"mode,omitempty"`
 	EligibleNative     bool                  `json:"eligibleNative"`
+	LoginStatus        string                `json:"loginStatus,omitempty"`
 	Reasons            []conversation.Reason `json:"reasons,omitempty"`
 	Discovery          DiagnosticDiscovery   `json:"discovery"`
 	HistoricalIdentity DiagnosticIdentity    `json:"historicalIdentity"`
@@ -147,9 +149,11 @@ func (d *Daemon) DiagnoseConversation(predecessorID string, req ConversationDiag
 	ev := res.eval
 	resp := &ConversationDiagnoseResponse{
 		SessionID:          predecessorID,
+		InheritedFrom:      res.inheritedFrom,
 		OrganizationID:     strings.TrimSpace(req.OrganizationID),
 		Mode:               string(ev.mode),
 		EligibleNative:     !ev.refused && ev.mode == conversation.ModeNative,
+		LoginStatus:        ev.loginStatus,
 		Reasons:            ev.reasons,
 		Discovery:          buildDiagnosticDiscovery(res),
 		HistoricalIdentity: buildHistoricalIdentity(res),

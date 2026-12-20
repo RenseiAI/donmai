@@ -76,6 +76,86 @@ func (d *Daemon) sessionRunningHere(id string) bool {
 	return false
 }
 
+// Login comparison outcomes reported alongside a conversation's saved-state
+// availability, resume preflight, and diagnostics.
+const (
+	LoginStatusMatch     = "match"
+	LoginStatusDifferent = "different"
+	LoginStatusUnknown   = "unknown"
+)
+
+// maxConversationInheritanceDepth bounds predecessor chain traversal for
+// spawn-failed successors that never created a conversation of their own.
+const maxConversationInheritanceDepth = 16
+
+// classifyLoginStatus distinguishes whether the conversation's recorded login
+// matches, differs from, or cannot be verified against the current login.
+func classifyLoginStatus(conversationCred, currentCred conversation.Credential) string {
+	if !conversationCred.Known() || !currentCred.Known() {
+		return LoginStatusUnknown
+	}
+	if conversationCred == currentCred {
+		return LoginStatusMatch
+	}
+	return LoginStatusDifferent
+}
+
+func credentialPtr(c conversation.Credential) *conversation.Credential {
+	if !c.Known() {
+		return nil
+	}
+	cp := c
+	return &cp
+}
+
+func containsSessionID(ids []string, target string) bool {
+	for _, id := range ids {
+		if id == target {
+			return true
+		}
+	}
+	return false
+}
+
+// effectiveConversationSource walks backward from sessionID across spawn-failed
+// native successors that are no longer running and never created a conversation
+// record of their own, returning the owning predecessor session id, whether
+// inheritance occurred, and the visited spawn-failed successor ids. A session
+// that is still running, holds its own record (valid or corrupt/unreadable), or
+// was not a native successor stops the walk immediately.
+func (d *Daemon) effectiveConversationSource(store *conversation.Store, sessionID, orgID string) (sourceID string, inherited bool, chain []string) {
+	start := strings.TrimSpace(sessionID)
+	if store == nil || start == "" {
+		return start, false, nil
+	}
+	cur := start
+	seen := map[string]struct{}{}
+	for len(chain) < maxConversationInheritanceDepth {
+		if d.sessionRunningHere(cur) || d.liveShimRecordAlive(cur, orgID) {
+			break
+		}
+		_, found, err := store.Get(cur)
+		if found || err != nil {
+			break
+		}
+		out, ok := store.ResumeOutcomeOf(cur)
+		if !ok || out.Mode != conversation.ModeNative {
+			break
+		}
+		pred := strings.TrimSpace(out.PredecessorSessionID)
+		if pred == "" || pred == cur {
+			break
+		}
+		if _, visited := seen[pred]; visited {
+			break
+		}
+		seen[cur] = struct{}{}
+		chain = append(chain, cur)
+		cur = pred
+	}
+	return cur, cur != start, chain
+}
+
 // finalizeConversation closes id's record at its end: retain the
 // conversation, delete declared credentials, stamp the retention deadline.
 func (d *Daemon) finalizeConversation(id, status, reason string) {
@@ -93,6 +173,19 @@ func (d *Daemon) finalizeConversation(id, status, reason string) {
 	if err != nil {
 		slog.Warn( //nolint:gosec // G706: structured slog handler escapes values; the id is a daemon-validated session id
 			"daemon: conversation retention incomplete", "session_id", id, "err", err)
+	}
+	if !found && err == nil && status == conversation.EndStatusFailed {
+		// A native successor that failed at spawn never created a conversation
+		// of its own; release its successor claim on the predecessor so a later
+		// retry can resume while keeping resume.json intact for inheritance.
+		if out, ok := store.ResumeOutcomeOf(id); ok && out.Mode == conversation.ModeNative {
+			if predID := strings.TrimSpace(out.PredecessorSessionID); predID != "" {
+				store.ReleaseSuccessor(predID, id)
+				if ancestorID, inherited, _ := d.effectiveConversationSource(store, predID, ""); inherited && ancestorID != predID {
+					store.ReleaseSuccessor(ancestorID, id)
+				}
+			}
+		}
 	}
 	if found && err == nil {
 		slog.Info( //nolint:gosec // G706: structured slog handler escapes values; the id is a daemon-validated session id
@@ -361,9 +454,33 @@ func (s *Server) handleConversationCapture(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "invalid body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	capture.Harness = conversation.NormalizeHarness(capture.Harness)
 	if capture.OrganizationID == "" {
 		if detail, ok := s.daemon.SessionDetail(id); ok && detail.OrganizationID != "" {
 			capture.OrganizationID = detail.OrganizationID
+		}
+	}
+	if !capture.Credential.Known() {
+		switch {
+		case func() bool {
+			receipt, ok, err := store.GetLaunchReceipt(id)
+			if err == nil && ok && receipt.Credential.Known() {
+				capture.Credential = receipt.Credential
+				return true
+			}
+			return false
+		}():
+		case func() bool {
+			if cred := conversation.StateCredential(capture); cred.Known() {
+				capture.Credential = cred
+				return true
+			}
+			return false
+		}():
+		default:
+			if cred := s.daemon.hostCredential(capture.Harness, nil); cred.Known() {
+				capture.Credential = cred
+			}
 		}
 	}
 	rec, err := store.Capture(id, capture, s.daemon.conversationNow())
@@ -381,21 +498,84 @@ func (s *Server) handleConversationRecord(w http.ResponseWriter, _ *http.Request
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation not found", "sessionId": id})
 		return
 	}
-	rec, found, err := store.Get(id)
-	outcome, hasOutcome := store.ResumeOutcomeOf(id)
-	if errors.Is(err, conversation.ErrInvalidSessionID) || (err == nil && !found && !hasOutcome) {
+	ownRec, ownFound, ownErr := store.Get(id)
+	if errors.Is(ownErr, conversation.ErrInvalidSessionID) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation not found", "sessionId": id})
 		return
 	}
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if ownErr != nil {
+		http.Error(w, ownErr.Error(), http.StatusInternalServerError)
 		return
 	}
-	view := ConversationView{Record: rec, RetainedReadable: store.RetainedReadable(id), Running: s.daemon.sessionRunningHere(id)}
+	sourceID, inherited, chain := s.daemon.effectiveConversationSource(store, id, "")
+	rec, found := ownRec, ownFound
+	if inherited {
+		var err error
+		rec, found, err = store.Get(sourceID)
+		if errors.Is(err, conversation.ErrInvalidSessionID) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation not found", "sessionId": id})
+			return
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	outcome, hasOutcome := store.ResumeOutcomeOf(id)
+	receipt, hasReceipt, _ := store.GetLaunchReceipt(sourceID)
+	if !found && !hasOutcome && !hasReceipt {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "conversation not found", "sessionId": id})
+		return
+	}
+	view := ConversationView{
+		Running: s.daemon.sessionRunningHere(id),
+	}
+	switch {
+	case found:
+		if !rec.Credential.Known() && hasReceipt && receipt.Credential.Known() {
+			rec.Credential = receipt.Credential
+		}
+		view.Record = rec
+		view.SessionID = id
+		view.RetainedReadable = store.RetainedReadable(sourceID)
+		view.SavedStateAvailable = rec.Retained && view.RetainedReadable
+	case hasReceipt:
+		view.Record = conversation.Record{
+			SessionID: id,
+			Capture: conversation.Capture{
+				Harness:        receipt.Harness,
+				OrganizationID: receipt.OrganizationID,
+				Credential:     receipt.Credential,
+				Cwd:            receipt.Cwd,
+				Branch:         receipt.Branch,
+			},
+			CapturedAt: receipt.LaunchedAt,
+		}
+	default:
+		view.Record = conversation.Record{
+			SessionID: id,
+			Capture: conversation.Capture{
+				Harness:        conversation.NormalizeHarness(outcome.Harness),
+				ConversationID: outcome.ConversationID,
+			},
+		}
+	}
+	if inherited {
+		view.InheritedFrom = sourceID
+	}
 	if hasOutcome {
 		view.Resume = &outcome
 	}
-	view.ResumedBy, _ = store.SuccessorOf(id)
+	if holder, ok := store.SuccessorOf(sourceID); ok && (!inherited || !containsSessionID(chain, holder)) {
+		view.ResumedBy = holder
+	}
+	view.Login = credentialPtr(view.Credential)
+	var currentCred conversation.Credential
+	if harness := conversation.NormalizeHarness(view.Harness); harness != "" {
+		currentCred = s.daemon.hostCredential(harness, nil)
+	}
+	view.CurrentLogin = credentialPtr(currentCred)
+	view.LoginStatus = classifyLoginStatus(view.Credential, currentCred)
 	writeJSON(w, http.StatusOK, view)
 }
 
@@ -403,6 +583,22 @@ func (s *Server) handleConversationRecord(w http.ResponseWriter, _ *http.Request
 // observes now.
 type ConversationView struct {
 	conversation.Record
+	// InheritedFrom names the predecessor session whose conversation record
+	// this session inherited after failing at spawn without creating a
+	// conversation of its own.
+	InheritedFrom string `json:"inheritedFrom,omitempty"`
+	// Login is the non-secret provider account or API key identity that the
+	// conversation ran under, when known.
+	Login *conversation.Credential `json:"login,omitempty"`
+	// CurrentLogin is this host's current provider account or API key
+	// identity for the conversation's harness, when known.
+	CurrentLogin *conversation.Credential `json:"currentLogin,omitempty"`
+	// LoginStatus classifies Login against CurrentLogin: "match",
+	// "different", or "unknown".
+	LoginStatus string `json:"loginStatus,omitempty"`
+	// SavedStateAvailable reports whether retained conversation state is
+	// currently available and readable on this host.
+	SavedStateAvailable bool `json:"savedStateAvailable"`
 	// RetainedReadable reports whether the retained copy is on disk now.
 	RetainedReadable bool `json:"retainedReadable"`
 	// Running reports whether this host still runs the session.
@@ -517,6 +713,7 @@ type AdoptCodexState struct {
 // ResumeResponse answers a resume preflight.
 type ResumeResponse struct {
 	PredecessorSessionID string                `json:"predecessorSessionId"`
+	InheritedFrom        string                `json:"inheritedFrom,omitempty"`
 	RequestedMode        conversation.Mode     `json:"requestedMode"`
 	Mode                 conversation.Mode     `json:"mode,omitempty"`
 	Refused              bool                  `json:"refused"`
@@ -532,6 +729,18 @@ type ResumeResponse struct {
 	// CredentialSource says what the credential comparison used: the
 	// request's credential, or this host's current one for the harness.
 	CredentialSource string `json:"credentialSource,omitempty"`
+	// ConversationLogin is the non-secret provider account or API key
+	// identity that the original conversation ran under, when known.
+	ConversationLogin *conversation.Credential `json:"conversationLogin,omitempty"`
+	// CurrentLogin is the non-secret provider account or API key identity
+	// evaluated for the successor, when known.
+	CurrentLogin *conversation.Credential `json:"currentLogin,omitempty"`
+	// LoginStatus classifies ConversationLogin against CurrentLogin:
+	// "match", "different", or "unknown".
+	LoginStatus string `json:"loginStatus,omitempty"`
+	// SavedStateAvailable reports whether retained conversation state is
+	// currently available and readable on this host.
+	SavedStateAvailable bool `json:"savedStateAvailable"`
 	// ResumedBy names the successor that already resumed the predecessor.
 	ResumedBy string `json:"resumedBy,omitempty"`
 	// Predecessor is the predecessor's liveness as this host can prove it:
@@ -604,10 +813,15 @@ func (d *Daemon) ResumeSession(predecessorID string, req ResumeRequest) (*Resume
 		workspacePolicy:    workspacePolicy,
 		repository:         req.Repository,
 	})
+	resp.InheritedFrom = ev.inheritedFrom
 	resp.Mode, resp.Refused, resp.Reasons = ev.mode, ev.refused, ev.reasons
 	resp.Harness, resp.ConversationID, resp.Branch = ev.harness, ev.conversationID, ev.branch
 	resp.CandidateBinding = ev.candidateBinding
 	resp.CredentialSource, resp.ResumedBy = ev.credentialSource, ev.resumedBy
+	resp.ConversationLogin = credentialPtr(ev.conversationCredential)
+	resp.CurrentLogin = credentialPtr(ev.credential)
+	resp.LoginStatus = ev.loginStatus
+	resp.SavedStateAvailable = ev.savedStateAvailable
 	resp.Predecessor, resp.PredecessorEvidence = ev.predecessor, ev.evidence
 	resp.Workspace = ev.workspace
 	if ev.refused {
@@ -645,17 +859,21 @@ type resumeInput struct {
 // resumeEvaluation is the answer: the mode to use (native or lossy), or a
 // refusal, with every failed precondition.
 type resumeEvaluation struct {
-	mode             conversation.Mode
-	refused          bool
-	reasons          []conversation.Reason
-	rec              *conversation.Record
-	harness          string
-	conversationID   string
-	branch           string
-	candidateBinding string
-	credential       conversation.Credential
-	credentialSource string
-	resumedBy        string
+	mode                   conversation.Mode
+	refused                bool
+	reasons                []conversation.Reason
+	rec                    *conversation.Record
+	inheritedFrom          string
+	harness                string
+	conversationID         string
+	branch                 string
+	candidateBinding       string
+	conversationCredential conversation.Credential
+	credential             conversation.Credential
+	credentialSource       string
+	loginStatus            string
+	savedStateAvailable    bool
+	resumedBy              string
 	// predecessor and evidence state the predecessor's liveness as the
 	// host can prove it (PredecessorRunning/Ended/Unknown, Evidence*).
 	predecessor string
@@ -754,7 +972,7 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 	}
 
 	unlock := d.lockPredecessor(dir.PredecessorSessionID)
-	defer unlock()
+	defer func() { unlock() }()
 
 	input := resumeInput{
 		predecessorID:      dir.PredecessorSessionID,
@@ -772,14 +990,29 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 		repository:         repoURL,
 	}
 	res := d.resolveResume(input)
+	claimTarget := dir.PredecessorSessionID
+	if res.inheritedFrom != "" && res.inheritedFrom != dir.PredecessorSessionID {
+		target := res.inheritedFrom
+		unlock()
+		unlock = d.lockPredecessors(dir.PredecessorSessionID, target)
+		res = d.resolveResume(input)
+		if res.inheritedFrom != "" {
+			claimTarget = res.inheritedFrom
+		}
+	}
 	if res.needsFinalizeProvenDead {
 		d.finalizeConversationAt(
-			dir.PredecessorSessionID,
+			claimTarget,
 			conversation.EndStatusFailed,
 			provenGoneEndReasons[res.eval.evidence],
 			res.livenessEndedAt,
 		)
 		res = d.resolveResume(input)
+		if res.inheritedFrom != "" {
+			claimTarget = res.inheritedFrom
+		} else {
+			claimTarget = dir.PredecessorSessionID
+		}
 	}
 	ev := res.eval
 	if ev.refused {
@@ -801,8 +1034,13 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 		}
 	}
 	if ev.mode == conversation.ModeNative {
-		prior, _ := store.SuccessorOf(dir.PredecessorSessionID)
-		holder, won, err := store.ClaimSuccessor(dir.PredecessorSessionID, spec.SessionID)
+		if claimTarget != dir.PredecessorSessionID {
+			if existingHolder, ok := store.SuccessorOf(claimTarget); ok && containsSessionID(res.inheritedChain, existingHolder) {
+				store.ReleaseSuccessor(claimTarget, existingHolder)
+			}
+		}
+		prior, _ := store.SuccessorOf(claimTarget)
+		holder, won, err := store.ClaimSuccessor(claimTarget, spec.SessionID)
 		switch {
 		case err != nil:
 			if r, err := degrade(conversation.Reason{Code: conversation.ReasonStateMissing, Message: "claiming the predecessor failed: " + err.Error()}); err != nil {
@@ -819,10 +1057,10 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 		}
 	}
 	if ev.mode == conversation.ModeNative && res.candidate != nil {
-		retainedRec, err := d.retainCandidateOnce(store, dir.PredecessorSessionID, res.candidate, res.now)
+		retainedRec, err := d.retainCandidateOnce(store, claimTarget, res.candidate, res.now)
 		if err != nil {
 			if created {
-				store.ReleaseSuccessor(dir.PredecessorSessionID, spec.SessionID)
+				store.ReleaseSuccessor(claimTarget, spec.SessionID)
 				created = false
 			}
 			if r, err := degrade(conversation.Reason{Code: conversation.ReasonStateMissing, Message: "retaining the discovered conversation failed: " + err.Error()}); err != nil {
@@ -833,10 +1071,10 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 		}
 	}
 	if ev.mode == conversation.ModeNative {
-		path, err := store.Stage(dir.PredecessorSessionID, spec.SessionID)
+		path, err := store.Stage(claimTarget, spec.SessionID)
 		if err != nil {
 			if created {
-				store.ReleaseSuccessor(dir.PredecessorSessionID, spec.SessionID)
+				store.ReleaseSuccessor(claimTarget, spec.SessionID)
 				created = false
 			}
 			if r, err := degrade(conversation.Reason{Code: conversation.ReasonStateMissing, Message: "staging the retained conversation failed: " + err.Error()}); err != nil {
@@ -854,7 +1092,7 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 	if detail != nil {
 		if staged != "" {
 			detail.NativeResume = &agent.NativeResume{
-				PredecessorSessionID:          dir.PredecessorSessionID,
+				PredecessorSessionID:          claimTarget,
 				Harness:                       ev.rec.Harness,
 				ConversationID:                ev.rec.ConversationID,
 				StagedPath:                    staged,
@@ -877,7 +1115,7 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 	}
 	return func() {
 		if created {
-			store.ReleaseSuccessor(dir.PredecessorSessionID, spec.SessionID)
+			store.ReleaseSuccessor(claimTarget, spec.SessionID)
 			store.DiscardSession(spec.SessionID)
 		}
 	}, nil
@@ -1035,6 +1273,7 @@ func verifyReadableDirInRoot(trustedRoot, rel string) (string, error) {
 // login for harness. A test seam replaces it so tests never read the
 // host's own login files.
 func (d *Daemon) hostCredential(harness string, env map[string]string) conversation.Credential {
+	harness = conversation.NormalizeHarness(harness)
 	if d.opts.conversationHostCredential != nil {
 		return d.opts.conversationHostCredential(harness, env)
 	}
@@ -1175,17 +1414,26 @@ func (d *Daemon) recordLaunchReceipt(spec SessionSpec, detail *SessionDetail, ha
 		retentionDays = cloneDays(detail.Resume.RetentionDays)
 	}
 
+	predecessorID := ""
+	switch {
+	case spec.Resume != nil && strings.TrimSpace(spec.Resume.PredecessorSessionID) != "":
+		predecessorID = strings.TrimSpace(spec.Resume.PredecessorSessionID)
+	case detail != nil && detail.Resume != nil && strings.TrimSpace(detail.Resume.PredecessorSessionID) != "":
+		predecessorID = strings.TrimSpace(detail.Resume.PredecessorSessionID)
+	}
+
 	receipt := conversation.LaunchReceipt{
-		Version:        conversation.LaunchReceiptVersion,
-		SessionID:      spec.SessionID,
-		OrganizationID: orgID,
-		Harness:        harness,
-		Credential:     d.hostCredential(harness, spec.Env),
-		Cwd:            cwd,
-		Branch:         branch,
-		Locator:        locator,
-		LaunchedAt:     launchedAt,
-		RetentionDays:  retentionDays,
+		Version:              conversation.LaunchReceiptVersion,
+		SessionID:            spec.SessionID,
+		PredecessorSessionID: predecessorID,
+		OrganizationID:       orgID,
+		Harness:              harness,
+		Credential:           d.hostCredential(harness, spec.Env),
+		Cwd:                  cwd,
+		Branch:               branch,
+		Locator:              locator,
+		LaunchedAt:           launchedAt,
+		RetentionDays:        retentionDays,
 	}
 	if err := store.WriteLaunchReceipt(receipt); err != nil {
 		slog.Warn("daemon: launch receipt not recorded", "session_id", spec.SessionID, "err", err) //nolint:gosec // G706: structured slog handler escapes values.

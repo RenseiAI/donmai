@@ -219,6 +219,11 @@ func (s *Store) Capture(id string, c Capture, now time.Time) (Record, error) {
 	}
 	prev := rec.Capture
 	rec.Capture = c
+	if !rec.Credential.Known() && prev.Credential.Known() {
+		// Preserve the earlier recorded account identity if a later refresh
+		// capture did not include one.
+		rec.Credential = prev.Credential
+	}
 	if rec.HarnessPID == 0 {
 		// A later capture that learned no process keeps the earlier one.
 		rec.HarnessPID, rec.HarnessStartedAt = prev.HarnessPID, prev.HarnessStartedAt
