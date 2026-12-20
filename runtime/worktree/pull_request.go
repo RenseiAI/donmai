@@ -163,6 +163,37 @@ func (m *Manager) hasCommit(ctx context.Context, dst, commit string) bool {
 	return err == nil
 }
 
+// HasGitAuth reports whether the manager was configured with a per-invocation
+// GitAuth callback. Callers that perform post-provision remote operations on
+// the worktree can check this and route fetches through FetchBranch so they
+// receive the same scoped authorization and credential-propagation retries.
+func (m *Manager) HasGitAuth() bool {
+	return m != nil && m.gitAuth != nil
+}
+
+// FetchBranch fetches a single branch from origin into its remote-tracking ref
+// (+refs/heads/<branch>:refs/remotes/origin/<branch>) using the manager's
+// GitAuth seam and credential-propagation retries. It works even when the
+// initial clone did not fetch that branch (for example, a single-branch or
+// shallow clone).
+func (m *Manager) FetchBranch(ctx context.Context, dst, repoURL, sessionID, branch string) ([]byte, error) {
+	if m == nil {
+		return nil, errors.New("runtime/worktree: nil manager")
+	}
+	name := strings.TrimPrefix(strings.TrimSpace(branch), "refs/heads/")
+	if name == "" {
+		return nil, errors.New("runtime/worktree: fetch branch requires a branch name")
+	}
+	refSpec := "+refs/heads/" + name + ":refs/remotes/origin/" + name
+	return m.runRemoteWithCredentialRetry(ctx, sessionID, "fetch", m.credentialPropagationDelays(), func() ([]byte, error) {
+		out, err := m.runGit(ctx, repoURL, "-C", dst, "fetch", "--no-tags", originRemote, "--", refSpec)
+		if err != nil && isCredentialPropagationError(out) {
+			err = fmt.Errorf("%w: %w (%s)", ErrCredentialPropagation, err, strings.TrimSpace(string(out)))
+		}
+		return out, err
+	})
+}
+
 // gitDetail trims git's combined output for inclusion in an error message and
 // bounds it, so a pathological remote cannot push the session's stated failure
 // reason past what a human or a log line can read.
