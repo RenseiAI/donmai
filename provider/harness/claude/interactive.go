@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -575,7 +574,7 @@ func interactiveArgsWith(spec agent.Spec, mcpConfigPath, settingsJSON string) []
 		argv = append(argv, "--append-system-prompt", spec.SystemPromptAppend)
 	}
 
-	// Tool policy: mirrors buildArgs' identical block (cli_args.go) so a
+	// Tool policy: the one rendering buildArgs uses (toolLimitArgs) so a
 	// stamped allow/deny list reaches the interactive REPL the same way it
 	// reaches a headless run of the same Spec. The REPL honors --allowedTools
 	// / --disallowedTools exactly as the headless CLI does (same permission
@@ -584,31 +583,11 @@ func interactiveArgsWith(spec agent.Spec, mcpConfigPath, settingsJSON string) []
 	// including the MCPToolNames merge into --allowedTools: the interactive
 	// profile declares the same MCP tool-policy delivery as headless, and a
 	// name filter stamped for one lane must reach the other.
-	allowed := make([]string, 0)
-	allowed = append(allowed, spec.AllowedTools...)
-	allowed = append(allowed, spec.MCPToolNames...)
-	allowed = dedupAndSort(allowed)
-	if len(allowed) > 0 {
-		argv = append(argv, "--allowedTools", strings.Join(allowed, ","))
-	}
-
-	// Disallowed tools always include the Linear MCP block list when
-	// the session is autonomous (matches the legacy provider and buildArgs).
-	disallowed := append([]string(nil), spec.DisallowedTools...)
-	if spec.Autonomous {
-		disallowed = append(disallowed, linearMCPDisallowList...)
-	}
-	disallowed = dedupAndSort(disallowed)
-	if len(disallowed) > 0 {
-		argv = append(argv, "--disallowedTools", strings.Join(disallowed, ","))
-	}
-
-	// Claude's interactive REPL accepts the same exact per-session MCP file as
-	// headless mode. Strict mode prevents ambient user MCP config from silently
+	//
+	// The REPL also accepts the same exact per-session MCP file as headless
+	// mode, and strict mode prevents ambient user MCP config from silently
 	// widening the session tool surface.
-	if mcpConfigPath != "" {
-		argv = append(argv, "--mcp-config", mcpConfigPath, "--strict-mcp-config")
-	}
+	argv = append(argv, toolLimitArgs(spec, mcpConfigPath)...)
 
 	// End option parsing before the positional seed: the REPL takes the
 	// seed positionally, so without this a seed starting with `-` parses

@@ -16,6 +16,8 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ### Fixes
 
+- Keep a Claude session's limits in its follow-up turns: its allowed and disallowed tools, turn cap and MCP configuration now go to every process of the session. A follow-up turn that cannot repeat them is refused
+- Keep the MCP servers of the host user's own Claude settings out of every Claude session that has tool limits, also when the session has no MCP server of its own
 - On macOS, `host install` says when it waits for the running daemon to stop. If it cannot load the new service definition, it says that the service is not loaded and prints the command to load it. It no longer reports success when launchd refuses because an operation is already in progress
 - `host status` reads the daemon's process priority on macOS in every locale
 - Keep one session's failed carrier activation from blocking every other session's re-adoption until a restart

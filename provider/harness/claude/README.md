@@ -125,6 +125,8 @@ injection (F.2.3-cap-flip). Each `Inject(ctx, text)` call:
 3. Spawns `claude --resume <session-id> --output-format stream-json
    --verbose --dangerously-skip-permissions -p <text>` and streams
    its JSONL output onto the same `Events()` channel.
+   The process repeats the session's limits (tool lists, turn cap, MCP
+   configuration): the CLI does not restore them from the session.
 4. Returns when the resume subprocess exits cleanly, or with
    `ctx.Err` on cancellation.
 
@@ -169,6 +171,11 @@ The file lives under `os.TempDir()` with the prefix
 `donmai-claude-mcp-`. `Handle.Stop()` removes the tmpfile as
 part of cleanup (idempotent). `--strict-mcp-config` is passed
 alongside so the CLI ignores any other host-wide MCP configurations.
+
+A session without servers of its own gets no MCP flag, unless it has tool
+limits (an allow list, or a deny list beyond the runner's own). Then it is
+strict with an empty configuration, on every turn, so the host user's MCP
+servers never add tools the limits do not name.
 
 ## JSONL → Event mapping
 

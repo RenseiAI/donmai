@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -527,12 +528,10 @@ func (h *Handle) Events() <-chan agent.Event { return h.events }
 //   - A wrapped error from cmd.Start / cmd.Wait on subprocess failure.
 //   - ctx.Err on cancellation.
 //
-// The MCP config tmpfile from the parent spawn is reused for resume
-// subprocesses so MCP tools remain available across turns. Other
-// per-spawn state (Cwd, Env, allowedTools, etc.) is propagated via
-// the resume argv constructed from a minimal Spec that carries only
-// the inject prompt — the CLI's --resume restores the rest from the
-// captured session.
+// The resume process runs in the parent's Cwd and Env and repeats the
+// session's limits (allowed and disallowed tools, turn cap, MCP
+// configuration) from resumeExtraArgs. The MCP config tmpfile of the parent
+// spawn stays in place until Stop, so MCP tools remain available.
 func (h *Handle) Inject(ctx context.Context, text string) error {
 	sid := h.SessionID()
 	if sid == "" {
@@ -543,12 +542,15 @@ func (h *Handle) Inject(ctx context.Context, text string) error {
 	}
 	defer h.injectInFlight.Store(false)
 
-	// Build the resume argv. The CLI's --resume restores
-	// model/tools/cwd/env from the captured session, so the resume
-	// invocation carries only the new prompt (via stdin) and the
-	// resume id. This is the fixed argv form that the claude provider's
-	// buildArgs emits for an inject-spec (Prompt-only, empty MCP path):
-	// the required headless flags + --resume <id>.
+	// Build the resume argv: the required headless flags, what the harness
+	// repeats from the session's start (resumeExtraArgs, its limits among
+	// them), and --resume <id>. The CLI restores the conversation; the
+	// session's limits are never left to it. So a turn whose repeated
+	// arguments the filter vetoes does not start at all: it would run
+	// without them.
+	if len(h.resumeExtraArgs) > 0 && len(admitResumeArgs(h.resumeExtraArgs)) == 0 {
+		return errors.New("provider/claude: Inject: refused: the arguments to repeat from the session's start are malformed")
+	}
 	argv, stdinPrompt := resumeArgv(sid, text, h.resumeExtraArgs)
 	// The pin rides a --settings string THIS process passes, so it cannot
 	// be widened by callee-controlled input: the extras come from the
@@ -935,18 +937,18 @@ func (b *boundedBuffer) String() string {
 // `buildArgs(agent.Spec{Prompt: text}, "", sid)` output exactly when
 // resumeExtraArgs is empty.
 //
-// resumeExtraArgs is the harness-supplied --settings pin pair — the
-// headless stream-json flags come first, then the pin, then
-// --resume <id> — so the pin sits on the same layer the parent spawn's
+// resumeExtraArgs is what the harness repeats from the session's start:
+// the --settings pin, the skill plugin directory and the session's limits.
+// The headless stream-json flags come first, then the extras, then
+// --resume <id>, so the pin sits on the same layer the parent spawn's
 // --settings occupies and a repo-local settings file cannot redirect
 // the follow-up turn's bearer (B1: an unpinned --resume in the session
 // cwd re-reads repo config over the parent env). Because the extras
-// cross a trust boundary into this process, they must be EXACTLY the
-// pair (--settings <json whose env names the session's own routing
-// destinations>); anything else — a foreign flag anywhere, a second
-// pair, a non-pin envelope — vetoes the whole thing, so callee input
-// can never smuggle a tool, model, or second settings layer onto the
-// resume turn.
+// cross a trust boundary into this process, they must be exactly what
+// admitResumeArgs lists; anything else — a foreign flag anywhere, a
+// repeated flag, a non-pin envelope — vetoes the whole thing, so callee
+// input can never smuggle a model or second settings layer onto the
+// resume turn. Inject refuses a turn whose extras were vetoed.
 func resumeArgv(sessionID, prompt string, resumeExtraArgs []string) (argv []string, stdinPrompt string) {
 	argv = []string{
 		"-p",
@@ -954,43 +956,60 @@ func resumeArgv(sessionID, prompt string, resumeExtraArgs []string) (argv []stri
 		"--verbose",
 		"--dangerously-skip-permissions",
 	}
-	argv = append(argv, filterRoutingPinArgs(resumeExtraArgs)...)
+	argv = append(argv, admitResumeArgs(resumeExtraArgs)...)
 	argv = append(argv, "--resume", sessionID)
 	return argv, prompt
 }
 
-// filterRoutingPinArgs admits only well-formed harness pairs, each at most
-// once: a `--settings` flag immediately followed by a JSON envelope whose env
-// names are exactly the session's own routing destinations and whose values
-// are non-empty, and a `--plugin-dir` flag followed by the session's own
-// skill plugin directory (isSkillPluginDir). Anything else — a dangling flag,
-// a foreign flag, a second pair of either kind, unparseable JSON, a plugin
-// directory the harness did not create — vetoes the whole thing rather than
-// passing anything through. The whitelist is syntactic (shape + known
-// destination names + the plugin directory's reserved name); the harness
-// renders the values from its own post-projection spec, never from callee
-// input. The pin is emitted first, then the plugin directory.
-func filterRoutingPinArgs(extra []string) []string {
-	// The extras must be EXACTLY these pairs: a foreign fragment
-	// anywhere in the slice vetoes the whole thing rather than being
-	// skipped, so a smuggled tool, model, or second settings layer can
-	// never ride alongside the pin.
-	if len(extra) == 0 || len(extra)%2 != 0 {
-		return nil
-	}
-	var pin, pluginDir []string
-	for i := 0; i < len(extra); i += 2 {
-		flag, value := extra[i], extra[i+1]
-		switch {
-		case flag == "--settings" && pin == nil && isRoutingPinJSON(value):
-			pin = []string{"--settings", value}
-		case flag == "--plugin-dir" && pluginDir == nil && isSkillPluginDir(value):
-			pluginDir = []string{"--plugin-dir", value}
-		default:
+// admitResumeArgs admits only the flags a harness repeats on a resume turn,
+// each at most once and with a value of its own shape:
+//
+//   - --settings: a JSON envelope whose env names are exactly the session's
+//     own routing destinations (isRoutingPinJSON);
+//   - --plugin-dir: the session's own skill plugin directory
+//     (isSkillPluginDir);
+//   - --max-turns: a positive number;
+//   - --allowedTools and --disallowedTools: a list that is not itself a flag;
+//   - --mcp-config: the empty configuration or the session's own tmpfile
+//     (isSessionMCPConfig), always directly followed by --strict-mcp-config.
+//
+// Anything else vetoes the whole thing rather than being skipped, so nothing
+// can ride alongside. The whitelist is syntactic; the harness renders the
+// values from its own post-projection spec, never from callee input. The
+// flags are emitted in the order above.
+func admitResumeArgs(extra []string) []string {
+	order := []string{"--settings", "--plugin-dir", "--max-turns", "--allowedTools", "--disallowedTools", "--mcp-config"}
+	admitted := make(map[string][]string, len(order))
+	for len(extra) > 0 {
+		if len(extra) < 2 {
 			return nil
 		}
+		flag, value, size := extra[0], extra[1], 2
+		ok := false
+		switch flag {
+		case "--settings":
+			ok = isRoutingPinJSON(value)
+		case "--plugin-dir":
+			ok = isSkillPluginDir(value)
+		case "--max-turns":
+			n, err := strconv.Atoi(value)
+			ok = err == nil && n > 0
+		case "--allowedTools", "--disallowedTools":
+			ok = value != "" && !strings.HasPrefix(value, "-")
+		case "--mcp-config":
+			size = 3
+			ok = isSessionMCPConfig(value) && len(extra) >= size && extra[2] == "--strict-mcp-config"
+		}
+		if !ok || admitted[flag] != nil {
+			return nil
+		}
+		admitted[flag], extra = extra[:size], extra[size:]
 	}
-	return append(pin, pluginDir...)
+	var out []string
+	for _, flag := range order {
+		out = append(out, admitted[flag]...)
+	}
+	return out
 }
 
 // skillPluginDirPrefix mirrors the claude harness's per-session skill plugin
