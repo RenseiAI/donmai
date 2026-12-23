@@ -12,9 +12,9 @@ import (
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
-// silence stops the processes of the first count shims, so that they accept a
-// connection and never answer it, until the returned func is called.
-func (h *setupHost) silence(count int) (answer func()) {
+// silence stops the processes of these shims, so that they accept a connection and
+// never answer it, until the returned func is called.
+func (h *setupHost) silence(ids ...sessionshim.Identity) (answer func()) {
 	h.t.Helper()
 	registry, err := sessionshim.NewRegistry(h.launcher.registry)
 	if err != nil {
@@ -27,7 +27,7 @@ func (h *setupHost) silence(count int) (answer func()) {
 		}
 	})
 	h.t.Cleanup(answer)
-	for _, id := range h.ids[:count] {
+	for _, id := range ids {
 		rec, err := registry.Get(id)
 		if err != nil {
 			h.t.Fatal(err)
@@ -118,7 +118,7 @@ func TestASilentShimIsWaitedForBeforeAnythingIsPrepared(t *testing.T) {
 			s.run()
 			var answer func()
 			if test.answers {
-				answer = h.silence(test.silent)
+				answer = h.silence(h.ids[:test.silent]...)
 			} else {
 				h.hide(h.ids[0])
 			}
@@ -352,4 +352,50 @@ func newSilentShim(t *testing.T, limit time.Duration) (*Daemon, sessionshim.Reco
 		t.Fatal(err)
 	}
 	return d, rec, registry
+}
+
+// TestASessionTakenBeforeItsExtraDialIsLeftAlone: a shim does not answer the first
+// dials of an adoption pass, and a newer daemon holds it before the extra one.
+func TestASessionTakenBeforeItsExtraDialIsLeftAlone(t *testing.T) {
+	t.Parallel()
+	h := newSetupHost(t, 3, readoptionGuard)
+	s := h.successor("successor")
+	h.release()
+	s.run()
+	registry, err := sessionshim.NewRegistry(h.launcher.registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := registry.Scan()
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("scan = %+v, %v", entries, err)
+	}
+	// The pass goes through the records in this order.
+	first, stalled, last := entries[0].Record.Identity(), entries[1].Record, entries[2].Record.Identity()
+	newer := sessionshim.HoldOptions{HolderID: "controller-newer"}
+	var answer func()
+	s.install(s.setup(func(cfg *SessionShimConfig) {
+		prepare := cfg.PrepareAdoption
+		cfg.PrepareAdoption = func(ctx context.Context, p SessionShimAdoptionPreparation) (sessionshim.PreparedAdoption, error) {
+			switch {
+			case p.Identity == first && answer == nil:
+				answer = h.silence(stalled.Identity())
+			case p.Identity == last && newer.HolderGeneration == 0:
+				answer()
+				held, err := sessionshim.HoldOrphan(ctx, stalled, newer)
+				if err != nil {
+					t.Errorf("the newer daemon's hold: %v", err)
+				}
+				newer.HolderGeneration = held.Generation
+			}
+			return prepare(ctx, p)
+		}
+	}))
+	h.requireServingWithout(s, stalled.Identity())
+	if s.quarantined(stalled.Identity()) {
+		t.Error("the newer daemon's session is quarantined")
+	}
+	if _, err := sessionshim.HoldOrphan(context.Background(), stalled, newer); err != nil {
+		t.Errorf("the newer daemon lost its hold: %v", err)
+	}
 }

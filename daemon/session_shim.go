@@ -1774,6 +1774,8 @@ type sessionShimState struct {
 	// by mu. See session_shim_successor_hold.go.
 	pendingHolds  map[sessionshim.Identity]sessionShimPendingHold
 	successorHold *sessionShimSuccessorHold
+	// firstHoldScan is when this daemon first looked for released sessions.
+	firstHoldScan time.Time
 	// passGenerations are the generations of the controllers this daemon's last
 	// startup passes got. Guarded by mu.
 	passGenerations map[sessionshim.Identity]shimwire.Generation
@@ -3117,6 +3119,7 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) (err error) {
 			}
 			return filter == nil || filter(id)
 		}
+		opts.RedialAllowed = hold.stillOurs
 	}
 
 	result, err := sessionshim.Adopt(ctx, opts)
