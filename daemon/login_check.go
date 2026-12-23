@@ -11,10 +11,12 @@ import (
 )
 
 // Bounds of the retries after an unanswered login check. A check that got
-// no answer is tried again after loginRetryInterval, at most loginRetryLimit
-// times in a row; a provider that still does not answer is then checked at
-// the normal probe interval until it does. The retries all start before the
-// last answered check is quotaConsumerFreshnessTTL old.
+// no answer is tried again after loginRetryInterval. A login whose last
+// verdict was good is retried like that until it answers: on a busy machine
+// many checks in a row can be cut off, and a longer pause would let the
+// verdict grow old although the login works. Any other login is retried at
+// most loginRetryLimit times in a row and then checked at the normal probe
+// interval.
 const (
 	loginRetryInterval = time.Minute
 	loginRetryLimit    = 3
@@ -33,6 +35,8 @@ type loginClock struct {
 	misses int
 	// answeredAt is when the latest answered check started.
 	answeredAt time.Time
+	// verified is set while the login's latest verdict is a good one.
+	verified bool
 	// missing is set while the login has nothing to check.
 	missing bool
 }
@@ -43,7 +47,7 @@ func (c loginClock) next() time.Time {
 	switch {
 	case c.at.IsZero():
 		return time.Time{}
-	case c.misses > 0 && c.misses <= loginRetryLimit:
+	case c.misses > 0 && (c.verified || c.misses <= loginRetryLimit):
 		return c.at.Add(loginRetryInterval)
 	default:
 		return c.at.Add(providercodex.RateLimitsProbeInterval)
@@ -67,6 +71,9 @@ func (q *quotaState) noteLoginCheck(key loginKey, probed *agent.UsageLimits, at 
 		clock.misses, clock.answeredAt = 0, at
 	} else {
 		clock.misses++
+	}
+	if check := agent.UsageAuthCheckAfterProbe(key.harness, probed, at); check != nil {
+		clock.verified = check.OK
 	}
 	if q.logins == nil {
 		q.logins = make(map[loginKey]loginClock)
@@ -180,7 +187,7 @@ func (q *quotaState) noteLoginMissing(key loginKey, missing bool) {
 	first := missing && !clock.missing
 	clock.missing = missing
 	if missing {
-		clock.misses = 0
+		clock.misses, clock.verified = 0, false
 	}
 	q.logins[key] = clock
 	q.mu.Unlock()

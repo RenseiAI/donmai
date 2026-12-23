@@ -176,12 +176,12 @@ func (w writerFunc) Write(p []byte) (int, error) { return w(p) }
 
 var loginCheckHarnesses = []string{agent.UsageHarnessCodex, agent.UsageHarnessClaude, agent.UsageHarnessMuse}
 
-// TestLoginCheck_UnansweredIsRetriedThenBacksOff drives the production loop
-// of each harness on a fake clock: a login that answered and then stops
-// answering is tried again a minute after each miss, three times, then at
-// the normal interval, and the published verdict keeps the time of the
-// answered check throughout.
-func TestLoginCheck_UnansweredIsRetriedThenBacksOff(t *testing.T) {
+// TestLoginCheck_VerifiedLoginIsRetriedUntilItAnswers drives the production
+// loop of each harness on a fake clock: a login that was verified and then
+// stops answering is tried again every minute for as long as it takes, one
+// check at a time, and the published verdict keeps the time of the answered
+// check throughout.
+func TestLoginCheck_VerifiedLoginIsRetriedUntilItAnswers(t *testing.T) {
 	isolateLoginHomes(t)
 	for _, harness := range loginCheckHarnesses {
 		t.Run(harness, func(t *testing.T) {
@@ -193,10 +193,10 @@ func TestLoginCheck_UnansweredIsRetriedThenBacksOff(t *testing.T) {
 				time.Sleep(time.Minute)
 				answeredAt := login.seen().starts[0]
 				login.set(func() { login.hang = true })
-				time.Sleep(18 * time.Minute)
-				want := []time.Duration{0, 5 * time.Minute, 6 * time.Minute, 7 * time.Minute, 8 * time.Minute, 13 * time.Minute, 18 * time.Minute}
-				for i := range want {
-					want[i] += time.Second // the loop's first wait
+				time.Sleep(30 * time.Minute)
+				want := []time.Duration{time.Second}
+				for at := 5 * time.Minute; at <= 30*time.Minute; at += loginRetryInterval {
+					want = append(want, at+time.Second) // the loop's first wait
 				}
 				if got := login.startsAfter(start); !slices.Equal(got, want) {
 					t.Errorf("checks started at %v, want %v", got, want)
@@ -210,6 +210,96 @@ func TestLoginCheck_UnansweredIsRetriedThenBacksOff(t *testing.T) {
 				time.Sleep(10 * time.Minute)
 				if got := login.startsAfter(start); len(got) != 2 || got[1]-got[0] != 5*time.Minute {
 					t.Errorf("checks after the login answers again started at %v, want two, five minutes apart", got)
+				}
+				if most := login.seen().most; most != 1 {
+					t.Errorf("%d checks ran at once, want 1", most)
+				}
+			})
+		})
+	}
+}
+
+// TestLoginCheck_UnverifiedLoginBacksOff: a login without a good verdict is
+// tried again a minute after each miss, three times, then at the normal
+// interval: when it never answered, when its last answer was a refusal and
+// when it went missing since it was verified.
+func TestLoginCheck_UnverifiedLoginBacksOff(t *testing.T) {
+	isolateLoginHomes(t)
+	missing := agent.MakeUnavailableUsageLimits("", agent.UsageUnavailableProbeFailed, "no answer")
+	for _, harness := range loginCheckHarnesses {
+		for name, before := range map[string]func(*fakeLogin){
+			"never answered": nil,
+			"refused":        func(f *fakeLogin) { f.refuse = true },
+			"missing": func(f *fakeLogin) {
+				f.absent = &providercodex.QuotaAndPrograms{Limits: missing, LoginMissing: true}
+			},
+		} {
+			if name == "missing" && harness != agent.UsageHarnessCodex {
+				continue
+			}
+			t.Run(harness+"/"+name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					q, login := &quotaState{}, &fakeLogin{}
+					poller := newQuotaPoller(q, map[string]quotaProbeFunc{harness: login.probe(harness)})
+					if before == nil {
+						login.hang = true
+					}
+					poller.Start()
+					defer poller.Stop()
+					first := time.Second
+					if before != nil {
+						time.Sleep(time.Minute) // verified at 0:01
+						login.set(func() { before(login) })
+						time.Sleep(5 * time.Minute) // the other answer at 5:01
+						login.set(func() { login.hang, login.absent, login.reads.starts = true, nil, nil })
+						first = 4*time.Minute + time.Second
+					}
+					from := time.Now()
+					time.Sleep(first + 14*time.Minute)
+					var want []time.Duration
+					for _, at := range []time.Duration{0, 1, 2, 3, 8, 13} {
+						want = append(want, first+at*time.Minute)
+					}
+					if got := login.startsAfter(from); !slices.Equal(got, want) {
+						t.Errorf("checks started at %v, want %v", got, want)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestLoginCheck_StarvedHomesAreCheckedOneAtATime: however many homes of a
+// harness get no answer, their retries never run at the same time, and each
+// home keeps being tried.
+func TestLoginCheck_StarvedHomesAreCheckedOneAtATime(t *testing.T) {
+	isolateLoginHomes(t)
+	homes := []string{normalizeProbeHome(t.TempDir()), normalizeProbeHome(t.TempDir())}
+	for _, harness := range []string{agent.UsageHarnessCodex, agent.UsageHarnessClaude} {
+		t.Run(harness, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q, login := &quotaState{}, &fakeLogin{}
+				poller := newQuotaPoller(q, map[string]quotaProbeFunc{harness: login.probe(harness, homes...)})
+				poller.Start()
+				defer poller.Stop()
+				time.Sleep(time.Minute)
+				login.set(func() { login.hang, login.reads.homes = true, nil })
+				time.Sleep(30 * time.Minute)
+				reads := login.seen()
+				if reads.most != 1 {
+					t.Errorf("%d checks ran at once, want 1", reads.most)
+				}
+				for _, home := range append([]string{""}, homes...) {
+					n := 0
+					for _, read := range reads.homes {
+						if read == home {
+							n++
+						}
+					}
+					// Three checks of 40 seconds each take two minutes a round.
+					if n < 12 || n > 14 {
+						t.Errorf("home %q was checked %d times in 26 minutes, want one check every two minutes", home, n)
+					}
 				}
 			})
 		})
@@ -377,8 +467,8 @@ func TestLoginCheck_MissedScanKeepsAFreshVerdict(t *testing.T) {
 }
 
 // TestLoginCheck_MissedPeriodicChecksKeepAFreshVerdict: a declared home that
-// stops answering keeps its last result, under the time it was given, through
-// the quick retries. The next miss after that replaces it.
+// stops answering keeps its last result, under the time it was given, while
+// that is fresh. The first miss after that replaces it.
 func TestLoginCheck_MissedPeriodicChecksKeepAFreshVerdict(t *testing.T) {
 	isolateLoginHomes(t)
 	home := normalizeProbeHome(t.TempDir())
@@ -409,14 +499,14 @@ func TestLoginCheck_MissedPeriodicChecksKeepAFreshVerdict(t *testing.T) {
 				}
 				login.set(func() { login.hangHomes = map[string]bool{home: true} })
 				time.Sleep(quotaConsumerFreshnessTTL - time.Minute)
-				if got, want := misses(), 1+loginRetryLimit; got != want {
+				if got, want := misses(), 5; got != want { // from 5:01 to 9:01
 					t.Fatalf("%d misses in a row, want %d", got, want)
 				}
 				if auth, got := result(); auth == nil || *auth != *answered || got.CheckedAt != limits.CheckedAt || len(got.Windows) != len(limits.Windows) {
-					t.Errorf("after the quick retries = %+v, %+v, want %+v, %+v", auth, got, answered, limits)
+					t.Errorf("after the misses = %+v, %+v, want %+v, %+v", auth, got, answered, limits)
 				}
-				time.Sleep(5 * time.Minute)
-				if got, want := misses(), 2+loginRetryLimit; got != want {
+				time.Sleep(time.Minute)
+				if got, want := misses(), 6; got != want {
 					t.Fatalf("%d misses in a row, want %d", got, want)
 				}
 				if auth, got := result(); auth != nil || got.Unavailable == nil {

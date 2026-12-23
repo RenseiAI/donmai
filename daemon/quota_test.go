@@ -42,9 +42,10 @@ func TestQuotaState_ProbeDueFiveMinutes(t *testing.T) {
 	}
 }
 
-// An unanswered probe is due again after a minute, at most loginRetryLimit
-// times in a row, then at the normal interval; an answer starts over.
-func TestQuotaState_UnansweredProbeRetriesSoonerThenBacksOff(t *testing.T) {
+// An unanswered probe is due again after a minute: at most loginRetryLimit
+// times in a row and then at the normal interval while the last verdict is
+// not a good one, and without that limit after a good one.
+func TestQuotaState_UnansweredProbeRetriesSooner(t *testing.T) {
 	t.Parallel()
 	base := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
 	unanswered := agent.MakeUnavailableUsageLimits(agent.ISOTime(base), agent.UsageUnavailableProbeFailed, "unreachable")
@@ -62,14 +63,21 @@ func TestQuotaState_UnansweredProbeRetriesSoonerThenBacksOff(t *testing.T) {
 			probed agent.UsageLimits
 			want   time.Duration
 		}{
+			{unanswered, time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, 5 * time.Minute},
 			{good, 5 * time.Minute},
 			{unanswered, time.Minute},
 			{unanswered, time.Minute},
 			{unanswered, time.Minute},
-			{unanswered, 5 * time.Minute},
-			{unanswered, 5 * time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, time.Minute},
 			{quotaTestRefusedProbe(base), 5 * time.Minute},
 			{unanswered, time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, 5 * time.Minute},
 			{good, 5 * time.Minute},
 		} {
 			note(q, step.probed, at)

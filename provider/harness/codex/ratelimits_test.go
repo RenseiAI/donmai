@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -333,6 +334,49 @@ func TestRateLimitsProbe_ReadAgainstFakeServer(t *testing.T) {
 	}
 	if len(probed.Windows) != 1 || probed.Windows[0].Kind != agent.UsageWindowWeekly {
 		t.Fatalf("windows = %+v, want one weekly row", probed.Windows)
+	}
+}
+
+// TestRequestRateLimits_UsesTheTimeLeft: the read of a probe that owns its
+// app-server waits as long as the attempt has time left, and has a limit of
+// its own only when the attempt has none.
+func TestRequestRateLimits_UsesTheTimeLeft(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		attempt, answerAfter, wantAfter time.Duration
+		answered                        bool
+	}{
+		"slow answer in time":  {attempt: 10 * time.Second, answerAfter: 9 * time.Second, wantAfter: 9 * time.Second, answered: true},
+		"answer after the end": {attempt: 10 * time.Second, answerAfter: 11 * time.Second, wantAfter: 10 * time.Second},
+		"no deadline":          {answerAfter: 11 * time.Second, wantAfter: RateLimitsProbeTimeout},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fake := newFakeStdio()
+				client := NewClient(fake.clientWriter, fake.serverReader)
+				ctx, cancel := t.Context(), context.CancelFunc(func() {})
+				if tc.attempt > 0 {
+					ctx, cancel = context.WithTimeout(ctx, tc.attempt)
+				}
+				defer cancel()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					req := fake.readClientLine(t)
+					id, _ := req["id"].(float64)
+					time.Sleep(tc.answerAfter)
+					fake.writeServerLine(t, map[string]any{"jsonrpc": "2.0", "id": int(id), "result": map[string]any{}})
+				}()
+				start := time.Now()
+				_, err := requestRateLimits(ctx, client)
+				if (err == nil) != tc.answered || time.Since(start) != tc.wantAfter {
+					t.Errorf("read ended after %v with %v, want answered %v after %v", time.Since(start), err, tc.answered, tc.wantAfter)
+				}
+				<-done
+				client.Stop(nil)
+				fake.close()
+			})
+		})
 	}
 }
 

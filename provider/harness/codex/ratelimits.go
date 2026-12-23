@@ -31,7 +31,8 @@ import (
 // windows: at most every 5 minutes.
 const RateLimitsProbeInterval = 5 * time.Minute
 
-// RateLimitsProbeTimeout bounds one quota read.
+// RateLimitsProbeTimeout bounds one quota read whose caller sets no
+// deadline of its own (requestRateLimits), and one access-program walk.
 const RateLimitsProbeTimeout = 3 * time.Second
 
 // CodexMainLimitID is the allowance bucket that counts as the main
@@ -697,9 +698,7 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 	// discarding it for a second read would publish nothing on a cold cache
 	// when the backend fails between the two calls.
 	checkedAt := agent.ISOTime(time.Now())
-	reqCtx, cancel := context.WithTimeout(ctx, RateLimitsProbeTimeout)
-	defer cancel()
-	raw, err := client.Request(reqCtx, "account/rateLimits/read", nil, RateLimitsProbeTimeout)
+	raw, err := requestRateLimits(ctx, client)
 	if err != nil {
 		out := agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, RateLimitsFailureMessage(err))
 		out.Unavailable.Answered = answeredByAppServer(client, err)
@@ -751,6 +750,19 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 	}
 	result.Programs = groups
 	return result
+}
+
+// requestRateLimits sends the quota read of a probe that owns its
+// app-server. The read may use all the time the attempt has left: a machine
+// too busy to start the app-server quickly is slow to answer the read too,
+// and a limit of its own would throw the finished start away.
+func requestRateLimits(ctx context.Context, client *Client) (json.RawMessage, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, RateLimitsProbeTimeout)
+		defer cancel()
+	}
+	return client.Request(ctx, "account/rateLimits/read", nil, 0)
 }
 
 // LoginRefreshFailedMessage is the bounded, secret-free reason a quota
