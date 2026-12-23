@@ -13,7 +13,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/localqueue"
@@ -23,7 +22,7 @@ import (
 
 func (f *localHTTPFixture) restart(t *testing.T) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), localFixtureGuard)
 	defer cancel()
 	options := f.d.opts
 	host, portRaw, err := net.SplitHostPort(f.server.Addr())
@@ -50,7 +49,7 @@ func (f *localHTTPFixture) restart(t *testing.T) {
 	runCtx, stop := context.WithCancel(context.Background())
 	t.Cleanup(func() {
 		stop()
-		ctx, done := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, done := context.WithTimeout(context.Background(), localFixtureGuard)
 		defer done()
 		if err := next.Stop(ctx); err != nil {
 			t.Error(err)
@@ -185,7 +184,7 @@ func TestLocalTerminalResponseLossReplaysExactPreparedBody(t *testing.T) {
 	session := f.admit(t, 15)
 	token := f.claim(t, session.Session)
 	loss := &localLostTerminalResponse{}
-	poster, err := result.NewPoster(result.Options{PlatformURL: f.origin + localRuntimePrefix, WorkerID: f.runtime.identity.WorkerID, AuthToken: token, HTTPClient: &http.Client{Transport: loss, Timeout: 5 * time.Second}, MaxAttempts: 2, BaseDelay: 0})
+	poster, err := result.NewPoster(result.Options{PlatformURL: f.origin + localRuntimePrefix, WorkerID: f.runtime.identity.WorkerID, AuthToken: token, HTTPClient: &http.Client{Transport: loss, Timeout: localFixtureGuard}, MaxAttempts: 2, BaseDelay: 0})
 	if err != nil {
 		t.Fatal(err)
 	}

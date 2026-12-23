@@ -1645,6 +1645,10 @@ type sessionShimState struct {
 	// released — the adoption pass over held sessions. Like holdExchanges it
 	// is read only by tests driving a fake clock.
 	adoptingHeld atomic.Bool
+	// readinessAttempts counts startup readiness attempts in flight, from before
+	// each arms its cap on the clock. Like holdExchanges it is read only by
+	// tests driving a fake clock.
+	readinessAttempts atomic.Int32
 	// readinessJitter, when set, replaces the random jitter on the startup
 	// readiness backoff. Nil in every production daemon.
 	readinessJitter func(time.Duration) time.Duration
@@ -1712,9 +1716,12 @@ type sessionShimState struct {
 	// discoveryClock is a test seam for the clock the discovery wait measures its
 	// liveness and workspace-preparation bounds on. Nil uses time.Now.
 	discoveryClock func() time.Time
-	fence          *sessionshim.Fence
-	fences         map[string]sessionshim.Fence
-	fenceRequests  map[string]sessionshim.FenceRequest
+	// relayDrainClock is a test seam for the clock the startup pass bounds and
+	// spaces its relay re-dials on. Nil uses real time.
+	relayDrainClock *sessionShimRelayDrainClock
+	fence           *sessionshim.Fence
+	fences          map[string]sessionshim.Fence
+	fenceRequests   map[string]sessionshim.FenceRequest
 	// forwarded is the highest output sequence this daemon durably forwarded per
 	// session — the resume point a LATER adoption asks the shim to replay from
 	// (§D5). The daemon records only this; it never allocates sequence.

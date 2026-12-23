@@ -278,13 +278,24 @@ func TestTransportCarrierLossRefusesShutdownAndTerminalPrecedence(t *testing.T) 
 	}
 }
 
-// awaitRecoverySignal observes completion, never elapsed time as evidence.
+// awaitRecoverySignal observes completion, never elapsed time as evidence. Its
+// limit only ends a hung test: most signals follow a real shim handshake.
 func awaitRecoverySignal(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// requireStopCancelled fails unless ctx was cancelled. These callbacks also run
+// under limits of their own, which end them well inside awaitRecoverySignal's
+// guard, so an ended context alone does not show that Stop reached them.
+func requireStopCancelled(ctx context.Context, t *testing.T) {
+	t.Helper()
+	if err := ctx.Err(); !errors.Is(err, context.Canceled) {
+		t.Errorf("callback context ended with %v, want Stop's cancellation", err)
 	}
 }
 
@@ -379,6 +390,7 @@ func TestTransportRecoveryStopCancelsAdmittedPrepareAndJoins(t *testing.T) {
 			if n == 1 {
 				close(entered)
 				<-ctx.Done()
+				requireStopCancelled(ctx, t)
 				close(cancelled)
 				<-resume
 			}
@@ -565,6 +577,7 @@ func TestTransportRecoveryStopWhileWindowExhaustionSettles(t *testing.T) {
 		onWindowExhausted: func(ctx context.Context, _ sessionshim.Identity) {
 			close(entered)
 			<-ctx.Done()
+			requireStopCancelled(ctx, t)
 			close(cancelled)
 			<-resume
 		},

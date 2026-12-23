@@ -618,7 +618,9 @@ func TestExhaustedWindowQuarantinesUnderItsOwnReason(t *testing.T) {
 // the lineage is still adopted, and occupancy comes back to zero on its own
 // once the shim's terminal proof lands.
 func TestExhaustedWindowNeverStrandsTheLineage(t *testing.T) {
-	const orphanDeadline = 500 * time.Millisecond
+	// The shim must still be there when the window ends, however slowly the
+	// window's one attempt runs, and then reap itself while the test waits.
+	const orphanDeadline = 5 * time.Second
 	var notified struct {
 		sync.Mutex
 		adoptedWhenNotified []sessionshim.Identity
@@ -667,7 +669,7 @@ func TestExhaustedWindowNeverStrandsTheLineage(t *testing.T) {
 	// The shim is no longer being extended, so it reaps on its own deadline and
 	// the tombstone reconciler — which only ever looks at the quarantined set —
 	// gives the capacity back. A retained lineage could never reach this.
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for time.Now().Before(deadline) {
 		if f.daemon.SessionShimOccupancy() == 0 {
 			return
@@ -1321,14 +1323,17 @@ func TestKeepaliveAgainstAShimThatCanNeverHonourItStaysBounded(t *testing.T) {
 // the extension has to land shortly after the controller goes, not a whole
 // keepalive interval later.
 func TestTheFirstKeepaliveOfAWindowDoesNotWaitAWholeInterval(t *testing.T) {
+	// Long, so that only a probe that skipped the interval can land inside it: a
+	// busy machine may take seconds to arm the deadline, and the escalating
+	// probe still comes round several times before one interval is up.
 	const (
-		orphanDeadline = 6 * time.Second
-		interval       = 3 * time.Second
+		orphanDeadline = time.Minute
+		interval       = 20 * time.Second
 	)
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
 		policy: SessionShimReadoptionPolicy{
 			Mode: ReadoptionLineageLive, Backoff: time.Second,
-			BackoffCap: time.Second, Window: 30 * time.Second,
+			BackoffCap: time.Second, Window: 2 * time.Minute,
 			KeepaliveInterval: interval,
 		},
 		orphan: sessionshim.OrphanPolicy{

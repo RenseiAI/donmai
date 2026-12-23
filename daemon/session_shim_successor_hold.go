@@ -906,6 +906,8 @@ func (d *Daemon) sessionShimStartupReadinessBackoff(attempt int) time.Duration {
 // stores its answer in the shared cache. The cap runs on the session-shim
 // clock. An attempt that hits the cap is an unknown, never a refusal.
 func (d *Daemon) resolveSessionShimReadinessAttempt(ctx context.Context, limit time.Duration) sessionShimReadinessSample {
+	d.shims.readinessAttempts.Add(1)
+	defer d.shims.readinessAttempts.Add(-1)
 	attemptCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	timedOut := make(chan struct{})

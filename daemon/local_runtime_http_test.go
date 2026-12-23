@@ -97,7 +97,7 @@ func TestLocalPendingPublicationSurvivesIntakeErrorWithCurrentPolicy(t *testing.
 			f := startLocalHTTPFixture(t, func(d *Daemon) { d.opts.LocalRuntime.Source = source })
 			admitted := f.admit(t, 19)
 			token := f.claim(t, admitted.Session)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), localFixtureGuard)
 			defer cancel()
 			// Join the real background cycle before arranging its next outcome;
 			// the daemon remains Running and cycle itself is the subject below.
@@ -163,6 +163,11 @@ func TestLocalPendingPublicationSurvivesIntakeErrorWithCurrentPolicy(t *testing.
 	}
 }
 
+// localFixtureGuard ends a local-runtime test that has hung. Nothing measures
+// it: these steps wait on real journal fsyncs and real child processes, which
+// on a loaded machine can outlast any limit chosen to look prompt.
+const localFixtureGuard = time.Minute
+
 type localHTTPFixture struct {
 	d                *Daemon
 	server           *Server
@@ -218,7 +223,7 @@ func startLocalHTTPFixture(t *testing.T, prepare ...func(*Daemon)) *localHTTPFix
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() {
 		cancel()
-		stopCtx, done := context.WithTimeout(context.Background(), 5*time.Second)
+		stopCtx, done := context.WithTimeout(context.Background(), localFixtureGuard)
 		defer done()
 		if err := d.Stop(stopCtx); err != nil {
 			t.Error(err)
@@ -239,7 +244,7 @@ func startLocalHTTPFixture(t *testing.T, prepare ...func(*Daemon)) *localHTTPFix
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &localHTTPFixture{d: d, server: server, runtime: local, origin: "http://" + server.Addr(), operator: credential.BearerToken(), client: &http.Client{Timeout: 5 * time.Second}}
+	return &localHTTPFixture{d: d, server: server, runtime: local, origin: "http://" + server.Addr(), operator: credential.BearerToken(), client: &http.Client{Timeout: localFixtureGuard}}
 }
 
 func (f *localHTTPFixture) request(t *testing.T, method, path, token string, body []byte) (int, []byte) {
@@ -409,8 +414,8 @@ func TestLocalReceiverAcceptsShippedRuntimeEmitters(t *testing.T) {
 	admitted := f.admit(t, 3)
 	token := f.claim(t, admitted.Session)
 	observed := &localHTTPObservedTransport{responses: make(chan localHTTPObservedResponse, 32)}
-	client := &http.Client{Transport: observed, Timeout: 5 * time.Second}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	client := &http.Client{Transport: observed, Timeout: localFixtureGuard}
+	ctx, cancel := context.WithTimeout(context.Background(), localFixtureGuard)
 	defer cancel()
 	base := f.origin + localRuntimePrefix
 	id := admitted.Session.SessionID
@@ -641,7 +646,7 @@ func TestLocalDispatchOwnsActualChildAndHydratesProtectedDetail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), localFixtureGuard)
 	defer cancel()
 	dispatched := make(chan error, 1)
 	go func() { dispatched <- f.runtime.dispatch(ctx, projection.Admission, f.runtime.source) }()
@@ -761,7 +766,7 @@ func localWorkerFixtureClient(t *testing.T, origin string) *http.Client {
 		return (&net.Dialer{}).DialContext(ctx, network, address)
 	}}
 	t.Cleanup(transport.CloseIdleConnections)
-	return &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("fixture redirects refused") }}
+	return &http.Client{Transport: transport, Timeout: localFixtureGuard, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("fixture redirects refused") }}
 }
 
 type localBlockingSource struct {
@@ -802,10 +807,10 @@ func TestLocalStopCancelsJoinsAndClosesOwnedSource(t *testing.T) {
 	})
 	select {
 	case <-source.entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(localFixtureGuard):
 		t.Fatal("local source did not start after listener readiness")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), localFixtureGuard)
 	defer cancel()
 	if err := f.d.Stop(ctx); err != nil {
 		t.Fatal(err)

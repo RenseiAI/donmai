@@ -74,7 +74,7 @@ func TestCompletedInteractiveDirtyWorkareaArchivesThroughRestartAndCleanPublishe
 
 		current = lease.ExpiresAt.Add(time.Millisecond)
 		recovered := interactiveRetentionManager(t, parent, registry, func() time.Time { return current })
-		considered, err := recovered.ReapExpiredTerminalLeases(t.Context(), 1, time.Second)
+		considered, err := recovered.ReapExpiredTerminalLeases(t.Context(), 1, workarea.DefaultReleaseAttemptTimeout)
 		if err != nil || considered != 1 {
 			t.Fatalf("restart reaper considered=%d err=%v", considered, err)
 		}
@@ -88,7 +88,7 @@ func TestCompletedInteractiveDirtyWorkareaArchivesThroughRestartAndCleanPublishe
 		if info, err := os.Stat(archiveRoot); err != nil || info.Mode().Perm() != 0o700 {
 			t.Fatalf("local archive root mode=%v err=%v", info, err)
 		}
-		if considered, err := recovered.ReapExpiredTerminalLeases(t.Context(), 1, time.Second); err != nil || considered != 0 {
+		if considered, err := recovered.ReapExpiredTerminalLeases(t.Context(), 1, workarea.DefaultReleaseAttemptTimeout); err != nil || considered != 0 {
 			t.Fatalf("released lease reaped twice: considered=%d err=%v", considered, err)
 		}
 		_, archived, err := registry.List()
@@ -130,7 +130,7 @@ func TestCompletedInteractiveDirtyWorkareaArchivesThroughRestartAndCleanPublishe
 		}
 		current = lease.ExpiresAt.Add(time.Millisecond)
 		recovered := interactiveRetentionManager(t, parent, registry, func() time.Time { return current })
-		if considered, err := recovered.ReapExpiredTerminalLeases(t.Context(), 1, time.Second); err != nil || considered != 1 {
+		if considered, err := recovered.ReapExpiredTerminalLeases(t.Context(), 1, workarea.DefaultReleaseAttemptTimeout); err != nil || considered != 1 {
 			t.Fatalf("stash restart reaper considered=%d err=%v", considered, err)
 		}
 		restored, _, err := registry.RestoreV1(lease.WorkareaID, afclient.WorkareaRestoreRequest{
@@ -347,7 +347,7 @@ func TestCompletedInteractiveDirtyWorkareaArchivesThroughRestartAndCleanPublishe
 		}
 		current = lease.ExpiresAt.Add(time.Millisecond)
 		recovered := interactiveRetentionManager(t, parent, registry, func() time.Time { return current })
-		if _, err := recovered.ReapExpiredTerminalLeases(t.Context(), 1, time.Second); err == nil || !strings.Contains(err.Error(), "archive unavailable") {
+		if _, err := recovered.ReapExpiredTerminalLeases(t.Context(), 1, workarea.DefaultReleaseAttemptTimeout); err == nil || !strings.Contains(err.Error(), "archive unavailable") {
 			t.Fatalf("archive failure = %v", err)
 		}
 		if _, err := os.Stat(res.WorktreePath); err != nil {
