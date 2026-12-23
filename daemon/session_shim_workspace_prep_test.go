@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,42 +34,23 @@ func runDaemonShimHelperPrep(launch sessionshim.Launch, mode string) (int, bool)
 	rep := sessionshim.NewWorkspacePrepReporterWithRegistry(
 		registry, launch.Identity, launch.ProcessEpoch, self, 20*time.Millisecond, nil,
 	)
-	prepDuration := 700 * time.Millisecond
-	if raw := os.Getenv(envDaemonShimHelperPrepDurationMS); raw != "" {
-		if ms, parseErr := strconv.Atoi(raw); parseErr == nil && ms > 0 {
-			prepDuration = time.Duration(ms) * time.Millisecond
-		}
-	}
-
 	switch mode {
 	case "slow_clone":
-		_ = rep.Begin(sessionshim.WorkspacePrepPhaseClone, "cloning repository")
-		deadline := time.Now().Add(prepDuration)
-		step := 1
-		for time.Now().Before(deadline) {
-			time.Sleep(35 * time.Millisecond)
-			_ = rep.Progress(sessionshim.WorkspacePrepPhaseClone, 1024,
-				fmt.Sprintf("Receiving objects: %d%%", step*10))
-			step++
+		if !runDaemonShimHelperGatedClone(registry, launch, self) {
+			return 1, true
 		}
-		_ = rep.Complete()
 		return 0, false
 	case "hung_clone":
 		_ = rep.Begin(sessionshim.WorkspacePrepPhaseClone, "cloning repository")
 		// Block silently with zero further progress until reaped by the daemon.
-		time.Sleep(60 * time.Second)
+		time.Sleep(2 * time.Minute)
 		return 0, true
 	case "post_prep_hang":
-		_ = rep.Begin(sessionshim.WorkspacePrepPhaseClone, "cloning repository")
-		deadline := time.Now().Add(prepDuration)
-		for time.Now().Before(deadline) {
-			time.Sleep(35 * time.Millisecond)
-			_ = rep.Progress(sessionshim.WorkspacePrepPhaseClone, 512, "Receiving objects")
+		if runDaemonShimHelperGatedClone(registry, launch, self) {
+			// Preparation finished, now hang without ever publishing discovery.
+			time.Sleep(2 * time.Minute)
 		}
-		_ = rep.Complete()
-		// Preparation finished, now hang without ever publishing discovery.
-		time.Sleep(60 * time.Second)
-		return 0, true
+		return 1, true
 	case "die_mid_prep":
 		_ = rep.Begin(sessionshim.WorkspacePrepPhaseClone, "cloning repository")
 		time.Sleep(40 * time.Millisecond)
@@ -78,16 +61,91 @@ func runDaemonShimHelperPrep(launch sessionshim.Launch, mode string) (int, bool)
 	}
 }
 
+// runDaemonShimHelperGatedClone is a clone that advances only when the parent
+// test says so: it reports one chunk of real progress each time the next step
+// file appears in the gate directory, and completes once the "complete" file
+// does. The test therefore controls every transition, however slowly this
+// process is scheduled. It reports false if the test never released it.
+func runDaemonShimHelperGatedClone(registry *sessionshim.Registry, launch sessionshim.Launch, self sessionshim.ProcessIdentity) bool {
+	gate := os.Getenv(envDaemonShimHelperPrepGateDir)
+	// A nanosecond write interval publishes every step; none is throttled away.
+	rep := sessionshim.NewWorkspacePrepReporterWithRegistry(
+		registry, launch.Identity, launch.ProcessEpoch, self, time.Nanosecond, nil,
+	)
+	_ = rep.Begin(sessionshim.WorkspacePrepPhaseClone, "cloning repository")
+	// The expiry only stops a helper orphaned by a killed test run.
+	expiry := time.Now().Add(2 * time.Minute)
+	for step := 1; time.Now().Before(expiry); {
+		if _, err := os.Stat(filepath.Join(gate, "complete")); err == nil { //nolint:gosec // G703: the gate directory is this test's own temp dir
+			_ = rep.Complete()
+			return true
+		}
+		if _, err := os.Stat(filepath.Join(gate, strconv.Itoa(step))); err == nil { //nolint:gosec // G703: the gate directory is this test's own temp dir
+			_ = rep.Progress(sessionshim.WorkspacePrepPhaseClone, 1024, gatedCloneDetail(step))
+			step++
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
+}
+
+func gatedCloneDetail(step int) string {
+	return fmt.Sprintf("Receiving objects: %d%%", step*10)
+}
+
+// tickingShimLaunchProcess runs a step each time the wait probes its launched
+// process, which it does once per poll on its own goroutine. Scripted time and
+// sidecar writes therefore advance in step with the wait, with nothing running
+// concurrently and nothing left writing when the wait returns.
+type tickingShimLaunchProcess struct {
+	*fakeShimLaunchProcess
+	tick func()
+}
+
+func (p tickingShimLaunchProcess) Alive() (bool, error) {
+	p.tick()
+	return p.fakeShimLaunchProcess.Alive()
+}
+
 func TestAwaitShimRecordWorkspacePrepLifecycle(t *testing.T) {
 	started := sessionshim.ProcessIdentity{PID: 5252, StartedAt: 987654321}
 
+	// launchPrep is what one scripted launch can do on a given tick.
+	type launchPrep struct {
+		reg    *sessionshim.Registry
+		id     sessionshim.Identity
+		launch sessionshim.Launch
+		proc   *fakeShimLaunchProcess
+		rep    *sessionshim.WorkspacePrepReporter
+	}
+	begin := func(t *testing.T, p launchPrep) {
+		t.Helper()
+		if err := p.rep.Begin(sessionshim.WorkspacePrepPhaseClone, "cloning repo"); err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+	}
+	progress := func(t *testing.T, p launchPrep, tick int) {
+		t.Helper()
+		if err := p.rep.Progress(sessionshim.WorkspacePrepPhaseClone, 1024, fmt.Sprintf("chunk %d", tick)); err != nil {
+			t.Fatalf("Progress: %v", err)
+		}
+	}
+	complete := func(t *testing.T, p launchPrep) {
+		t.Helper()
+		if err := p.rep.Complete(); err != nil {
+			t.Fatalf("Complete: %v", err)
+		}
+	}
+
+	// All durations below are on the scripted clock, which moves by tickEvery on
+	// each poll; none of them is a wall-clock limit.
 	tests := []struct {
 		name              string
-		launchBound       time.Duration
 		liveBound         time.Duration
 		prepStallBound    time.Duration
 		prepMaxBound      time.Duration
-		script            func(t *testing.T, reg *sessionshim.Registry, id sessionshim.Identity, launch sessionshim.Launch, proc *fakeShimLaunchProcess)
+		tickEvery         time.Duration
+		script            func(t *testing.T, p launchPrep, tick int)
 		wantRecord        bool
 		wantAbandonedLive bool
 		wantErrSentinel   error
@@ -98,160 +156,138 @@ func TestAwaitShimRecordWorkspacePrepLifecycle(t *testing.T) {
 	}{
 		{
 			name:           "slow clone emitting real progress past liveBound still adopts",
-			launchBound:    40 * time.Millisecond,
 			liveBound:      200 * time.Millisecond,
 			prepStallBound: 180 * time.Millisecond,
 			prepMaxBound:   5 * time.Second,
-			script: func(t *testing.T, reg *sessionshim.Registry, id sessionshim.Identity, launch sessionshim.Launch, _ *fakeShimLaunchProcess) {
-				rep := sessionshim.NewWorkspacePrepReporterWithRegistry(reg, id, launch.ProcessEpoch, started, 10*time.Millisecond, nil)
-				stop := make(chan struct{})
-				t.Cleanup(func() { close(stop) })
-				go func() {
-					_ = rep.Begin(sessionshim.WorkspacePrepPhaseClone, "cloning repo")
-					// Emit real progress for 450ms (> 2x liveBound = 200ms).
-					for i := 1; i <= 9; i++ {
-						select {
-						case <-stop:
-							return
-						case <-time.After(50 * time.Millisecond):
-							_ = rep.Progress(sessionshim.WorkspacePrepPhaseClone, 2048, fmt.Sprintf("Receiving objects: %d%%", i*10))
-						}
+			tickEvery:      50 * time.Millisecond,
+			script: func(t *testing.T, p launchPrep, tick int) {
+				switch {
+				case tick == 1:
+					begin(t, p)
+				case tick <= 10: // progress for more than 2x liveBound
+					progress(t, p, tick)
+				case tick == 11:
+					complete(t, p)
+				case tick == 12:
+					if err := p.reg.Put(validShimDiscoveryRecord(p.reg.Dir(), p.id, p.launch.ProcessEpoch, started, "shim-slow-clone")); err != nil {
+						t.Fatalf("Put: %v", err)
 					}
-					_ = rep.Complete()
-					select {
-					case <-stop:
-						return
-					case <-time.After(40 * time.Millisecond):
-						_ = reg.Put(validShimDiscoveryRecord(reg.Dir(), id, launch.ProcessEpoch, started, "shim-slow-clone"))
-					}
-				}()
+				}
 			},
 			wantRecord:        true,
-			minElapsed:        400 * time.Millisecond,
-			maxElapsed:        4 * time.Second,
+			minElapsed:        600 * time.Millisecond,
+			maxElapsed:        700 * time.Millisecond,
 			wantSawPrepStatus: true,
 		},
 		{
 			name:           "hung clone with no progress is reaped with workspace_prep_stalled",
-			launchBound:    40 * time.Millisecond,
 			liveBound:      500 * time.Millisecond,
 			prepStallBound: 160 * time.Millisecond,
 			prepMaxBound:   5 * time.Second,
-			script: func(_ *testing.T, reg *sessionshim.Registry, id sessionshim.Identity, launch sessionshim.Launch, _ *fakeShimLaunchProcess) {
-				rep := sessionshim.NewWorkspacePrepReporterWithRegistry(reg, id, launch.ProcessEpoch, started, 10*time.Millisecond, nil)
-				_ = rep.Begin(sessionshim.WorkspacePrepPhaseClone, "cloning repo")
-				// Never emits any further progress bytes.
+			tickEvery:      50 * time.Millisecond,
+			script: func(t *testing.T, p launchPrep, tick int) {
+				if tick == 1 {
+					begin(t, p) // and never any further progress
+				}
 			},
 			wantAbandonedLive: true,
 			wantErrSentinel:   errShimWorkspacePrepStalled,
 			wantAbandonReason: shimAbandonReasonWorkspacePrepStalled,
-			minElapsed:        140 * time.Millisecond,
-			maxElapsed:        2 * time.Second,
+			minElapsed:        160 * time.Millisecond,
+			maxElapsed:        300 * time.Millisecond,
 			wantSawPrepStatus: true,
 		},
 		{
 			name:           "worker finishes prep past liveBound but never writes discovery is reaped at liveBound after prep completion",
-			launchBound:    40 * time.Millisecond,
 			liveBound:      180 * time.Millisecond,
 			prepStallBound: 200 * time.Millisecond,
 			prepMaxBound:   5 * time.Second,
-			script: func(t *testing.T, reg *sessionshim.Registry, id sessionshim.Identity, launch sessionshim.Launch, _ *fakeShimLaunchProcess) {
-				rep := sessionshim.NewWorkspacePrepReporterWithRegistry(reg, id, launch.ProcessEpoch, started, 10*time.Millisecond, nil)
-				stop := make(chan struct{})
-				t.Cleanup(func() { close(stop) })
-				go func() {
-					_ = rep.Begin(sessionshim.WorkspacePrepPhaseClone, "cloning repo")
-					for i := 1; i <= 5; i++ {
-						select {
-						case <-stop:
-							return
-						case <-time.After(50 * time.Millisecond):
-							_ = rep.Progress(sessionshim.WorkspacePrepPhaseClone, 1024, "Receiving objects")
-						}
-					}
-					_ = rep.Complete()
-					// Never writes discovery record.
-				}()
+			tickEvery:      50 * time.Millisecond,
+			script: func(t *testing.T, p launchPrep, tick int) {
+				switch {
+				case tick == 1:
+					begin(t, p)
+				case tick <= 6:
+					progress(t, p, tick)
+				case tick == 7:
+					complete(t, p)
+				}
 			},
 			wantAbandonedLive: true,
 			wantErrSentinel:   errShimPostPrepDiscoveryTimeout,
 			wantAbandonReason: shimAbandonReasonPostPrepDiscovery,
-			minElapsed:        400 * time.Millisecond, // ~250ms prep + ~180ms post-prep liveBound
-			maxElapsed:        3 * time.Second,
+			minElapsed:        530 * time.Millisecond, // 350ms prep + 180ms liveBound
+			maxElapsed:        700 * time.Millisecond,
 			wantSawPrepStatus: true,
 		},
 		{
 			name:           "worker exceeding overall prep ceiling is reaped with workspace_prep_ceiling_exceeded",
-			launchBound:    40 * time.Millisecond,
 			liveBound:      150 * time.Millisecond,
 			prepStallBound: 400 * time.Millisecond,
 			prepMaxBound:   250 * time.Millisecond,
-			script: func(t *testing.T, reg *sessionshim.Registry, id sessionshim.Identity, launch sessionshim.Launch, _ *fakeShimLaunchProcess) {
-				rep := sessionshim.NewWorkspacePrepReporterWithRegistry(reg, id, launch.ProcessEpoch, started, 10*time.Millisecond, nil)
-				stop := make(chan struct{})
-				t.Cleanup(func() { close(stop) })
-				go func() {
-					_ = rep.Begin(sessionshim.WorkspacePrepPhaseClone, "trickling")
-					for i := 1; i <= 30; i++ {
-						select {
-						case <-stop:
-							return
-						case <-time.After(30 * time.Millisecond):
-							_ = rep.Progress(sessionshim.WorkspacePrepPhaseClone, 1, fmt.Sprintf("byte %d", i))
-						}
-					}
-				}()
+			tickEvery:      30 * time.Millisecond,
+			script: func(t *testing.T, p launchPrep, tick int) {
+				if tick == 1 {
+					begin(t, p)
+					return
+				}
+				progress(t, p, tick)
 			},
 			wantAbandonedLive: true,
 			wantErrSentinel:   errShimWorkspacePrepCeilingExceeded,
 			wantAbandonReason: shimAbandonReasonWorkspacePrepCeiling,
-			minElapsed:        220 * time.Millisecond,
-			maxElapsed:        2 * time.Second,
+			minElapsed:        280 * time.Millisecond, // first seen at 30ms + 250ms ceiling
+			maxElapsed:        400 * time.Millisecond,
 			wantSawPrepStatus: true,
 		},
 		{
-			name:           "legacy worker without prep sidecar is reaped at liveBound from spawn",
-			launchBound:    40 * time.Millisecond,
-			liveBound:      200 * time.Millisecond,
+			name:              "legacy worker without prep sidecar is reaped at liveBound from spawn",
+			liveBound:         200 * time.Millisecond,
+			prepStallBound:    5 * time.Second,
+			prepMaxBound:      5 * time.Second,
+			tickEvery:         50 * time.Millisecond,
+			script:            func(*testing.T, launchPrep, int) {},
+			wantAbandonedLive: true,
+			wantAbandonReason: shimAbandonReasonDiscoveryBound,
+			minElapsed:        200 * time.Millisecond,
+			maxElapsed:        300 * time.Millisecond,
+		},
+		{
+			name:           "foreign-PID prep sidecar is ignored and does not extend liveBound",
+			liveBound:      180 * time.Millisecond,
 			prepStallBound: 5 * time.Second,
 			prepMaxBound:   5 * time.Second,
-			script: func(_ *testing.T, _ *sessionshim.Registry, _ sessionshim.Identity, _ sessionshim.Launch, _ *fakeShimLaunchProcess) {
-				// Never writes a prep sidecar or discovery record.
+			tickEvery:      50 * time.Millisecond,
+			script: func(t *testing.T, p launchPrep, tick int) {
+				if tick == 1 {
+					foreign := sessionshim.ProcessIdentity{PID: started.PID, StartedAt: started.StartedAt + 99}
+					p.rep = sessionshim.NewWorkspacePrepReporterWithRegistry(p.reg, p.id, p.launch.ProcessEpoch, foreign, time.Millisecond, nil)
+					begin(t, p)
+				}
 			},
 			wantAbandonedLive: true,
 			wantAbandonReason: shimAbandonReasonDiscoveryBound,
 			minElapsed:        180 * time.Millisecond,
-			maxElapsed:        2 * time.Second,
-		},
-		{
-			name:           "foreign-PID prep sidecar is ignored and does not extend liveBound",
-			launchBound:    40 * time.Millisecond,
-			liveBound:      180 * time.Millisecond,
-			prepStallBound: 5 * time.Second,
-			prepMaxBound:   5 * time.Second,
-			script: func(_ *testing.T, reg *sessionshim.Registry, id sessionshim.Identity, launch sessionshim.Launch, _ *fakeShimLaunchProcess) {
-				foreignProc := sessionshim.ProcessIdentity{PID: started.PID, StartedAt: started.StartedAt + 99}
-				rep := sessionshim.NewWorkspacePrepReporterWithRegistry(reg, id, launch.ProcessEpoch, foreignProc, 10*time.Millisecond, nil)
-				_ = rep.Begin(sessionshim.WorkspacePrepPhaseClone, "foreign clone")
-			},
-			wantAbandonedLive: true,
-			wantAbandonReason: shimAbandonReasonDiscoveryBound,
-			minElapsed:        150 * time.Millisecond,
-			maxElapsed:        2 * time.Second,
+			maxElapsed:        300 * time.Millisecond,
 		},
 		{
 			name:           "worker dying mid-prep ends immediately without abandoned-live classification",
-			launchBound:    40 * time.Millisecond,
 			liveBound:      10 * time.Second,
 			prepStallBound: 10 * time.Second,
 			prepMaxBound:   10 * time.Second,
-			script: func(_ *testing.T, reg *sessionshim.Registry, id sessionshim.Identity, launch sessionshim.Launch, proc *fakeShimLaunchProcess) {
-				rep := sessionshim.NewWorkspacePrepReporterWithRegistry(reg, id, launch.ProcessEpoch, started, 10*time.Millisecond, nil)
-				_ = rep.Begin(sessionshim.WorkspacePrepPhaseClone, "cloning repo")
-				proc.aliveUntil = time.Now().Add(90 * time.Millisecond)
+			tickEvery:      30 * time.Millisecond,
+			script: func(t *testing.T, p launchPrep, tick int) {
+				switch tick {
+				case 1:
+					begin(t, p)
+				case 3:
+					p.proc.mu.Lock()
+					p.proc.aliveUntil = time.Unix(1, 0) // long past: exited
+					p.proc.mu.Unlock()
+				}
 			},
 			wantAbandonedLive: false,
-			maxElapsed:        2 * time.Second,
+			maxElapsed:        100 * time.Millisecond,
 			wantSawPrepStatus: true,
 		},
 	}
@@ -265,20 +301,38 @@ func TestAwaitShimRecordWorkspacePrepLifecycle(t *testing.T) {
 				t.Fatalf("NewRegistry: %v", err)
 			}
 			id := sessionshim.Identity{OrgID: "org-prep", SessionID: "sess-prep"}
-			launch := sessionshim.Launch{Identity: id, RegistryDir: dir, ProcessEpoch: 1}
-			proc := &fakeShimLaunchProcess{}
-			tc.script(t, reg, id, launch, proc)
+			start := time.Unix(1_700_000_000, 0)
+			now := start
+			clock := func() time.Time { return now }
+			p := launchPrep{
+				reg:    reg,
+				id:     id,
+				launch: sessionshim.Launch{Identity: id, RegistryDir: dir, ProcessEpoch: 1},
+				proc:   &fakeShimLaunchProcess{},
+				rep:    sessionshim.NewWorkspacePrepReporterWithRegistry(reg, id, 1, started, time.Millisecond, clock),
+			}
+			tick := 0
+			process := tickingShimLaunchProcess{fakeShimLaunchProcess: p.proc, tick: func() {
+				tick++
+				if tick > 100 {
+					t.Fatalf("wait still running after %s of scripted time", now.Sub(start))
+				}
+				now = now.Add(tc.tickEvery)
+				tc.script(t, p, tick)
+			}}
 
 			sawPreparing := false
-			ctx, cancel := context.WithTimeout(context.Background(), tc.launchBound)
-			defer cancel()
-			start := time.Now()
+			// The launch clock is already expired: every case is about what the
+			// wait does past it.
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
 			rec, err := awaitShimRecord(ctx, shimDiscoveryWait{
 				registry:       reg,
 				id:             id,
-				launch:         launch,
+				launch:         p.launch,
 				started:        started,
-				process:        proc,
+				process:        process,
+				now:            clock,
 				liveBound:      tc.liveBound,
 				prepStallBound: tc.prepStallBound,
 				prepMaxBound:   tc.prepMaxBound,
@@ -288,7 +342,7 @@ func TestAwaitShimRecordWorkspacePrepLifecycle(t *testing.T) {
 					}
 				},
 			})
-			elapsed := time.Since(start)
+			elapsed := now.Sub(start)
 
 			if tc.minElapsed > 0 && elapsed < tc.minElapsed {
 				t.Fatalf("wait ended too early after %s, want at least %s (err=%v)", elapsed, tc.minElapsed, err)
@@ -326,87 +380,187 @@ func TestAwaitShimRecordWorkspacePrepLifecycle(t *testing.T) {
 	}
 }
 
-func TestLaunchSessionShimEndToEndSlowCloneReachesActiveAndSurfacesPreparingWorkspace(t *testing.T) {
-	withShortShimDiscoveryGrace(t, 2, 5*time.Millisecond)
-	f := newShimSpawnFixture(t)
-	// LaunchTimeout = 80ms -> liveDiscoveryTimeout = 320ms.
-	// Slow clone takes 750ms (> 2x liveBound) with real progress updates every 35ms.
-	f.daemon.opts.SessionShim.LaunchTimeout = 80 * time.Millisecond
-	f.daemon.opts.SessionShim.WorkspacePrepStallTimeout = 400 * time.Millisecond
-	f.daemon.opts.SessionShim.WorkspacePrepMaxTimeout = 10 * time.Second
-	f.daemon.spawner.opts.BaseEnv[envDaemonShimHelperPrepMode] = "slow_clone"
-	f.daemon.spawner.opts.BaseEnv[envDaemonShimHelperPrepDurationMS] = "750"
+// heldShimLaunch is one end-to-end launch whose helper the test holds in
+// workspace preparation. The daemon's discovery bounds run on a clock that
+// moves only when the test ages it, so process start-up and scheduling delays
+// cost nothing.
+type heldShimLaunch struct {
+	f    *shimSpawnFixture
+	spec SessionSpec
+	gate string
 
-	spec := f.interactiveSpec("slow-clone-e2e")
+	aged       atomic.Int64
+	clockReads atomic.Int64
+
+	done   chan struct{}
+	handle *SessionHandle // valid once done is closed
+	err    error          // valid once done is closed
+}
+
+// startHeldShimLaunch begins AcceptWork for sessionID with the helper in mode.
+func startHeldShimLaunch(t *testing.T, f *shimSpawnFixture, mode, sessionID string) *heldShimLaunch {
+	t.Helper()
+	l := &heldShimLaunch{f: f, spec: f.interactiveSpec(sessionID), gate: t.TempDir(), done: make(chan struct{})}
+	f.daemon.spawner.opts.BaseEnv[envDaemonShimHelperPrepMode] = mode
+	f.daemon.spawner.opts.BaseEnv[envDaemonShimHelperPrepGateDir] = l.gate
+
+	base := time.Now()
+	f.daemon.shims.mu.Lock()
+	f.daemon.shims.discoveryClock = func() time.Time {
+		l.clockReads.Add(1)
+		return base.Add(time.Duration(l.aged.Load()))
+	}
+	f.daemon.shims.mu.Unlock()
+
 	f.daemon.sessionDetails.Set(&SessionDetail{
-		SessionID:       spec.SessionID,
-		OrganizationID:  spec.OrganizationID,
+		SessionID:       l.spec.SessionID,
+		OrganizationID:  l.spec.OrganizationID,
 		IssueIdentifier: "ENG-1101",
-		Repository:      spec.Repository,
+		Repository:      l.spec.Repository,
 	})
+	go func() {
+		defer close(l.done)
+		l.handle, l.err = f.daemon.spawner.AcceptWork(l.spec)
+	}()
+	// On a failure part-way, age the launch past every bound so the daemon
+	// reaps the held helper before the fixture is torn down.
+	t.Cleanup(func() {
+		l.age(24 * time.Hour)
+		<-l.done
+	})
+	return l
+}
+
+func (l *heldShimLaunch) age(d time.Duration) { l.aged.Add(int64(d)) }
+
+// release lets the helper take the named step.
+func (l *heldShimLaunch) release(t *testing.T, name string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(l.gate, name), nil, 0o600); err != nil { //nolint:gosec // G703: the gate directory is this test's own temp dir
+		t.Fatalf("release gate %s: %v", name, err)
+	}
+}
+
+// waitFor blocks on a signal from the daemon. Its deadline is only a hang
+// guard, and an accept that ends early fails at once with the daemon's error.
+func (l *heldShimLaunch) waitFor(t *testing.T, what string, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for !ready() {
+		select {
+		case <-l.done:
+			t.Fatalf("AcceptWork ended while waiting for %s: handle = %+v, err = %v", what, l.handle, l.err)
+		case <-time.After(5 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+// result waits for AcceptWork to return.
+func (l *heldShimLaunch) result(t *testing.T) (*SessionHandle, error) {
+	t.Helper()
+	select {
+	case <-l.done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("AcceptWork did not return")
+	}
+	return l.handle, l.err
+}
+
+// inState reports whether the launching session is projected in state.
+func (l *heldShimLaunch) inState(state SessionState) func() bool {
+	return func() bool {
+		projection, ok := l.f.daemon.launchingSessionStatus(l.spec.SessionID, "")
+		return ok && projection.State == state
+	}
+}
+
+func TestLaunchSessionShimEndToEndSlowCloneReachesActiveAndSurfacesPreparingWorkspace(t *testing.T) {
+	// The launch clock is real: the slow clone is held until it has expired.
+	// DialTimeout follows it, so it must also cover a handshake on a busy host.
+	const launchTimeout = time.Second
+	// The bounds below run on a test-controlled clock that moves only between
+	// progress steps, so process start-up and scheduling delays cost nothing.
+	// Each step is inside the stall bound; two or more silent steps are not.
+	const (
+		stallBound = 15 * time.Second
+		stepAge    = 6 * time.Second
+		steps      = 4 // 24s in total: past the stall bound and 4x launchTimeout
+	)
+	withShortShimDiscoveryGrace(t, 2, 5*time.Millisecond)
+	f := newShimSpawnFixture(t, func(cfg *SessionShimConfig) {
+		cfg.LaunchTimeout = launchTimeout
+		cfg.CallbackTimeout = 30 * time.Second
+		cfg.WorkspacePrepStallTimeout = stallBound
+		cfg.WorkspacePrepMaxTimeout = 10 * time.Minute
+		cfg.Orphan.Deadline = 30 * time.Second
+	})
+	logs, restore := captureSlog(t)
+	defer restore()
 
 	srv := NewServer(f.daemon)
 	ts := httptest.NewServer(srv.httpd.Handler)
 	t.Cleanup(ts.Close)
-
-	type acceptResult struct {
-		handle *SessionHandle
-		err    error
-	}
-	done := make(chan acceptResult, 1)
-	go func() {
-		h, err := f.daemon.spawner.AcceptWork(spec)
-		done <- acceptResult{handle: h, err: err}
-	}()
-
-	// Poll GET /api/daemon/sessions and GET /api/daemon/sessions/<id> while
-	// preparation is in flight and assert "preparing workspace" is surfaced.
-	sawListPrep := false
-	sawDetailPrep := false
-	pollDeadline := time.Now().Add(3 * time.Second)
 	client := afclient.NewDaemonClientFromURL(ts.URL)
-	for time.Now().Before(pollDeadline) && (!sawListPrep || !sawDetailPrep) {
-		if handles, err := client.GetSessions(); err == nil {
+
+	l := startHeldShimLaunch(t, f, "slow_clone", "slow-clone-e2e")
+	spec := l.spec
+
+	// listed reports whether GET /api/daemon/sessions projects the session as
+	// preparing its workspace with the given progress detail.
+	listed := func(detail string) func() bool {
+		return func() bool {
+			handles, err := client.GetSessions()
+			if err != nil {
+				return false
+			}
 			for _, h := range handles {
 				if h.SessionID == spec.SessionID &&
 					h.State == afclient.SessionStatePreparingWorkspace &&
 					h.StatusReason == afclient.SessionStatusReasonPreparingWorkspace &&
 					h.WorkspacePrep != nil &&
-					h.WorkspacePrep.Phase == sessionshim.WorkspacePrepPhaseClone {
-					sawListPrep = true
+					h.WorkspacePrep.Phase == sessionshim.WorkspacePrepPhaseClone &&
+					h.WorkspacePrep.Detail == detail {
+					return true
 				}
 			}
+			return false
 		}
-		if resp, err := http.Get(ts.URL + "/api/daemon/sessions/" + spec.SessionID); err == nil { //nolint:gosec // localhost test server
-			var detail SessionDetail
-			if decErr := json.NewDecoder(resp.Body).Decode(&detail); decErr == nil {
-				if detail.State == SessionPreparingWorkspace &&
-					detail.StatusReason == SessionStatusReasonPreparingWorkspace &&
-					detail.WorkspacePrep != nil &&
-					detail.WorkspacePrep.Phase == sessionshim.WorkspacePrepPhaseClone {
-					sawDetailPrep = true
-				}
-			}
-			_ = resp.Body.Close()
-		}
-		if sawListPrep && sawDetailPrep {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
 	}
 
-	res := <-done
-	if res.err != nil {
-		t.Fatalf("AcceptWork failed for slow clone with real progress: %v", res.err)
+	l.waitFor(t, "GET /api/daemon/sessions to project preparing_workspace", listed("cloning repository"))
+	l.waitFor(t, "GET /api/daemon/sessions/<id> to project preparing_workspace", func() bool {
+		resp, err := http.Get(ts.URL + "/api/daemon/sessions/" + spec.SessionID) //nolint:gosec // localhost test server
+		if err != nil {
+			return false
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var detail SessionDetail
+		return json.NewDecoder(resp.Body).Decode(&detail) == nil &&
+			detail.State == SessionPreparingWorkspace &&
+			detail.StatusReason == SessionStatusReasonPreparingWorkspace &&
+			detail.WorkspacePrep != nil &&
+			detail.WorkspacePrep.Phase == sessionshim.WorkspacePrepPhaseClone
+	})
+	l.waitFor(t, "the plain launch timeout to expire with the clone still running", func() bool {
+		return bytes.Contains(logs.snapshot(), []byte("still waiting for the discovery record"))
+	})
+
+	for step := 1; step <= steps; step++ {
+		l.age(stepAge)
+		l.release(t, strconv.Itoa(step))
+		l.waitFor(t, "the daemon to observe progress step "+strconv.Itoa(step), listed(gatedCloneDetail(step)))
 	}
-	if res.handle == nil || res.handle.State != SessionRunning {
-		t.Fatalf("AcceptWork handle = %+v, want running handle", res.handle)
+	l.release(t, "complete")
+
+	handle, acceptErr := l.result(t)
+	if acceptErr != nil {
+		t.Fatalf("AcceptWork failed for slow clone with real progress: %v", acceptErr)
 	}
-	if !sawListPrep {
-		t.Fatal("GET /api/daemon/sessions never projected state=preparing_workspace / statusReason='preparing workspace'")
-	}
-	if !sawDetailPrep {
-		t.Fatal("GET /api/daemon/sessions/<id> never projected state=preparing_workspace / statusReason='preparing workspace'")
+	if handle == nil || handle.State != SessionRunning {
+		t.Fatalf("AcceptWork handle = %+v, want running handle", handle)
 	}
 
 	// Once adopted, the session list must show running with no prep status.
@@ -430,18 +584,20 @@ func TestLaunchSessionShimEndToEndSlowCloneReachesActiveAndSurfacesPreparingWork
 
 func TestLaunchSessionShimEndToEndHungCloneReapedWithPreciseReason(t *testing.T) {
 	withShortShimDiscoveryGrace(t, 2, 5*time.Millisecond)
+	const stallBound = 15 * time.Second
 	f := newShimSpawnFixture(t)
 	f.daemon.opts.SessionShim.LaunchTimeout = 80 * time.Millisecond
-	f.daemon.opts.SessionShim.WorkspacePrepStallTimeout = 250 * time.Millisecond
-	f.daemon.opts.SessionShim.WorkspacePrepMaxTimeout = 10 * time.Second
-	f.daemon.spawner.opts.BaseEnv[envDaemonShimHelperPrepMode] = "hung_clone"
+	f.daemon.opts.SessionShim.WorkspacePrepStallTimeout = stallBound
+	f.daemon.opts.SessionShim.WorkspacePrepMaxTimeout = 10 * time.Minute
 	process := f.captureLaunchProcess(t)
 
 	buf, restore := captureSlog(t)
 	defer restore()
 
-	spec := f.interactiveSpec("hung-clone-e2e")
-	handle, err := f.daemon.spawner.AcceptWork(spec)
+	l := startHeldShimLaunch(t, f, "hung_clone", "hung-clone-e2e")
+	l.waitFor(t, "the clone to be observed", l.inState(SessionPreparingWorkspace))
+	l.age(stallBound + time.Second)
+	handle, err := l.result(t)
 	if err == nil {
 		t.Fatalf("AcceptWork succeeded (%+v) for hung clone, want workspace_prep_stalled failure", handle)
 	}
@@ -464,29 +620,42 @@ func TestLaunchSessionShimEndToEndHungCloneReapedWithPreciseReason(t *testing.T)
 
 func TestLaunchSessionShimEndToEndPostPrepHangReapedAtLiveBound(t *testing.T) {
 	withShortShimDiscoveryGrace(t, 2, 5*time.Millisecond)
+	const (
+		launchTimeout = 80 * time.Millisecond
+		liveBound     = shimLiveDiscoveryExtensionFactor * launchTimeout
+		stallBound    = 15 * time.Second
+	)
 	f := newShimSpawnFixture(t)
-	// LaunchTimeout = 80ms -> liveBound = 320ms.
-	// Prep runs for 450ms (> liveBound) with real progress, then completes and hangs.
-	// Worker must be reaped at ~liveBound after prep completion, NOT during prep!
-	f.daemon.opts.SessionShim.LaunchTimeout = 80 * time.Millisecond
-	f.daemon.opts.SessionShim.WorkspacePrepStallTimeout = 400 * time.Millisecond
-	f.daemon.opts.SessionShim.WorkspacePrepMaxTimeout = 10 * time.Second
-	f.daemon.spawner.opts.BaseEnv[envDaemonShimHelperPrepMode] = "post_prep_hang"
-	f.daemon.spawner.opts.BaseEnv[envDaemonShimHelperPrepDurationMS] = "450"
+	f.daemon.opts.SessionShim.LaunchTimeout = launchTimeout
+	f.daemon.opts.SessionShim.WorkspacePrepStallTimeout = stallBound
+	f.daemon.opts.SessionShim.WorkspacePrepMaxTimeout = 10 * time.Minute
 	process := f.captureLaunchProcess(t)
 
-	spec := f.interactiveSpec("post-prep-hang-e2e")
-	start := time.Now()
-	handle, err := f.daemon.spawner.AcceptWork(spec)
-	elapsed := time.Since(start)
+	// Prep outlasts liveBound with real progress, then completes and hangs. The
+	// worker must be reaped liveBound after completion, NOT during prep.
+	l := startHeldShimLaunch(t, f, "post_prep_hang", "post-prep-hang-e2e")
+	l.waitFor(t, "the clone to be observed", l.inState(SessionPreparingWorkspace))
+	l.age(2 * liveBound)
+	l.release(t, "1")
+	l.waitFor(t, "progress past liveBound", func() bool {
+		projection, ok := f.daemon.launchingSessionStatus(l.spec.SessionID, "")
+		return ok && projection.WorkspacePrep != nil && projection.WorkspacePrep.Detail == gatedCloneDetail(1)
+	})
+	l.release(t, "complete")
+	l.waitFor(t, "preparation to complete", l.inState(SessionStarting))
+
+	// Just inside the post-prep bound the daemon keeps waiting through several
+	// more polls; one millisecond past it, it gives up.
+	l.age(liveBound - time.Millisecond)
+	reads := l.clockReads.Load()
+	l.waitFor(t, "further polls inside the post-prep bound", func() bool { return l.clockReads.Load() >= reads+4 })
+	l.age(2 * time.Millisecond)
+	handle, err := l.result(t)
 	if err == nil {
 		t.Fatalf("AcceptWork succeeded (%+v) for worker hanging after prep, want post_prep_discovery_timeout", handle)
 	}
 	if !errors.Is(err, errShimPostPrepDiscoveryTimeout) {
 		t.Fatalf("AcceptWork error = %v, want %v", err, errShimPostPrepDiscoveryTimeout)
-	}
-	if elapsed < 650*time.Millisecond {
-		t.Fatalf("AcceptWork gave up after %s, want >= 650ms (~450ms prep + ~320ms post-prep liveBound)", elapsed)
 	}
 	launched := process.identity()
 	if launched.PID <= 0 {
@@ -501,8 +670,10 @@ func TestLaunchSessionShimEndToEndPostPrepHangReapedAtLiveBound(t *testing.T) {
 func TestLaunchSessionShimEndToEndDeathMidPrepIncludesChildLogTail(t *testing.T) {
 	withShortShimDiscoveryGrace(t, 2, 5*time.Millisecond)
 	f := newShimSpawnFixture(t)
-	f.daemon.opts.SessionShim.LaunchTimeout = 10 * time.Second
-	f.daemon.opts.SessionShim.WorkspacePrepStallTimeout = 10 * time.Second
+	// Every bound is far beyond the elapsed limit below, so only noticing the
+	// death can end the accept in time, however slowly the helper starts.
+	f.daemon.opts.SessionShim.LaunchTimeout = 10 * time.Minute
+	f.daemon.opts.SessionShim.WorkspacePrepStallTimeout = 10 * time.Minute
 	f.daemon.spawner.opts.BaseEnv[envDaemonShimHelperPrepMode] = "die_mid_prep"
 	process := f.captureLaunchProcess(t)
 
@@ -513,7 +684,7 @@ func TestLaunchSessionShimEndToEndDeathMidPrepIncludesChildLogTail(t *testing.T)
 	if err == nil {
 		t.Fatal("AcceptWork succeeded for worker that died mid-prep")
 	}
-	if elapsed > 5*time.Second {
+	if elapsed > time.Minute {
 		t.Fatalf("AcceptWork took %s for a worker that died mid-prep, want immediate exit", elapsed)
 	}
 	if !strings.Contains(err.Error(), "simulated clone transport failure") {
