@@ -5,14 +5,17 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/RenseiAI/donmai/installer/servicepriority"
 )
 
-// fakeRunner records calls and returns canned responses.
+// fakeRunner records calls and returns canned responses. Without one, no job is
+// loaded: `launchctl print` fails as it does for an unknown label.
 type fakeRunner struct {
 	responses map[string]struct {
 		out []byte
@@ -40,6 +43,9 @@ func (f *fakeRunner) Run(name string, args ...string) ([]byte, error) {
 	f.calls = append(f.calls, key)
 	if r, ok := f.responses[key]; ok {
 		return r.out, r.err
+	}
+	if len(args) > 0 && args[0] == "print" {
+		return []byte("Could not find service"), errors.New("exit status 113")
 	}
 	return nil, nil
 }
@@ -416,107 +422,218 @@ func TestInstall_PropagatesBootstrapError(t *testing.T) {
 	}
 }
 
-// retryRunner is a CommandRunner stub that returns different responses on
-// successive `launchctl bootstrap` calls. Used by the exit-5 retry test
-// where the first bootstrap must fail with the async-tear-down race
-// signature and the second must succeed.
-type retryRunner struct {
-	bootstrapResponses []struct {
-		out string
-		err error
-	}
-	bootstrapCalls int
-	calls          []string
+// stubLaunchd is a CommandRunner that behaves like launchd while a job stops:
+// bootout by label returns at once, bootout by path blocks until the old
+// process has ended, the old job stays listed until then, and bootstrap is
+// refused as long as it is listed. Its clock moves when the installer sleeps
+// and while a call blocks.
+type stubLaunchd struct {
+	clock      time.Duration
+	loaded     bool          // the old job is registered at the start
+	stopsAfter time.Duration // how long it takes to stop after bootout
+	never      bool          // the old job never stops, and bootout by path gives up
+	otherPath  bool          // only bootout by path finds the old job
+	noBlock    bool          // bootout by path returns at once too
+	exitLimit  string        // the exit timeout line of launchctl print
+	refusals   []string      // bootstrap output for successive refusals once it is gone
+
+	stopping   bool
+	stopAt     time.Duration
+	newLoaded  bool
+	bootstraps int
+	waits      []time.Duration
+	waitedAt   time.Duration // when OnUnloadWait was called
 }
 
-func (r *retryRunner) Run(name string, args ...string) ([]byte, error) {
-	key := name + " " + strings.Join(args, " ")
-	r.calls = append(r.calls, key)
-	if name == "launchctl" && len(args) > 0 && args[0] == "bootstrap" {
-		i := r.bootstrapCalls
-		r.bootstrapCalls++
-		if i >= len(r.bootstrapResponses) {
-			return nil, nil
+func (l *stubLaunchd) listed() bool {
+	if l.stopping && !l.never && l.clock >= l.stopAt {
+		l.loaded, l.stopping = false, false
+	}
+	return l.loaded
+}
+
+func (l *stubLaunchd) Run(_ string, args ...string) ([]byte, error) {
+	switch args[0] {
+	case "bootout":
+		byPath := len(args) == 3
+		if !l.listed() || (l.otherPath && !byPath) {
+			return []byte("Boot-out failed: 3: No such process"), errors.New("exit status 3")
 		}
-		resp := r.bootstrapResponses[i]
-		return []byte(resp.out), resp.err
+		if !l.stopping {
+			l.stopping, l.stopAt = true, l.clock+l.stopsAfter
+		}
+		if byPath && !l.never && !l.noBlock {
+			l.clock = max(l.clock, l.stopAt)
+		}
+		return nil, nil
+	case "print":
+		if l.listed() {
+			return []byte("gui/501/x = {\n\tstate = running\n" + l.exitLimit + "}\n"), nil
+		}
+		return []byte("Could not find service"), errors.New("exit status 113")
+	case "bootstrap":
+		l.bootstraps++
+		if l.listed() {
+			return []byte("Bootstrap failed: 5: Input/output error"), errors.New("exit status 5")
+		}
+		if len(l.refusals) > 0 {
+			out := l.refusals[0]
+			l.refusals = l.refusals[1:]
+			return []byte(out), errors.New("exit status 5")
+		}
+		l.newLoaded = true
+		return nil, nil
 	}
-	// All other commands (bootout) are no-ops.
-	return nil, nil
+	return nil, errors.New("unexpected launchctl call")
 }
 
-// TestInstall_RetriesOnAsyncTeardownRace pins the bootstrap-retry path
-// the May-2026 incident exposed: `rensei host install` after a binary
-// upgrade saw `Bootstrap failed: 5: Input/output error` because the
-// pre-bootout returned before launchd had finished tearing down the
-// prior service. Without retry, operators saw a hard error and had to
-// manually run `rensei host uninstall` then re-install. With retry,
-// one 500ms settle + retry covers the race transparently.
-func TestInstall_RetriesOnAsyncTeardownRace(t *testing.T) {
+func (l *stubLaunchd) install(t *testing.T, plistName string) (InstallResult, string, error) {
+	t.Helper()
 	tmp := t.TempDir()
-	plistPath := filepath.Join(tmp, "test.plist")
-
-	rr := &retryRunner{
-		bootstrapResponses: []struct {
-			out string
-			err error
-		}{
-			{out: "Bootstrap failed: 5: Input/output error", err: errors.New("exit status 5")},
-			{out: "", err: nil}, // retry succeeds
-		},
-	}
-
+	t.Setenv("HOME", tmp)
+	plistPath := filepath.Join(tmp, plistName)
+	epoch := time.Unix(0, 0)
 	res, err := Install(InstallOptions{
 		HostBinPath:  "/usr/local/bin/af",
 		PlistPath:    plistPath,
 		LogPath:      filepath.Join(tmp, "o.log"),
 		ErrorLogPath: filepath.Join(tmp, "e.log"),
-		Runner:       rr,
+		Runner:       l,
+		OnUnloadWait: func(limit time.Duration) { l.waits, l.waitedAt = append(l.waits, limit), l.clock },
+		now:          func() time.Time { return epoch.Add(l.clock) },
+		sleep:        func(d time.Duration) { l.clock += d },
 	})
-	if err != nil {
-		t.Fatalf("Install must transparently retry on exit-5; got: %v", err)
-	}
-	if !res.Loaded {
-		t.Errorf("expected Loaded=true after successful retry")
-	}
-	if rr.bootstrapCalls != 2 {
-		t.Errorf("expected 2 bootstrap calls (1 fail + 1 retry), got %d", rr.bootstrapCalls)
+	return res, plistPath, err
+}
+
+// TestInstall_WaitsForTheOldJobToStop pins that install says at once that it
+// waits, with the limit launchd reports, and loads the new job only after
+// launchd has dropped the old one.
+func TestInstall_WaitsForTheOldJobToStop(t *testing.T) {
+	const sixty = "\texit timeout = 60\n"
+	for _, tc := range []struct {
+		name      string
+		launchd   stubLaunchd
+		wantWaits []time.Duration
+	}{
+		{name: "nothing loaded"},
+		{name: "stops at once", launchd: stubLaunchd{loaded: true, exitLimit: sixty}},
+		{name: "stops after 15 seconds", launchd: stubLaunchd{loaded: true, stopsAfter: 15 * time.Second, exitLimit: sixty}, wantWaits: []time.Duration{time.Minute}},
+		{name: "is killed at the exit timeout", launchd: stubLaunchd{loaded: true, noBlock: true, stopsAfter: time.Minute + time.Second, exitLimit: sixty}, wantWaits: []time.Duration{time.Minute}},
+		{name: "launchd reports no exit timeout", launchd: stubLaunchd{loaded: true, stopsAfter: 2 * time.Minute}, wantWaits: []time.Duration{0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := &tc.launchd
+			res, _, err := l.install(t, "test.plist")
+			if err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			if !res.Loaded || !l.newLoaded {
+				t.Errorf("Loaded = %v, job registered = %v, want both", res.Loaded, l.newLoaded)
+			}
+			if l.bootstraps != 1 {
+				t.Errorf("bootstrap ran %d times, want 1, after the old job was gone", l.bootstraps)
+			}
+			if l.clock < l.stopsAfter || l.clock > l.stopsAfter+unloadPollInterval {
+				t.Errorf("waited %s for a job that stops after %s", l.clock, l.stopsAfter)
+			}
+			if !slices.Equal(l.waits, tc.wantWaits) || l.waitedAt != 0 {
+				t.Errorf("OnUnloadWait calls = %v at %s, want %v at once", l.waits, l.waitedAt, tc.wantWaits)
+			}
+		})
 	}
 }
 
-// TestInstall_RetriesOnceThenSurfacesError pins that the retry is
-// bounded — a persistent exit-5 surfaces with an actionable hint
-// (pointing at the manual `launchctl bootout` recovery), not a silent
-// retry storm.
-func TestInstall_RetriesOnceThenSurfacesError(t *testing.T) {
+// TestInstall_UnloadsAJobTheLabelFormCannot pins that install does not wait for
+// a job that bootout by label failed to stop, but goes on to the path form.
+func TestInstall_UnloadsAJobTheLabelFormCannot(t *testing.T) {
+	l := &stubLaunchd{loaded: true, otherPath: true, stopsAfter: time.Second}
+	res, _, err := l.install(t, "test.plist")
+	if err != nil || !res.Loaded {
+		t.Fatalf("Install() = (%+v, %v), want a loaded service", res, err)
+	}
+	if l.clock > 2*time.Second {
+		t.Errorf("install took %s for a job that stops within a second of the path form", l.clock)
+	}
+}
+
+// TestInstall_RetriesOnAsyncTeardownRace pins the retry for a launchd that has
+// stopped listing the old job but still refuses the new one for a moment.
+func TestInstall_RetriesOnAsyncTeardownRace(t *testing.T) {
+	l := &stubLaunchd{loaded: true, refusals: []string{"Bootstrap failed: 5: Input/output error"}}
+	res, _, err := l.install(t, "test.plist")
+	if err != nil {
+		t.Fatalf("Install must retry on exit 5; got: %v", err)
+	}
+	if !res.Loaded || l.bootstraps != 2 {
+		t.Errorf("Loaded = %v after %d bootstrap calls, want true after 2", res.Loaded, l.bootstraps)
+	}
+}
+
+// TestInstall_SaysWhenTheServiceIsNotLoaded pins the failure report: it says
+// that the service is not loaded and prints the command that loads it.
+func TestInstall_SaysWhenTheServiceIsNotLoaded(t *testing.T) {
+	const refused = "Bootstrap failed: 5: Input/output error"
+	const inProgress = "Operation already in progress"
+	for _, tc := range []struct {
+		name           string
+		launchd        *stubLaunchd
+		wantBootstraps int
+		wantStopping   bool
+	}{
+		{name: "launchd keeps refusing", launchd: &stubLaunchd{refusals: []string{refused, refused}}, wantBootstraps: 2},
+		{name: "an operation stays in progress", launchd: &stubLaunchd{refusals: []string{inProgress, inProgress}}, wantBootstraps: 2},
+		{name: "a permanent failure is not retried", launchd: &stubLaunchd{refusals: []string{"Bootstrap failed: 125"}}, wantBootstraps: 1},
+		{name: "the old job outlives the exit timeout", launchd: &stubLaunchd{loaded: true, never: true, exitLimit: "\texit timeout = 60\n"}, wantBootstraps: 2, wantStopping: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, plistPath, err := tc.launchd.install(t, "it's a test.plist")
+			if err == nil || res.Loaded {
+				t.Fatalf("Install() = (%+v, %v), want an error and Loaded=false", res, err)
+			}
+			command := "launchctl bootstrap gui/" + itoa(os.Getuid()) + " '" + strings.ReplaceAll(plistPath, "'", `'\''`) + "'"
+			for _, want := range []string{"the service " + LaunchdLabel + " is not loaded", "`host install` again", command} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error is missing %q:\n%v", want, err)
+				}
+			}
+			if got := strings.Contains(err.Error(), "the previous daemon is still stopping"); got != tc.wantStopping {
+				t.Errorf("error names the previous daemon = %v, want %v:\n%v", got, tc.wantStopping, err)
+			}
+			if tc.launchd.bootstraps != tc.wantBootstraps {
+				t.Errorf("bootstrap ran %d times, want %d", tc.launchd.bootstraps, tc.wantBootstraps)
+			}
+			if limit := time.Minute + unloadKillMargin + 2*unloadPollInterval; tc.launchd.clock > limit {
+				t.Errorf("waited %s, want at most %s", tc.launchd.clock, limit)
+			}
+			if _, err := os.Stat(plistPath); err != nil {
+				t.Errorf("the plist must stay for the printed command: %v", err)
+			}
+		})
+	}
+}
+
+// TestInstall_AlreadyLoadedWhileStoppingIsNotSuccess pins that "already loaded"
+// counts as success only when the old job is gone. Before that it means the job
+// that is about to end.
+func TestInstall_AlreadyLoadedWhileStoppingIsNotSuccess(t *testing.T) {
 	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
 	plistPath := filepath.Join(tmp, "test.plist")
-
-	rr := &retryRunner{
-		bootstrapResponses: []struct {
-			out string
-			err error
-		}{
-			{out: "Bootstrap failed: 5: Input/output error", err: errors.New("exit status 5")},
-			{out: "Bootstrap failed: 5: Input/output error", err: errors.New("exit status 5")},
-		},
-	}
-
-	_, err := Install(InstallOptions{
-		HostBinPath:  "/usr/local/bin/af",
-		PlistPath:    plistPath,
-		LogPath:      filepath.Join(tmp, "o.log"),
-		ErrorLogPath: filepath.Join(tmp, "e.log"),
-		Runner:       rr,
+	domain := "gui/" + itoa(os.Getuid())
+	fr := newFakeRunner()
+	fr.set("launchctl print "+domain+"/"+LaunchdLabel, "state = running", nil)
+	fr.set("launchctl bootstrap "+domain+" "+plistPath, "service already bootstrapped", errors.New("exit status 17"))
+	clock := time.Unix(0, 0)
+	res, err := Install(InstallOptions{
+		HostBinPath: "/usr/local/bin/af", PlistPath: plistPath,
+		LogPath: filepath.Join(tmp, "o.log"), ErrorLogPath: filepath.Join(tmp, "e.log"),
+		Runner: fr,
+		now:    func() time.Time { return clock },
+		sleep:  func(d time.Duration) { clock = clock.Add(d) },
 	})
-	if err == nil {
-		t.Fatal("expected error after exhausting retries")
-	}
-	if !strings.Contains(err.Error(), "launchctl bootout") {
-		t.Errorf("expected actionable hint pointing at manual bootout; got: %v", err)
-	}
-	if rr.bootstrapCalls != 2 {
-		t.Errorf("expected exactly 2 bootstrap calls (no infinite retry), got %d", rr.bootstrapCalls)
+	if err == nil || res.Loaded || !strings.Contains(err.Error(), "is not loaded") {
+		t.Fatalf("Install() = (%+v, %v), want a not-loaded error", res, err)
 	}
 }
 

@@ -86,9 +86,13 @@ func TestObserveDarwinProcessPriority(t *testing.T) {
 // TestObserveProcessPriority_ReadsRealPS pins the parser against the ps of the
 // machine the test runs on.
 func TestObserveProcessPriority_ReadsRealPS(t *testing.T) {
-	t.Parallel()
-	got, supported := observeProcessPriority()
-	if !supported || got.mode == "" {
-		t.Fatalf("observeProcessPriority() = (%+v, %v), want an observed mode", got, supported)
+	for _, locale := range []string{"", "de_DE.UTF-8", "fa_IR.UTF-8"} {
+		t.Run("LC_ALL="+locale, func(t *testing.T) {
+			t.Setenv("LC_ALL", locale)
+			got, supported := observeProcessPriority()
+			if !supported || got.mode == "" {
+				t.Fatalf("observeProcessPriority() = (%+v, %v), want an observed mode", got, supported)
+			}
+		})
 	}
 }

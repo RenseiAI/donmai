@@ -48,7 +48,10 @@ var darwinThreadPriority = regexp.MustCompile(`^.*?\d[.,]\d\s+[A-Z?]\S*\s+(\d+)[
 type processPriorityRunner func(ctx context.Context, name string, args ...string) ([]byte, error)
 
 func runProcessPriorityCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).CombinedOutput() //nolint:gosec // fixed system tool with a local pid argument
+	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // fixed system tool with a local pid argument
+	// ps prints numbers in the digits of the locale.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	return cmd.CombinedOutput()
 }
 
 // observeProcessPriority reads the priorities of the daemon's own threads with

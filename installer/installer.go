@@ -13,6 +13,7 @@ package installer
 import (
 	"fmt"
 	"runtime"
+	"time"
 
 	"github.com/RenseiAI/donmai/installer/launchd"
 	"github.com/RenseiAI/donmai/installer/servicepriority"
@@ -22,6 +23,9 @@ import (
 // Scope mirrors systemd.Scope for callers that want to set the systemd
 // install scope without importing the systemd subpackage directly.
 type Scope = systemd.Scope
+
+// ProcessPriority is the daemon service's process-priority mode.
+type ProcessPriority = servicepriority.Mode
 
 const (
 	// ScopeUser installs a user-scoped systemd unit (Linux) or the
@@ -33,9 +37,6 @@ const (
 	// darwin.
 	ScopeSystem = systemd.ScopeSystem
 )
-
-// ProcessPriority is the daemon service's process-priority mode.
-type ProcessPriority = servicepriority.Mode
 
 const (
 	// ProcessPriorityDefault leaves the service definition unchanged. That is
@@ -106,6 +107,12 @@ type InstallOptions struct {
 	// SkipServiceManager skips running launchctl/systemctl after writing
 	// the unit file. Useful for tests / CI.
 	SkipServiceManager bool
+
+	// OnUnloadWait, when set, is called once if the running daemon is still
+	// stopping, before Install waits for it to load the new service definition
+	// (macOS only). limit is the time after which launchd kills the daemon, and
+	// zero when launchd does not report it.
+	OnUnloadWait func(limit time.Duration)
 }
 
 // InstallResult is the OS-agnostic outcome of a successful Install.
@@ -249,6 +256,7 @@ func installDarwin(opts InstallOptions, priority ProcessPriority, source Process
 		ProcessPriority: priority,
 		SkipLaunchctl:   opts.SkipServiceManager,
 		ConfigPath:      opts.ConfigPath,
+		OnUnloadWait:    opts.OnUnloadWait,
 	})
 	if err != nil {
 		return InstallResult{}, err

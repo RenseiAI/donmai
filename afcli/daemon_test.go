@@ -619,6 +619,50 @@ func TestDaemonInstallKeepsProcessPriorityWhenFlagOmitted(t *testing.T) {
 	}
 }
 
+// TestDaemonInstallReportsUnloadWait pins what an operator sees on macOS while
+// install waits for the running daemon to stop, and when the new service cannot
+// be loaded. A launchctl script on PATH stands in for the service manager.
+func TestDaemonInstallReportsUnloadWait(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("launchd is macOS only")
+	}
+	hostBin := isolatedHostBin(t)
+	stubDir := t.TempDir()
+	// print finds the old job until bootout by path, which blocks on a real
+	// launchd until the old process has ended; bootstrap always fails.
+	script := `#!/bin/sh
+dir="${0%/*}"
+case "$1" in
+print)
+  [ -e "$dir/gone" ] && exit 113
+  [ -e "$dir/stopping" ] && : >"$dir/gone"
+  printf '\texit timeout = 60\n' ;;
+bootout) : >"$dir/stopping"; [ $# -eq 3 ] && : >"$dir/gone"; exit 0 ;;
+bootstrap) echo "Bootstrap failed: 125: stub"; exit 125 ;;
+esac
+`
+	if err := testexec.WriteFile(filepath.Join(stubDir, "launchctl"), []byte(script), 0o755); err != nil { //nolint:gosec // test fixture must be executable
+		t.Fatalf("write launchctl stub: %v", err)
+	}
+	t.Setenv("PATH", stubDir)
+
+	cmd := newDaemonInstallCmd("donmai")
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"--bin-path", hostBin})
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "is not loaded") || !strings.Contains(err.Error(), "launchctl bootstrap gui/") {
+		t.Errorf("error = %v, want it to say the service is not loaded and how to load it", err)
+	}
+	if want := "Waiting for the running daemon to stop (launchd allows 1m0s)."; strings.Count(stderr.String(), want) != 1 {
+		t.Errorf("stderr must say %q once:\n%s", want, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "Service registered") {
+		t.Errorf("a failed install must not report a registered service:\n%s", stdout.String())
+	}
+}
+
 func TestDaemonInstallRejectsInvalidProcessPriority(t *testing.T) {
 	for _, value := range []string{"faster", "utility"} {
 		t.Run(value, func(t *testing.T) {
