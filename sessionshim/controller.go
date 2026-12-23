@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -366,6 +367,11 @@ type Controller struct {
 	// answers that never came is a leak, and the oldest one is the one least
 	// likely to still be in flight.
 	pendingReceipts []heartbeatCorrelation
+	// sentHeartbeats records, oldest first, the heartbeats this controller sent,
+	// answered or not. A heartbeat that is sent again after a slow answer is
+	// answered twice; this is what tells the second answer from a receipt for
+	// something that was never sent. Bounded by controllerSentHeartbeatLimit.
+	sentHeartbeats []heartbeatCorrelation
 }
 
 // heartbeatCorrelation is the exact pair a persistence receipt must echo. The
@@ -378,6 +384,12 @@ type heartbeatCorrelation struct {
 
 // controllerPendingReceiptLimit bounds the outstanding-receipt ledger.
 const controllerPendingReceiptLimit = 8
+
+// controllerSentHeartbeatLimit bounds the sent-heartbeat ledger. The shim answers
+// in order, so a repeated answer can only be overtaken by what was sent between
+// the two copies: at most one heartbeat per heartbeatReceiptWaitBound while the
+// receiver does not answer, which makes this more than twenty minutes.
+const controllerSentHeartbeatLimit = 256
 
 type heartbeatCall struct {
 	expected shimwire.HeartbeatMsg
@@ -1201,6 +1213,7 @@ func (c *Controller) Heartbeat(ackedSeq uint64) error {
 	// would let the answer be swallowed as a late receipt while the live call
 	// waited out its bound for a reply that already arrived.
 	c.consumePendingHeartbeatReceiptLocked(heartbeat)
+	c.noteSentHeartbeatLocked(heartbeat)
 	c.heartbeatMu.Unlock()
 	if err := c.w.WriteVersion(c.selected, shimwire.TypeHeartbeat, body); err != nil {
 		c.clearHeartbeatCall(call)
@@ -1230,6 +1243,24 @@ func (c *Controller) Heartbeat(ackedSeq uint64) error {
 		c.clearHeartbeatCall(call)
 		return io.EOF
 	}
+}
+
+// noteSentHeartbeatLocked adds sent to the ledger, once. c.heartbeatMu must be
+// held.
+func (c *Controller) noteSentHeartbeatLocked(sent shimwire.HeartbeatMsg) {
+	if c.sentHeartbeatLocked(sent) {
+		return
+	}
+	c.sentHeartbeats = append(c.sentHeartbeats, heartbeatCorrelation{generation: sent.Generation, ackedSeq: sent.AckedSeq})
+	if excess := len(c.sentHeartbeats) - controllerSentHeartbeatLimit; excess > 0 {
+		c.sentHeartbeats = slices.Delete(c.sentHeartbeats, 0, excess)
+	}
+}
+
+// sentHeartbeatLocked reports whether this controller sent the heartbeat that
+// receipt answers. c.heartbeatMu must be held.
+func (c *Controller) sentHeartbeatLocked(receipt shimwire.HeartbeatMsg) bool {
+	return slices.Contains(c.sentHeartbeats, heartbeatCorrelation{generation: receipt.Generation, ackedSeq: receipt.AckedSeq})
 }
 
 // rememberPendingHeartbeatReceipt records one outstanding correlation so a late
@@ -1850,13 +1881,21 @@ func (c *Controller) acceptHeartbeatReceipt(receipt shimwire.HeartbeatMsg) error
 		return nil
 	}
 	call := c.heartbeatCall
+	matched := call != nil && receipt.Generation == call.expected.Generation &&
+		receipt.AckedSeq == call.expected.AckedSeq && receipt.Phase.Known()
+	if !matched && receipt.Phase.Known() && c.sentHeartbeatLocked(receipt) {
+		// Another answer to a heartbeat that was sent more than once and already
+		// has one. It says nothing new, and a waiting call keeps waiting for its
+		// own. (The request carries no phase, so only a known one can be asked
+		// of the receipt.)
+		c.heartbeatMu.Unlock()
+		return nil
+	}
 	if call == nil {
 		c.heartbeatMu.Unlock()
 		return errors.New("sessionshim: unsolicited selected-v3 heartbeat receipt")
 	}
 	c.heartbeatCall = nil
-	matched := receipt.Generation == call.expected.Generation &&
-		receipt.AckedSeq == call.expected.AckedSeq && receipt.Phase.Known()
 	if matched {
 		c.prunePendingReceiptsLocked(receipt)
 	}
