@@ -224,6 +224,21 @@ func TestOrphanKeepaliveIsRefusedOutsideAnArmedDeadline(t *testing.T) {
 	}
 }
 
+// answeredKeepAlive repeats a keepalive for up to a minute while the shim gives no
+// answer. The shim writes its registry record before it answers and has three
+// seconds for both, which a busy machine can use up. Any answer, a refusal
+// included, ends it.
+func answeredKeepAlive(record Record, opts KeepAliveOptions) error {
+	giveUp := time.Now().Add(time.Minute)
+	for {
+		_, err := KeepAlive(context.Background(), record, opts)
+		if !errors.Is(err, ErrKeepAliveUnobservable) || time.Now().After(giveUp) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestOrphanKeepaliveRefusesAnotherIncarnation pins the identity check. A
 // keepalive that landed on a different incarnation than the one being
 // re-adopted would extend the wrong lineage's clock, which is the one way this
@@ -235,7 +250,7 @@ func TestOrphanKeepaliveRefusesAnotherIncarnation(t *testing.T) {
 	t.Parallel()
 	reg, shim, id, ctrl := startKeepaliveShim(t, time.Hour)
 	_ = ctrl.Close()
-	waitForPhase(t, shim, shimwire.PhaseOrphaned, 2*time.Second)
+	waitForPhase(t, shim, shimwire.PhaseOrphaned, time.Minute)
 
 	record, err := reg.Get(id)
 	if err != nil {
@@ -248,11 +263,11 @@ func TestOrphanKeepaliveRefusesAnotherIncarnation(t *testing.T) {
 		{name: "another shim id", opts: KeepAliveOptions{ExpectedShimID: record.ShimID + "-other"}},
 		{name: "another process epoch", opts: KeepAliveOptions{ExpectedProcessEpoch: record.ProcessEpoch + 1}},
 	} {
-		if _, err := KeepAlive(context.Background(), record, tc.opts); !errors.Is(err, ErrKeepAliveRefused) {
+		if err := answeredKeepAlive(record, tc.opts); !errors.Is(err, ErrKeepAliveRefused) {
 			t.Errorf("%s: KeepAlive = %v, want ErrKeepAliveRefused", tc.name, err)
 		}
 	}
-	if _, err := KeepAlive(context.Background(), record, KeepAliveOptions{
+	if err := answeredKeepAlive(record, KeepAliveOptions{
 		ExpectedShimID: record.ShimID, ExpectedProcessEpoch: record.ProcessEpoch,
 	}); err != nil {
 		t.Fatalf("KeepAlive on the matching incarnation = %v, want it honoured", err)
