@@ -318,6 +318,11 @@ type PollWorkItem struct {
 	// Mode / InitialPrompt / MemoryBlock).
 	RecordingEnabled *bool `json:"recordingEnabled,omitempty"`
 
+	// Attendance says whether a person can answer the terminal of a
+	// mode:"interactive" session. Absent and unknown values mean attended
+	// (see agent.Attendance). Opaque forwarder only.
+	Attendance agent.Attendance `json:"attendance,omitempty"`
+
 	// TerminalWorkareaLease is the optional provider-neutral request to retain a
 	// successful terminal workarea until semantic acknowledgement or bounded
 	// expiry. Nil preserves the legacy immediate-teardown behavior.
@@ -1924,6 +1929,7 @@ func PollItemToSessionDetail(item PollWorkItem, projects []ProjectConfig, platfo
 		Mode:                    item.Mode,
 		InitialPrompt:           item.InitialPrompt,
 		RecordingEnabled:        item.RecordingEnabled,
+		Attendance:              item.Attendance,
 		TerminalWorkareaLease:   item.TerminalWorkareaLease,
 		InterviewBudget:         item.InterviewBudget,
 		InterviewDefinition:     item.InterviewDefinition,

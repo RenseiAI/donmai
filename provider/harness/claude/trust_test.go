@@ -376,6 +376,30 @@ func TestSeedWorkspaceTrust_KeepsARecordItCannotChange(t *testing.T) {
 	}
 }
 
+// TestSeedWorkspaceTrust_DoesNotRelyOnABusyRecord: whoever holds the lock may be
+// about to remove an entry that is there now, so it does not count.
+func TestSeedWorkspaceTrust_DoesNotRelyOnABusyRecord(t *testing.T) {
+	t.Parallel()
+	home, workdir := t.TempDir(), t.TempDir()
+	path := filepath.Join(home, claudeTrustFileName)
+	projects := map[string]any{}
+	for _, dir := range trustBoundaryDirs(agent.Spec{Cwd: workdir}) {
+		projects[dir] = map[string]any{claudeTrustAcceptedKey: true}
+	}
+	writeTrustRecord(t, path, projects)
+	synctest.Test(t, func(t *testing.T) {
+		release, err := lockTrustRecord(t.Context(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		spec := agent.Spec{Cwd: workdir, Env: map[string]string{claudeConfigDirEnv: home}, Interactive: &agent.InteractiveSpec{}, Attendance: agent.AttendanceUnattended}
+		if seed, err := seedWorkspaceTrust(t.Context(), spec); seed != nil || !errors.Is(err, agent.ErrWorkspaceTrustNotRecorded) {
+			t.Errorf("seed = %+v, %v; want a refusal", seed, err)
+		}
+	})
+}
+
 // breakTrustRecord makes every write of the trust record fail with the
 // returned error, and collects what is logged.
 func breakTrustRecord(t *testing.T) (*bytes.Buffer, error) {
@@ -392,21 +416,24 @@ func breakTrustRecord(t *testing.T) (*bytes.Buffer, error) {
 	return &logged, broken
 }
 
-// TestSpawnInteractive_HeadlessNeedsItsTrustEntry: a headless session whose
-// trust entry cannot be written is not started, the error says why, a warning
-// is logged and no file stays behind. A cancelled start, headless or not, does
-// not wait for the lock.
-func TestSpawnInteractive_HeadlessNeedsItsTrustEntry(t *testing.T) {
+// TestSpawnInteractive_UnansweredNeedsItsTrustEntry: a headless or unattended
+// session whose trust entry cannot be written is not started, the error says
+// why, a warning is logged and no file stays behind. A cancelled start,
+// attended or not, does not wait for the lock.
+func TestSpawnInteractive_UnansweredNeedsItsTrustEntry(t *testing.T) {
 	logged, broken := breakTrustRecord(t)
 	for name, tc := range map[string]struct {
 		cancelAfter, wantAfter time.Duration
 		freeLock               bool
 		mode                   agent.PromptSessionMode
+		attendance             agent.Attendance
 		wantErr                error
 		wantRefused            bool
 	}{
 		"busy lock":                {cancelAfter: time.Hour, wantAfter: trustSeedWait, mode: agent.PromptModeAutonomous, wantErr: context.DeadlineExceeded, wantRefused: true},
 		"failed write":             {cancelAfter: time.Hour, freeLock: true, mode: agent.PromptModeAutonomous, wantErr: broken, wantRefused: true},
+		"unattended, busy lock":    {cancelAfter: time.Hour, wantAfter: trustSeedWait, mode: agent.PromptModeHumanControlled, attendance: agent.AttendanceUnattended, wantErr: context.DeadlineExceeded, wantRefused: true},
+		"unattended, failed write": {cancelAfter: time.Hour, freeLock: true, attendance: agent.AttendanceUnattended, wantErr: broken, wantRefused: true},
 		"cancelled start":          {cancelAfter: 3 * time.Second, wantAfter: 3 * time.Second, mode: agent.PromptModeAutonomous, wantErr: context.Canceled},
 		"cancelled attended start": {cancelAfter: 3 * time.Second, wantAfter: 3 * time.Second, mode: agent.PromptModeHumanControlled, wantErr: context.Canceled},
 	} {
@@ -431,7 +458,7 @@ func TestSpawnInteractive_HeadlessNeedsItsTrustEntry(t *testing.T) {
 				start := time.Now()
 				h, err := p.Spawn(ctx, agent.Spec{
 					Cwd: workdir, Env: map[string]string{claudeConfigDirEnv: home},
-					PromptMode:  tc.mode,
+					PromptMode: tc.mode, Attendance: tc.attendance,
 					Interactive: &agent.InteractiveSpec{Cols: 80, Rows: 24},
 					MCPServers:  []agent.MCPServerConfig{{Name: "test", Command: "/bin/true"}},
 				})
@@ -453,7 +480,7 @@ func TestSpawnInteractive_HeadlessNeedsItsTrustEntry(t *testing.T) {
 			if left, err := os.ReadDir(temp); err != nil || len(left) != 0 {
 				t.Errorf("the refused start left %v, %v", left, err)
 			}
-			if got := strings.Contains(logged.String(), "headless session is not started"); got != tc.wantRefused {
+			if got := strings.Contains(logged.String(), "the session is not started"); got != tc.wantRefused {
 				t.Errorf("warning logged = %v, want %v; log: %s", got, tc.wantRefused, logged.String())
 			}
 		})
@@ -462,13 +489,17 @@ func TestSpawnInteractive_HeadlessNeedsItsTrustEntry(t *testing.T) {
 
 // TestSpawnInteractive_AttendedStartsWithoutItsTrustEntry: a session that a
 // person can answer starts although its trust entry cannot be written, and a
-// warning is logged. Autonomous alone does not make it headless.
+// warning is logged. Autonomous alone does not make it headless, and neither a
+// missing nor an unknown attendance makes it unattended.
 func TestSpawnInteractive_AttendedStartsWithoutItsTrustEntry(t *testing.T) {
 	logged, _ := breakTrustRecord(t)
 	const warning = "the session may wait at the trust question"
 	for name, spec := range map[string]agent.Spec{
-		"human controlled":              {PromptMode: agent.PromptModeHumanControlled},
-		"no mode, marked as autonomous": {Autonomous: true},
+		"human controlled, no attendance": {PromptMode: agent.PromptModeHumanControlled},
+		"no mode, marked as autonomous":   {Autonomous: true},
+		"attended":                        {PromptMode: agent.PromptModeHumanControlled, Attendance: agent.AttendanceAttended},
+		"unknown attendance":              {PromptMode: agent.PromptModeHumanControlled, Attendance: "sometimes"},
+		"attendance in the wrong case":    {PromptMode: agent.PromptModeHumanControlled, Attendance: "Unattended"},
 	} {
 		spec.Env = map[string]string{claudeConfigDirEnv: t.TempDir()}
 		spec.Cwd = t.TempDir()

@@ -625,6 +625,12 @@ type Spec struct {
 	// every existing producer.
 	Interactive *InteractiveSpec `json:"interactive,omitempty"`
 
+	// Attendance says whether a person can answer the session's terminal.
+	// Only AttendanceUnattended changes anything: a provider then fails a
+	// spawn that would stop at a question instead of starting it. It does
+	// not select a prompt mode, a permission or a tool.
+	Attendance Attendance `json:"attendance,omitempty"`
+
 	// RequiresLiveNotice declares that this session must be REACHABLE while
 	// it runs: something upstream holds a handle to it and may need to
 	// deliver a message into the live session (peer coordination, an operator

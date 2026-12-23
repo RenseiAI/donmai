@@ -2101,6 +2101,7 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 			Mode:                 d.Mode,
 			InitialPrompt:        d.InitialPrompt,
 			RecordingEnabled:     d.RecordingEnabled,
+			Attendance:           d.Attendance,
 			InterviewDefinition:  d.InterviewDefinition,
 			Traceparent:          d.Traceparent,
 			Tracestate:           d.Tracestate,

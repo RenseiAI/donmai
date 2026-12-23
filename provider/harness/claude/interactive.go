@@ -49,8 +49,8 @@ func (p *Provider) spawnInteractive(ctx context.Context, spec agent.Spec) (agent
 	// there is no flag that skips it — pre-seeding the record is the only
 	// unattended path. Seed exactly the platform-authorized boundary
 	// (the session cwd plus its declared mutable paths, resolved) before
-	// the child starts. A seed that cannot be written fails the spawn of a
-	// headless run only; a person can answer the modal. The seed record is
+	// the child starts. A seed that cannot be written fails the spawn only
+	// when nobody can answer the modal. The seed record is
 	// kept so the session-end cleanup removes exactly these entries and
 	// leaves pre-existing trust untouched (see removeSeededTrust).
 	seed, err := seedWorkspaceTrust(ctx, spec)

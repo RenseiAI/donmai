@@ -38,9 +38,9 @@ import (
 // caller-supplied extras, never parents, never siblings.
 //
 // A seed that cannot be written is always logged. A person at the terminal
-// can answer the modal, so their session starts anyway. A headless session
-// would hang there unnoticed, so its spawn fails: that is reported and can be
-// tried again.
+// can answer the modal, so their session starts anyway. A headless or
+// unattended session would hang there unnoticed, so its spawn fails: that is
+// reported and can be tried again.
 
 // seededTrust records what one seedWorkspaceTrust call changed, so the
 // session-end cleanup can undo exactly that and nothing else. A directory
@@ -80,11 +80,8 @@ type seededTrust struct {
 //
 // It waits up to trustSeedWait for a busy lock, or until ctx ends. An error
 // means that the caller must not start the session: ctx ended, or the entry
-// could not be written and the spec marks a headless run, which nobody can
-// help past the modal. Any other session without its entry is only logged.
-//
-// The mark is the prompt mode. Spec.Autonomous cannot serve: callers also set
-// it for interactive sessions.
+// could not be written and nobody can help the session past the modal. Any
+// other session without its entry is only logged.
 func seedWorkspaceTrust(ctx context.Context, spec agent.Spec) (*seededTrust, error) {
 	cwdDirs := trustBoundaryDirs(agent.Spec{Cwd: spec.Cwd})
 	if len(cwdDirs) == 0 {
@@ -113,11 +110,11 @@ func seedWorkspaceTrust(ctx context.Context, spec agent.Spec) (*seededTrust, err
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		if agent.PromptModeForSpec(spec) != agent.PromptModeAutonomous {
+		if !nobodyCanAnswer(spec) {
 			warnTrustNotSeeded(spec, err.Error())
 			return nil, nil
 		}
-		slog.Warn("claude: workspace trust not recorded; the headless session is not started, because nobody could answer the trust question",
+		slog.Warn("claude: workspace trust not recorded; the session is not started, because nobody could answer the trust question",
 			"sessionId", spec.SessionID, "cwd", spec.Cwd, "reason", err)
 		return nil, fmt.Errorf("%w: %w", agent.ErrWorkspaceTrustNotRecorded, err)
 	}
@@ -127,6 +124,14 @@ func seedWorkspaceTrust(ctx context.Context, spec agent.Spec) (*seededTrust, err
 	seed.session = trustLedgerOwner(spec)
 	recordSeededTrustLedger(seedCtx, seed)
 	return seed, nil
+}
+
+// nobodyCanAnswer reports whether the spec marks a session without a person at
+// its terminal: a headless prompt mode, or a terminal session that is marked as
+// unattended. Spec.Autonomous cannot serve: callers also set it for interactive
+// sessions that a person uses.
+func nobodyCanAnswer(spec agent.Spec) bool {
+	return agent.PromptModeForSpec(spec) == agent.PromptModeAutonomous || spec.Attendance == agent.AttendanceUnattended
 }
 
 func warnTrustNotSeeded(spec agent.Spec, reason string) {
