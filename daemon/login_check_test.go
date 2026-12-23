@@ -23,6 +23,9 @@ type fakeLogin struct {
 	mu     sync.Mutex
 	hang   bool // never answer
 	refuse bool // answer with a rejected login
+	// absent is what a Codex read reports when no provider was started
+	// because the login has no login file.
+	absent *providercodex.QuotaAndPrograms
 	takes  time.Duration
 	// hangHomes are declared homes whose reads never answer.
 	hangHomes map[string]bool
@@ -83,6 +86,15 @@ func (f *fakeLogin) limits(ctx context.Context, home string) agent.UsageLimits {
 }
 
 func (f *fakeLogin) codex(ctx context.Context, home string) providercodex.QuotaAndPrograms {
+	f.mu.Lock()
+	absent := f.absent
+	if absent != nil {
+		f.reads.starts = append(f.reads.starts, time.Now())
+	}
+	f.mu.Unlock()
+	if absent != nil {
+		return *absent
+	}
 	return providercodex.QuotaAndPrograms{AccountID: "acct-codex", Plan: "plus", Limits: f.limits(ctx, home)}
 }
 
@@ -262,41 +274,182 @@ func TestLoginCheck_SlowProviderDelaysNothingElse(t *testing.T) {
 	})
 }
 
-// TestLoginCheck_NeverOverlaps: a scan that finds the periodic check of the
-// same login running waits for it, then reads afresh; behind a check that
-// got no answer it starts nothing more.
-func TestLoginCheck_NeverOverlaps(t *testing.T) {
+// TestLoginCheck_ScanTakesTheRunningCheck: a scan that finds the periodic
+// check of the same login running starts none of its own and is answered by
+// that check's result, however little of the scan's limit is left.
+func TestLoginCheck_ScanTakesTheRunningCheck(t *testing.T) {
 	isolateLoginHomes(t)
-	codexSlot := codexScanSlot{isDefault: true}
+	slot := buildCodexScanPlan(nil)[0]
 	for _, tc := range []struct {
-		name   string
-		login  *fakeLogin
-		scanAt time.Duration
-		want   int
+		name  string
+		login *fakeLogin
+		took  time.Duration
+		want  string // the verdict's time, counted from the start
 	}{
-		{"answered", &fakeLogin{takes: 5 * time.Second}, 2 * time.Second, 2},
-		{"unanswered", &fakeLogin{hang: true}, quotaProbeTimeout - 10*time.Second, 1},
+		{"answered", &fakeLogin{takes: 30 * time.Second}, 30 * time.Second, "1s"},
+		{"unanswered", &fakeLogin{hang: true}, quotaProbeTimeout, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				q := &quotaState{}
+				q, start := &quotaState{}, time.Now()
 				poller := newQuotaPoller(q, map[string]quotaProbeFunc{agent.UsageHarnessCodex: tc.login.probe(agent.UsageHarnessCodex)})
 				poller.Start()
 				defer poller.Stop()
-				time.Sleep(tc.scanAt)
+				// The running check ends a second before the scan's limit.
+				time.Sleep(time.Second + tc.took - observationScanCheckTimeout + time.Second)
 				if tc.login.seen().running != 1 {
 					t.Fatal("no periodic check is running")
 				}
-				q.checkCodexSlot(t.Context(), tc.login.codex, codexSlot, scanLoginCheck)
-				reads := tc.login.seen()
-				if reads.most != 1 {
-					t.Errorf("%d checks of one login ran at once", reads.most)
+				q.checkCodexSlot(t.Context(), tc.login.codex, slot, scanLoginCheck)
+				if reads := tc.login.seen(); reads.most != 1 || len(reads.starts) != 1 || reads.running != 0 {
+					t.Errorf("%d checks started, %d at once, %d still running; want the running one alone, waited for", len(reads.starts), reads.most, reads.running)
 				}
-				if got := len(reads.starts); got != tc.want {
-					t.Errorf("%d checks started, want %d", got, tc.want)
+				attempt, ok := q.codexSlotAttempt(slot.key)
+				if !ok {
+					t.Fatal("the scan returned before the running check recorded its result")
+				}
+				got := ""
+				if attempt.auth != nil {
+					at, _ := parseQuotaInstant(attempt.auth.CheckedAt)
+					got = at.Sub(start).String()
+				}
+				if got != tc.want {
+					t.Errorf("verdict checked at %q, want %q", got, tc.want)
 				}
 			})
 		})
+	}
+}
+
+// TestLoginCheck_CancelledCheckAnswersNoOneElse: a scan that waited for a
+// check its caller cancelled runs its own.
+func TestLoginCheck_CancelledCheckAnswersNoOneElse(t *testing.T) {
+	isolateLoginHomes(t)
+	synctest.Test(t, func(t *testing.T) {
+		q, first, second := &quotaState{}, &fakeLogin{hang: true}, &fakeLogin{}
+		slot := codexScanSlot{isDefault: true}
+		ctx, cancel := context.WithCancel(t.Context())
+		go q.checkCodexSlot(ctx, first.codex, slot, scanLoginCheck)
+		synctest.Wait()
+		time.AfterFunc(5*time.Second, cancel)
+		q.checkCodexSlot(t.Context(), second.codex, slot, scanLoginCheck)
+		if got := len(second.seen().starts); got != 1 {
+			t.Errorf("%d checks started after the cancelled one, want 1", got)
+		}
+	})
+}
+
+// TestLoginCheck_MissedScanKeepsAFreshVerdict: a scan's check that gets no
+// answer leaves a declared home's fresh result alone and brings the next
+// periodic check forward; a result too old to count is replaced.
+func TestLoginCheck_MissedScanKeepsAFreshVerdict(t *testing.T) {
+	isolateLoginHomes(t)
+	for _, slot := range []codexScanSlot{{isDefault: true}, {key: "/declared", dir: "/declared"}} {
+		synctest.Test(t, func(t *testing.T) {
+			q, login := &quotaState{}, &fakeLogin{}
+			scan := func() codexSlotAttempt {
+				q.checkCodexSlot(t.Context(), login.codex, slot, scanLoginCheck)
+				attempt, _ := q.codexSlotAttempt(slot.key)
+				return attempt
+			}
+			answered := scan()
+			if answered.auth == nil || !answered.auth.OK || len(answered.limits.Windows) == 0 {
+				t.Fatalf("first scan = %+v, want a verified login", answered)
+			}
+			login.set(func() { login.hang = true })
+			time.Sleep(quotaConsumerFreshnessTTL - time.Second)
+			missedAt := time.Now()
+			if got := scan(); got.auth == nil || *got.auth != *answered.auth || len(got.limits.Windows) != len(answered.limits.Windows) {
+				t.Errorf("home %q after a missed scan = %+v, want %+v", slot.key, got, answered)
+			}
+			key := loginKey{agent.UsageHarnessCodex, slot.key}
+			q.mu.Lock()
+			next := q.logins[key].next()
+			q.mu.Unlock()
+			if want := missedAt.Add(loginRetryInterval); !next.Equal(want) {
+				t.Errorf("home %q: next check at %v, want %v", slot.key, next, want)
+			}
+			if got := scan(); got.auth != nil || got.limits.Unavailable == nil {
+				t.Errorf("home %q: a missed scan kept a stale result: %+v", slot.key, got)
+			}
+		})
+	}
+}
+
+// TestLoginCheck_MissingLoginIsLoggedOnce: a login without a login file is
+// checked at the normal interval and logged once until it changes, never as
+// a check that got no answer.
+func TestLoginCheck_MissingLoginIsLoggedOnce(t *testing.T) {
+	isolateLoginHomes(t)
+	lines := captureLoginLog(t)
+	notLoggedIn := agent.MakeUnavailableUsageLimits("", agent.UsageUnavailableProbeFailed, providercodex.NotLoggedInMessage)
+	notLoggedIn.Unavailable.Answered = true
+	for name, limits := range map[string]agent.UsageLimits{
+		"no login file": notLoggedIn,
+		"no home":       agent.MakeUnavailableUsageLimits("", agent.UsageUnavailableProbeFailed, "no answer"),
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			before := len(lines())
+			absent := &providercodex.QuotaAndPrograms{Limits: limits, LoginMissing: true}
+			q, login, start := &quotaState{}, &fakeLogin{absent: absent}, time.Now()
+			poller := newQuotaPoller(q, map[string]quotaProbeFunc{agent.UsageHarnessCodex: login.probe(agent.UsageHarnessCodex)})
+			poller.Start()
+			defer poller.Stop()
+			wantLines := func(n int, when string) {
+				t.Helper()
+				got := lines()[before:]
+				if len(got) != n {
+					t.Fatalf("%s: log %s = %q, want %d lines", name, when, got, n)
+				}
+				for _, line := range got {
+					if !strings.Contains(line, "found no login") || !strings.Contains(line, "harness=codex") {
+						t.Errorf("%s: log line %q does not say that codex has no login", name, line)
+					}
+				}
+			}
+			time.Sleep(12 * time.Minute)
+			if got, want := login.startsAfter(start), []time.Duration{time.Second, 5*time.Minute + time.Second, 10*time.Minute + time.Second}; !slices.Equal(got, want) {
+				t.Errorf("%s: checks started at %v, want %v", name, got, want)
+			}
+			if got := q.snapshot(); len(got) != 0 {
+				t.Errorf("%s: snapshot = %+v, want no entry for a login never seen", name, got)
+			}
+			wantLines(1, "while the login is missing")
+			login.set(func() { login.absent = nil })
+			time.Sleep(5 * time.Minute)
+			wantLines(1, "after the login appeared")
+			login.set(func() { login.absent = absent })
+			time.Sleep(10 * time.Minute)
+			wantLines(2, "after it went missing again")
+		})
+	}
+}
+
+// TestLoginCheck_MissingClaudeHomeIsNoMissedAnswer: a declared Claude home
+// that does not exist starts no quick retries and is logged once.
+func TestLoginCheck_MissingClaudeHomeIsNoMissedAnswer(t *testing.T) {
+	isolateLoginHomes(t)
+	lines := captureLoginLog(t)
+	home := normalizeProbeHome(t.TempDir()) + "/gone"
+	synctest.Test(t, func(t *testing.T) {
+		q, login := &quotaState{}, &fakeLogin{}
+		read := func(ctx context.Context, dir string) (string, agent.UsageLimits) {
+			if dir == home {
+				login.set(func() { login.reads.homes = append(login.reads.homes, dir) })
+				return "", agent.MakeUnavailableUsageLimits("", agent.UsageUnavailableProbeFailed, "no answer")
+			}
+			return login.claude(ctx, "")
+		}
+		poller := newQuotaPoller(q, map[string]quotaProbeFunc{agent.UsageHarnessClaude: claudeQuotaProbe(read, []string{home}, periodicLoginCheck)})
+		poller.Start()
+		defer poller.Stop()
+		time.Sleep(7 * time.Minute)
+		if got, want := login.seen().homes, []string{"", home, "", home}; !slices.Equal(got, want) {
+			t.Errorf("checked homes %q, want %q", got, want)
+		}
+	})
+	if got := lines(); len(got) != 1 || !strings.Contains(got[0], "found no login") {
+		t.Errorf("log = %q, want one line saying that there is no login", got)
 	}
 }
 

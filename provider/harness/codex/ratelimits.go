@@ -552,7 +552,16 @@ type QuotaAndPrograms struct {
 	Plan      string
 	Limits    agent.UsageLimits
 	Programs  []AccessProgramGroup
+	// LoginMissing is true when the selected login has no login file, so
+	// no app-server was started. Limits then says not logged in, except
+	// for a selected home that does not exist at all: that is no verdict
+	// about its login, and Limits stays unanswered.
+	LoginMissing bool
 }
+
+// NotLoggedInMessage is the bounded reason a quota read reports for a
+// login without a login file.
+const NotLoggedInMessage = "Codex is not logged in; run codex login."
 
 // ProbeQuotaForLogin reads quota for exactly one login through a probe-owned
 // app-server, bound by the caller's deadline from construction through
@@ -593,6 +602,11 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 	fail := func() QuotaAndPrograms {
 		return QuotaAndPrograms{AccountID: "", Plan: "", Limits: agent.MakeUnavailableUsageLimits(agent.ISOTime(time.Now()), agent.UsageUnavailableProbeFailed, "Codex did not answer the usage request.")}
 	}
+	notLoggedIn := func() QuotaAndPrograms {
+		out := agent.MakeUnavailableUsageLimits(agent.ISOTime(time.Now()), agent.UsageUnavailableProbeFailed, NotLoggedInMessage)
+		out.Unavailable.Answered = true
+		return QuotaAndPrograms{Limits: out, LoginMissing: true}
+	}
 	if ctx == nil || ctx.Err() != nil {
 		return fail()
 	}
@@ -612,9 +626,13 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 		// the default: a valid explicit login must not depend on it.
 		resolved, err := explicitHostSessionAuthFile(sourceHome)
 		if err != nil {
-			return fail()
+			res := fail()
+			res.LoginMissing = errors.Is(err, os.ErrNotExist)
+			return res
 		}
-		if _, err := os.Lstat(resolved); err != nil {
+		if _, err := os.Lstat(resolved); errors.Is(err, os.ErrNotExist) {
+			return notLoggedIn()
+		} else if err != nil {
 			return fail()
 		}
 		hostAuthFile = resolved
@@ -623,6 +641,9 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 		resolved, err := resolveHostSessionAuthFile()
 		if err != nil {
 			return fail()
+		}
+		if _, err := os.Lstat(resolved); errors.Is(err, os.ErrNotExist) {
+			return notLoggedIn()
 		}
 		hostAuthFile = resolved
 	}

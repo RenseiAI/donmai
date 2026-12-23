@@ -31,6 +31,10 @@ type loginKey struct{ harness, home string }
 type loginClock struct {
 	at     time.Time
 	misses int
+	// answeredAt is when the latest answered check started.
+	answeredAt time.Time
+	// missing is set while the login has nothing to check.
+	missing bool
 }
 
 // next is when the login's next check is due; zero when it was never
@@ -57,9 +61,12 @@ func loginCheckAnswered(probed *agent.UsageLimits) bool {
 // noteLoginCheck advances the login's clock past the check that started at
 // at. The caller holds q.mu.
 func (q *quotaState) noteLoginCheck(key loginKey, probed *agent.UsageLimits, at time.Time) {
-	clock := loginClock{at: at}
-	if !loginCheckAnswered(probed) {
-		clock.misses = q.logins[key].misses + 1
+	clock := q.logins[key]
+	clock.at = at
+	if loginCheckAnswered(probed) {
+		clock.misses, clock.answeredAt = 0, at
+	} else {
+		clock.misses++
 	}
 	if q.logins == nil {
 		q.logins = make(map[loginKey]loginClock)
@@ -112,12 +119,25 @@ var (
 	scanLoginCheck     = loginCheckRun{limit: observationScanCheckTimeout}
 )
 
+// loginCheckResult is what one login check read.
+type loginCheckResult struct {
+	limits agent.UsageLimits
+	// missing is true when there is no login to check, so no provider
+	// process was started.
+	missing bool
+	// record publishes the result under the time the check started.
+	record func(at time.Time)
+}
+
 // runLoginCheck runs one check of the login and records its outcome under
 // the time it started. Checks of one login never overlap: a check that finds
-// one running waits for it first. check returns how to record what it read;
-// a check its caller cancelled is not recorded, because it says nothing
-// about the login. A check that got no answer is logged.
-func (q *quotaState) runLoginCheck(ctx context.Context, key loginKey, run loginCheckRun, check func(context.Context) (record func(at time.Time))) {
+// one running takes that one's result instead (claimLoginCheck). A check its
+// caller cancelled is not recorded, because it says nothing about the login.
+//
+// A scan's check that got no answer never replaces the result of a recent
+// answer: it only moves the login's clock, so the periodic check, which has
+// the longer limit, tries the login again soon.
+func (q *quotaState) runLoginCheck(ctx context.Context, key loginKey, run loginCheckRun, check func(context.Context) loginCheckResult) {
 	ctx, cancel := context.WithTimeout(ctx, run.limit)
 	defer cancel()
 	release, ok := q.claimLoginCheck(ctx, key, run.dueOnly)
@@ -126,25 +146,67 @@ func (q *quotaState) runLoginCheck(ctx context.Context, key loginKey, run loginC
 	}
 	defer release()
 	at := time.Now()
-	record := check(ctx)
+	result := check(ctx)
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return
 	}
-	record(at)
+	missed := !result.missing && !loginCheckAnswered(&result.limits)
+	if missed && !run.dueOnly && q.loginAnsweredRecently(key, at) {
+		q.mu.Lock()
+		q.noteLoginCheck(key, &result.limits, at)
+		q.mu.Unlock()
+	} else {
+		result.record(at)
+	}
+	q.noteLoginMissing(key, result.missing)
 	q.logUnansweredCheck(key, at)
 }
 
-// claimLoginCheck reserves the login for one check. It waits for a running
-// check to end and reports false when no check should run after all: ctx
-// ended, the login is not due, or the check it waited for got no answer, so
-// another one right behind it would not help.
+// loginAnsweredRecently reports whether the login's last answer is still
+// fresh for the quota consumer at now.
+func (q *quotaState) loginAnsweredRecently(key loginKey, now time.Time) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	answeredAt := q.logins[key].answeredAt
+	return !answeredAt.IsZero() && now.Sub(answeredAt) < quotaConsumerFreshnessTTL
+}
+
+// noteLoginMissing records whether the login has anything to check. A
+// missing login is no missed answer, so it starts no quick retries, and it
+// is logged once until it changes.
+func (q *quotaState) noteLoginMissing(key loginKey, missing bool) {
+	q.mu.Lock()
+	clock := q.logins[key]
+	first := missing && !clock.missing
+	clock.missing = missing
+	if missing {
+		clock.misses = 0
+	}
+	q.logins[key] = clock
+	q.mu.Unlock()
+	if !first {
+		return
+	}
+	attrs := []any{"harness", key.harness}
+	if key.home != "" {
+		attrs = append(attrs, "home", key.home)
+	}
+	slog.Warn("daemon: login check found no login; not logged again until that changes", attrs...)
+}
+
+// claimLoginCheck reserves the login for one check. When a check of the login
+// is running it waits for that one to end. It reports false when no check
+// should run: ctx ended, the login is not due, or the check it waited for
+// recorded a result, which then answers this caller too. A check that ended
+// without a result, because its own caller cancelled it, does not.
 func (q *quotaState) claimLoginCheck(ctx context.Context, key loginKey, dueOnly bool) (release func(), ok bool) {
-	missesBefore, waited := 0, false
+	var before time.Time
+	waited := false
 	for ctx.Err() == nil {
 		q.mu.Lock()
 		clock, running := q.logins[key], q.checking[key]
 		if running == nil {
-			if (dueOnly && time.Now().Before(clock.next())) || (waited && clock.misses > missesBefore) {
+			if (dueOnly && time.Now().Before(clock.next())) || (waited && !clock.at.Equal(before)) {
 				q.mu.Unlock()
 				return nil, false
 			}
@@ -162,7 +224,9 @@ func (q *quotaState) claimLoginCheck(ctx context.Context, key loginKey, dueOnly 
 			}, true
 		}
 		q.mu.Unlock()
-		missesBefore, waited = clock.misses, true
+		if !waited {
+			before, waited = clock.at, true
+		}
 		select {
 		case <-running:
 		case <-ctx.Done():
