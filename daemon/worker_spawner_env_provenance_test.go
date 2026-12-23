@@ -126,6 +126,7 @@ func TestComposeEnv_StripsRunnerOnlyFromParentEnv(t *testing.T) {
 // An empty filtered environment must remain an explicit empty child env.
 // A nil exec.Cmd.Env would silently re-inherit the supervisor's control token.
 func TestComposeEnv_EmptyFilteredParentDoesNotReinherit(t *testing.T) {
+	t.Parallel()
 	const (
 		producer = "compose-env-empty-producer"
 		assert   = "compose-env-empty-assert"

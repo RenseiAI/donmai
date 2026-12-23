@@ -75,6 +75,7 @@ func TestApplyPendingMutationsSessionKillPrimary(t *testing.T) {
 }
 
 func TestApplySessionMutationsAlreadyDeadAndSignalFailure(t *testing.T) {
+	t.Parallel()
 	t.Run("already dead", func(t *testing.T) {
 		d, spawner := newSessionKillTestDaemon(t, []string{"/bin/sh", "-c", "exit 0"})
 		ended := sessionEnds(spawner)

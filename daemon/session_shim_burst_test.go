@@ -307,6 +307,7 @@ func TestStartupReadoptedSessionDrainsAheadOfItsDurableCursor(t *testing.T) {
 // through the same seam, so the test does not wait out the production ten
 // minutes.
 func TestBacklogBudgetOverrunFailsClosedHonestly(t *testing.T) {
+	t.Parallel()
 	var holding atomic.Bool
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -502,6 +503,7 @@ func TestConsumerDropReleasesShimOwnershipInsteadOfStrandingIt(t *testing.T) {
 // first assertion: the session is gone from the adopted set and sitting in
 // quarantine.
 func TestSlowDurableConsumerKeepsItsCarrierAndIsPublishedDegraded(t *testing.T) {
+	t.Parallel()
 	var holding atomic.Bool
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -610,6 +612,7 @@ func TestSlowDurableConsumerKeepsItsCarrierAndIsPublishedDegraded(t *testing.T) 
 // twice over: the reason becomes `socket_unreachable` and the detail becomes the
 // plain controller-lost one, because no re-adoption was ever attempted.
 func TestDropBoundReadoptsAndNeverPublishesSocketUnreachable(t *testing.T) {
+	t.Parallel()
 	var holding atomic.Bool
 	release := make(chan struct{})
 	var releaseOnce sync.Once

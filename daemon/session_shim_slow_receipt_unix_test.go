@@ -24,6 +24,7 @@ func shortOrphanDeadline(cfg *SessionShimConfig) { cfg.Orphan.Deadline = liveLos
 // heartbeat again, so the shim answers late and more than once. After more than
 // the orphan deadline of this, the session answers on its first connection.
 func TestSessionOutlivesSlowAndRepeatedReceipts(t *testing.T) {
+	t.Parallel()
 	const pause = 7 * time.Second // over the five seconds the daemon waits
 	f := newShimSpawnFixture(t, shortOrphanDeadline)
 	d := f.daemon

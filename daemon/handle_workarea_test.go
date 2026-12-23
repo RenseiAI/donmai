@@ -475,6 +475,7 @@ func TestHandleWorkareas_ConcurrentDiffAndRestore(t *testing.T) {
 // in flight, GET /api/daemon/workareas returns the live-pool member
 // in Active[] (in addition to any on-disk archives).
 func TestHandleWorkareas_List_IncludesSpawnerLivePool(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	worktreeRoot := t.TempDir()
 	writeFixtureArchive(t, root, fixtureArchive{id: "wa-archived"})

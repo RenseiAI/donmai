@@ -339,6 +339,7 @@ func TestArchiveQuiescence_MutationDuringCaptureFailsClosedRetainingSource(t *te
 // cannot fail on a correct implementation: the race only decides which
 // of the two outcomes each iteration sees.
 func TestArchiveCopy_TruncatingWriterReportsCopyChanged(t *testing.T) {
+	t.Parallel()
 	source := t.TempDir()
 	sourceRoot, err := os.OpenRoot(source)
 	if err != nil {

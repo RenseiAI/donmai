@@ -171,6 +171,7 @@ func TestFileExecutionPreflightStoreIsDurableAndAppendOnly(t *testing.T) {
 // error that wraps os.ErrExist. (The never-spawned replacement path is
 // covered by TestFileExecutionPreflightStorePersistReplacesOnlyUnspawnedReceipt.)
 func TestFileExecutionPreflightStorePersistIsIdempotentForIdenticalBytes(t *testing.T) {
+	t.Parallel()
 	const sessionID = "session-retry"
 	first := rawJSON(t, executioncell.HostAdaptationReceipt{
 		ContractVersion: executioncell.HostAdaptationContractVersion,
@@ -510,6 +511,7 @@ func readyRedeliveryDetail(t *testing.T, sessionID string) *SessionDetail {
 // refusal) must not wedge the session: the redelivery replaces the
 // never-spawned receipt and spawns. Afterwards the receipt is immutable.
 func TestRedeliveredSessionAfterPreSpawnFailureAccepts(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	const sessionID = "session-prespawn-redelivery"
 	if err := WriteConfig(filepath.Join(tmp, "daemon.yaml"), &Config{
