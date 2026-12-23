@@ -8,7 +8,9 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
-No unreleased changes.
+### Fixes
+
+- Prove that the processes of a Claude or Codex login check have ended by reading their process group from the kernel instead of starting `ps`, which on a busy machine could take longer than the whole check. The same applies to stopping a Codex app server. A group that is still exiting when it refuses a signal gets two seconds to end; one that cannot be read is still never taken as ended
 
 ## v0.73.40 — 2026-12-23
 

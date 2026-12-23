@@ -99,8 +99,8 @@ func TestCheckHostSessionLogin_OwnLimitIsUnfinished(t *testing.T) {
 	if !errors.Is(err, agent.ErrProbeUnfinished) || !errors.Is(err, agent.ErrProviderUnavailable) {
 		t.Fatalf("own-limit login error = %v, want unfinished and provider-unavailable", err)
 	}
-	if elapsed := time.Since(start); unfinishedByOwnLimit(t, err, hostLoginTimeout) && elapsed < hostLoginTimeout {
-		t.Fatalf("own-limit login check returned after %s, before its %s limit", elapsed, hostLoginTimeout)
+	if elapsed := time.Since(start); elapsed < hostLoginTimeout || !strings.Contains(err.Error(), "did not answer within "+hostLoginTimeout.String()) {
+		t.Fatalf("own-limit login check returned %v after %s, want its %s limit named and used", err, elapsed, hostLoginTimeout)
 	}
 }
 
