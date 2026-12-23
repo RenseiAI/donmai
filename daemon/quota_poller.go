@@ -353,13 +353,12 @@ func buildClaudeScanPlan(extraHomes []string) []claudeScanSlot {
 
 // claudeLoginRead performs one claude usage read for the login in dir, or
 // the default login when dir is empty.
-type claudeLoginRead func(ctx context.Context, dir string) (accountID string, probed agent.UsageLimits)
+type claudeLoginRead func(ctx context.Context, dir string) providerclaude.UsageRead
 
 // claudeLoginReader reads through the installed claude CLI.
 func claudeLoginReader(binary string) claudeLoginRead {
-	return func(ctx context.Context, dir string) (string, agent.UsageLimits) {
-		accountID, probed, _ := probeClaudeSlot(ctx, binary, dir)
-		return accountID, probed
+	return func(ctx context.Context, dir string) providerclaude.UsageRead {
+		return probeClaudeSlot(ctx, binary, dir)
 	}
 }
 
@@ -382,11 +381,17 @@ func claudeQuotaProbe(read claudeLoginRead, extraHomes []string, run loginCheckR
 				key.home = slot.key
 			}
 			q.runLoginCheck(ctx, key, run, func(ctx context.Context) loginCheckResult {
-				accountID, probed := read(ctx, slot.dir)
+				got := read(ctx, slot.dir)
+				limits := got.Limits
+				// A declared home whose account name could not be read got
+				// no answer. A login check that refused is an answer.
+				if !slot.isDefault && !got.LoginRefused {
+					limits = claudeSlotLimits(got.AccountID, limits, time.Now())
+				}
 				_, err := os.Stat(slot.dir)
 				missing := !slot.isDefault && errors.Is(err, os.ErrNotExist)
-				return loginCheckResult{limits: probed, missing: missing, record: func(at time.Time) {
-					q.recordClaudeSlotAttempt(slot.key, accountID, probed, at, slot.isDefault)
+				return loginCheckResult{limits: limits, missing: missing, cause: got.Cause, record: func(at time.Time) {
+					q.recordClaudeSlotAttempt(slot.key, got.AccountID, got.Limits, at, slot.isDefault)
 				}}
 			})
 			if ctx.Err() != nil {
@@ -399,11 +404,11 @@ func claudeQuotaProbe(read claudeLoginRead, extraHomes []string, run loginCheckR
 // probeClaudeSlot runs one claude usage read. An empty dir reads the
 // default login; a non-empty dir is an explicit absolute config home whose
 // usage and status children carry exactly that CLAUDE_CONFIG_DIR.
-func probeClaudeSlot(ctx context.Context, binary, dir string) (string, agent.UsageLimits, providerclaude.ScopedLimitNames) {
+func probeClaudeSlot(ctx context.Context, binary, dir string) providerclaude.UsageRead {
 	if dir == "" {
-		return providerclaude.ProbeUsage(ctx, binary)
+		return providerclaude.ReadUsage(ctx, binary)
 	}
-	return providerclaude.ProbeUsageForConfigDir(ctx, binary, dir)
+	return providerclaude.ReadUsageForConfigDir(ctx, binary, dir)
 }
 
 // museHostSessionAccountID is the opaque account identity the muse
