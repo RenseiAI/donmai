@@ -336,6 +336,9 @@ func TestCheckHostSessionLogin_HangingCLIRefusedWithinTimeout(t *testing.T) {
 		if !errors.Is(err, agent.ErrProviderUnavailable) {
 			t.Fatalf("hanging CLI accepted: %v", err)
 		}
+		if !errors.Is(err, agent.ErrProbeUnfinished) {
+			t.Errorf("hanging CLI error = %v, want it marked unfinished: it says nothing about the CLI", err)
+		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("hanging CLI blocked past the 5 s probe bound")
 	}
