@@ -534,7 +534,7 @@ func TestConsumedRecoveryHeartbeatReleasesBlockedV3ProgressAfterCarrierActive(t 
 		t.Fatal(err)
 	}
 	first, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "consuming-controller", RequireFullHostFrames: true,
+		Registry: registry, ControllerID: "consuming-controller", DialTimeout: readoptionGuard, RequireFullHostFrames: true,
 	})
 	if err != nil || len(first.Adopted) != 1 {
 		t.Fatalf("first adoption = %+v err=%v", first, err)

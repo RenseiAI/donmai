@@ -141,7 +141,7 @@ func (f *readoptFixture) adoptSecondLiveShim(t *testing.T) readoptOtherShim {
 		_ = shim.Terminate(ctx)
 	})
 	adoption, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{
-		Registry: f.registry, ControllerID: "controller-readopt-other",
+		Registry: f.registry, ControllerID: "controller-readopt-other", DialTimeout: readoptionGuard,
 		Filter: func(candidate sessionshim.Identity) bool { return candidate == id },
 	})
 	if err != nil || len(adoption.Adopted) != 1 {

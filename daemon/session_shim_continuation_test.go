@@ -38,7 +38,7 @@ func TestExactSessionShimContinuationRef(t *testing.T) {
 		_ = sh.Terminate(ctx)
 		_ = sh.Close()
 	})
-	adopted, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "continuation-controller", ProtocolMin: shimwire.V1, ProtocolMax: shimwire.V5, RequireFullHostFrames: true})
+	adopted, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "continuation-controller", DialTimeout: readoptionGuard, ProtocolMin: shimwire.V1, ProtocolMax: shimwire.V5, RequireFullHostFrames: true})
 	if err != nil || len(adopted.Adopted) != 1 {
 		t.Fatalf("adopt: %v", err)
 	}

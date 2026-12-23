@@ -22,6 +22,24 @@ import (
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
+// sleepers runs subtests that spend most of their time asleep, all at once. They
+// share the slot of their parent: with t.Parallel each would keep one of the few
+// slots of the package (one for each processor) from a test that has work to do.
+type sleepers struct {
+	t  *testing.T
+	wg sync.WaitGroup
+}
+
+func newSleepers(t *testing.T) *sleepers { return &sleepers{t: t} }
+
+// run starts one subtest, which must not call t.Parallel.
+func (s *sleepers) run(name string, test func(t *testing.T)) {
+	s.wg.Go(func() { s.t.Run(name, test) })
+}
+
+// wait returns when every subtest has ended.
+func (s *sleepers) wait() { s.wg.Wait() }
+
 // setupHost is one machine with sessions that a predecessor released, and the
 // embedder every successor on it reports to.
 type setupHost struct {
@@ -507,8 +525,9 @@ func TestSessionsRecoverWhenEveryActivationFailsForAWhile(t *testing.T) {
 // is reported, retried while the shims are held, and costs none of them.
 func TestAFailureOfTheWholeSetupIsTriedAgain(t *testing.T) {
 	t.Parallel()
-	t.Run("batch refused", func(t *testing.T) {
-		t.Parallel()
+	all := newSleepers(t)
+	defer all.wait()
+	all.run("batch refused", func(t *testing.T) {
 		h := newSetupHost(t, 3, retryDeadline)
 		s := h.successor("successor")
 		h.release()
@@ -534,8 +553,7 @@ func TestAFailureOfTheWholeSetupIsTriedAgain(t *testing.T) {
 		}
 		s.requireServing(h.ids...)
 	})
-	t.Run("registry cannot be opened", func(t *testing.T) {
-		t.Parallel()
+	all.run("registry cannot be opened", func(t *testing.T) {
 		h := newSetupHost(t, 2, retryDeadline)
 		s := h.successor("successor")
 		h.release()
@@ -547,16 +565,18 @@ func TestAFailureOfTheWholeSetupIsTriedAgain(t *testing.T) {
 		if err := os.WriteFile(h.launcher.registry, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		back := time.AfterFunc(time.Second, func() {
-			_ = os.Remove(h.launcher.registry)
-			_ = os.Rename(away, h.launcher.registry)
-		})
+		// The link takes the place of the file in one step. Without a gap the
+		// daemon cannot create an empty registry there.
+		link := h.launcher.registry + ".link"
+		if err := os.Symlink(away, link); err != nil {
+			t.Fatal(err)
+		}
+		back := time.AfterFunc(time.Second, func() { _ = os.Rename(link, h.launcher.registry) })
 		defer back.Stop()
 		s.install(s.setup())
 		s.requireServing(h.ids...)
 	})
-	t.Run("first heartbeat refused", func(t *testing.T) {
-		t.Parallel()
+	all.run("first heartbeat refused", func(t *testing.T) {
 		h := newSetupHost(t, 2, retryDeadline)
 		s := h.successor("successor")
 		h.release()
@@ -571,8 +591,7 @@ func TestAFailureOfTheWholeSetupIsTriedAgain(t *testing.T) {
 		s.install(s.setup())
 		s.requireServing(h.ids...)
 	})
-	t.Run("the caller installs another configuration", func(t *testing.T) {
-		t.Parallel()
+	all.run("the caller installs another configuration", func(t *testing.T) {
 		h := newSetupHost(t, 2, setupDeadline)
 		s := h.successor("successor")
 		h.release()
@@ -614,12 +633,13 @@ func TestAFailureOfTheWholeSetupIsTriedAgain(t *testing.T) {
 // and long after it.
 func TestSessionsAreHeldForALateSetup(t *testing.T) {
 	t.Parallel()
+	all := newSleepers(t)
+	defer all.wait()
 	for _, tc := range []struct {
 		name string
 		at   float64
 	}{{"within the deadline", 0.4}, {"after the deadline", 1.5}} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+		all.run(tc.name, func(t *testing.T) {
 			h := newSetupHost(t, 3, setupDeadline)
 			s := h.successor("successor")
 			s.mu.Lock()
@@ -661,6 +681,8 @@ func TestSessionsAreHeldForALateSetup(t *testing.T) {
 // shims still have their old controller, so that no first hold can be placed.
 func TestASessionThatCannotBeHeldAtFirstIsHeldLater(t *testing.T) {
 	t.Parallel()
+	all := newSleepers(t)
+	defer all.wait()
 	// Room for a host that stands still for a few seconds between two renewals.
 	const deadline = 2 * setupDeadline
 	start := func(t *testing.T, unanswered bool) (*setupHost, *setupDaemon) {
@@ -676,8 +698,7 @@ func TestASessionThatCannotBeHeldAtFirstIsHeldLater(t *testing.T) {
 		return h, s
 	}
 	for name, unanswered := range map[string]bool{"refused": false, "not answered": true} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+		all.run(name, func(t *testing.T) {
 			h, s := start(t, unanswered)
 			h.release()
 			h.past(1.5)
@@ -686,8 +707,7 @@ func TestASessionThatCannotBeHeldAtFirstIsHeldLater(t *testing.T) {
 			s.requireServing(h.ids...)
 		})
 	}
-	t.Run("a slow setup right after the release", func(t *testing.T) {
-		t.Parallel()
+	all.run("a slow setup right after the release", func(t *testing.T) {
 		h, s := start(t, false)
 		s.daemon.currentSessionShimHold().stopRenewing()
 		h.release()
@@ -705,11 +725,12 @@ func TestASessionThatCannotBeHeldAtFirstIsHeldLater(t *testing.T) {
 // TestAHoldEndsWithoutASetup covers every end of a hold but an install.
 func TestAHoldEndsWithoutASetup(t *testing.T) {
 	t.Parallel()
+	all := newSleepers(t)
+	defer all.wait()
 	ended := func(h *setupHost) func() bool {
 		return func() bool { return !slices.ContainsFunc(h.ids, h.alive) }
 	}
-	t.Run("at its limit, with a reason", func(t *testing.T) {
-		t.Parallel()
+	all.run("at its limit, with a reason", func(t *testing.T) {
 		h := newSetupHost(t, 2, setupDeadline)
 		limit := func(o *Options) { o.SessionShimPendingSetup.HoldLimit = 2 * setupDeadline }
 		first := h.successor("first", limit)
@@ -745,8 +766,7 @@ func TestAHoldEndsWithoutASetup(t *testing.T) {
 			}
 		}
 	})
-	t.Run("at its limit during a failing install", func(t *testing.T) {
-		t.Parallel()
+	all.run("at its limit during a failing install", func(t *testing.T) {
 		h := newSetupHost(t, 2, setupDeadline)
 		s := h.successor("successor", func(o *Options) { o.SessionShimPendingSetup.HoldLimit = setupDeadline + time.Second })
 		h.release()
@@ -766,8 +786,7 @@ func TestAHoldEndsWithoutASetup(t *testing.T) {
 			t.Fatalf("ended sessions shown = %+v", shown)
 		}
 	})
-	t.Run("when abandoned", func(t *testing.T) {
-		t.Parallel()
+	all.run("when abandoned", func(t *testing.T) {
 		h := newSetupHost(t, 2, setupDeadline)
 		s := h.successor("successor")
 		h.release()
@@ -781,8 +800,7 @@ func TestAHoldEndsWithoutASetup(t *testing.T) {
 		}
 		waitFor(t, readoptionGuard, "the ordinary deadline to end the sessions", ended(h))
 	})
-	t.Run("never when nothing was announced", func(t *testing.T) {
-		t.Parallel()
+	all.run("never when nothing was announced", func(t *testing.T) {
 		h := newSetupHost(t, 1, 2*time.Second)
 		s := h.successor("successor", func(o *Options) { o.SessionShimPendingSetup = nil })
 		h.release()
@@ -793,8 +811,7 @@ func TestAHoldEndsWithoutASetup(t *testing.T) {
 		}
 		waitFor(t, readoptionGuard, "the ordinary deadline to end the session", ended(h))
 	})
-	t.Run("not by a stop", func(t *testing.T) {
-		t.Parallel()
+	all.run("not by a stop", func(t *testing.T) {
 		h := newSetupHost(t, 2, setupDeadline)
 		first := h.successor("first")
 		h.release()
@@ -812,6 +829,8 @@ func TestAHoldEndsWithoutASetup(t *testing.T) {
 // session at first ask again when a newer daemon holds them all.
 func TestAnOlderDaemonDoesNotTakeSessionsBack(t *testing.T) {
 	t.Parallel()
+	all := newSleepers(t)
+	defer all.wait()
 	for name, again := range map[string]func(*Daemon, *sessionShimSuccessorHold){
 		"next renewal": func(_ *Daemon, hold *sessionShimSuccessorHold) {
 			hold.holdAll(hold.takeUnplaced(false), true)
@@ -820,8 +839,7 @@ func TestAnOlderDaemonDoesNotTakeSessionsBack(t *testing.T) {
 			d.holdReleasedSessionShims(hold.cfg, true)
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+		all.run(name, func(t *testing.T) {
 			h := newSetupHost(t, 3, setupDeadline)
 			older, newer := h.successor("older"), h.successor("newer")
 			older.run()

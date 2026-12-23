@@ -100,7 +100,7 @@ func newReadoptFixtureWithOptions(t *testing.T, opts readoptFixtureOptions) *rea
 		_ = shim.Terminate(ctx)
 	})
 	adoption, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "controller-readopt-first",
+		Registry: registry, ControllerID: "controller-readopt-first", DialTimeout: readoptionGuard,
 	})
 	if err != nil || len(adoption.Adopted) != 1 {
 		t.Fatalf("Adopt = %+v, %v", adoption, err)

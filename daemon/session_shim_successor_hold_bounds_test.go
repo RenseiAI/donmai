@@ -268,6 +268,18 @@ func TestSuccessorHoldSurvivesAnUnreachableRenewal(t *testing.T) {
 	f.assertServingAdopted(d, []int{0, 1, 2})
 }
 
+// holdAnswered asks for a hold until the shim answers, which on a busy machine can
+// take longer than one exchange may.
+func holdAnswered(t *testing.T, h *sessionShimSuccessorHold, rec sessionshim.Record, initial bool) {
+	t.Helper()
+	waitForSuccessor(t, "an answer to the hold", func() bool {
+		h.holdOne(rec, initial)
+		h.d.shims.mu.RLock()
+		defer h.d.shims.mu.RUnlock()
+		return !h.d.shims.pendingHolds[rec.Identity()].unanswered
+	})
+}
+
 // TestALostHoldAnswerIsNotANewerDaemon: a controller ends a hold, and the answer
 // to the next one is lost. The daemon must recognize its own hold, and a newer
 // daemon's, although the shim numbers both the same.
@@ -287,12 +299,12 @@ func TestALostHoldAnswerIsNotANewerDaemon(t *testing.T) {
 				t.Fatal(err)
 			}
 			h := newSessionShimSuccessorHold(d, registry, d.sessionShimConfig())
-			h.holdOne(rec, true)
+			holdAnswered(t, h, rec, true)
 			first := h.options(rec)
 			if first.HolderGeneration == 0 {
 				t.Fatal("the session is not held")
 			}
-			result, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "controller-between"})
+			result, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "controller-between", DialTimeout: readoptionGuard})
 			if err != nil || len(result.Adopted) != 1 {
 				t.Fatalf("adopt = %+v, %v", result, err)
 			}
@@ -314,7 +326,7 @@ func TestALostHoldAnswerIsNotANewerDaemon(t *testing.T) {
 				t.Fatalf("hold generation = %d after %d", next.Generation, first.HolderGeneration)
 			}
 			h.renewalFailed(rec, false, context.DeadlineExceeded)
-			h.holdOne(rec, false)
+			holdAnswered(t, h, rec, false)
 			if holder == "" {
 				if got := h.options(rec).HolderGeneration; got != next.Generation || h.lostSession(f.ids[0]) {
 					t.Fatalf("generation = %d, lost = %v; want the own hold %d", got, h.lostSession(f.ids[0]), next.Generation)
@@ -347,7 +359,7 @@ func TestALostFirstHoldIsFoundAgain(t *testing.T) {
 	d.shims.mu.Lock()
 	clear(d.shims.pendingHolds)
 	d.shims.mu.Unlock()
-	attached, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "controller"})
+	attached, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "controller", DialTimeout: readoptionGuard})
 	if err != nil || len(attached.Adopted) != 1 {
 		t.Fatalf("adopt = %+v, %v", attached, err)
 	}
@@ -404,7 +416,7 @@ func TestASlowReleaseIsNotANewerDaemon(t *testing.T) {
 				t.Fatal(err)
 			}
 			adopt := func() sessionshim.AdoptionResult {
-				result, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "controller"})
+				result, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "controller", DialTimeout: readoptionGuard})
 				if err != nil || len(result.Adopted) != 1 {
 					t.Fatalf("adopt = %+v, %v", result, err)
 				}

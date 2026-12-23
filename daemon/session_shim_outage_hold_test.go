@@ -74,8 +74,8 @@ func TestFixedHoldRecoveryCredentialExpiryEndsHoldAtOnce(t *testing.T) {
 		if got != readoptionLineageGone {
 			t.Fatalf("disposition = %d, want readoptionLineageGone (%d) — an expired recovery credential must end the hold at once", got, readoptionLineageGone)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the hold did not end within 10s of the recovery credential expiring — it is retrying past credential expiry")
+	case <-time.After(readoptionGuard):
+		t.Fatal("the hold did not end after the recovery credential expired — it is retrying past credential expiry")
 	}
 	if held.calls.Load() == 0 {
 		t.Fatal("ReadoptionHeldPastWindow was never consulted, yet the budget was exceeded")
@@ -158,13 +158,13 @@ func TestFixedHoldKeepsLineageLocallyVisibleDuringOutage(t *testing.T) {
 	go func() {
 		done <- f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 0)
 	}()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(readoptionGuard)
 	for {
 		if n, _ := f.snapshot(); n >= 3 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the hold did not retry past the spent budget within 10s")
+			t.Fatal("the hold did not retry past the spent budget")
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -186,8 +186,8 @@ func TestFixedHoldKeepsLineageLocallyVisibleDuringOutage(t *testing.T) {
 		if got != readoptionAttemptsSpent {
 			t.Fatalf("disposition = %d, want readoptionAttemptsSpent (%d) once the composing layer let the lineage go with the shim still observable", got, readoptionAttemptsSpent)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the hold did not end within 10s of the composing layer letting go")
+	case <-time.After(readoptionGuard):
+		t.Fatal("the hold did not end after the composing layer let go")
 	}
 }
 
@@ -284,7 +284,7 @@ func TestFixedHoldKeepsOrphanKeepaliveRunning(t *testing.T) {
 		},
 	})
 	lost := f.lostEntry(t)
-	f.waitForOrphanArmed(t, 5*time.Second)
+	f.waitForOrphanArmed(t, readoptionGuard)
 
 	if got := f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 0); got != readoptionSucceeded {
 		t.Fatalf("disposition = %d, want readoptionSucceeded (%d)", got, readoptionSucceeded)
@@ -317,13 +317,13 @@ func TestFixedHoldCancelMidHoldReturnsShutdown(t *testing.T) {
 	go func() {
 		done <- f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 0)
 	}()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(readoptionGuard)
 	for {
 		if n, _ := f.snapshot(); n >= 2 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the hold did not start retrying within 10s")
+			t.Fatal("the hold did not start retrying")
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -334,8 +334,8 @@ func TestFixedHoldCancelMidHoldReturnsShutdown(t *testing.T) {
 		if got != readoptionShutdown {
 			t.Fatalf("disposition = %d, want readoptionShutdown (%d) after recovery was cancelled mid-hold", got, readoptionShutdown)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the hold did not stop within 10s of recovery being cancelled")
+	case <-time.After(readoptionGuard):
+		t.Fatal("the hold did not stop after recovery was cancelled")
 	}
 	if after, _ := f.snapshot(); after > before+1 {
 		t.Fatalf("durable adoption ran %d times after cancellation (was %d) — a cancelled hold must not keep dialling", after, before)
@@ -415,7 +415,7 @@ func TestFixedHoldDoesNotApplyToDurableAckLastLook(t *testing.T) {
 	go func() {
 		done <- f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 1)
 	}()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(readoptionGuard)
 	for {
 		select {
 		case got := <-done:
@@ -432,7 +432,7 @@ func TestFixedHoldDoesNotApplyToDurableAckLastLook(t *testing.T) {
 			t.Fatalf("durable adoption attempted %d times, want exactly 1 — the reduced last look held past its budget", n)
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the reduced last look did not return within 10s")
+			t.Fatal("the reduced last look did not return")
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -505,7 +505,7 @@ func TestFixedHoldKeepaliveStopsOnTheFirstTickAfterTheHoldEnds(t *testing.T) {
 		heldPastWindow: func(context.Context, sessionshim.Identity) bool { return held.Load() },
 	})
 	lost := f.lostEntry(t)
-	f.waitForOrphanArmed(t, 5*time.Second)
+	f.waitForOrphanArmed(t, readoptionGuard)
 	started := time.Now()
 	release := time.AfterFunc(releaseAfter, func() { held.Store(false) })
 	t.Cleanup(func() { release.Stop() })
@@ -559,8 +559,8 @@ func TestFixedHoldBackoffStaysCapped(t *testing.T) {
 		if got != readoptionShutdown {
 			t.Fatalf("disposition = %d, want readoptionShutdown (%d)", got, readoptionShutdown)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the hold did not stop within 10s of recovery being cancelled")
+	case <-time.After(readoptionGuard):
+		t.Fatal("the hold did not stop after recovery was cancelled")
 	}
 	waits := clock.requestedWaits()
 	if len(waits) < 6 {
@@ -588,28 +588,30 @@ func TestFixedHoldBackoffStaysCapped(t *testing.T) {
 // LineageGone whatever a predicate re-asked afterwards would say.
 func TestFixedHoldWithdrawsSpentBudgetWhenLineageLiveLetsGoMidHold(t *testing.T) {
 	t.Parallel()
-	// Event-driven release, not wall-clock: the first five lineage
-	// observations see the lineage held (budgeted-attempt gate, hold-entry
-	// check, the keepalive's immediate check as it starts, first
-	// hold-attempt gate, post-attempt hold check), and the sixth — the
-	// second hold attempt's gate, after the backoff sleep — sees it
-	// released. The budgeted attempt plus the first hold attempt both run
-	// their adoptions before the release lands, so the hold has armed. The
-	// virtual clock makes the hold backoff instant while the keepalive stays
-	// on its real ~20s interval, so no keepalive predicate call can consume
-	// an observation count mid-test.
-	var observations atomic.Int64
+	// Event-driven release, not wall-clock. The budgeted attempt and the first
+	// hold attempt both reach the carrier, so the hold has armed. The next two
+	// observations, the hold's checks after that attempt and before the next
+	// one, still see the lineage held; the third, the next attempt's own gate,
+	// sees it released. An attempt that cannot reach the shim on a busy machine
+	// counts for nothing. The virtual clock makes the hold backoff instant while
+	// the keepalive stays on its real ~20s interval, so no keepalive predicate
+	// call can consume an observation mid-test.
+	var attempts, observations atomic.Int64
+	refuse := refusingCarrier()
 	clock := newVirtualShimClock()
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
 		policy: SessionShimReadoptionPolicy{Attempts: 1, Backoff: time.Second},
 		clock:  clock,
 		lineageLive: func(context.Context, sessionshim.Identity) bool {
-			return observations.Add(1) <= 5
+			return attempts.Load() < 2 || observations.Add(1) <= 2
 		},
 		heldPastWindow: func(context.Context, sessionshim.Identity) bool {
 			return true
 		},
-		adoption: refusingCarrier(),
+		adoption: func(ctx context.Context, attempt int) error {
+			attempts.Add(1)
+			return refuse(ctx, attempt)
+		},
 	})
 	lost := f.lostEntry(t)
 

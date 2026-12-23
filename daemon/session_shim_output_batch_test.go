@@ -153,7 +153,7 @@ func TestShimOutputBatchBatchesLiveOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adopted, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{Registry: registry, ControllerID: "batch-test", RequireFullHostFrames: true, ResumeFrom: func(sessionshim.Identity) uint64 { return initial.Seq + 1 }})
+	adopted, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{Registry: registry, ControllerID: "batch-test", DialTimeout: readoptionGuard, RequireFullHostFrames: true, ResumeFrom: func(sessionshim.Identity) uint64 { return initial.Seq + 1 }})
 	if err != nil || len(adopted.Adopted) != 1 {
 		t.Fatalf("adopt = %d, %v", len(adopted.Adopted), err)
 	}
@@ -686,7 +686,7 @@ func TestShimOutputBatchPersistsOnlyConfirmedPrefixAndReplaysSuffix(t *testing.T
 			if err := shim.Session().EmitMarker("barrier"); err != nil {
 				t.Fatal(err)
 			}
-			result, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{Registry: registry, ControllerID: "batch-first", RequireFullHostFrames: true})
+			result, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{Registry: registry, ControllerID: "batch-first", DialTimeout: readoptionGuard, RequireFullHostFrames: true})
 			if err != nil || len(result.Adopted) != 1 {
 				t.Fatalf("adopt=%+v %v", result, err)
 			}
@@ -760,7 +760,7 @@ func TestShimOutputBatchPersistsOnlyConfirmedPrefixAndReplaysSuffix(t *testing.T
 				t.Fatalf("cursor=%d want%d", got, tc.want)
 			}
 			replay, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{
-				Registry: registry, ControllerID: "batch-replacement", RequireFullHostFrames: true,
+				Registry: registry, ControllerID: "batch-replacement", DialTimeout: readoptionGuard, RequireFullHostFrames: true,
 				ResumeFrom: func(sessionshim.Identity) uint64 { return d.SessionShimForwardedSeq(id.OrgID, id.SessionID) + 1 },
 			})
 			if err != nil || len(replay.Adopted) != 1 {
