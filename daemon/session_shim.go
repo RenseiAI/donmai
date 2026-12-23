@@ -1780,6 +1780,10 @@ type sessionShimState struct {
 	// endedHolds are the shims this daemon has ended while it held them. A
 	// record can outlast its shim for a moment, and is not to be held again.
 	endedHolds map[shimIncarnation]struct{}
+	// silentWaitEnds is when this daemon stops waiting for silent shims, set by
+	// the first wait. silentLimit replaces sessionShimSilentLimit in tests.
+	silentWaitEnds time.Time
+	silentLimit    time.Duration
 	// holdExchanges counts hold exchanges in flight. Production never reads
 	// it; a test driving a fake clock holds time still while one runs, so a
 	// slow socket round trip cannot age a fake deadline past it.
