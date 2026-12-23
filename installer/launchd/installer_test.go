@@ -377,28 +377,17 @@ func TestInstall_SkipLaunchctl(t *testing.T) {
 	}
 }
 
+// TestInstall_AlreadyLoadedNotError pins that a job which another caller loaded
+// meanwhile counts as success, but only when launchd lists it.
 func TestInstall_AlreadyLoadedNotError(t *testing.T) {
-	tmp := t.TempDir()
-	plistPath := filepath.Join(tmp, "test.plist")
-
-	fr := newFakeRunner()
-	// Simulate launchctl returning "already loaded".
-	fr.set("launchctl bootstrap gui/"+itoa(os.Getuid())+" "+plistPath,
-		"service already bootstrapped: dev.donmai.daemon",
-		errors.New("exit status 17"))
-
-	res, err := Install(InstallOptions{
-		HostBinPath:  "/usr/local/bin/af",
-		PlistPath:    plistPath,
-		LogPath:      filepath.Join(tmp, "o.log"),
-		ErrorLogPath: filepath.Join(tmp, "e.log"),
-		Runner:       fr,
-	})
-	if err != nil {
-		t.Fatalf("Install must treat 'already' as benign success, got: %v", err)
+	const already = "service already bootstrapped: dev.donmai.daemon"
+	l := &stubLaunchd{refusals: []string{already}, otherCaller: true}
+	if res, _, err := l.install(t, "test.plist"); err != nil || !res.Loaded {
+		t.Errorf("another caller loaded the job: Install() = (%+v, %v), want success", res, err)
 	}
-	if !res.Loaded {
-		t.Errorf("expected Loaded=true on benign 'already' response")
+	l = &stubLaunchd{refusals: []string{already}}
+	if res, _, err := l.install(t, "test.plist"); err == nil || res.Loaded {
+		t.Errorf("nothing is loaded: Install() = (%+v, %v), want an error", res, err)
 	}
 }
 
@@ -428,14 +417,15 @@ func TestInstall_PropagatesBootstrapError(t *testing.T) {
 // refused as long as it is listed. Its clock moves when the installer sleeps
 // and while a call blocks.
 type stubLaunchd struct {
-	clock      time.Duration
-	loaded     bool          // the old job is registered at the start
-	stopsAfter time.Duration // how long it takes to stop after bootout
-	never      bool          // the old job never stops, and bootout by path gives up
-	otherPath  bool          // only bootout by path finds the old job
-	noBlock    bool          // bootout by path returns at once too
-	exitLimit  string        // the exit timeout line of launchctl print
-	refusals   []string      // bootstrap output for successive refusals once it is gone
+	clock       time.Duration
+	loaded      bool          // the old job is registered at the start
+	stopsAfter  time.Duration // how long it takes to stop after bootout
+	never       bool          // the old job never stops, and bootout by path gives up
+	otherPath   bool          // only bootout by path finds the old job
+	noBlock     bool          // bootout by path returns at once too
+	exitLimit   string        // the exit timeout line of launchctl print
+	refusals    []string      // bootstrap output for successive refusals once it is gone
+	otherCaller bool          // a refusal comes from a job that another caller loaded
 
 	stopping   bool
 	stopAt     time.Duration
@@ -467,7 +457,7 @@ func (l *stubLaunchd) Run(_ string, args ...string) ([]byte, error) {
 		}
 		return nil, nil
 	case "print":
-		if l.listed() {
+		if l.listed() || l.newLoaded {
 			return []byte("gui/501/x = {\n\tstate = running\n" + l.exitLimit + "}\n"), nil
 		}
 		return []byte("Could not find service"), errors.New("exit status 113")
@@ -479,6 +469,7 @@ func (l *stubLaunchd) Run(_ string, args ...string) ([]byte, error) {
 		if len(l.refusals) > 0 {
 			out := l.refusals[0]
 			l.refusals = l.refusals[1:]
+			l.newLoaded = l.otherCaller
 			return []byte(out), errors.New("exit status 5")
 		}
 		l.newLoaded = true
@@ -583,6 +574,8 @@ func TestInstall_SaysWhenTheServiceIsNotLoaded(t *testing.T) {
 	}{
 		{name: "launchd keeps refusing", launchd: &stubLaunchd{refusals: []string{refused, refused}}, wantBootstraps: 2},
 		{name: "an operation stays in progress", launchd: &stubLaunchd{refusals: []string{inProgress, inProgress}}, wantBootstraps: 2},
+		{name: "an operation stays in progress, with a code", launchd: &stubLaunchd{refusals: []string{"Bootstrap failed: 37: Operation already in progress", "Bootstrap failed: 37: Operation already in progress"}}, wantBootstraps: 2},
+		{name: "an operation is in progress after a refusal", launchd: &stubLaunchd{refusals: []string{refused, inProgress}}, wantBootstraps: 2},
 		{name: "a permanent failure is not retried", launchd: &stubLaunchd{refusals: []string{"Bootstrap failed: 125"}}, wantBootstraps: 1},
 		{name: "the old job outlives the exit timeout", launchd: &stubLaunchd{loaded: true, never: true, exitLimit: "\texit timeout = 60\n"}, wantBootstraps: 2, wantStopping: true},
 	} {
@@ -592,7 +585,7 @@ func TestInstall_SaysWhenTheServiceIsNotLoaded(t *testing.T) {
 				t.Fatalf("Install() = (%+v, %v), want an error and Loaded=false", res, err)
 			}
 			command := "launchctl bootstrap gui/" + itoa(os.Getuid()) + " '" + strings.ReplaceAll(plistPath, "'", `'\''`) + "'"
-			for _, want := range []string{"the service " + LaunchdLabel + " is not loaded", "`host install` again", command} {
+			for _, want := range []string{"the service " + LaunchdLabel + " is not loaded", "try again", command} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error is missing %q:\n%v", want, err)
 				}

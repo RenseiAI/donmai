@@ -53,6 +53,7 @@
 package launchd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -560,24 +561,52 @@ func Install(opts InstallOptions) (InstallResult, error) {
 		return res, nil
 	}
 
-	if err := reload(opts, plistPath); err != nil {
+	if err := Reload(ReloadOptions{
+		Label: LaunchdLabel, PlistPath: plistPath,
+		Runner: opts.Runner, OnUnloadWait: opts.OnUnloadWait,
+		now: opts.now, sleep: opts.sleep,
+	}); err != nil {
 		return res, err
 	}
 	res.Loaded = true
 	return res, nil
 }
 
-// reload replaces the registered job with the plist at plistPath.
+// ReloadOptions controls Reload. Label and PlistPath are required.
+type ReloadOptions struct {
+	// Label is the job's label, as in the plist.
+	Label string
+	// PlistPath is the service definition to load.
+	PlistPath string
+
+	// Runner and OnUnloadWait are as in InstallOptions.
+	Runner       CommandRunner
+	OnUnloadWait func(limit time.Duration)
+
+	// now and sleep replace the clock in tests; nil means real time.
+	now   func() time.Time
+	sleep func(time.Duration)
+}
+
+// Reload replaces the job registered under Label in the current user's GUI
+// domain with the plist at PlistPath, and returns nil only when a job is loaded
+// under that label. Install uses it. It is exported for programs that write a
+// service definition of their own.
 //
 // Unloading comes first: launchd refuses to bootstrap a label that is already
 // registered, even if that registration is stale (a failed earlier install, or
 // a binary upgrade that left the prior plist path bound). launchd refuses the
 // new job while the old one is still stopping, and lists the old one until its
-// process has ended, so reload waits for that.
-func reload(opts InstallOptions, plistPath string) error {
+// process has ended, so Reload waits for that.
+func Reload(opts ReloadOptions) error {
+	// Without a label, the target below would be the whole domain.
+	if opts.Label == "" || opts.PlistPath == "" {
+		return errors.New("launchd: reload needs a label and a plist path")
+	}
 	r := runner(opts.Runner)
+	plistPath := opts.PlistPath
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	target := fmt.Sprintf("%s/%s", domain, LaunchdLabel)
+	target := fmt.Sprintf("%s/%s", domain, opts.Label)
 
 	wait := newUnloadWait(opts, r, target)
 	// unload reports whether the old job is gone. Both bootout forms are
@@ -588,7 +617,7 @@ func reload(opts InstallOptions, plistPath string) error {
 	// tells the operator about it, comes before the path form, unless the label
 	// form failed and there is nothing to wait for yet.
 	unload := func() bool {
-		if out, err := r.Run("launchctl", "bootout", target); err == nil || bootoutInProgress(out) {
+		if out, err := r.Run("launchctl", "bootout", target); err == nil || launchctlInProgress(out) {
 			_ = wait.untilGone()
 		}
 		_, _ = r.Run("launchctl", "bootout", domain, plistPath)
@@ -613,11 +642,14 @@ func reload(opts InstallOptions, plistPath string) error {
 		return nil
 	}
 	// Already loaded although the old job was gone: another caller loaded the
-	// plist just written, which is a no-op for this one. While the old job is
-	// still stopping, "already" means that one, and nothing replaces it. A
-	// refusal such as "operation already in progress" loaded nothing either.
-	if gone && !bootstrapNeedsRetry([]byte(out)) && strings.Contains(strings.ToLower(out), "already") {
-		return nil
+	// plist, which is a no-op for this one. While the old job is still stopping,
+	// "already" means that one, and nothing replaces it. The text alone does not
+	// decide, because "operation already in progress" loads nothing: launchd has
+	// to list the job.
+	if gone && !launchctlInProgress([]byte(out)) && strings.Contains(strings.ToLower(out), "already") {
+		if _, printErr := r.Run("launchctl", "print", target); printErr == nil {
+			return nil
+		}
 	}
 	reason := ""
 	if !gone {
@@ -625,15 +657,16 @@ func reload(opts InstallOptions, plistPath string) error {
 	}
 	return fmt.Errorf(
 		"launchd: the service %s is not loaded: %sbootstrap: %w (%s)\n"+
-			"The service definition is written. To load it, run `host install` again, or:\n"+
+			"To load it, try again, or run:\n"+
 			"  launchctl bootstrap %s %s",
-		LaunchdLabel, reason, err, out, domain, shellQuote(plistPath),
+		opts.Label, reason, err, out, domain, shellQuote(plistPath),
 	)
 }
 
-// bootoutInProgress reports whether a failed bootout says that the job is
-// stopping, rather than that there was none.
-func bootoutInProgress(out []byte) bool {
+// launchctlInProgress reports whether a refusal says that another operation on
+// the job is still running: a bootout then found a job that is stopping, and a
+// bootstrap loaded nothing.
+func launchctlInProgress(out []byte) bool {
 	return strings.Contains(strings.ToLower(string(out)), "in progress")
 }
 
@@ -649,8 +682,8 @@ var exitTimeoutRegexp = regexp.MustCompile(`(?m)^\s*exit timeout = (\d+)\s*$`)
 
 // loadedExitTimeout returns the exit timeout launchd applies to a loaded job,
 // and zero when the job is not loaded or launchd does not report one. It can be
-// shorter than ExitTimeOut in the plist: launchd was seen to apply 60 seconds
-// to a plist that asks for ExitTimeOutSeconds.
+// shorter than ExitTimeOut in the plist: launchd applies at most 60 seconds, and
+// a plist written by an earlier version asks for 630.
 func loadedExitTimeout(r CommandRunner, target string) time.Duration {
 	out, err := r.Run("launchctl", "print", target)
 	if err != nil {
@@ -668,7 +701,7 @@ func loadedExitTimeout(r CommandRunner, target string) time.Duration {
 }
 
 // unloadWait waits for launchd to finish unloading a job. One deadline covers
-// all waits of an install.
+// all waits of a reload.
 type unloadWait struct {
 	run      CommandRunner
 	target   string
@@ -679,7 +712,7 @@ type unloadWait struct {
 	onWait   func(limit time.Duration)
 }
 
-func newUnloadWait(opts InstallOptions, r CommandRunner, target string) *unloadWait {
+func newUnloadWait(opts ReloadOptions, r CommandRunner, target string) *unloadWait {
 	w := &unloadWait{
 		run:    r,
 		target: target,
@@ -740,10 +773,7 @@ func bootstrapNeedsRetry(out []byte) bool {
 		return true
 	}
 	// Pre-Sequoia variants saw "operation already in progress".
-	if strings.Contains(txt, "operation already in progress") {
-		return true
-	}
-	return false
+	return launchctlInProgress(out)
 }
 
 // ── Uninstall ────────────────────────────────────────────────────────────────

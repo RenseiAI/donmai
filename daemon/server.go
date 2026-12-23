@@ -758,7 +758,10 @@ func (s *Server) handleDrain(w http.ResponseWriter, r *http.Request) {
 		writeDeadline = time.Now().Add(terminateAfter + drainResponseWriteGrace)
 	}
 	_ = http.NewResponseController(w).SetWriteDeadline(writeDeadline)
-	if err := s.daemon.DrainWithMode(r.Context(), mode, terminateAfter); err != nil {
+	if err := s.daemon.DrainWithMode(r.Context(), mode, terminateAfter); errors.Is(err, errDaemonStopping) {
+		writeJSON(w, http.StatusConflict, &afclient.DaemonActionResponse{OK: false, Message: "cannot drain: " + err.Error()})
+		return
+	} else if err != nil {
 		writeJSON(w, http.StatusConflict, &afclient.DaemonActionResponse{OK: false, Message: "drain incomplete: " + err.Error()})
 		return
 	}
