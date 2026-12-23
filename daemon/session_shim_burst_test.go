@@ -91,6 +91,7 @@ func newReadoptedBurstFixtureWithDropBound(
 	// anything, exactly as a service-manager restart does.
 	first, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{
 		Registry: registry, ControllerID: "first-controller", RequireFullHostFrames: true,
+		DialTimeout: readoptionGuard,
 	})
 	if err != nil || len(first.Adopted) != 1 {
 		t.Fatalf("first adoption = %+v err=%v", first, err)

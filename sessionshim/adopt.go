@@ -1,6 +1,7 @@
 package sessionshim
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -131,6 +132,11 @@ type AdoptOptions struct {
 
 	Logger *slog.Logger
 	Now    func() time.Time
+
+	// retryDialTimeout replaces the dial timeout of an attempt after the first, or
+	// keeps it by returning zero. Only tests set it: a healthy handshake can take
+	// longer than the cap on a busy machine.
+	retryDialTimeout func(attempt int) time.Duration
 }
 
 // AdoptionPreparation is the exact authenticated Hello correlation available
@@ -826,6 +832,9 @@ func dialForAdoptionWithRetry(
 		}
 		timer.Stop()
 		attemptOpts.DialTimeout = adoptionAttemptDialTimeout(configuredTimeout, attempt)
+		if opts.retryDialTimeout != nil {
+			attemptOpts.DialTimeout = cmp.Or(opts.retryDialTimeout(attempt), attemptOpts.DialTimeout)
+		}
 		ctrl, err = dialForAdoption(ctx, rec, attemptOpts)
 	}
 	return ctrl, redial, err

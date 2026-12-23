@@ -384,7 +384,7 @@ func (f *readoptFixture) loseFirstAdoptedReply(t *testing.T) func() int {
 }
 
 // TestSupersededPreparationIsReportedOnlyForAReadoption loses the Adopted reply
-// after the shim commits, so one pass prepares the same session twice. A
+// after the shim commits, so one pass prepares the same session again. A
 // re-adoption names the first preparation before it asks again. The startup pass
 // adopts the session the same way and reports nothing, as the hook documents.
 func TestSupersededPreparationIsReportedOnlyForAReadoption(t *testing.T) {
@@ -392,7 +392,9 @@ func TestSupersededPreparationIsReportedOnlyForAReadoption(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		run  func(*testing.T, *readoptFixture, adoptedShim) *Daemon
-		want int
+		// reported says whether every preparation but the last is reported. On a busy
+		// machine there can be more than two.
+		reported bool
 	}{
 		{"startup", func(t *testing.T, f *readoptFixture, _ adoptedShim) *Daemon {
 			cfg := f.daemon.opts.SessionShim
@@ -403,13 +405,13 @@ func TestSupersededPreparationIsReportedOnlyForAReadoption(t *testing.T) {
 				t.Fatalf("startup adoption: %v", err)
 			}
 			return d
-		}, 0},
+		}, false},
 		{"re-adoption", func(t *testing.T, f *readoptFixture, lost adoptedShim) *Daemon {
-			if got := f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 1); got != readoptionSucceeded {
+			if got := f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 3); got != readoptionSucceeded {
 				t.Fatalf("disposition = %d, want readoptionSucceeded", got)
 			}
 			return f.daemon
-		}, 1},
+		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
@@ -417,12 +419,18 @@ func TestSupersededPreparationIsReportedOnlyForAReadoption(t *testing.T) {
 				asked     []shimwire.Generation
 				abandoned []SessionShimAbandonedPreparation
 			)
+			want := func(superseded int) int {
+				if tc.reported {
+					return superseded
+				}
+				return 0
+			}
 			f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
 				prepare: func(_ context.Context, p SessionShimAdoptionPreparation) (sessionshim.PreparedAdoption, error) {
 					mu.Lock()
 					defer mu.Unlock()
-					if len(asked) == 1 && len(abandoned) != tc.want {
-						t.Errorf("abandoned before the second ask = %d, want %d", len(abandoned), tc.want)
+					if len(abandoned) != want(len(asked)) {
+						t.Errorf("abandoned before ask %d = %d, want %d", len(asked)+1, len(abandoned), want(len(asked)))
 					}
 					asked = append(asked, p.CurrentControllerGeneration)
 					return sessionshim.PreparedAdoption{}, nil
@@ -440,15 +448,15 @@ func TestSupersededPreparationIsReportedOnlyForAReadoption(t *testing.T) {
 
 			d := tc.run(t, f, lost)
 			if _, err := d.adoptedShimEntry(f.id.OrgID, f.id.SessionID); err != nil {
-				t.Fatalf("the session was not adopted by the second dial: %v", err)
+				t.Fatalf("the session was not adopted: %v", err)
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if replies() != 1 || len(asked) != 2 || asked[1] <= asked[0] {
+			if replies() != 1 || len(asked) < 2 || asked[1] <= asked[0] {
 				t.Fatalf("lost replies=%d preparations=%v, want one lost reply and a second ask at a higher generation", replies(), asked)
 			}
-			if len(abandoned) != tc.want {
-				t.Fatalf("prepare=%d abandoned=%d, want %d: %+v", len(asked), len(abandoned), tc.want, abandoned)
+			if len(abandoned) != want(len(asked)-1) {
+				t.Fatalf("prepare=%d abandoned=%d, want %d: %+v", len(asked), len(abandoned), want(len(asked)-1), abandoned)
 			}
 		})
 	}

@@ -864,7 +864,7 @@ func TestPacedReadoptionStopsExtendingAReleasedSession(t *testing.T) {
 	held := func(context.Context, sessionshim.Identity) bool { return !released.Load() }
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
 		policy: SessionShimReadoptionPolicy{
-			Attempts: 1, Backoff: 2 * time.Second, KeepaliveInterval: 250 * time.Millisecond,
+			Attempts: 1, Backoff: 2 * time.Second, KeepaliveInterval: 50 * time.Millisecond,
 		},
 		lineageLive: held, heldPastWindow: held,
 	})
@@ -873,15 +873,22 @@ func TestPacedReadoptionStopsExtendingAReleasedSession(t *testing.T) {
 	f.waitForOrphanArmed(t, readoptionGuard)
 	cfg := d.sessionShimConfig()
 	extensions := func() int { return d.sessionShimKeepaliveObservations(f.id).extensions }
+	// The wait starts when the attempt before it has ended, which here is after
+	// the release, however long the extensions take on a busy machine.
+	ctx, cancel := context.WithTimeout(d.shims.recoveryCtx, readoptionGuard)
+	defer cancel()
+	prior := &sessionShimReadoptionRun{done: make(chan struct{})}
 	atRelease := make(chan int, 1)
 	go func() {
-		for extensions() < 2 {
+		for extensions() < 2 && ctx.Err() == nil {
 			time.Sleep(5 * time.Millisecond)
 		}
 		released.Store(true)
 		atRelease <- extensions()
+		prior.endedAt = time.Now()
+		close(prior.done)
 	}()
-	disposition, proceed := d.paceHeldSessionShimReadoption(d.shims.recoveryCtx, f.registry, cfg, cfg.readoption(), f.id, hello, nil)
+	disposition, proceed := d.paceHeldSessionShimReadoption(ctx, f.registry, cfg, cfg.readoption(), f.id, hello, prior)
 	if proceed || disposition != readoptionRefused {
 		t.Fatalf("disposition=%d proceed=%v, want a refusal for a released session", disposition, proceed)
 	}

@@ -12,7 +12,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/localqueue"
@@ -41,9 +43,20 @@ func (f *localHTTPFixture) restart(t *testing.T) {
 	if err = f.server.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
-	next := New(options)
-	server := NewServer(next)
-	if _, err = server.StartBeforeDaemon(); err != nil {
+	// A process that a parallel test is just starting holds a copy of the old
+	// listener until it has replaced its image. A daemon whose listener failed does
+	// not start again, so each try gets a new one.
+	var next *Daemon
+	var server *Server
+	for retryUntil := time.Now().Add(time.Second); ; time.Sleep(20 * time.Millisecond) {
+		next = New(options)
+		server = NewServer(next)
+		_, err = server.StartBeforeDaemon()
+		if !errors.Is(err, syscall.EADDRINUSE) || time.Now().After(retryUntil) {
+			break
+		}
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	runCtx, stop := context.WithCancel(context.Background())

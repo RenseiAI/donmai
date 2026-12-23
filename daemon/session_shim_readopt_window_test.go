@@ -624,7 +624,7 @@ func TestExhaustedWindowNeverStrandsTheLineage(t *testing.T) {
 	t.Parallel()
 	// The shim must still be there when the window ends, however slowly the
 	// window's one attempt runs, and then reap itself while the test waits.
-	const orphanDeadline = 5 * time.Second
+	const orphanDeadline = 10 * time.Second
 	var notified struct {
 		sync.Mutex
 		adoptedWhenNotified []sessionshim.Identity
@@ -1005,7 +1005,7 @@ func TestKeepaliveStopsAsSoonAsTheLineageIsReleased(t *testing.T) {
 	// The orphan deadline is long enough that the shim cannot reap during the
 	// test whatever the machine is doing: this pin is about the predicate
 	// stopping the loop, and a reap would stop it for the wrong reason.
-	const orphanDeadline = 20 * time.Second
+	const orphanDeadline = 2 * readoptionGuard
 	var held struct {
 		sync.Mutex
 		released bool
@@ -1027,7 +1027,7 @@ func TestKeepaliveStopsAsSoonAsTheLineageIsReleased(t *testing.T) {
 		},
 	})
 	lost := f.lostEntry(t)
-	f.waitForOrphanArmed(t, 5*time.Second)
+	f.waitForOrphanArmed(t, readoptionGuard)
 	registry, err := f.daemon.sessionShimRegistry()
 	if err != nil {
 		t.Fatal(err)
@@ -1037,13 +1037,7 @@ func TestKeepaliveStopsAsSoonAsTheLineageIsReleased(t *testing.T) {
 	defer stop()
 
 	extended := func() int { return f.daemon.sessionShimKeepaliveObservations(f.id).extensions }
-	deadline := time.Now().Add(20 * time.Second)
-	for extended() < 2 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if extended() < 2 {
-		t.Fatalf("the keepalive honoured %d extensions while the lineage was held, want it running", extended())
-	}
+	waitFor(t, readoptionGuard, "the keepalive to extend a held lineage twice", func() bool { return extended() >= 2 })
 
 	held.Lock()
 	held.released = true

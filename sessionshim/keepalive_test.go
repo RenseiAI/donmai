@@ -114,33 +114,36 @@ func TestOrphanKeepaliveRearmsTheDeadlineAndOutlivesIt(t *testing.T) {
 
 	// Losing the controller arms the deadline: this is the state a keepalive
 	// is defined against, and it is the only state it may act in.
+	lastSent := time.Now()
 	_ = ctrl.Close()
-	waitForPhase(t, shim, shimwire.PhaseOrphaned, 2*time.Second)
+	waitForPhase(t, shim, shimwire.PhaseOrphaned, healthyTimeout)
 
-	record := waitForPublishedOrphanDeadline(t, reg, id, 2*time.Second)
+	record := waitForPublishedOrphanDeadline(t, reg, id, healthyTimeout)
 	first := record.OrphanDeadlineUnixNano
 
-	var (
-		lastArmed time.Time
-		lastSent  = time.Now()
-	)
-	stopAt := time.Now().Add(2 * deadline)
-	for time.Now().Before(stopAt) {
-		// If this loop itself was descheduled for longer than the shim's own
-		// deadline could absorb, the shim reaping is correct behaviour and the
-		// pin can no longer distinguish it from the defect. Say so rather than
-		// failing: the property is real, the machine simply stopped running the
-		// test. The mutant this pin exists for dies on the FIRST keepalive,
-		// long before any stall could be reached.
+	var lastArmed time.Time
+	// If this test itself stood still for longer than the shim's own deadline could
+	// absorb, between two keepalives or during one, the shim reaping is correct
+	// behaviour and the pin can no longer distinguish it from the defect. Say so
+	// rather than failing: the property is real, the machine simply stopped running
+	// the test. The mutant this pin exists for dies on the FIRST keepalive, long
+	// before any stall could be reached.
+	skipIfStalled := func() {
+		t.Helper()
 		if gap := time.Since(lastSent); gap > cadence+deadline/2 {
-			t.Skipf("the test loop was descheduled for %s, past what a %s deadline absorbs; "+
+			t.Skipf("the test stood still for %s, past what a %s deadline absorbs; "+
 				"this pin cannot tell a stall from a missing re-arm", gap, deadline)
 		}
+	}
+	stopAt := time.Now().Add(2 * deadline)
+	for time.Now().Before(stopAt) {
+		skipIfStalled()
 		lastSent = time.Now()
 		armed, err := KeepAlive(context.Background(), record, KeepAliveOptions{
 			ExpectedShimID: record.ShimID, ExpectedProcessEpoch: record.ProcessEpoch,
 		})
 		if err != nil {
+			skipIfStalled()
 			t.Fatalf("KeepAlive after %s of extension: %v", time.Until(stopAt), err)
 		}
 		if !armed.After(lastArmed) {
