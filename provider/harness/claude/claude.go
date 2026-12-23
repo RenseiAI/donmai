@@ -234,8 +234,8 @@ func (p *Provider) spawn(ctx context.Context, spec agent.Spec, resumeSessionID, 
 	//
 	// The skill plugin directory rides every Inject --resume too (the
 	// driver admits exactly that pair beside the pin), and is removed when
-	// the handle stops.
-	resumeExtra := append(resumePinArgs(spec), skills.Args...)
+	// the handle stops. The session's limits ride it as well (followUpArgs).
+	resumeExtra := followUpArgs(spec, skills.Args, mcpPath)
 	// Fast mode falls back to the standard speed without failing the turn
 	// (speed.go): the requested speed is seeded into the handle before its
 	// reader starts, so each result line is preceded by an echo of the speed

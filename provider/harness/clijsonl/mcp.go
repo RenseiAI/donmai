@@ -31,6 +31,17 @@ import (
 // `--mcp-config` documentation.
 type mcpConfigFile = mcp.ConfigFile
 
+// EmptyMCPConfig is an `--mcp-config` value that names no server. The flag
+// takes a JSON string as well as a file, so it needs no tmpfile.
+const EmptyMCPConfig = `{"mcpServers":{}}`
+
+// isSessionMCPConfig reports whether value is an `--mcp-config` value the
+// harness renders: the empty configuration, or this session's own tmpfile.
+func isSessionMCPConfig(value string) bool {
+	return value == EmptyMCPConfig || (filepath.IsAbs(value) && filepath.Clean(value) == value &&
+		strings.HasPrefix(filepath.Base(value), tempown.PrefixClaudeMCPConfig))
+}
+
 const (
 	mcpGatewayFileEnv = "MCP_GATEWAY_TOKEN_FILE"
 
