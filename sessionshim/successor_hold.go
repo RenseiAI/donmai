@@ -102,7 +102,8 @@ type HoldResult struct {
 
 // HoldOrphan places or renews a successor hold on one orphaned shim.
 //
-// Errors: ErrHoldSuperseded when a newer successor holds the lineage;
+// Errors: ErrHoldSuperseded when a newer successor holds the lineage. If the shim
+// named that holder, the result has its Generation and HeldSince;
 // ErrHoldUnsupported for a shim that predates holds; ErrKeepAliveRefused when
 // the shim is not orphaned (a controller is attached, or its deadline already
 // fired); ErrKeepAliveUnobservable when the shim cannot be reached.
@@ -148,15 +149,15 @@ func exchangeHold(ctx context.Context, rec Record, opts HoldOptions, cancel bool
 	if answer.Hold == nil {
 		return result, fmt.Errorf("%w: shim answered a hold without echoing it", ErrKeepAliveRefused)
 	}
+	result.Generation = answer.Hold.HolderGeneration
+	if answer.Hold.HeldSinceUnixNano != 0 {
+		result.HeldSince = time.Unix(0, answer.Hold.HeldSinceUnixNano)
+	}
 	// The shim refuses a stale generation itself. A newer one for the same holder
 	// means that a controller ended the earlier hold and is gone again.
 	if answer.Hold.HolderID != opts.HolderID || answer.Hold.HolderGeneration < opts.HolderGeneration {
 		return result, fmt.Errorf("%w: shim honours holder %q generation %d", ErrHoldSuperseded,
 			answer.Hold.HolderID, answer.Hold.HolderGeneration)
-	}
-	result.Generation = answer.Hold.HolderGeneration
-	if answer.Hold.HeldSinceUnixNano != 0 {
-		result.HeldSince = time.Unix(0, answer.Hold.HeldSinceUnixNano)
 	}
 	if answer.Hold.OrphanedSinceUnixNano != 0 {
 		result.OrphanedSince = time.Unix(0, answer.Hold.OrphanedSinceUnixNano)

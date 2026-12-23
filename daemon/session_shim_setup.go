@@ -441,7 +441,9 @@ func (d *Daemon) placeSessionShimHold(
 	d.shims.mu.Lock()
 	if previous != nil {
 		maps.Copy(h.lost, previous.lost)
-		maps.Copy(h.unheld, previous.unheld)
+		// Keeps what inDoubt below cannot know: that a shim had no hold when it was
+		// asked, so that every one since is a newer daemon's, whatever the clock says.
+		maps.Copy(h.asked, previous.asked)
 		// A shim answers a renewal with the holder it knows, so the name stays,
 		// whatever controller id the setup itself uses.
 		h.holder = previous.holder
@@ -458,6 +460,12 @@ func (d *Daemon) placeSessionShimHold(
 		}
 	}
 	d.shims.successorHold = h
+	if h.replaces {
+		// Only a daemon's first request may take a session from another one.
+		for _, rec := range records {
+			h.inDoubt(rec.Identity())
+		}
+	}
 	d.shims.mu.Unlock()
 	if err == nil {
 		h.pruneLegacyFirstSeen(records)

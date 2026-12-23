@@ -117,6 +117,13 @@ type AdoptOptions struct {
 	// pass still fails as a whole when Prepare answered for no record at all,
 	// because that says something about the authority and not about a session.
 	RedialStalledLast bool
+	// RedialAllowed, when set, is asked directly before each extra dial of
+	// RedialStalledLast whether the caller may still take the shim: another daemon
+	// may have taken it over since the walk began. It may ask the shim itself. A
+	// shim it refuses is not dialed. That record leaves the pass if Filter then
+	// refuses it too, and is otherwise classified by its earlier dials. Unlike the
+	// other callbacks it is called concurrently, for different records.
+	RedialAllowed func(ctx context.Context, rec Record) bool
 	// ProtocolMin/ProtocolMax optionally narrow the adopting controller range.
 	ProtocolMin uint32
 	ProtocolMax uint32
@@ -518,6 +525,9 @@ func Adopt(ctx context.Context, opts AdoptOptions) (AdoptionResult, error) {
 		return opts.Filter != nil && !opts.Filter(s.record.Identity())
 	})
 	redialStalled(ctx, stalled, opts, log)
+	stalled = slices.DeleteFunc(stalled, func(s stalledAdoption) bool {
+		return s.refused && opts.Filter != nil && !opts.Filter(s.record.Identity())
+	})
 	if !authority.silent() {
 		// The authority answers, so a record it could not prepare is that
 		// record's own problem.
@@ -541,6 +551,8 @@ type stalledAdoption struct {
 	redial func(context.Context) (*Controller, error)
 	ctrl   *Controller
 	err    error
+	// refused reports that RedialAllowed forbade the last dial.
+	refused bool
 }
 
 // unpreparedBeforeShortDials is how many records may fail to prepare before the
@@ -606,6 +618,10 @@ func redialStalled(ctx context.Context, stalled []stalledAdoption, opts AdoptOpt
 			// The clock is read too: a socket deadline can free a slot a moment
 			// before the context reports the same instant.
 			if ctx.Err() != nil || !time.Now().Before(deadline) {
+				return
+			}
+			if opts.RedialAllowed != nil && !opts.RedialAllowed(ctx, s.record) {
+				s.refused = true
 				return
 			}
 			ctrl, err := s.redial(ctx)

@@ -93,7 +93,10 @@ func TestAStalledShimIsDialedOnceMoreAfterTheRest(t *testing.T) {
 		// retry cap, it proves the last dial runs under the full timeout.
 		delay time.Duration
 		// lose makes the filter refuse the session once the walk is over.
-		lose            bool
+		lose bool
+		// forbid makes RedialAllowed refuse the last dial, and taken makes the
+		// filter refuse the session from then on.
+		forbid, taken   bool
 		wantConnections int32
 		wantAdopted     bool
 		wantQuarantined bool
@@ -104,6 +107,8 @@ func TestAStalledShimIsDialedOnceMoreAfterTheRest(t *testing.T) {
 		},
 		{name: "still failing", dropped: never, wantConnections: adoptionDialAttempts + 1, wantQuarantined: true},
 		{name: "lost to another daemon", dropped: adoptionDialAttempts, lose: true, wantConnections: adoptionDialAttempts},
+		{name: "taken over just now", dropped: adoptionDialAttempts, forbid: true, taken: true, wantConnections: adoptionDialAttempts},
+		{name: "not allowed", dropped: adoptionDialAttempts, forbid: true, wantConnections: adoptionDialAttempts, wantQuarantined: true},
 		{name: "not asked for", off: true, dropped: adoptionDialAttempts, wantConnections: adoptionDialAttempts, wantQuarantined: true},
 	}
 	for _, test := range tests {
@@ -133,9 +138,17 @@ func TestAStalledShimIsDialedOnceMoreAfterTheRest(t *testing.T) {
 			repointRecordAtSocket(t, reg, slow, proxyPath)
 
 			prepares := 0
+			var forbidden atomic.Bool
 			result, err := Adopt(context.Background(), AdoptOptions{
-				Registry:          reg,
-				ControllerID:      "controller-redial",
+				Registry:     reg,
+				ControllerID: "controller-redial",
+				RedialAllowed: func(_ context.Context, rec Record) bool {
+					if rec.Identity() != slow {
+						t.Errorf("asked about %s, which did not stall", rec.Identity())
+					}
+					forbidden.Store(test.forbid)
+					return !test.forbid
+				},
 				DialTimeout:       time.Minute,
 				RedialStalledLast: !test.off,
 				Filter: func(id Identity) bool {
@@ -149,7 +162,7 @@ func TestAStalledShimIsDialedOnceMoreAfterTheRest(t *testing.T) {
 							t.Errorf("%s was still waiting when the stalled shim was dialed again", healthy[i])
 						}
 					}
-					return !test.lose
+					return !test.lose && !(test.taken && forbidden.Load())
 				},
 				Prepare: func(_ context.Context, evidence AdoptionPreparation) (PreparedAdoption, error) {
 					if evidence.Identity == slow {
