@@ -262,13 +262,13 @@ func newWakeFixture(t *testing.T, harness string) *wakeFixture {
 	})
 
 	adoption, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "wake-controller",
+		Registry: registry, ControllerID: "wake-controller", DialTimeout: readoptionGuard,
 	})
 	if err != nil {
 		t.Fatalf("adopt: %v", err)
 	}
 	if len(adoption.Adopted) != 1 {
-		t.Fatalf("adopted %d shims, want 1", len(adoption.Adopted))
+		t.Fatalf("adopted %d shims, want 1; quarantined %+v", len(adoption.Adopted), adoption.Quarantined)
 	}
 	ctrl := adoption.Adopted[0]
 	t.Cleanup(adoption.Close)

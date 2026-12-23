@@ -235,12 +235,13 @@ func TestAdoptWithAdoptHeadlessAdoptsHeadlessShim(t *testing.T) {
 	})
 
 	// Initial adoption at generation 1.
-	adoptCtx, adoptCancel := context.WithTimeout(ctx, 10*time.Second)
+	adoptCtx, adoptCancel := context.WithTimeout(ctx, healthyTimeout)
 	defer adoptCancel()
 	first, err := Adopt(adoptCtx, AdoptOptions{
 		Registry:      registry,
 		ControllerID:  "ctrl-1",
 		AdoptHeadless: true,
+		DialTimeout:   healthyTimeout,
 	})
 	if err != nil {
 		t.Fatalf("first Adopt: %v", err)
@@ -265,6 +266,7 @@ func TestAdoptWithAdoptHeadlessAdoptsHeadlessShim(t *testing.T) {
 		Registry:      registry,
 		ControllerID:  "ctrl-2",
 		AdoptHeadless: true,
+		DialTimeout:   healthyTimeout,
 	})
 	if err != nil {
 		t.Fatalf("second Adopt: %v", err)
@@ -294,7 +296,7 @@ func TestAdoptWithAdoptHeadlessAdoptsHeadlessShim(t *testing.T) {
 		if err := ctrl2.AcknowledgeHeadlessExit(adoptCtx); err != nil {
 			t.Fatalf("AcknowledgeHeadlessExit: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(healthyTimeout):
 		t.Fatal("timed out waiting for EventHeadlessExit")
 	}
 }

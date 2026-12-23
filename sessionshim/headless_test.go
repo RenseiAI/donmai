@@ -171,7 +171,7 @@ func startHeadlessFixtureWithPolicy(t *testing.T, runner *fakeRunner, epoch uint
 
 func waitForHeadlessTombstone(t *testing.T, registry *Registry, id Identity) Tombstone {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(healthyTimeout)
 	for {
 		tomb, err := registry.GetTombstone(id)
 		if err == nil {
@@ -236,9 +236,9 @@ func TestHeadlessAdoptionServesHelloAdoptedHeartbeat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), healthyTimeout)
 	defer cancel()
-	ctrl, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-headless"})
+	ctrl, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-headless", DialTimeout: healthyTimeout})
 	if err != nil {
 		t.Fatalf("Dial headless record: %v", err)
 	}
@@ -270,9 +270,9 @@ func TestHeadlessFenceRefusesStaleGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), healthyTimeout)
 	defer cancel()
-	ctrl, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-fence"})
+	ctrl, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-fence", DialTimeout: healthyTimeout})
 	if err != nil {
 		t.Fatalf("Dial headless record: %v", err)
 	}
@@ -293,7 +293,7 @@ func TestHeadlessFenceRefusesStaleGeneration(t *testing.T) {
 	if err := ctrl.w.Write(shimwire.TypeHeartbeat, stale); err != nil {
 		t.Fatalf("write stale heartbeat: %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(healthyTimeout)
 	for {
 		select {
 		case event := <-ctrl.Events():
@@ -434,7 +434,7 @@ func TestHeadlessPublishFailureReturnsRatherThanHangs(t *testing.T) {
 		if err == nil {
 			t.Fatal("StartHeadless with an unwritable registry succeeded")
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(healthyTimeout):
 		t.Fatal("StartHeadless did not return after the record publish failed")
 	}
 }
@@ -486,9 +486,9 @@ func TestHeadlessHeartbeatBeyondTerminalSequenceIsMalformed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), healthyTimeout)
 	defer cancel()
-	ctrl, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-ahead"})
+	ctrl, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-ahead", DialTimeout: healthyTimeout})
 	if err != nil {
 		t.Fatalf("Dial headless record: %v", err)
 	}
@@ -509,7 +509,7 @@ func TestHeadlessHeartbeatBeyondTerminalSequenceIsMalformed(t *testing.T) {
 	if err := ctrl.w.Write(shimwire.TypeHeartbeat, ahead); err != nil {
 		t.Fatalf("write ahead headless heartbeat: %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(healthyTimeout)
 	for {
 		select {
 		case event := <-ctrl.Events():
@@ -541,9 +541,9 @@ func TestHeadlessNewerControllerSupersedesLiveOld(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), healthyTimeout)
 	defer cancel()
-	old, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-old"})
+	old, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-old", DialTimeout: healthyTimeout})
 	if err != nil {
 		t.Fatalf("Dial old controller: %v", err)
 	}
@@ -554,7 +554,7 @@ func TestHeadlessNewerControllerSupersedesLiveOld(t *testing.T) {
 	oldGen := old.Generation()
 
 	// The old controller still holds its socket open here.
-	fresh, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-new", DialTimeout: 8 * time.Second})
+	fresh, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-new", DialTimeout: healthyTimeout})
 	if err != nil {
 		t.Fatalf("Dial newer controller while the old one holds its socket: %v", err)
 	}
@@ -564,7 +564,7 @@ func TestHeadlessNewerControllerSupersedesLiveOld(t *testing.T) {
 	}
 	select {
 	case <-old.Done():
-	case <-time.After(10 * time.Second):
+	case <-time.After(healthyTimeout):
 		t.Fatal("the superseded headless controller's socket was not closed")
 	}
 
@@ -575,7 +575,7 @@ func TestHeadlessNewerControllerSupersedesLiveOld(t *testing.T) {
 	if err := fresh.w.Write(shimwire.TypeStop, stale); err != nil {
 		t.Fatalf("write stale-generation stop: %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(healthyTimeout)
 	for {
 		select {
 		case event := <-fresh.Events():
@@ -621,8 +621,8 @@ func TestHeadlessFrameLevelMalformedEndsTheConnection(t *testing.T) {
 		{"unassigned type", []byte{0, 0, 0, 3, 0x16, '{', '}'}},
 	}
 	for _, frame := range frames {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		ctrl, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-" + frame.name})
+		ctx, cancel := context.WithTimeout(context.Background(), healthyTimeout)
+		ctrl, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-" + frame.name, DialTimeout: healthyTimeout})
 		cancel()
 		if err != nil {
 			t.Fatalf("%s: Dial headless record: %v", frame.name, err)
@@ -632,7 +632,7 @@ func TestHeadlessFrameLevelMalformedEndsTheConnection(t *testing.T) {
 		}
 		select {
 		case <-ctrl.Done():
-		case <-time.After(5 * time.Second):
+		case <-time.After(healthyTimeout):
 			_ = ctrl.Close()
 			t.Fatalf("%s: the headless connection survived a frame-level malformed frame; it was silently skipped", frame.name)
 		}
@@ -657,9 +657,9 @@ func TestHeadlessCredentialUpdateAfterTheTerminalAnswersInternal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), healthyTimeout)
 	defer cancel()
-	ctrl, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-post-terminal"})
+	ctrl, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-post-terminal", DialTimeout: healthyTimeout})
 	if err != nil {
 		t.Fatalf("Dial headless record: %v", err)
 	}
@@ -675,7 +675,7 @@ func TestHeadlessCredentialUpdateAfterTheTerminalAnswersInternal(t *testing.T) {
 	}
 	select {
 	case <-shim.TerminalDone():
-	case <-time.After(10 * time.Second):
+	case <-time.After(healthyTimeout):
 		t.Fatal("no terminal observation after a fenced Stop")
 	}
 	after, err := ctrl.PushCredential(ctx, 2, "worker-after", "bearer-after", expires)
