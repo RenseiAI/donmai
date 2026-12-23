@@ -206,6 +206,8 @@ func (d *Daemon) retainSessionShimAbsence(key shimIncarnation, proof sessionShim
 func (d *Daemon) forgetSessionShimAbsence(key shimIncarnation) {
 	d.shims.mu.Lock()
 	delete(d.shims.absenceProofs, key)
+	// The detail itself stays: a vanished shim proves nothing about its harness.
+	delete(d.shims.quarantinedDetails, key)
 	d.shims.mu.Unlock()
 }
 

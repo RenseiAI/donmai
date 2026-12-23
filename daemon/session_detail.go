@@ -1137,6 +1137,16 @@ func (s *sessionDetailStore) DeleteIfOwner(lease sessionDetailLease) bool {
 	return true
 }
 
+// leaseOf returns the lease of id's published detail.
+func (s *sessionDetailStore) leaseOf(id string) (sessionDetailLease, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.details[id]; !ok {
+		return sessionDetailLease{}, false
+	}
+	return sessionDetailLease{sessionID: id, generation: s.generations[id]}, true
+}
+
 // Len reports the number of currently-tracked sessions. Useful for
 // dashboards + tests.
 func (s *sessionDetailStore) Len() int {

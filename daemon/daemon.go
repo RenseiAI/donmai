@@ -2287,32 +2287,8 @@ func (d *Daemon) Start(ctx context.Context) error {
 	// Cleanup the per-session detail store when sessions end so
 	// stale auth tokens do not linger.
 	d.spawner.On(func(ev SessionEvent) {
-		if ev.Kind == SessionEventEnded && d.sessionDetails != nil {
-			if local != nil {
-				local.ended(ev.Spec.SessionID)
-			}
-			if store, ok := d.opts.ExecutionPreflightStore.(ExecutionPreflightReplayStore); ok {
-				if detail, found := d.sessionDetails.Get(ev.Spec.SessionID); found {
-					if binding, decodeErr := executioncell.DecodeRuntimeBinding(detail.ExecutionRuntimeBinding); decodeErr == nil && binding.ContractVersion == executioncell.RuntimeBindingV2ContractVersion {
-						if retireErr := store.RetireExecutionPreflight(context.Background(), ev.Spec.SessionID); retireErr != nil {
-							slog.Warn("retire host execution preflight start", "session_id", ev.Spec.SessionID, "error", retireErr)
-						}
-					}
-				}
-			}
-			if authority, ok := d.opts.ExecutionPreflightRegistrar.(localExecutionPreflightAuthority); ok {
-				if detail, found := d.sessionDetails.Get(ev.Spec.SessionID); found {
-					if binding, decodeErr := executioncell.DecodeRuntimeBinding(detail.ExecutionRuntimeBinding); decodeErr == nil && binding.ContractVersion == executioncell.RuntimeBindingV2ContractVersion {
-						if retireErr := authority.retireExecutionPreflight(context.Background(), ev.Spec.SessionID); retireErr != nil {
-							slog.Warn("retire local execution preflight authority", "session_id", ev.Spec.SessionID, "error", retireErr)
-						}
-					}
-				}
-			}
-			d.sessionDetails.Delete(ev.Spec.SessionID)
-			if d.preflightConfigs != nil {
-				d.preflightConfigs.cleanupCurrent(ev.Spec.SessionID)
-			}
+		if ev.Kind == SessionEventEnded {
+			d.forgetSessionDetail(ev.Spec.SessionID)
 		}
 	})
 	// Record a routing decision for every session-start so the
@@ -4786,6 +4762,40 @@ func (d *Daemon) SessionDetail(sessionID string) (*SessionDetail, bool) {
 		return nil, false
 	}
 	return d.sessionDetails.Get(sessionID)
+}
+
+// forgetSessionDetail drops what this daemon holds of an ended session besides
+// its conversation: the detail with its credentials, and the preflights and
+// local attempt behind it.
+func (d *Daemon) forgetSessionDetail(sessionID string) {
+	if d.sessionDetails == nil {
+		return
+	}
+	if local := d.localRuntime.Load(); local != nil {
+		local.ended(sessionID)
+	}
+	if store, ok := d.opts.ExecutionPreflightStore.(ExecutionPreflightReplayStore); ok {
+		if detail, found := d.sessionDetails.Get(sessionID); found {
+			if binding, decodeErr := executioncell.DecodeRuntimeBinding(detail.ExecutionRuntimeBinding); decodeErr == nil && binding.ContractVersion == executioncell.RuntimeBindingV2ContractVersion {
+				if retireErr := store.RetireExecutionPreflight(context.Background(), sessionID); retireErr != nil {
+					slog.Warn("retire host execution preflight start", "session_id", sessionID, "error", retireErr)
+				}
+			}
+		}
+	}
+	if authority, ok := d.opts.ExecutionPreflightRegistrar.(localExecutionPreflightAuthority); ok {
+		if detail, found := d.sessionDetails.Get(sessionID); found {
+			if binding, decodeErr := executioncell.DecodeRuntimeBinding(detail.ExecutionRuntimeBinding); decodeErr == nil && binding.ContractVersion == executioncell.RuntimeBindingV2ContractVersion {
+				if retireErr := authority.retireExecutionPreflight(context.Background(), sessionID); retireErr != nil {
+					slog.Warn("retire local execution preflight authority", "session_id", sessionID, "error", retireErr)
+				}
+			}
+		}
+	}
+	d.sessionDetails.Delete(sessionID)
+	if d.preflightConfigs != nil {
+		d.preflightConfigs.cleanupCurrent(sessionID)
+	}
 }
 
 // sessionReadToken returns the live per-session read credential for
