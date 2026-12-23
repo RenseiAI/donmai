@@ -115,6 +115,14 @@ func (f *acceptanceClearFixture) publishHelperTombstone(t *testing.T) sessionshi
 	return tombstone
 }
 
+// expectNoTerminalEvidence shortens the time a clear waits for evidence that
+// will never appear. The clear's bound is sized from the callback timeout, whose
+// default would hold each of these tests for over a minute.
+func (f *acceptanceClearFixture) expectNoTerminalEvidence() {
+	f.daemon.opts.SessionShim.CallbackTimeout = 500 * time.Millisecond
+	f.daemon.refreshSessionShimIdentity()
+}
+
 // TestAcceptanceClearLeavesThroughTheHelpersTerminalTombstone is the fix.
 //
 // The helper's tombstone is real terminal evidence, so the lineage leaves the
@@ -194,6 +202,7 @@ func TestAcceptanceClearLeavesThroughTheHelpersTerminalTombstone(t *testing.T) {
 func TestAcceptanceClearRefusesWithoutTerminalEvidence(t *testing.T) {
 	t.Parallel()
 	f := newAcceptanceClearFixture(t)
+	f.expectNoTerminalEvidence()
 
 	if err := f.daemon.clearSessionShimAcceptanceQuarantine(f.incarnation); err == nil {
 		t.Fatal("clear reported success for a lineage with no terminal evidence")
@@ -336,6 +345,7 @@ func TestReconcileKeepsTheForwardedHighWaterForALiveSibling(t *testing.T) {
 func TestAcceptanceClearRefusesALineageThatVanishedWithoutATombstone(t *testing.T) {
 	t.Parallel()
 	f := newAcceptanceClearFixture(t)
+	f.expectNoTerminalEvidence()
 	// Someone else drops the projection row; no tombstone is ever written.
 	f.daemon.shims.mu.Lock()
 	f.daemon.shims.quarantined = nil

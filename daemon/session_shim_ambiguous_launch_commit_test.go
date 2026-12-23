@@ -511,7 +511,10 @@ func TestAmbiguousLaunchReleaseSurvivesABurnedCallerBudget(t *testing.T) {
 		t.Fatalf("adopted entry: %v", err)
 	}
 	// Model the launch-failure state the release is only ever reached from:
-	// trackLaunchedShim never ran, so the lineage is in no adopted set.
+	// trackLaunchedShim never ran, so the lineage is in no adopted set. The
+	// failing launch closes its own controller; nothing else would, and the
+	// fixture's cleanup would wait out the shim's terminal linger instead.
+	t.Cleanup(func() { _ = entry.controller.Close() })
 	d.shims.mu.Lock()
 	delete(d.shims.adopted, sessionshim.Identity{OrgID: f.orgID, SessionID: victim.SessionID})
 	d.shims.mu.Unlock()

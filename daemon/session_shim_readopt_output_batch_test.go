@@ -153,18 +153,21 @@ func TestReadoptedOutputBatchWaitsForCarrierInstall(t *testing.T) {
 		},
 		OnSessionEventDurable: func(sessionshim.Identity, sessionshim.ControllerEvent) error { return nil },
 		OnSessionEventDurableBatch: func(_ context.Context, _ sessionshim.Identity, batch []sessionshim.ControllerEvent) (uint64, error) {
-			for i, event := range batch {
-				if i >= len(source) || !bytes.Equal(event.FrameBytes, source[i]) {
-					batchBefore.Add(1)
-					return 0, fmt.Errorf("batch frame %d bytes changed", i)
-				}
-			}
+			// A slow replay arrives in more than one batch, so each is checked
+			// from where the last one ended.
 			mu.Lock()
+			defer mu.Unlock()
 			for _, event := range batch {
+				at := len(batchBytes)
+				if at >= len(source) || !bytes.Equal(event.FrameBytes, source[at]) {
+					batchBefore.Add(1)
+					return 0, fmt.Errorf("batch frame %d bytes changed", at)
+				}
 				batchBytes = append(batchBytes, event.FrameBytes)
 			}
-			mu.Unlock()
-			batchOnce.Do(func() { close(batchDone) })
+			if len(batchBytes) == len(source) {
+				batchOnce.Do(func() { close(batchDone) })
+			}
 			return batch[len(batch)-1].Seq, nil
 		},
 		OnAdoptionBatch: func(context.Context, SessionShimAdoptionBatch) (SessionShimAdoptionBatchReceipt, error) {
@@ -310,6 +313,7 @@ func TestReadoptPathBufferedOutputFlowsThroughTakeoverEmit(t *testing.T) {
 		mu          sync.Mutex
 		snapshotSeq uint64
 		batchBytes  [][]byte
+		batchBefore atomic.Int32
 		emitErr     atomic.Value
 	)
 	batchDone := make(chan struct{})
@@ -354,17 +358,20 @@ func TestReadoptPathBufferedOutputFlowsThroughTakeoverEmit(t *testing.T) {
 		},
 		OnSessionEventDurable: func(sessionshim.Identity, sessionshim.ControllerEvent) error { return nil },
 		OnSessionEventDurableBatch: func(_ context.Context, _ sessionshim.Identity, batch []sessionshim.ControllerEvent) (uint64, error) {
-			for i, event := range batch {
-				if i >= len(source) || !bytes.Equal(event.FrameBytes, source[i]) {
-					return 0, fmt.Errorf("batch frame %d bytes changed", i)
-				}
-			}
+			// Checked from where the last batch ended, as above.
 			mu.Lock()
+			defer mu.Unlock()
 			for _, event := range batch {
+				at := len(batchBytes)
+				if at >= len(source) || !bytes.Equal(event.FrameBytes, source[at]) {
+					batchBefore.Add(1)
+					return 0, fmt.Errorf("batch frame %d bytes changed", at)
+				}
 				batchBytes = append(batchBytes, event.FrameBytes)
 			}
-			mu.Unlock()
-			batchOnce.Do(func() { close(batchDone) })
+			if len(batchBytes) == len(source) {
+				batchOnce.Do(func() { close(batchDone) })
+			}
 			return batch[len(batch)-1].Seq, nil
 		},
 		OnAdoptionBatch: func(context.Context, SessionShimAdoptionBatch) (SessionShimAdoptionBatchReceipt, error) {
@@ -445,6 +452,9 @@ func TestReadoptPathBufferedOutputFlowsThroughTakeoverEmit(t *testing.T) {
 		if !bytes.Equal(batchBytes[i], want) {
 			t.Fatalf("delivered batch frame %d bytes changed", i)
 		}
+	}
+	if got := batchBefore.Load(); got != 0 {
+		t.Fatalf("batch callback reported %d corrupted frames", got)
 	}
 }
 

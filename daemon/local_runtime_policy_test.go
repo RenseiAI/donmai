@@ -117,7 +117,7 @@ func TestLocalPolicyPublicationWaitsForOwnedLaunchAndPublicCannotBorrowPermit(t 
 	})
 	t.Cleanup(unblock)
 	admitted := f.admit(t, 78)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), localFixtureGuard)
 	defer cancel()
 	if err := f.d.spawner.SetMaxConcurrentSessions(1); err != nil {
 		t.Fatal(err)
@@ -236,7 +236,7 @@ func TestLocalIntakeHoldsOldSourceDuringAppliedRepositoryReload(t *testing.T) {
 	go func() { f.d.onYamlChanged(loaded); close(reload) }()
 	select {
 	case <-replacement:
-	case <-time.After(5 * time.Second):
+	case <-time.After(localFixtureGuard):
 		t.Fatal("repository policy did not publish before waiting for old source")
 	}
 	revision := f.runtime.store.CurrentRevision()
@@ -250,7 +250,7 @@ func TestLocalIntakeHoldsOldSourceDuringAppliedRepositoryReload(t *testing.T) {
 	releaseSource()
 	select {
 	case <-reload:
-	case <-time.After(5 * time.Second):
+	case <-time.After(localFixtureGuard):
 		t.Fatal("source reload did not complete after old observation released")
 	}
 }

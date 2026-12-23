@@ -463,7 +463,10 @@ func TestScanObservations_CodexSlowExtraKeepsDefaultReadyAndOrdersWrites(t *test
 	t.Setenv("CODEX_HOME", def)
 	d := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessCodex: bin}})
 	d.config = &Config{QuotaProbeHomes: map[string][]string{agent.UsageHarnessCodex: {a}}}
-	d.observationScan.timeout = 2 * time.Second
+	// The scan always spends this whole limit, on the extra that hangs for
+	// thirty seconds. The default login's real child process has to fit inside
+	// it on a busy machine too.
+	d.observationScan.timeout = 8 * time.Second
 	result, err := d.ScanObservations(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("scan: %v", err)
