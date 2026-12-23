@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -34,17 +35,17 @@ func (d *Daemon) quotaProbes() map[string]quotaProbeFunc {
 		if cfg := d.Config(); cfg != nil {
 			extras = cfg.QuotaProbeHomes[agent.UsageHarnessCodex]
 		}
-		probes[agent.UsageHarnessCodex] = codexQuotaProbe(bin, true, extras)
+		probes[agent.UsageHarnessCodex] = codexQuotaProbe(codexLoginReader(bin), extras)
 	}
 	if bin := d.opts.QuotaProbeBinaries[agent.UsageHarnessClaude]; bin != "" {
 		var extras []string
 		if cfg := d.Config(); cfg != nil {
 			extras = cfg.QuotaProbeHomes[agent.UsageHarnessClaude]
 		}
-		probes[agent.UsageHarnessClaude] = claudeQuotaProbe(bin, extras)
+		probes[agent.UsageHarnessClaude] = claudeQuotaProbe(claudeLoginReader(bin), extras, periodicLoginCheck)
 	}
 	if bin := d.opts.QuotaProbeBinaries[agent.UsageHarnessMuse]; bin != "" {
-		probes[agent.UsageHarnessMuse] = museQuotaProbe(bin)
+		probes[agent.UsageHarnessMuse] = museQuotaProbe(museLoginReader(bin), periodicLoginCheck)
 	}
 	// Antigravity's periodic read is never due while no interval is in
 	// force; the poller asks for the interval at every tick, so a push
@@ -56,38 +57,37 @@ func (d *Daemon) quotaProbes() map[string]quotaProbeFunc {
 	return probes
 }
 
-// defaultQuotaProbes builds the on-demand observation probes: the default
-// home of each configured harness, plus declared Codex extras. Claude
-// stays default-only: extras are never published for it, so the
-// on-demand scan never waits for them; a slow extra would otherwise
-// downgrade an already-verified default to unknown on timeout.
+// defaultQuotaProbes builds the on-demand observation probes of the
+// harnesses a scan checks at their default home only. The scan checks each
+// Codex home itself (scanObservationsProduction). Claude stays
+// default-only: extras are never published for it, so the on-demand
+// scan never waits for them; a slow extra would otherwise downgrade an
+// already-verified default to unknown on timeout.
 func (d *Daemon) defaultQuotaProbes() map[string]quotaProbeFunc {
 	probes := map[string]quotaProbeFunc{}
 	if d == nil {
 		return probes
 	}
-	if bin := d.opts.QuotaProbeBinaries[agent.UsageHarnessCodex]; bin != "" {
-		var extras []string
-		if cfg := d.Config(); cfg != nil {
-			extras = cfg.QuotaProbeHomes[agent.UsageHarnessCodex]
-		}
-		probes[agent.UsageHarnessCodex] = codexQuotaProbe(bin, true, extras)
-	}
 	if bin := d.opts.QuotaProbeBinaries[agent.UsageHarnessClaude]; bin != "" {
-		probes[agent.UsageHarnessClaude] = claudeQuotaProbe(bin, nil)
+		probes[agent.UsageHarnessClaude] = claudeQuotaProbe(claudeLoginReader(bin), nil, scanLoginCheck)
 	}
 	if bin := d.opts.QuotaProbeBinaries[agent.UsageHarnessMuse]; bin != "" {
-		probes[agent.UsageHarnessMuse] = museQuotaProbe(bin)
+		probes[agent.UsageHarnessMuse] = museQuotaProbe(museLoginReader(bin), scanLoginCheck)
 	}
 	return probes
 }
 
-// quotaProbeTimeout bounds one quota probe attempt: the codex read and
-// the claude usage read each run under it. It stays above the slowest
-// per-read ceiling (the claude usage session) and below the 5-minute
-// probe interval, so a stuck harness child can never hold the quota
-// loop past its per-harness budget.
-const quotaProbeTimeout = 20 * time.Second
+// quotaProbeStartTimeout is how long a check's short-lived provider process
+// may take to start and answer its first request. Starting takes a second
+// or two on an idle machine and far longer on a busy one, where a shorter
+// limit reads as a login that does not answer.
+const quotaProbeStartTimeout = 30 * time.Second
+
+// quotaProbeTimeout bounds one periodic login check. It leaves room for the
+// reads and the shutdown that follow a start as slow as
+// quotaProbeStartTimeout, and stays below loginRetryInterval, so a check
+// that got no answer has ended before its retry is due.
+const quotaProbeTimeout = 40 * time.Second
 
 // quotaConsumerFreshnessTTL is the freshness bound the quota consumer
 // relies on: a login verdict older than this no longer verifies the
@@ -95,81 +95,62 @@ const quotaProbeTimeout = 20 * time.Second
 // lands before the previous verdict ages out.
 const quotaConsumerFreshnessTTL = 10 * time.Minute
 
-// quotaProbeDueAt returns when the named harness's next probe may
-// fire: the last attempt plus the probe interval. Zero when the probe
-// is already due.
-func (q *quotaState) quotaProbeDueAt(harness string, now time.Time) time.Time {
-	if q == nil {
-		return now
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	var last time.Time
-	switch harness {
-	case agent.UsageHarnessCodex:
-		last = q.codexAt
-	case agent.UsageHarnessClaude:
-		last = q.claudeAt
-	case agent.UsageHarnessMuse:
-		last = q.museAt
-	default:
-		last = q.claudeAt
-	}
-	due := last.Add(providercodex.RateLimitsProbeInterval)
-	if last.IsZero() || !now.Before(due) {
-		return time.Time{}
-	}
-	return due
-}
-
 // quotaProbeFunc performs one live quota read for a harness and feeds
 // it into the quota cache. Production constructors live beside the
-// poller; tests substitute recorded fixtures. Every invocation must
-// feed exactly one note*Probe call — even when the harness is
-// unreachable — because the feed is what advances the probe clock;
-// a func that returns without feeding leaves its harness due and
-// the loop re-fires it on the minimum wait.
+// poller; tests substitute recorded fixtures. A periodic invocation
+// must feed a result for every login it finds due — even when the
+// harness is unreachable — because the feed is what advances the
+// login's clock; a func that returns without feeding leaves its
+// harness due and the loop re-fires it on the minimum wait.
 type quotaProbeFunc func(ctx context.Context, q *quotaState)
 
-// codexQuotaProbe returns the probe that reads the host's codex login
-// through a short-lived probe-owned app-server: one owned operation
-// constructs, starts, reads and shuts down under the attempt deadline.
-// The read runs under the shared probe mapper, so its rows carry the
-// same window ids the streamed updates merge onto. codexBin is the
-// resolved codex binary; hostAuth selects whether the host's existing
-// CLI login is projected into the probe's isolated home. An empty
-// binary (codex not installed) disables the probe: the attempt records
-// nothing and the heartbeat keeps omitting the codex entry.
-func codexQuotaProbe(codexBin string, hostAuth bool, extraHomes []string) quotaProbeFunc {
+// codexLoginRead performs one codex quota read for the login in homeDir,
+// or the default login when homeDir is empty.
+type codexLoginRead func(ctx context.Context, homeDir string) providercodex.QuotaAndPrograms
+
+// codexLoginReader reads through the installed codex CLI, projecting the
+// host's existing CLI login.
+func codexLoginReader(codexBin string) codexLoginRead {
+	return func(ctx context.Context, homeDir string) providercodex.QuotaAndPrograms {
+		return probeCodexSlot(ctx, codexBin, true, homeDir)
+	}
+}
+
+// codexQuotaProbe returns the periodic probe that reads the host's codex
+// logins that are due, each through a short-lived probe-owned app-server:
+// one owned operation constructs, starts, reads and shuts down under the
+// attempt deadline. The read runs under the shared probe mapper, so its
+// rows carry the same window ids the streamed updates merge onto.
+func codexQuotaProbe(read codexLoginRead, extraHomes []string) quotaProbeFunc {
 	homes := append([]string(nil), extraHomes...)
 	return func(ctx context.Context, q *quotaState) {
-		if ctx == nil {
-			ctx = context.Background()
+		plan := buildCodexScanPlan(homes)
+		planned := make(map[string]bool, len(plan))
+		for _, slot := range plan {
+			planned[slot.key] = true
 		}
-		if codexBin == "" {
-			at := time.Now()
-			plan := buildCodexScanPlan(homes)
-			defKey := ""
-			if len(plan) > 0 {
-				defKey = plan[0].key
-			}
-			q.recordCodexSlotAttempt(defKey, "", "", agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "Codex did not answer the usage request."), nil, at, true)
-			return
-		}
-		for _, slot := range buildCodexScanPlan(homes) {
-			if ctx.Err() != nil {
-				return
-			}
-			slotCtx, cancel := context.WithTimeout(ctx, quotaProbeTimeout)
-			at := time.Now()
-			res := probeCodexSlot(slotCtx, codexBin, hostAuth, slot.dir)
-			cancel()
-			q.recordCodexSlotAttempt(slot.key, res.AccountID, res.Plan, res.Limits, res.Programs, at, slot.isDefault)
+		q.retainLogins(agent.UsageHarnessCodex, planned)
+		for _, slot := range plan {
+			q.checkCodexSlot(ctx, read, slot, periodicLoginCheck)
 			if ctx.Err() != nil {
 				return
 			}
 		}
 	}
+}
+
+// checkCodexSlot runs one login check for a codex slot.
+func (q *quotaState) checkCodexSlot(ctx context.Context, read codexLoginRead, slot codexScanSlot, run loginCheckRun) {
+	key := loginKey{harness: agent.UsageHarnessCodex}
+	if !slot.isDefault {
+		key.home = slot.key
+	}
+	q.runLoginCheck(ctx, key, run, func(ctx context.Context) func(time.Time) {
+		res := read(ctx, slot.dir)
+		return func(at time.Time) {
+			q.recordCodexSlotAttempt(slot.key, res.AccountID, res.Plan, res.Limits, res.Programs, at, slot.isDefault)
+		}
+	})
 }
 
 // probeCodexSlot runs one codex quota read plus its public access-program
@@ -181,12 +162,16 @@ func codexQuotaProbe(codexBin string, hostAuth bool, extraHomes []string) quotaP
 // verdict. A failed catalog walk preserves successful quota with zero
 // groups; cancellation clears identity, quota and groups together.
 func probeCodexSlot(ctx context.Context, codexBin string, hostAuth bool, homeDir string) providercodex.QuotaAndPrograms {
-	return providercodex.ProbeQuotaAndProgramsForLogin(ctx, providercodex.Options{
+	return providercodex.ProbeQuotaAndProgramsForLogin(ctx, codexProbeOptions(codexBin, hostAuth), homeDir)
+}
+
+func codexProbeOptions(codexBin string, hostAuth bool) providercodex.Options {
+	return providercodex.Options{
 		CodexBin:         codexBin,
 		HostSessionAuth:  hostAuth,
-		HandshakeTimeout: quotaProbeTimeout / 2,
+		HandshakeTimeout: quotaProbeStartTimeout,
 		RPCTimeout:       providercodex.RateLimitsProbeTimeout,
-	}, homeDir)
+	}
 }
 
 type codexScanSlot struct {
@@ -366,31 +351,42 @@ func buildClaudeScanPlan(extraHomes []string) []claudeScanSlot {
 	return plan
 }
 
-func claudeQuotaProbe(binary string, extraHomes []string) quotaProbeFunc {
+// claudeLoginRead performs one claude usage read for the login in dir, or
+// the default login when dir is empty.
+type claudeLoginRead func(ctx context.Context, dir string) (accountID string, probed agent.UsageLimits)
+
+// claudeLoginReader reads through the installed claude CLI.
+func claudeLoginReader(binary string) claudeLoginRead {
+	return func(ctx context.Context, dir string) (string, agent.UsageLimits) {
+		accountID, probed, _ := probeClaudeSlot(ctx, binary, dir)
+		return accountID, probed
+	}
+}
+
+// claudeQuotaProbe returns the probe that reads the host's claude logins
+// run asks for: the default one and each of extraHomes.
+func claudeQuotaProbe(read claudeLoginRead, extraHomes []string, run loginCheckRun) quotaProbeFunc {
 	homes := append([]string(nil), extraHomes...)
 	return func(ctx context.Context, q *quotaState) {
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		if binary == "" {
-			at := time.Now()
-			plan := buildClaudeScanPlan(homes)
-			defKey := ""
-			if len(plan) > 0 {
-				defKey = plan[0].key
+		plan := buildClaudeScanPlan(homes)
+		if run.dueOnly {
+			planned := make(map[string]bool, len(plan))
+			for _, slot := range plan {
+				planned[slot.key] = true
 			}
-			q.recordClaudeSlotAttempt(defKey, "", agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "Claude did not answer the usage request."), at, true)
-			return
+			q.retainLogins(agent.UsageHarnessClaude, planned)
 		}
-		for _, slot := range buildClaudeScanPlan(homes) {
-			if ctx.Err() != nil {
-				return
+		for _, slot := range plan {
+			key := loginKey{harness: agent.UsageHarnessClaude}
+			if !slot.isDefault {
+				key.home = slot.key
 			}
-			slotCtx, cancel := context.WithTimeout(ctx, quotaProbeTimeout)
-			at := time.Now()
-			accountID, probed, _ := probeClaudeSlot(slotCtx, binary, slot.dir)
-			cancel()
-			q.recordClaudeSlotAttempt(slot.key, accountID, probed, at, slot.isDefault)
+			q.runLoginCheck(ctx, key, run, func(ctx context.Context) func(time.Time) {
+				accountID, probed := read(ctx, slot.dir)
+				return func(at time.Time) {
+					q.recordClaudeSlotAttempt(slot.key, accountID, probed, at, slot.isDefault)
+				}
+			})
 			if ctx.Err() != nil {
 				return
 			}
@@ -414,34 +410,42 @@ func probeClaudeSlot(ctx context.Context, binary, dir string) (string, agent.Usa
 // slot rather than an account.
 const museHostSessionAccountID = "muse-host-session"
 
-// museQuotaProbe checks the host muse CLI. Cancellation is unanswered.
-func museQuotaProbe(binary string) quotaProbeFunc {
+// museLoginRead checks the host muse CLI once.
+type museLoginRead func(ctx context.Context) error
+
+// museLoginReader checks the installed muse CLI.
+func museLoginReader(binary string) museLoginRead {
+	return func(ctx context.Context) error {
+		return providermuse.CheckHostSessionLoginWithin(ctx, binary, quotaProbeStartTimeout)
+	}
+}
+
+// museQuotaProbe checks the host muse CLI. A check that did not finish is
+// unanswered: it never publishes a login refusal.
+func museQuotaProbe(read museLoginRead, run loginCheckRun) quotaProbeFunc {
 	return func(ctx context.Context, q *quotaState) {
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		at := time.Now()
-		if binary == "" {
-			q.noteMuseProbe("", agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "Muse did not answer the usage request."), at)
-			return
-		}
-		probed := agent.MakeUsageLimits(agent.ISOTime(at), nil)
-		if err := providermuse.CheckHostSessionLogin(ctx, binary); err != nil {
-			out := agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "Muse did not answer the usage request.")
-			// Cancellation never answers: a stopping poller must not
-			// publish its own shutdown as a login refusal.
-			out.Unavailable.Answered = ctx.Err() == nil
-			probed = out
-		}
-		q.noteMuseProbe(museHostSessionAccountID, probed, at)
+		q.runLoginCheck(ctx, loginKey{harness: agent.UsageHarnessMuse}, run, func(ctx context.Context) func(time.Time) {
+			err := read(ctx)
+			return func(at time.Time) {
+				probed := agent.MakeUsageLimits(agent.ISOTime(at), nil)
+				if err != nil {
+					probed = agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "Muse did not answer the usage request.")
+					probed.Unavailable.Answered = !errors.Is(err, agent.ErrProbeUnfinished)
+				}
+				q.noteMuseProbe(museHostSessionAccountID, probed, at)
+			}
+		})
 	}
 }
 
 // quotaPoller runs the daemon's live quota reads: one codex
 // `account/rateLimits/read`, one claude usage read and one muse login
-// check per probe interval, each fed into the quota cache behind the
-// heartbeat quota field. Lifecycle mirrors the other daemon services:
-// Start is idempotent, Stop cancels the goroutine.
+// check per probe interval, sooner after one that got no answer
+// (loginClock), each fed into the quota cache behind the heartbeat quota
+// field. Every harness has its own goroutine, so a slow provider delays
+// neither another harness's checks nor a heartbeat, which only reads the
+// cache. Lifecycle mirrors the other daemon services: Start is
+// idempotent, Stop cancels the goroutines.
 type quotaPoller struct {
 	quota  *quotaState
 	probes map[string]quotaProbeFunc
@@ -452,7 +456,8 @@ type quotaPoller struct {
 	antigravityInterval func() time.Duration
 	// antigravityFrom is when the current wait began: Start, or the tick
 	// that saw the interval in force change. antigravityScheduled is the
-	// interval that wait runs on. Only Start and the loop touch them.
+	// interval that wait runs on. Only Start and the Antigravity loop touch
+	// them.
 	antigravityFrom      time.Time
 	antigravityScheduled time.Duration
 
@@ -468,11 +473,11 @@ func newQuotaPoller(q *quotaState, probes map[string]quotaProbeFunc) *quotaPolle
 	return &quotaPoller{quota: q, probes: probes}
 }
 
-// Start launches the probe goroutine. Probes that are due fire
-// within about a second of Start (the loop floors its first wait),
-// so a freshly started daemon reports quota on its first beats, then
-// sleeps until the next harness comes due. Subsequent calls are
-// no-ops.
+// Start launches one probe goroutine per harness. Probes that are due
+// fire within about a second of Start (the loop floors its first wait),
+// so a freshly started daemon reports quota on its first beats; each
+// goroutine then sleeps until its harness comes due. Subsequent calls
+// are no-ops.
 func (p *quotaPoller) Start() {
 	if p == nil {
 		return
@@ -492,10 +497,14 @@ func (p *quotaPoller) Start() {
 	p.antigravityScheduled = scheduled
 	p.mu.Unlock()
 
-	go p.loop(ctx)
+	for harness, probe := range p.probes {
+		if probe != nil {
+			go p.loop(ctx, harness)
+		}
+	}
 }
 
-// Stop terminates the probe goroutine. Safe to call multiple times.
+// Stop terminates the probe goroutines. Safe to call multiple times.
 func (p *quotaPoller) Stop() {
 	if p == nil {
 		return
@@ -509,15 +518,12 @@ func (p *quotaPoller) Stop() {
 	p.running = false
 }
 
-// loop probes what is due, then sleeps until the earliest next due
-// time across the configured harnesses. A probe runs under the
-// per-attempt timeout; a slow or stuck harness therefore delays only
-// its own next attempt, never the other harness's. Waits floor at
-// one second so a probe that somehow leaves its harness due cannot
-// spin the loop.
-func (p *quotaPoller) loop(ctx context.Context) {
+// loop probes the harness when it is due, then sleeps until its next due
+// time. Waits floor at one second so a probe that somehow leaves its harness
+// due cannot spin the loop.
+func (p *quotaPoller) loop(ctx context.Context, harness string) {
 	for {
-		wait := p.untilNextDue(time.Now())
+		wait := p.untilNextDue(harness, time.Now())
 		if wait < time.Second {
 			wait = time.Second
 		}
@@ -528,22 +534,38 @@ func (p *quotaPoller) loop(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		p.probeDue(ctx)
+		p.probeDue(ctx, harness)
 		if ctx.Err() != nil {
 			return
 		}
 	}
 }
 
-// untilNextDue sleeps until the earliest due probe. A due-now harness
-// yields a zero wait; an empty or all-far-future set waits one full
-// probe interval and rechecks.
-// With the Antigravity probe the wait is at most antigravityIntervalRecheck,
-// so a change of the interval in force is seen soon after it happens.
-func (p *quotaPoller) untilNextDue(now time.Time) time.Duration {
-	wait := p.untilNextProbeDue(now)
-	if _, ok := p.probes[agent.UsageHarnessAntigravity]; ok && wait > antigravityIntervalRecheck {
-		return antigravityIntervalRecheck
+// dueAt is when the harness's probe is next due, zero when it is due now;
+// scheduled is false while the harness has no periodic probe at all.
+func (p *quotaPoller) dueAt(harness string, now time.Time) (due time.Time, scheduled bool) {
+	if harness != agent.UsageHarnessAntigravity {
+		return p.quota.quotaProbeDueAt(harness, now), true
+	}
+	// Asked first: a changed interval restarts the wait (antigravityFrom).
+	interval := p.antigravitySchedule(now)
+	return p.quota.antigravityDueAt(now, p.antigravityFrom, interval)
+}
+
+// untilNextDue is the wait until the harness is due; zero when it is due
+// now. For Antigravity it is at most antigravityIntervalRecheck, so a change
+// of the interval in force is seen soon after it happens.
+func (p *quotaPoller) untilNextDue(harness string, now time.Time) time.Duration {
+	due, scheduled := p.dueAt(harness, now)
+	wait := antigravityIntervalRecheck
+	if scheduled {
+		wait = 0
+		if !due.IsZero() {
+			wait = due.Sub(now)
+		}
+	}
+	if harness == agent.UsageHarnessAntigravity {
+		return min(wait, antigravityIntervalRecheck)
 	}
 	return wait
 }
@@ -577,78 +599,16 @@ func (p *quotaPoller) antigravitySchedule(now time.Time) time.Duration {
 	return interval
 }
 
-// untilNextProbeDue is the wait until the earliest due probe.
-func (p *quotaPoller) untilNextProbeDue(now time.Time) time.Duration {
-	earliest := time.Time{}
-	for harness := range p.probes {
-		var due time.Time
-		if harness == agent.UsageHarnessAntigravity {
-			interval := p.antigravitySchedule(now)
-			at, scheduled := p.quota.antigravityDueAt(now, p.antigravityFrom, interval)
-			if !scheduled {
-				continue
-			}
-			due = at
-		} else {
-			due = p.quota.quotaProbeDueAt(harness, now)
-		}
-		if due.IsZero() {
-			return 0
-		} else if earliest.IsZero() || due.Before(earliest) {
-			earliest = due
-		}
+// probeDue runs the harness's probe when it is due. Each login check inside
+// it is bounded by its own limit (runLoginCheck); Antigravity's probe only
+// starts its read, which the adapter's own usage time limit bounds.
+func (p *quotaPoller) probeDue(ctx context.Context, harness string) {
+	due, scheduled := p.dueAt(harness, time.Now())
+	if !scheduled || !due.IsZero() || ctx.Err() != nil {
+		return
 	}
-	if earliest.IsZero() {
-		return providercodex.RateLimitsProbeInterval
-	}
-	wait := time.Until(earliest)
-	if wait < 0 {
-		return 0
-	}
-	return wait
-}
-
-// probeDue runs one attempt per due harness. Claude and codex get a fresh
-// per-slot timeout from the scan context; Antigravity's probe only starts
-// its read, which the adapter's own usage time limit bounds; others share
-// one per-attempt timeout.
-func (p *quotaPoller) probeDue(ctx context.Context) {
-	now := time.Now()
-	for harness, probe := range p.probes {
-		if probe == nil {
-			continue
-		}
-		due := false
-		switch harness {
-		case agent.UsageHarnessCodex:
-			due = p.quota.codexProbeDue(now)
-		case agent.UsageHarnessClaude:
-			due = p.quota.claudeProbeDue(now)
-		case agent.UsageHarnessMuse:
-			due = p.quota.museProbeDue(now)
-		case agent.UsageHarnessAntigravity:
-			interval := p.antigravitySchedule(now)
-			at, scheduled := p.quota.antigravityDueAt(now, p.antigravityFrom, interval)
-			due = scheduled && at.IsZero()
-		default:
-			continue
-		}
-		if !due {
-			continue
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		if harness == agent.UsageHarnessClaude || harness == agent.UsageHarnessCodex || harness == agent.UsageHarnessAntigravity {
-			probe(ctx, p.quota)
-		} else {
-			attemptCtx, cancel := context.WithTimeout(ctx, quotaProbeTimeout)
-			probe(attemptCtx, p.quota)
-			cancel()
-		}
-		if ctx.Err() != nil {
-			return
-		}
+	p.probes[harness](ctx, p.quota)
+	if ctx.Err() == nil {
 		slog.Debug("daemon: quota probe attempted", "harness", harness)
 	}
 }

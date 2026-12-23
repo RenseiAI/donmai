@@ -23,6 +23,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 - Report a session's carrier as unbound from the moment its controller closes, and re-adopt a session whose committed adoption revision could not be retained
 - Give each session one recovery owner: a failed rebind no longer leaves a session with nobody recovering it, and a successful one cancels a retry that was waiting. A rebind asked while an automatic attempt is running is now refused as in progress
 - Dial a live session that stalled during startup once more, after every other session is answered, before quarantining it
+- Try a provider login check that got no answer again after a minute, up to three times in a row, instead of after five; a check that was answered, a rejected login included, keeps the five-minute interval
+- Give a login check's provider process 30 seconds to start and answer, so a busy machine no longer reads as a login that does not answer, and never publish a Muse check that timed out as a rejected login
+- Check each harness's logins independently, so a slow provider no longer delays the others, and never run two checks of one login at once
+- Log a login check that got no answer: the harness, how long the check waited, and when the next try is
 
 ## v0.73.39 — 2026-12-20
 

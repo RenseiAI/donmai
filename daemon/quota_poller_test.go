@@ -16,6 +16,25 @@ import (
 	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 )
 
+// probeAllDue runs one tick of every probe loop d would start.
+func probeAllDue(ctx context.Context, d *Daemon) {
+	p := newQuotaPoller(d.quota, d.quotaProbes())
+	for harness := range p.probes {
+		p.probeDue(ctx, harness)
+	}
+}
+
+// rewindLoginChecks moves every login's latest check back by by, as if that
+// much time had passed.
+func rewindLoginChecks(q *quotaState, by time.Duration) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for key, clock := range q.logins {
+		clock.at = clock.at.Add(-by)
+		q.logins[key] = clock
+	}
+}
+
 // quotaPollerFixtureCodex feeds the poller from the recorded codex
 // promax read under provider testdata. Values are synthetic; the
 // mapping rules they pin come from the MIT-licensed t3code provider
@@ -150,7 +169,7 @@ func TestQuotaPoller_SkipsHarnessInsideInterval(t *testing.T) {
 
 // TestQuotaPoller_FailedAttemptStillAdvancesClock feeds a failed
 // attempt through the production loop and pins the retry gate: the
-// next attempt for that harness stays a full interval out, while the
+// next attempt for that harness waits its retry interval, while the
 // last good windows stay published with no new verdict.
 func TestQuotaPoller_FailedAttemptStillAdvancesClock(t *testing.T) {
 	t.Parallel()
@@ -172,9 +191,7 @@ func TestQuotaPoller_FailedAttemptStillAdvancesClock(t *testing.T) {
 	})
 	// Force the attempt due by rewinding the test clock past the
 	// interval: the poller must fire once, then hold.
-	q.mu.Lock()
-	q.codexAt = base.Add(-providercodex.RateLimitsProbeInterval - time.Second)
-	q.mu.Unlock()
+	rewindLoginChecks(q, providercodex.RateLimitsProbeInterval+time.Second)
 	poller.Start()
 	t.Cleanup(poller.Stop)
 
@@ -188,7 +205,7 @@ func TestQuotaPoller_FailedAttemptStillAdvancesClock(t *testing.T) {
 	// anything shorter cannot tell "held" from "still waiting".
 	select {
 	case <-fired:
-		t.Fatal("failed attempt retried immediately; retries must stay on the interval cadence")
+		t.Fatal("failed attempt retried immediately; a retry waits loginRetryInterval")
 	case <-time.After(1500 * time.Millisecond):
 	}
 	got := (&Daemon{quota: q}).QuotaSnapshot()
@@ -361,18 +378,26 @@ func TestQuotaProbeDueAt_MuseReadsTheMuseClock(t *testing.T) {
 }
 
 // TestQuotaProbeBounds pins the timing contract the consumer relies
-// on: one probe attempt never runs longer than the per-attempt
-// ceiling, the probe interval stays below that ceiling's reach, and
-// the interval stays below the consumer freshness TTL, so a fresh
-// ok:true always lands before the previous verdict ages out.
+// on: a check has room for a 30 s start and ends before its retry is
+// due, every quick retry starts before the previous verdict ages out,
+// and a scan still answers inside the control server's write limit.
 func TestQuotaProbeBounds(t *testing.T) {
 	t.Parallel()
 
-	if quotaProbeTimeout >= providercodex.RateLimitsProbeInterval {
-		t.Errorf("probe timeout %v must stay below the probe interval %v", quotaProbeTimeout, providercodex.RateLimitsProbeInterval)
+	if got := codexProbeOptions("codex", true).HandshakeTimeout; got < 30*time.Second || providerclaude.UsageProbeTimeout < 30*time.Second {
+		t.Errorf("start limits: codex %v, claude %v, want at least 30s", got, providerclaude.UsageProbeTimeout)
 	}
-	if providercodex.RateLimitsProbeInterval >= quotaConsumerFreshnessTTL {
-		t.Errorf("probe interval %v must stay below the consumer freshness TTL %v", providercodex.RateLimitsProbeInterval, quotaConsumerFreshnessTTL)
+	if need := quotaProbeStartTimeout + 2*providercodex.RateLimitsProbeTimeout; quotaProbeTimeout <= need {
+		t.Errorf("probe timeout %v must exceed a slow start and both codex reads (%v)", quotaProbeTimeout, need)
+	}
+	if quotaProbeTimeout >= loginRetryInterval {
+		t.Errorf("probe timeout %v must stay below the retry interval %v", quotaProbeTimeout, loginRetryInterval)
+	}
+	if last := providercodex.RateLimitsProbeInterval + loginRetryLimit*loginRetryInterval; last >= quotaConsumerFreshnessTTL {
+		t.Errorf("last quick retry at %v must start inside the consumer freshness TTL %v", last, quotaConsumerFreshnessTTL)
+	}
+	if limit := NewServer(&Daemon{}).httpd.WriteTimeout; observationScanKindTimeout >= limit {
+		t.Errorf("scan limit %v must stay below the control server's write limit %v", observationScanKindTimeout, limit)
 	}
 	if providerclaude.UsageProbeTimeout > quotaProbeTimeout {
 		t.Errorf("claude usage read ceiling %v must stay within the probe attempt ceiling %v", providerclaude.UsageProbeTimeout, quotaProbeTimeout)
@@ -448,14 +473,12 @@ func TestQuotaPoller_ClaudeExpiredIdentityBecomesUnknown(t *testing.T) {
 	_ = os.Remove(usageLog)
 	_ = os.Remove(statusLog)
 	_ = os.Remove(usageLog + ".survived")
-	d.quota.mu.Lock()
-	d.quota.claudeAt = time.Now().Add(-providercodex.RateLimitsProbeInterval - time.Second)
-	d.quota.mu.Unlock()
+	rewindLoginChecks(d.quota, providercodex.RateLimitsProbeInterval+time.Second)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
 	defer cancel()
 	start := time.Now()
-	newQuotaPoller(d.quota, d.quotaProbes()).probeDue(ctx)
+	probeAllDue(ctx, d)
 	elapsed := time.Since(start)
 	if ctx.Err() != nil {
 		t.Fatalf("rescan did not finish with the scan context live: %v", ctx.Err())
@@ -514,7 +537,7 @@ func driveClaudeScan(t *testing.T, bin, def string, extras []string) *Daemon {
 	t.Setenv("CLAUDE_CONFIG_DIR", def)
 	d := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessClaude: bin}})
 	d.config = &Config{QuotaProbeHomes: map[string][]string{agent.UsageHarnessClaude: extras}}
-	newQuotaPoller(d.quota, d.quotaProbes()).probeDue(context.Background())
+	probeAllDue(context.Background(), d)
 	return d
 }
 
@@ -608,7 +631,7 @@ func TestQuotaPoller_ClaudeDedupCountsUsageOnly(t *testing.T) {
 	d2 := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessClaude: bin}})
 	t.Setenv("CLAUDE_CONFIG_DIR", def)
 	d2.config = &Config{QuotaProbeHomes: map[string][]string{"claude": {a, a, linkA, eb, linkDef}}}
-	newQuotaPoller(d2.quota, d2.quotaProbes()).probeDue(context.Background())
+	probeAllDue(context.Background(), d2)
 	lines := slotUsageLines(t, usageLog)
 	if len(lines) != 3 {
 		t.Fatalf("usage lines = %v, want default plus two distinct extras", lines)
@@ -619,7 +642,7 @@ func TestQuotaPoller_ClaudeDedupCountsUsageOnly(t *testing.T) {
 		}
 	}
 	n := len(lines)
-	newQuotaPoller(d2.quota, d2.quotaProbes()).probeDue(context.Background())
+	probeAllDue(context.Background(), d2)
 	if got := len(slotUsageLines(t, usageLog)); got != n {
 		t.Fatalf("second scan usage = %d, want %d (no repeat inside interval)", got, n)
 	}
@@ -647,10 +670,8 @@ func TestQuotaPoller_ClaudeUnknownHangAndMuseCancel(t *testing.T) {
 	if err := os.RemoveAll(good); err != nil {
 		t.Fatal(err)
 	}
-	d.quota.mu.Lock()
-	d.quota.claudeAt = time.Now().Add(-providercodex.RateLimitsProbeInterval - time.Second)
-	d.quota.mu.Unlock()
-	newQuotaPoller(d.quota, d.quotaProbes()).probeDue(context.Background())
+	rewindLoginChecks(d.quota, providercodex.RateLimitsProbeInterval+time.Second)
+	probeAllDue(context.Background(), d)
 	after, ok := d.quota.claudeSlotAttempt(goodKey)
 	if !ok {
 		t.Fatal("good slot missing after rescan")
@@ -673,7 +694,7 @@ func TestQuotaPoller_ClaudeUnknownHangAndMuseCancel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	newQuotaPoller(dHang.quota, dHang.quotaProbes()).probeDue(ctx)
+	probeAllDue(ctx, dHang)
 	if time.Since(start) > 10*time.Second {
 		t.Fatal("hung scan held caller past deadline")
 	}
@@ -701,7 +722,7 @@ func TestQuotaPoller_ClaudeUnknownHangAndMuseCancel(t *testing.T) {
 	}
 	goodMuse := writeFakeMuseProbeCLI(t, "Muse Code 1.4.9 (1.4.9-R6297.1)", false)
 	dMuse := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessMuse: goodMuse}})
-	newQuotaPoller(dMuse.quota, dMuse.quotaProbes()).probeDue(context.Background())
+	probeAllDue(context.Background(), dMuse)
 	if got := dMuse.QuotaSnapshot(); len(got) != 1 || got[0].AuthCheck == nil || !got[0].AuthCheck.OK {
 		t.Fatalf("muse initial verdict = %+v", got)
 	}
@@ -711,12 +732,10 @@ func TestQuotaPoller_ClaudeUnknownHangAndMuseCancel(t *testing.T) {
 	}
 	dMuse2 := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessMuse: busy}})
 	dMuse2.quota = dMuse.quota
-	dMuse2.quota.mu.Lock()
-	dMuse2.quota.museAt = time.Now().Add(-providercodex.RateLimitsProbeInterval - time.Second)
-	dMuse2.quota.mu.Unlock()
+	rewindLoginChecks(dMuse2.quota, providercodex.RateLimitsProbeInterval+time.Second)
 	short, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel2()
-	newQuotaPoller(dMuse2.quota, dMuse2.quotaProbes()).probeDue(short)
+	probeAllDue(short, dMuse2)
 	if got := dMuse.quota.snapshot(); len(got) != 1 || got[0].AuthCheck == nil || !got[0].AuthCheck.OK {
 		t.Fatalf("cancelled muse overwrote verdict: %+v", got)
 	}
@@ -842,7 +861,7 @@ func driveCodexScan(t *testing.T, bin, def string, extras []string) *Daemon {
 	t.Setenv("CODEX_HOME", def)
 	d := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessCodex: bin}})
 	d.config = &Config{QuotaProbeHomes: map[string][]string{agent.UsageHarnessCodex: extras}}
-	newQuotaPoller(d.quota, d.quotaProbes()).probeDue(context.Background())
+	probeAllDue(context.Background(), d)
 	return d
 }
 
@@ -942,7 +961,7 @@ func TestQuotaPoller_CodexDedupCountsProbesOnly(t *testing.T) {
 	d2 := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessCodex: bin}})
 	t.Setenv("CODEX_HOME", def)
 	d2.config = &Config{QuotaProbeHomes: map[string][]string{agent.UsageHarnessCodex: {a, a, linkA, b, linkDef}}}
-	newQuotaPoller(d2.quota, d2.quotaProbes()).probeDue(context.Background())
+	probeAllDue(context.Background(), d2)
 	lines := codexProbeLines(t, probeLog)
 	if len(lines) != 3 {
 		t.Fatalf("codex probe lines = %v, want default plus two distinct extras", lines)
@@ -953,7 +972,7 @@ func TestQuotaPoller_CodexDedupCountsProbesOnly(t *testing.T) {
 		}
 	}
 	n := len(lines)
-	newQuotaPoller(d2.quota, d2.quotaProbes()).probeDue(context.Background())
+	probeAllDue(context.Background(), d2)
 	if got := len(codexProbeLines(t, probeLog)); got != n {
 		t.Fatalf("second scan codex probes = %d, want %d (no repeat inside interval)", got, n)
 	}
