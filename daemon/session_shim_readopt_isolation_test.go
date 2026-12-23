@@ -775,16 +775,20 @@ func TestUnheldSessionIsNotReadoptedAgainAfterAnActivationThatNeverResolved(t *t
 // otherwise goes at once rather than wait its harness to death.
 func TestUnheldReadoptionIsPacedOnlyInsideTheOrphanDeadline(t *testing.T) {
 	t.Parallel()
-	// The unpaced case only has to finish before its backoff, so that one is long.
+	// Only the backoffs are measured. The other limits outlast any handshake on
+	// a busy machine, and the unpaced case only has to finish before its
+	// backoff, so that one is long.
+	orphan := sessionshim.OrphanPolicy{Deadline: 10 * time.Minute, TerminationGrace: time.Second}
 	for _, tc := range []struct {
 		name             string
 		attempt, backoff time.Duration
 		paced            bool
-	}{{"fits", 5 * time.Second, 5 * time.Second, true}, {"does not fit", time.Hour, 45 * time.Second, false}} {
+	}{{"fits", readoptionGuard, 5 * time.Second, true}, {"does not fit", time.Hour, 2 * time.Minute, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
 				policy: SessionShimReadoptionPolicy{Attempts: 1, AttemptTimeout: tc.attempt, Backoff: tc.backoff},
+				orphan: orphan, callbackTimeout: readoptionGuard,
 			})
 			lost := f.lostEntry(t)
 			lost.readoptedAtUnixNano = time.Now().UnixNano()
@@ -804,9 +808,14 @@ func TestUnheldReadoptionIsPacedOnlyInsideTheOrphanDeadline(t *testing.T) {
 // session never costs it its harness: the wait after a failed activation is
 // longer than the shim's orphan deadline, so the shim survives it only if the
 // daemon keeps extending that deadline while it waits.
+//
+// The deadline is the shim process's own real clock, so no fake one reaches it.
+// It is long enough that a busy machine may hold up an extension for ten
+// seconds, and the wait is longer still.
 func TestPacedReadoptionOutlivesAShorterOrphanDeadline(t *testing.T) {
-	const orphanDeadline = 3 * time.Second
-	policy := SessionShimReadoptionPolicy{Attempts: 1, AttemptTimeout: 2 * time.Second}
+	t.Parallel()
+	const orphanDeadline = 15 * time.Second
+	policy := SessionShimReadoptionPolicy{Attempts: 1, AttemptTimeout: 10 * time.Second, Backoff: 20 * time.Second}
 	f := newReadoptIsolationFixture(t, policy, func(cfg *SessionShimConfig) {
 		cfg.Orphan = sessionshim.OrphanPolicy{Deadline: orphanDeadline, TerminationGrace: 200 * time.Millisecond}
 	})
@@ -832,7 +841,7 @@ func TestPacedReadoptionOutlivesAShorterOrphanDeadline(t *testing.T) {
 	id := f.ids[0]
 	generation := f.entry(t, id).controller.Generation()
 	f.loseCarrier(t, id)
-	waitFor(t, readoptionGuard, "the held session to be repaired after the paced wait", func() bool {
+	waitFor(t, policy.Backoff+readoptionGuard, "the held session to be repaired after the paced wait", func() bool {
 		return f.readopted(id, generation+1)
 	})
 	if q := d.QuarantinedSessions(); len(q) != 0 {

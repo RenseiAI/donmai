@@ -299,7 +299,7 @@ func newWakeFixture(t *testing.T, harness string) *wakeFixture {
 	// acknowledgement. The frozen fixture never reads, so it announces its
 	// completed setup on the output side instead.
 	if harness == wakeFixtureFrozenHarness {
-		if !awaitWakeMarker(output, wakeFixtureFrozenReady, 10*time.Second) {
+		if !awaitWakeMarker(output, wakeFixtureFrozenReady, readoptionGuard) {
 			t.Fatal("frozen fixture never announced its completed terminal setup")
 		}
 	} else {
@@ -311,7 +311,7 @@ func newWakeFixture(t *testing.T, harness string) *wakeFixture {
 		// (`...0a`), in raw mode as the lone carriage return the test
 		// wrote (`...0d`). Either proves the mode setup completed and
 		// the read loop is answering.
-		if got, ok := awaitWakeLine(output, 10*time.Second); !ok || (got != hex.EncodeToString([]byte(wakeFixtureReadyProbe+"\n")) && got != hex.EncodeToString([]byte(wakeFixtureReadyProbe+"\r"))) {
+		if got, ok := awaitWakeLine(output, readoptionGuard); !ok || (got != hex.EncodeToString([]byte(wakeFixtureReadyProbe+"\n")) && got != hex.EncodeToString([]byte(wakeFixtureReadyProbe+"\r"))) {
 			t.Fatalf("fixture raw-mode readiness acknowledgement=%q (ok=%v), want %q or %q", got, ok, hex.EncodeToString([]byte(wakeFixtureReadyProbe+"\n")), hex.EncodeToString([]byte(wakeFixtureReadyProbe+"\r")))
 		}
 	}
@@ -409,7 +409,8 @@ func (f *wakeFixture) primeWakeLedger(t *testing.T) {
 // alone preserves the post-Exit final-screen service and is not this fault.
 func (f *wakeFixture) closeShimHost(t *testing.T) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Every step below waits for its own signal; the limit only ends a hang.
+	ctx, cancel := context.WithTimeout(context.Background(), readoptionGuard)
 	defer cancel()
 	if err := f.shim.Terminate(ctx); err != nil {
 		t.Fatalf("terminate shim: %v", err)
