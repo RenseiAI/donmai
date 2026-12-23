@@ -1192,12 +1192,12 @@ func (d *Daemon) readoptSessionShimOnce(
 	}
 	batchReceipt, err := d.completeSessionShimAdoptionBatch(ctx, d.sessionShimProjectionBatch(id.OrgID, evidence.HostID))
 	if err != nil {
-		// Nothing durable advanced that this daemon can prove. Put the lost
-		// entry back so the projection presents exactly what the receiver
-		// holds — the caller's quarantine path builds its row from it — and
-		// let an OUTCOME-UNKNOWN answer reach the reconciliation pass that
-		// learns the committed revision through the refresher.
-		d.restoreLostSessionShim(id, ctrl, lost)
+		// No revision advanced that this daemon can prove, but the session's own
+		// adoption is committed. Put the lost entry back with that adoption, so
+		// the projection presents exactly what the receiver holds, and let an
+		// OUTCOME-UNKNOWN answer reach the reconciliation pass that learns the
+		// committed revision through the refresher.
+		d.restoreLostSessionShim(id, readopted, lost)
 		d.failPendingSessionShimActivations()
 		gate.finish(false)
 		_ = ctrl.Close()
@@ -1339,14 +1339,20 @@ func (d *Daemon) installReadoptedSessionShim(id sessionshim.Identity, lost *sess
 }
 
 // restoreLostSessionShim puts the lost entry back after a re-adoption whose
-// batch did not commit, so the projection presents what the receiver holds.
-func (d *Daemon) restoreLostSessionShim(id sessionshim.Identity, readopted *sessionshim.Controller, lost adoptedShim) {
+// batch did not commit. The entry keeps readopted's adoption, which the receiver
+// has committed: a receiver refuses every batch of the organization that names an
+// older one, so the lost adoption would keep every session of the organization
+// from reconnecting. Only call it when OnAdoption succeeded for readopted.
+func (d *Daemon) restoreLostSessionShim(id sessionshim.Identity, readopted, lost adoptedShim) {
 	d.shims.mu.Lock()
 	defer d.shims.mu.Unlock()
 	current, ok := d.shims.adopted[id]
-	if !ok || current.controller != readopted {
+	if !ok || current.controller != readopted.controller {
 		return
 	}
+	lost.adoption = readopted.adoption
+	lost.adoptionReceipt = readopted.adoptionReceipt
+	lost.consumedRecovery = readopted.consumedRecovery
 	d.shims.adopted[id] = lost
 	d.shims.correlations[shimIncarnationFor(lost.adoption)] = sessionShimAdoptionCorrelation{
 		evidence: lost.adoption,

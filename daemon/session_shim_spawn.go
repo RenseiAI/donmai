@@ -3966,7 +3966,9 @@ func (d *Daemon) quarantineLostSessionShim(
 			Phase:             releasePhase,
 			CreatedAtUnixNano: now.UnixNano(),
 		}, reason, detail, now)
-		q.ControllerGeneration = uint64(entry.controller.Generation())
+		// The generation of the last committed adoption, which is newer than the
+		// lost controller's when a re-adoption committed and its batch did not.
+		q.ControllerGeneration = cmp.Or(current.adoption.ControllerGeneration, uint64(entry.controller.Generation()))
 		d.upsertShimQuarantineLocked(q)
 		d.noteQuarantinedDetailLocked(shimIncarnation{identity: id, shimID: entry.shimID, processEpoch: hello.ProcessEpoch})
 	}

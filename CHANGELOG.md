@@ -29,6 +29,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 - Give each session one recovery owner: a failed rebind no longer leaves a session with nobody recovering it, and a successful one cancels a retry that was waiting. A rebind asked while an automatic attempt is running is now refused as in progress
 - Dial a live session that stalled during startup once more, after every other session is answered, before quarantining it
 - After losing the connection to a session's shim for any reason, the daemon connects again instead of leaving the session to end at its orphan deadline. It does not when the session has ended, when the shim's process is gone, or when another daemon has taken the session over
+- Reconnect every session after all of an organization's connections drop at once: a session whose adoption was committed keeps it when the batch that follows is refused, so later batches no longer name an adoption the receiver has replaced
 - Try a provider login check that got no answer again after a minute, up to three times in a row, instead of after five; a check that was answered, a rejected login included, keeps the five-minute interval
 - Give a login check's provider process 30 seconds to start and answer, so a busy machine no longer reads as a login that does not answer, and never publish a Muse check that timed out as a rejected login
 - Check each harness's logins independently, so a slow provider no longer delays the others, and never run two checks of one login at once

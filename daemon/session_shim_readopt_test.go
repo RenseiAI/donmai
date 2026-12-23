@@ -354,16 +354,13 @@ func TestControllerLossReadoptionCanBeDisabled(t *testing.T) {
 	}
 }
 
-// TestReadoptionWhoseBatchIsRefusedRestoresTheLostEntry pins the undo. The
+// TestReadoptionWhoseBatchIsRefusedKeepsTheCommittedAdoption pins the undo. The
 // re-adoption dialled, prepared, and durably adopted the shim under a newer
-// generation and swapped the new controller in — and then the batch that
-// would have told the receiver about it was refused. Nothing durable advanced
-// that this daemon can prove, so the projection must present exactly what the
-// receiver still holds: the LOST controller at the OLD generation, with the
-// old receipt and correlation, and no batch carrying the new generation may
-// remain published. The caller's quarantine path builds its row from that
-// restored entry.
-func TestReadoptionWhoseBatchIsRefusedRestoresTheLostEntry(t *testing.T) {
+// generation and swapped the new controller in — and then the batch was refused.
+// The lost controller is the adopted entry again, so the caller goes on
+// recovering it, but the receiver has committed the newer adoption: the entry
+// and the correlation must name that one, with its receipt.
+func TestReadoptionWhoseBatchIsRefusedKeepsTheCommittedAdoption(t *testing.T) {
 	t.Parallel()
 	f := newReadoptFixture(t, SessionShimReadoptionPolicy{Attempts: 1, Backoff: time.Millisecond}, func(int) error { return nil })
 	f.refuseBatches(func(SessionShimAdoptionBatch) error { return errors.New("injected durable-batch refusal") })
@@ -394,17 +391,22 @@ func TestReadoptionWhoseBatchIsRefusedRestoresTheLostEntry(t *testing.T) {
 		t.Fatalf("adopted entry names controller generation %d, want the lost controller (generation %d) restored",
 			entry.controller.Generation(), f.controller.Generation())
 	}
-	if entry.adoption.ControllerGeneration != lostGeneration {
-		t.Fatalf("restored evidence generation = %d, want the lost %d", entry.adoption.ControllerGeneration, lostGeneration)
+	committed := refused[0].Adopted[0]
+	wantReceipt := string(committed.Receipt.DurableCorrelation)
+	if wantReceipt == "" || wantReceipt == "first" {
+		t.Fatalf("committed receipt correlation = %q, want one that differs from the lost adoption's", wantReceipt)
 	}
-	if string(entry.adoptionReceipt.DurableCorrelation) != "first" {
-		t.Fatalf("restored receipt correlation = %q, want the lost adoption's", entry.adoptionReceipt.DurableCorrelation)
+	if entry.adoption.ControllerGeneration != committed.Evidence.ControllerGeneration {
+		t.Fatalf("evidence generation = %d, want the committed %d", entry.adoption.ControllerGeneration, committed.Evidence.ControllerGeneration)
+	}
+	if got := string(entry.adoptionReceipt.DurableCorrelation); got != wantReceipt {
+		t.Fatalf("receipt correlation = %q, want the committed adoption's %q", got, wantReceipt)
 	}
 	d.shims.mu.RLock()
 	correlation, ok := d.shims.correlations[shimIncarnationFor(lost.adoption)]
 	d.shims.mu.RUnlock()
-	if !ok || correlation.evidence.ControllerGeneration != lostGeneration || string(correlation.receipt.DurableCorrelation) != "first" {
-		t.Fatalf("incarnation correlation = %+v (present %v), want the lost adoption's evidence and receipt", correlation, ok)
+	if !ok || correlation.evidence.ControllerGeneration != committed.Evidence.ControllerGeneration || string(correlation.receipt.DurableCorrelation) != wantReceipt {
+		t.Fatalf("incarnation correlation = %+v (present %v), want the committed adoption's evidence and receipt", correlation, ok)
 	}
 	if projected := d.QuarantinedSessions(); len(projected) != 0 {
 		t.Fatalf("re-adoption quarantined on its own: %+v — that disposition belongs to the caller", projected)
