@@ -693,3 +693,30 @@ func TestProbeQuotaAndProgramsCancelClearsIdentity(t *testing.T) {
 		t.Fatalf("log = %v, want the cancelled PID to show the quota read before the catalog stall", lines)
 	}
 }
+
+// TestProbeQuotaForLogin_NoLoginFile: a login without a login file reads as
+// not logged in; a selected home that does not exist is no verdict. Neither
+// creates a probe home, so no app-server was started.
+func TestProbeQuotaForLogin_NoLoginFile(t *testing.T) {
+	empty := t.TempDir()
+	for _, tc := range []struct {
+		name, codexHome, source string
+		wantAnswered            bool
+	}{
+		{"default home without a login file", empty, "", true},
+		{"default home that does not exist", filepath.Join(empty, "gone"), "", true},
+		{"selected home without a login file", t.TempDir(), empty, true},
+		{"selected home that does not exist", t.TempDir(), filepath.Join(empty, "gone"), false},
+	} {
+		t.Setenv("CODEX_HOME", tc.codexHome)
+		probeRoot := t.TempDir()
+		res := ProbeQuotaAndProgramsForLogin(t.Context(), quotaOwnedOpts(filepath.Join(empty, "codex"), probeRoot, "", "", "", ""), tc.source)
+		u := res.Limits.Unavailable
+		if u == nil || !res.LoginMissing || u.Answered != tc.wantAnswered || (u.Message == NotLoggedInMessage) != tc.wantAnswered {
+			t.Errorf("%s: missing=%v unavailable=%+v, want a missing login, answered=%v", tc.name, res.LoginMissing, u, tc.wantAnswered)
+		}
+		if entries, err := os.ReadDir(probeRoot); err != nil || len(entries) != 0 {
+			t.Errorf("%s: probe root = %v, %v, want it untouched", tc.name, entries, err)
+		}
+	}
+}

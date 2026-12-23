@@ -22,9 +22,8 @@ import (
 // by default, so tests and embedders never shell out to a real
 // harness login; only the production entry point resolves them from
 // PATH. The codex probe projects the host's existing CLI login
-// (host-session): without one its construction fails and the harness
-// stays unprobed, so an API-key-only host records no codex verdict
-// instead of a false one.
+// (host-session): without one no provider process starts, and a host that
+// never had one, such as an API-key-only host, publishes no codex entry.
 func (d *Daemon) quotaProbes() map[string]quotaProbeFunc {
 	probes := map[string]quotaProbeFunc{}
 	if d == nil {
@@ -145,11 +144,11 @@ func (q *quotaState) checkCodexSlot(ctx context.Context, read codexLoginRead, sl
 	if !slot.isDefault {
 		key.home = slot.key
 	}
-	q.runLoginCheck(ctx, key, run, func(ctx context.Context) func(time.Time) {
+	q.runLoginCheck(ctx, key, run, func(ctx context.Context) loginCheckResult {
 		res := read(ctx, slot.dir)
-		return func(at time.Time) {
+		return loginCheckResult{limits: res.Limits, missing: res.LoginMissing, record: func(at time.Time) {
 			q.recordCodexSlotAttempt(slot.key, res.AccountID, res.Plan, res.Limits, res.Programs, at, slot.isDefault)
-		}
+		}}
 	})
 }
 
@@ -158,9 +157,10 @@ func (q *quotaState) checkCodexSlot(ctx context.Context, read codexLoginRead, sl
 // construction through shutdown. An empty homeDir omits the login selector
 // and reads the default login; a non-empty value is an explicit absolute
 // config directory whose auth.json is projected into the probe's isolated
-// home. A missing or unreadable home yields an unanswered failure, never a
-// verdict. A failed catalog walk preserves successful quota with zero
-// groups; cancellation clears identity, quota and groups together.
+// home. A login file that does not exist reads as not logged in; a missing
+// or unreadable home yields an unanswered failure, never a verdict. A failed
+// catalog walk preserves successful quota with zero groups; cancellation
+// clears identity, quota and groups together.
 func probeCodexSlot(ctx context.Context, codexBin string, hostAuth bool, homeDir string) providercodex.QuotaAndPrograms {
 	return providercodex.ProbeQuotaAndProgramsForLogin(ctx, codexProbeOptions(codexBin, hostAuth), homeDir)
 }
@@ -381,11 +381,13 @@ func claudeQuotaProbe(read claudeLoginRead, extraHomes []string, run loginCheckR
 			if !slot.isDefault {
 				key.home = slot.key
 			}
-			q.runLoginCheck(ctx, key, run, func(ctx context.Context) func(time.Time) {
+			q.runLoginCheck(ctx, key, run, func(ctx context.Context) loginCheckResult {
 				accountID, probed := read(ctx, slot.dir)
-				return func(at time.Time) {
+				_, err := os.Stat(slot.dir)
+				missing := !slot.isDefault && errors.Is(err, os.ErrNotExist)
+				return loginCheckResult{limits: probed, missing: missing, record: func(at time.Time) {
 					q.recordClaudeSlotAttempt(slot.key, accountID, probed, at, slot.isDefault)
-				}
+				}}
 			})
 			if ctx.Err() != nil {
 				return
@@ -424,16 +426,16 @@ func museLoginReader(binary string) museLoginRead {
 // unanswered: it never publishes a login refusal.
 func museQuotaProbe(read museLoginRead, run loginCheckRun) quotaProbeFunc {
 	return func(ctx context.Context, q *quotaState) {
-		q.runLoginCheck(ctx, loginKey{harness: agent.UsageHarnessMuse}, run, func(ctx context.Context) func(time.Time) {
-			err := read(ctx)
-			return func(at time.Time) {
-				probed := agent.MakeUsageLimits(agent.ISOTime(at), nil)
-				if err != nil {
-					probed = agent.MakeUnavailableUsageLimits(agent.ISOTime(at), agent.UsageUnavailableProbeFailed, "Muse did not answer the usage request.")
-					probed.Unavailable.Answered = !errors.Is(err, agent.ErrProbeUnfinished)
-				}
-				q.noteMuseProbe(museHostSessionAccountID, probed, at)
+		q.runLoginCheck(ctx, loginKey{harness: agent.UsageHarnessMuse}, run, func(ctx context.Context) loginCheckResult {
+			checkedAt := agent.ISOTime(time.Now())
+			probed := agent.MakeUsageLimits(checkedAt, nil)
+			if err := read(ctx); err != nil {
+				probed = agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, "Muse did not answer the usage request.")
+				probed.Unavailable.Answered = !errors.Is(err, agent.ErrProbeUnfinished)
 			}
+			return loginCheckResult{limits: probed, record: func(at time.Time) {
+				q.noteMuseProbe(museHostSessionAccountID, probed, at)
+			}}
 		})
 	}
 }
