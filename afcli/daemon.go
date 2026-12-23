@@ -1085,8 +1085,15 @@ func newDaemonStopCmd(factory daemonClientFactory, bin string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "stop",
 		Short: "Stop the daemon process",
-		Long: "Signal the daemon to stop immediately. In-flight sessions are interrupted.\n" +
-			"Use `" + bin + " host drain` first for a graceful shutdown.",
+		Long: "Stop the daemon within a minute. It takes no new sessions and waits up to\n" +
+			"45 seconds for the sessions it runs directly. It then ends the rest: they get\n" +
+			"SIGTERM, up to 10 seconds to record their final state, then SIGKILL. A shorter\n" +
+			"autoUpdate.drainTimeoutSeconds shortens the 45 seconds. Sessions in their own\n" +
+			"shim process keep running. A stop by launchd or systemctl does the same, except\n" +
+			"that systemd sends SIGTERM to the direct sessions at once.\n\n" +
+			"This command returns when the stop has begun. For a long wait, run\n" +
+			"`" + bin + " host drain` first: it waits until the sessions have finished and,\n" +
+			"without --timeout, ends none.",
 		SilenceUsage: true,
 		RunE: daemonActionRunE("stop", &port, &host, factory, func(c daemonDoer) (*afclient.DaemonActionResponse, error) {
 			return c.Stop()

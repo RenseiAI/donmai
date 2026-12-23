@@ -623,9 +623,12 @@ type OrchestratorConfig struct {
 
 // AutoUpdateConfig is the auto-update preferences block.
 type AutoUpdateConfig struct {
-	Channel             UpdateChannel  `yaml:"channel,omitempty"       json:"channel,omitempty"`
-	Schedule            UpdateSchedule `yaml:"schedule"            json:"schedule"`
-	DrainTimeoutSeconds int            `yaml:"drainTimeoutSeconds" json:"drainTimeoutSeconds"`
+	Channel  UpdateChannel  `yaml:"channel,omitempty"       json:"channel,omitempty"`
+	Schedule UpdateSchedule `yaml:"schedule"            json:"schedule"`
+	// DrainTimeoutSeconds extends the time bound of a scheduled update attempt.
+	// A stop waits for sessions this long too, but never longer than
+	// stopSessionWait.
+	DrainTimeoutSeconds int `yaml:"drainTimeoutSeconds" json:"drainTimeoutSeconds"`
 
 	// Scheduled opts the host into scheduled pull checks owned by
 	// Start/Stop (nightly at 03:00 local time, or hourly for on-release).

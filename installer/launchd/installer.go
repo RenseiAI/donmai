@@ -33,8 +33,8 @@
 //
 // Durability contract (session-hosting daemons):
 //
-//	ExitTimeOut (ExitTimeOutSeconds) covers the daemon's graceful session
-//	drain so launchd does not SIGKILL the job process group mid-drain;
+//	ExitTimeOut (ExitTimeOutSeconds) is longer than the daemon's own stop, so
+//	launchd does not SIGKILL the daemon while it ends its sessions;
 //	AbandonProcessGroup orphans hosted session children instead of killing
 //	them with the job; LegacyTimers keeps heartbeat/token-refresh timers
 //	from being deferred by launchd timer coalescing on battery.
@@ -81,13 +81,14 @@ const LaunchdLabel = "dev.donmai.daemon"
 const RenseiDaemonLabel = "dev.rensei.daemon"
 
 // ExitTimeOutSeconds is the launchd ExitTimeOut written into the generated
-// plist: the window between launchd's SIGTERM and its SIGKILL of the whole
-// job process group. It must be at least the daemon's graceful session
-// drain — the config default is 600s (daemon config drainTimeoutSeconds) —
-// or every restart/upgrade/plist reload SIGKILLs hosted sessions mid-drain.
-// 630 = the 600s config-default drain + 30s escalation margin. If the drain
-// default ever grows, grow this with it (a pinning test asserts coverage).
-const ExitTimeOutSeconds = 630
+// plist: the window between launchd's SIGTERM and its SIGKILL. launchd caps it:
+// for a plist that asks for 61, 100 or 630 seconds, launchctl print shows an exit
+// timeout of 60. Zero means no limit and can stall a system shutdown. The
+// daemon's stop has to be shorter (daemon.StopTimeout; a test asserts it).
+//
+// Plists written before this was known ask for 630 and get the same 60, so they
+// need no reinstall.
+const ExitTimeOutSeconds = 60
 
 // DaemonSubcommand is the subcommand the host binary registers for the
 // LaunchAgent entrypoint. The locked decision is to register a subcommand of
@@ -365,12 +366,10 @@ func GeneratePlistWithOptions(hostBinPath, logPath, errorLogPath string, opts In
   <!--
     Durability keys (see the pinning tests in installer_test.go):
 
-    ExitTimeOut must cover the daemon's session drain. launchd's default
-    exit window SIGKILLs the whole job process group long before the
-    daemon's graceful drain (config default 600s, daemon config
-    drainTimeoutSeconds) can finish, killing hosted sessions mid-drain on
-    every restart/upgrade/plist reload. 630 = the 600s config-default
-    drain + 30s escalation margin.
+    ExitTimeOut is the time from launchd's SIGTERM to its SIGKILL. 60 is
+    the most that launchd applies; it caps a larger value. The daemon
+    ends its stop, with the sessions it runs directly, before that. A
+    longer wait has to happen before the stop, with a host drain.
 
     AbandonProcessGroup orphans hosted session children instead of
     SIGKILLing them with the job — the prerequisite for any

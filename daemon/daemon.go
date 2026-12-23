@@ -827,6 +827,9 @@ type Daemon struct {
 	// tests inject a recorder so the restart handoff is observable
 	// without exiting the test process.
 	autoUpdateRestartHook func()
+
+	// stopWindowOverride replaces the session part of a stop in tests.
+	stopWindowOverride *stopWindow
 	// autoUpdateVerifier, when non-nil, overrides the default sigstore
 	// verifier the production updater builds from the snapshot config.
 	// Production leaves it nil; hermetic tests inject a pass-through so
@@ -3080,6 +3083,10 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// The window starts here: time spent waiting for another lifecycle owner
+	// must not push the end of the stop past the service manager's limit.
+	window := d.sessionStopWindow()
+	sessionDeadline := time.Now().Add(window.wait)
 
 	// A completed generation has an immutable result, including for callers whose
 	// own context has already expired.
@@ -3186,12 +3193,10 @@ func (d *Daemon) Stop(ctx context.Context) error {
 		localDone = local.beginStop()
 	}
 
-	drainCtx, cancel := context.WithTimeout(ctx, d.drainTimeout())
 	var drainErr error
 	if spawner != nil {
-		drainErr = spawner.DrainContext(drainCtx)
+		drainErr = spawner.drainThenStop(ctx, sessionDeadline, window)
 	}
-	cancel()
 
 	pollErr := errors.Join(waitCompletionContext(ctx, pollDone), waitCompletionContext(ctx, localDone))
 	landingErr := waitCompletionContext(ctx, landingDone)
@@ -3472,7 +3477,7 @@ func (d *Daemon) DrainTerminateAfter(ctx context.Context, terminateAfter time.Du
 		}
 		return incomplete
 	}
-	spawner.stopAllSessions()
+	spawner.stopAllSessions(sessionTerminationGrace)
 	return incomplete
 }
 

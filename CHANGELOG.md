@@ -27,6 +27,8 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 - Give a login check's provider process 30 seconds to start and answer, so a busy machine no longer reads as a login that does not answer, and never publish a Muse check that timed out as a rejected login
 - Check each harness's logins independently, so a slow provider no longer delays the others, and never run two checks of one login at once
 - Log a login check that got no answer: the harness, how long the check waited, and when the next try is
+- A stop of the daemon ends before launchd kills it. It waits up to 45 seconds for the sessions the daemon runs directly, then sends SIGTERM, gives them up to 10 seconds to record their final state, force-ends the rest, and only then exits. The daemon's HTTP API stays up for them until then. Before, a stop used the whole 60 seconds that launchd allows, so whether the sessions were told to stop was chance. `host stop` uses the same times, and its help states them. Sessions in their own shim process keep running, as before. For a long wait, run `host drain` first
+- The launchd service definition asks for an exit timeout of 60 seconds instead of 630, which launchd cut to 60 anyway. Installed services need no reinstall
 
 ## v0.73.39 — 2026-12-20
 

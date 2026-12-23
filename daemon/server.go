@@ -717,7 +717,7 @@ func (s *Server) completeStop(attemptTimeout, retryDelay time.Duration) {
 func (s *Server) stopTimeouts() (attempt, retry time.Duration) {
 	attempt, retry = s.stopAttemptTimeout, s.stopRetryDelay
 	if attempt <= 0 {
-		attempt = 60 * time.Second
+		attempt = StopTimeout
 	}
 	if retry <= 0 {
 		retry = time.Second
