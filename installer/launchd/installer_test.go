@@ -265,9 +265,9 @@ func TestGeneratePlist_KeepAliveOnlyOnFailure(t *testing.T) {
 
 // TestGeneratePlist_DurabilityKeys pins the four durability keys that stop
 // launchd from killing hosted sessions with the daemon job. Each row is a
-// rendered-fragment guard: ExitTimeOut must cover the graceful drain (or
-// launchd SIGKILLs the whole job process group mid-drain on every
-// restart/upgrade/plist reload), AbandonProcessGroup orphans session
+// rendered-fragment guard: ExitTimeOut must cover the daemon's stop (or
+// launchd SIGKILLs the daemon before it has ended its sessions),
+// AbandonProcessGroup orphans session
 // children instead of killing them with the job, KeepAlive/Crashed makes
 // crash respawn explicit, and LegacyTimers keeps heartbeat/token-refresh
 // timers from being coalesced-deferred on battery.
@@ -281,7 +281,7 @@ func TestGeneratePlist_DurabilityKeys(t *testing.T) {
 		name string
 		re   string
 	}{
-		{"ExitTimeOut covers drain plus margin", `<key>ExitTimeOut</key>\s*<integer>` + strconv.Itoa(ExitTimeOutSeconds) + `</integer>`},
+		{"ExitTimeOut", `<key>ExitTimeOut</key>\s*<integer>` + strconv.Itoa(ExitTimeOutSeconds) + `</integer>`},
 		{"AbandonProcessGroup true", `<key>AbandonProcessGroup</key>\s*<true/>`},
 		{"KeepAlive Crashed true", `<key>Crashed</key>\s*<true/>`},
 		{"LegacyTimers true", `<key>LegacyTimers</key>\s*<true/>`},

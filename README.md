@@ -297,7 +297,7 @@ for them.
 donmai host install                       # macOS launchd or Linux user service
 donmai host uninstall                     # remove the system service
 donmai host status                        # running / stopped / draining
-donmai host stop
+donmai host stop                          # stop within a minute; run drain first to wait longer
 donmai host pause                         # stop accepting new work
 donmai host resume
 donmai host drain                         # drain work; keep the daemon resumable

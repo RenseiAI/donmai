@@ -2147,3 +2147,13 @@ func TestWriteDaemonYAMLCapacityRoundtrip(t *testing.T) {
 		t.Errorf("poolMaxDiskGb = %d, want 42", read.Capacity.PoolMaxDiskGb)
 	}
 }
+
+// TestHostStopHelpStatesTheLimits pins the times the help promises.
+func TestHostStopHelpStatesTheLimits(t *testing.T) {
+	long := newDaemonStopCmd(nil, "donmai").Long
+	for _, want := range []string{"within a minute", "45 seconds", "10 seconds", "SIGKILL", "keep running", "donmai host drain"} {
+		if !strings.Contains(strings.Join(strings.Fields(long), " "), want) {
+			t.Errorf("host stop help does not say %q:\n%s", want, long)
+		}
+	}
+}
