@@ -134,9 +134,9 @@ type loginCheckResult struct {
 // one running takes that one's result instead (claimLoginCheck). A check its
 // caller cancelled is not recorded, because it says nothing about the login.
 //
-// A scan's check that got no answer never replaces the result of a recent
-// answer: it only moves the login's clock, so the periodic check, which has
-// the longer limit, tries the login again soon.
+// A check that got no answer never replaces the result of a recent answer,
+// which keeps the time it was given: it only moves the login's clock, so the
+// login is tried again soon. A result too old to count is replaced.
 func (q *quotaState) runLoginCheck(ctx context.Context, key loginKey, run loginCheckRun, check func(context.Context) loginCheckResult) {
 	ctx, cancel := context.WithTimeout(ctx, run.limit)
 	defer cancel()
@@ -151,7 +151,7 @@ func (q *quotaState) runLoginCheck(ctx context.Context, key loginKey, run loginC
 		return
 	}
 	missed := !result.missing && !loginCheckAnswered(&result.limits)
-	if missed && !run.dueOnly && q.loginAnsweredRecently(key, at) {
+	if missed && q.loginAnsweredRecently(key, at) {
 		q.mu.Lock()
 		q.noteLoginCheck(key, &result.limits, at)
 		q.mu.Unlock()
