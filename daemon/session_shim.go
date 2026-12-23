@@ -5907,7 +5907,15 @@ func (d *Daemon) SessionShimTerminalProof(orgID, sessionID string) sessionshim.T
 // design: the daemon lets go of the socket, the shim keeps the harness and
 // starts its bounded orphan clock, and the next daemon adopts. Stopping the
 // sessions here would make a restart destructive again.
+//
+// It waits at most shimReleaseWait for the event consumers.
 func (d *Daemon) ReleaseAdoptedSessionShims() {
+	d.releaseAdoptedSessionShims(context.Background())
+}
+
+// releaseAdoptedSessionShims is ReleaseAdoptedSessionShims for a caller whose
+// own time ends with ctx.
+func (d *Daemon) releaseAdoptedSessionShims(ctx context.Context) {
 	if d.shims == nil {
 		return
 	}
@@ -5933,8 +5941,10 @@ func (d *Daemon) ReleaseAdoptedSessionShims() {
 	}
 	// Join the event consumers: closing a controller ends its stream, and a
 	// consumer still recording bookkeeping while Stop returns would make
-	// "shut down" mean less than it says.
-	d.waitShimConsumers()
+	// "shut down" mean less than it says. A consumer can be held by an event
+	// store that does not answer; a stop must not wait for that past its limit.
+	// The shim keeps its output and its terminal record for the next daemon.
+	d.waitShimConsumersWithin(ctx, shimReleaseWait)
 }
 
 // StopAdoptedSessionShim sends a generation-fenced Stop to one adopted session.

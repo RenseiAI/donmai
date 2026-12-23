@@ -595,7 +595,7 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 				_, _ = fmt.Fprintln(out, "[daemon] stop requested")
 			}
 
-			if err := srv.StopDaemon(); err != nil {
+			if err := srv.StopDaemon(time.Time{}); err != nil {
 				return fmt.Errorf("daemon stop: %w", err)
 			}
 			_, _ = fmt.Fprintln(out, "[daemon] stopped")

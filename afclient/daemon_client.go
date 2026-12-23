@@ -526,6 +526,9 @@ const (
 	DaemonRestartCauseValidatePreparedAuthorizationAfterPersistence    = "validate_prepared_authorization_after_persistence"
 	DaemonRestartCauseRegistryCoverage                                 = "registry_coverage"
 	DaemonRestartCauseMintPreparationIdentity                          = "mint_preparation_identity"
+	// DaemonRestartCauseDaemonStopping: a stop has begun, which is final. The
+	// refusal comes at once, not when the stop has ended.
+	DaemonRestartCauseDaemonStopping = "daemon_stopping"
 )
 
 // DaemonRestartPreflightRefusalError preserves the typed refusal for callers

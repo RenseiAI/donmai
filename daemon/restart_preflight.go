@@ -72,7 +72,7 @@ func (d *Daemon) PrepareRestart(ctx context.Context) (afclient.DaemonRestartPref
 	}
 	lease, err := d.claimLifecycle(ctx, lifecycleRestartPrepare)
 	if err != nil {
-		return afclient.DaemonRestartPreflightResponse{}, restartPreflightCause(afclient.DaemonRestartCauseAcquireLifecycle, "acquire lifecycle", err)
+		return afclient.DaemonRestartPreflightResponse{}, restartPreflightClaimError(err)
 	}
 	defer d.releaseLifecycle(lease)
 	return d.prepareRestartWithLease(ctx, lease)
@@ -438,6 +438,16 @@ func (e *restartPreflightStageError) Unwrap() error { return ErrRestartPreflight
 
 func restartPreflightCause(cause, operation string, err error) error {
 	return fmt.Errorf("%w: %s: %w", &restartPreflightStageError{cause: cause}, operation, err)
+}
+
+// restartPreflightClaimError is the refusal for a lifecycle lease that a restart
+// preparation or an update did not get.
+func restartPreflightClaimError(err error) error {
+	cause := afclient.DaemonRestartCauseAcquireLifecycle
+	if errors.Is(err, errDaemonStopping) {
+		cause = afclient.DaemonRestartCauseDaemonStopping
+	}
+	return restartPreflightCause(cause, "acquire lifecycle", err)
 }
 
 // restartPreflightRefusalCause resolves the closed cause token for a refusal

@@ -29,6 +29,11 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 - Log a login check that got no answer: the harness, how long the check waited, and when the next try is
 - A stop of the daemon ends before launchd kills it. It waits up to 45 seconds for the sessions the daemon runs directly, then sends SIGTERM, gives them up to 10 seconds to record their final state, force-ends the rest, and only then exits. The daemon's HTTP API stays up for them until then. Before, a stop used the whole 60 seconds that launchd allows, so whether the sessions were told to stop was chance. `host stop` uses the same times, and its help states them. Sessions in their own shim process keep running, as before. For a long wait, run `host drain` first
 - The launchd service definition asks for an exit timeout of 60 seconds instead of 630, which launchd cut to 60 anyway. Installed services need no reinstall
+- A drain, an update or a restart preparation that arrives while the daemon stops is refused at once, and the answer says that the daemon is stopping (refusal cause `daemon_stopping` for the last two). Before, the request hung until the stop ended, and some callers only saw a dropped connection
+- A stop no longer waits without limit for a session event that is still being recorded, and no longer reports an error because a helper process kept a finished session's output open
+- Programs that embed the daemon can give `Server.StopDaemon` a deadline. The wait for running sessions is shortened to fit; the zero time keeps the usual times
+- Programs that install a launchd service of their own can load it with `launchd.Reload`, which waits for the old job as `host install` does
+- `host install` on macOS reports success only when launchd lists the service, also when launchd answers that it is "already" loaded
 
 ## v0.73.39 — 2026-12-20
 

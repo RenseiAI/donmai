@@ -1022,12 +1022,21 @@ func (d *Daemon) isDirectOwnedDrain() bool {
 // then installs a lease for kind. Context limits only waiting for an active
 // owner: when no owner exists, even a canceled Stop may claim the slot and run
 // its harmless zero-wait completion barriers.
+//
+// A stop is final, so every other kind is refused with errDaemonStopping as
+// soon as one has begun, instead of waiting for it to end.
 func (d *Daemon) claimLifecycle(ctx context.Context, kind lifecycleKind) (*lifecycleLease, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	for {
 		d.lifecycleMu.Lock()
+		stopping := (d.stopGen != nil && d.State() != StateStopped) ||
+			(d.lifecycleOwner != nil && d.lifecycleOwner.kind == lifecycleStop)
+		if stopping && kind != lifecycleStop {
+			d.lifecycleMu.Unlock()
+			return nil, errDaemonStopping
+		}
 		if d.lifecycleOwner == nil {
 			d.nextLifecycleID++
 			lease := &lifecycleLease{
@@ -3086,7 +3095,7 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	// The window starts here: time spent waiting for another lifecycle owner
 	// must not push the end of the stop past the service manager's limit.
 	window := d.sessionStopWindow()
-	sessionDeadline := time.Now().Add(window.wait)
+	sessionDeadline := window.waitUntil(ctx, time.Now())
 
 	// A completed generation has an immutable result, including for callers whose
 	// own context has already expired.
@@ -3262,7 +3271,7 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	// socket, and each shim keeps its harness and starts its bounded orphan clock
 	// until the next daemon adopts. Stopping them here would make an ordinary
 	// restart destructive again, which is the defect the ADR exists to remove.
-	d.ReleaseAdoptedSessionShims()
+	d.releaseAdoptedSessionShims(ctx)
 
 	// Tear the translating gateway down (releases its loopback listener and
 	// every session route). Best-effort, bounded by ctx.
@@ -4887,7 +4896,7 @@ type updateAttempt struct {
 func (d *Daemon) beginUpdate(ctx context.Context, _ bool) (*updateAttempt, error) {
 	lease, err := d.claimLifecycle(ctx, lifecycleUpdate)
 	if err != nil {
-		return nil, err
+		return nil, restartPreflightClaimError(err)
 	}
 	if _, err := d.prepareRestartWithLease(ctx, lease); err != nil {
 		d.releaseLifecycle(lease)

@@ -339,6 +339,8 @@ type WorkerSpawner struct {
 	admission              spawnerAdmissionMode
 	spawnReservations      map[string]struct{}
 	shimSpawnReservations  map[string]struct{}
+	outputCut              chan struct{} // closed near the end of a stop; see cutOutput
+	outputCutOnce          sync.Once
 	extraProjects          []ProjectConfig // satellite/additional org projects; never clobbered by SetProjects
 	extraEnabledProjectIDs map[string]struct{}
 	terminateProcessGroup  func(*exec.Cmd) error
@@ -429,6 +431,7 @@ func NewWorkerSpawner(opts SpawnerOptions) *WorkerSpawner {
 		sessionHistory:         make(map[string]struct{}),
 		admission:              spawnerAdmissionAll,
 		extraEnabledProjectIDs: make(map[string]struct{}),
+		outputCut:              make(chan struct{}),
 		terminateProcessGroup:  terminateSessionProcessGroup,
 		killProcessGroup:       killSessionProcessGroup,
 		waitProcessGroup:       waitSessionProcessGroup,
@@ -1803,58 +1806,65 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 			}
 			timer := timerFactory(pumpDrainGrace)
 			for pumpsRemaining > 0 {
+				expired := false
 				select {
 				case <-pumpDone:
 					pumpsRemaining--
 				case <-ctxDone:
 					handleCancellation()
 				case <-timer.C():
-					if s.afterPumpDrainDeadlineSelected != nil {
-						s.afterPumpDrainDeadlineSelected()
+					expired = true
+				case <-s.outputCut:
+					expired = true
+				}
+				if !expired {
+					continue
+				}
+				if s.afterPumpDrainDeadlineSelected != nil {
+					s.afterPumpDrainDeadlineSelected()
+				}
+				switch s.claimReaperGroupTermination(ss) {
+				case reaperGroupTerminationOperatorGrace:
+					if !cancelled {
+						handleCancellation()
 					}
-					switch s.claimReaperGroupTermination(ss) {
-					case reaperGroupTerminationOperatorGrace:
-						if !cancelled {
-							handleCancellation()
-						}
-					case reaperGroupTerminationNatural:
-						// The leader has already exited, so reclaim a surviving group
-						// without rewriting an exit-0 session as an operator termination.
-						if killErr := s.reapRemainingProcessGroup(ss); killErr != nil && !errors.Is(killErr, errSessionProcessExited) {
-							slog.Warn("worker process group cleanup signal failed", "sessionId", spec.SessionID, "err", killErr)
-						}
+				case reaperGroupTerminationNatural:
+					// The leader has already exited, so reclaim a surviving group
+					// without rewriting an exit-0 session as an operator termination.
+					if killErr := s.reapRemainingProcessGroup(ss); killErr != nil && !errors.Is(killErr, errSessionProcessExited) {
+						slog.Warn("worker process group cleanup signal failed", "sessionId", spec.SessionID, "err", killErr)
 					}
-					// Descendants can retain inherited write ends after the group
-					// signal races with their exit. Closing daemon-owned reads makes
-					// pipe-read pumps finish. A PrefixedWriter can itself be blocked,
-					// though, so only retain terminal ownership for a bounded final join.
-					_ = stdout.Close()
-					_ = stderr.Close()
-					closeTimer := timerFactory(pumpCloseJoinGrace)
-					for pumpsRemaining > 0 {
-						select {
-						case <-pumpDone:
-							pumpsRemaining--
-						case <-ctxDone:
-							handleCancellation()
-						case <-closeTimer.C():
-							// Consume notifications already ready at the deadline before
-							// allowing a non-cooperative external writer to outlive this
-							// terminal generation. pumpDone is sized for both later sends.
-							for pumpsRemaining > 0 {
-								select {
-								case <-pumpDone:
-									pumpsRemaining--
-								default:
-									pumpsJoined = false
-									slog.Warn("worker output pump did not stop after pipe close", "sessionId", spec.SessionID, "remainingPumps", pumpsRemaining)
-									pumpsRemaining = 0
-								}
+				}
+				// Descendants can retain inherited write ends after the group
+				// signal races with their exit. Closing daemon-owned reads makes
+				// pipe-read pumps finish. A PrefixedWriter can itself be blocked,
+				// though, so only retain terminal ownership for a bounded final join.
+				_ = stdout.Close()
+				_ = stderr.Close()
+				closeTimer := timerFactory(pumpCloseJoinGrace)
+				for pumpsRemaining > 0 {
+					select {
+					case <-pumpDone:
+						pumpsRemaining--
+					case <-ctxDone:
+						handleCancellation()
+					case <-closeTimer.C():
+						// Consume notifications already ready at the deadline before
+						// allowing a non-cooperative external writer to outlive this
+						// terminal generation. pumpDone is sized for both later sends.
+						for pumpsRemaining > 0 {
+							select {
+							case <-pumpDone:
+								pumpsRemaining--
+							default:
+								pumpsJoined = false
+								slog.Warn("worker output pump did not stop after pipe close", "sessionId", spec.SessionID, "remainingPumps", pumpsRemaining)
+								pumpsRemaining = 0
 							}
 						}
 					}
-					_ = closeTimer.Stop()
 				}
+				_ = closeTimer.Stop()
 			}
 			_ = timer.Stop()
 		}
