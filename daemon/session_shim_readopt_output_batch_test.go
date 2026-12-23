@@ -95,7 +95,7 @@ func TestReadoptedOutputBatchWaitsForCarrierInstall(t *testing.T) {
 	// advance the shim-side durable cursor past the buffered output and the
 	// replacement would resume past it — no batch, nothing to hold.
 	first, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "first-controller", RequireFullHostFrames: true,
+		Registry: registry, ControllerID: "first-controller", DialTimeout: readoptionGuard, RequireFullHostFrames: true,
 	})
 	if err != nil || len(first.Adopted) != 1 {
 		t.Fatalf("first adoption = %+v err=%v", first, err)
@@ -300,7 +300,7 @@ func TestReadoptPathBufferedOutputFlowsThroughTakeoverEmit(t *testing.T) {
 	// durable cursor past the buffered output and the re-adoption would
 	// resume past it — no batch, nothing to hold.
 	first, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "first-controller", RequireFullHostFrames: true,
+		Registry: registry, ControllerID: "first-controller", DialTimeout: readoptionGuard, RequireFullHostFrames: true,
 	})
 	if err != nil || len(first.Adopted) != 1 {
 		t.Fatalf("first adoption = %+v err=%v", first, err)
@@ -497,7 +497,7 @@ func TestReadoptedOutputBatchRefusedGatePersistsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "controller-gate-first", RequireFullHostFrames: true,
+		Registry: registry, ControllerID: "controller-gate-first", DialTimeout: readoptionGuard, RequireFullHostFrames: true,
 	})
 	if err != nil || len(result.Adopted) != 1 {
 		t.Fatalf("adopt = %+v, %v", result, err)

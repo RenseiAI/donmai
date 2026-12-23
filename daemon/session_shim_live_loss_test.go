@@ -48,7 +48,7 @@ func TestShimWithAnotherOwnerIsNotTakenBack(t *testing.T) {
 	t.Parallel()
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{policy: quickReadoption})
 	second, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{
-		Registry: f.registry, ControllerID: "another-daemon",
+		Registry: f.registry, ControllerID: "another-daemon", DialTimeout: readoptionGuard,
 	})
 	if err != nil || len(second.Adopted) != 1 {
 		t.Fatalf("second Adopt = %+v, %v", second, err)
