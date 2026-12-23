@@ -355,6 +355,23 @@ type DaemonSessionShimStatus struct {
 	// to the process log — which is on the host whose durable sessions are
 	// already gone.
 	DurabilityRefusal *DaemonSessionShimDurabilityRefusal `json:"durabilityRefusal,omitempty"`
+	// SetupFailure is the last error of a session setup that failed for every
+	// session. It stays while the setup is tried again and is empty once one
+	// succeeded.
+	SetupFailure string `json:"setupFailure,omitempty"`
+	// Ended lists the sessions this host ended while they waited to be
+	// reconnected, newest first, each with the reason.
+	Ended []DaemonSessionShimEnded `json:"ended,omitempty"`
+}
+
+// DaemonSessionShimEnded is one session a host ended while it waited to be
+// reconnected.
+type DaemonSessionShimEnded struct {
+	OrgID     string `json:"orgId"`
+	SessionID string `json:"sessionId"`
+	// Reason is a sentence for the person whose session it was.
+	Reason  string `json:"reason"`
+	EndedAt string `json:"endedAt"`
 }
 
 // DaemonSessionShimDurabilityRefusal is the retained, non-secret reason a boot

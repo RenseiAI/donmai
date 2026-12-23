@@ -287,9 +287,11 @@ func TestConsumedAdoptedCandidateRecoveryCompletesPublicationAndActivationWithou
 		},
 	}})
 	enableHostedFullHostFramesForTest(t, consuming, id.OrgID)
-	if err := consuming.adoptSessionShims(context.Background()); err == nil ||
-		!strings.Contains(err.Error(), "simulated controller loss") {
-		t.Fatalf("consuming adoption = %v, want post-consume activation loss", err)
+	if err := consuming.adoptSessionShims(context.Background()); err != nil {
+		t.Fatalf("consuming adoption = %v, want the activation loss kept to its session", err)
+	}
+	if entry, err := consuming.adoptedShimEntry(id.OrgID, id.SessionID); err != nil || entry.carrierHeld() || entry.carrierActivationResolved {
+		t.Fatalf("session after its activation was lost = %+v (%v), want adopted without a carrier", entry, err)
 	}
 	if staged.Seq == 0 || staged.RequestID == 0 || len(staged.FrameBytes) == 0 {
 		t.Fatalf("original staged Snapshot = %+v", staged)
@@ -379,7 +381,8 @@ func TestConsumedAdoptedCandidateRecoveryCompletesPublicationAndActivationWithou
 	if mismatchErr == nil || !strings.Contains(mismatchErr.Error(), "PTY epoch") {
 		t.Fatalf("cross-PTY recovery = %v, want pre-Welcome PTY epoch refusal", mismatchErr)
 	}
-	if mismatchPrepareCalls != 1 || mismatchAdoptionCalls != 0 || mismatchBatchCalls != 0 ||
+	// A startup pass asks once more before it gives a session up.
+	if mismatchPrepareCalls != 2 || mismatchAdoptionCalls != 0 || mismatchBatchCalls != 0 ||
 		mismatchActivationCalls != 0 || mismatchDurableFrames != 0 {
 		t.Fatalf("cross-PTY recovery crossed prepare: prepare/adoption/batch/activation/frames = %d/%d/%d/%d/%d",
 			mismatchPrepareCalls, mismatchAdoptionCalls, mismatchBatchCalls, mismatchActivationCalls, mismatchDurableFrames)

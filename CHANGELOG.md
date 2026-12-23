@@ -12,6 +12,9 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 - Tell embedders when a prepared session adoption is abandoned before it commits, through the optional `SessionShimConfig.OnAdoptionPreparationAbandoned` hook
 - Let embedders choose how much of a re-adoption attempt is kept for that hook with `SessionShimReadoptionPolicy.AbandonedPreparationReserve`; leaving it zero keeps a quarter of the attempt, at most two seconds
+- Hold released sessions for a session setup that an embedder installs after the daemon has started. The embedder announces it with `Options.SessionShimPendingSetup` and calls `AbandonSessionShimSetup` when none will follow. The hold survives failed installs and has an upper limit, ten minutes by default
+- Say why a session ended that was only held: `SessionShimTerminalEvidence.EndReason` and the `ended` list in the session-shim diagnostics
+- Let embedders decide whether a failed install is tried again within the call with `SessionShimConfig.RetryInstallFailure`
 - `host install --process-priority interactive` runs the daemon and every process it spawns at the normal priority of an application. On macOS the launchd job gets `ProcessType=Interactive`; without it launchd runs the daemon and its sessions at utility CPU priority with throttled disk I/O. On Linux the default unit already has the normal priority, so the mode writes the same unit. `host status` recognizes the mode. The `default` service definition is unchanged; its help text now says that it is a reduced priority on macOS.
 
 ### Fixes
@@ -23,6 +26,8 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 - On macOS, `host install` says when it waits for the running daemon to stop. If it cannot load the new service definition, it says that the service is not loaded and prints the command to load it. It no longer reports success when launchd refuses because an operation is already in progress
 - `host status` reads the daemon's process priority on macOS in every locale
 - Keep one session's failed carrier activation from blocking every other session's re-adoption until a restart
+- Keep one session that fails during a daemon's startup from ending every other session on the machine: it is quarantined or reconnected on its own, and an error that concerns all sessions is retried while they are held
+- Renew the hold on released sessions while a slow startup pass is still adopting others
 - Space a held session's re-adoptions at least one backoff apart, however the previous one ended
 - Report a session's carrier as unbound from the moment its controller closes, and re-adopt a session whose committed adoption revision could not be retained
 - A slow receiver no longer ends a live session. A heartbeat that was sent again because its receipt came late is answered twice, and the second receipt was taken for a protocol violation: the daemon dropped its connection to the session. A repeated receipt is now ignored; one for a heartbeat that was never sent is still refused

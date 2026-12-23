@@ -289,6 +289,10 @@ func (d *Daemon) claimSessionShimRebind(id sessionshim.Identity, expected adopte
 	if current.carrierHeld() {
 		return nil, SessionShimAlreadyBound
 	}
+	if d.shims.startupFailures[current.controller] != nil {
+		// Its recovery waits for the setup to finish, and so does a rebind.
+		return nil, SessionShimRebindInProgress
+	}
 	return d.claimSessionShimRecoveryLocked(id, current.controller), SessionShimRebindUnknown
 }
 

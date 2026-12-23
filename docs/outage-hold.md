@@ -105,6 +105,66 @@ one is cancelled.
 
 The code is in `session_shim_recovery_owner.go`.
 
+## Taking sessions over at startup
+
+A daemon that starts finds the sessions its predecessor released. It holds them
+over their local socket before its first call to the control plane, adopts them,
+and asks the embedder to activate their carriers. An error costs the session it
+belongs to, and nothing else:
+
+| What fails | What happens |
+|---|---|
+| preparing or adopting one session | that session is quarantined, after one more try if its preparation failed; the others continue |
+| activating one carrier | the session stays adopted; its carrier is asked for once more on its own, and after the setup it goes through the ordinary re-adoption for at most one orphan deadline |
+| the terminal evidence of one ended session | its evidence stays on disk and is delivered later |
+| an organization that this daemon does not serve | its sessions are quarantined |
+| the registry, the readiness check, or the batch of a served organization | every session is let go and held again at once, and the setup is tried again |
+
+The last kind is logged as an error each time, shown as `setupFailure` in the
+session-shim diagnostics, and retried for most of one orphan deadline before it
+is returned. A typed refusal (`SessionShimFoundingRefused`,
+`SessionShimDurabilityRefused`) and an invalid configuration are returned at once.
+
+### A setup that arrives after Start
+
+An embedder that installs its session setup after `Start` announces it, because
+the daemon cannot know the registry before:
+
+```go
+daemon.Options{
+	SessionShimStandDown: true,
+	SessionShimPendingSetup: &daemon.SessionShimPendingSetup{
+		RegistryDir: dir,    // the one the setup will use
+		Orphan:      policy, // the one the setup will use
+		LineageLive: lineageLive,
+		HoldLimit:   10 * time.Minute,
+	},
+}
+```
+
+`Start` then holds every released session before it registers. The hold ends in
+one of three ways:
+
+- `InstallSessionShimComposition` succeeds. A failed install changes nothing: it
+  can be called again, also with another configuration. One call spends at most a
+  third of the orphan deadline on retries of its own, and
+  `SessionShimConfig.RetryInstallFailure` can refuse them.
+- `AbandonSessionShimSetup` says that no setup will follow. Each session is then
+  back on its ordinary orphan deadline. Call it on every path on which the daemon
+  keeps running without an install, because a held session uses capacity. A
+  process that is about to exit need not call it: a stop ends no hold, so the next
+  daemon can still take the sessions.
+- `HoldLimit` is reached. A session that is still held is ended, and the reason is
+  kept beside the registry for a week. It is listed as `ended` in the diagnostics
+  and delivered as `SessionShimTerminalEvidence.EndReason`, a sentence meant for
+  the person whose session it was. The limit counts from the start of the daemon
+  and, for a session without a controller since, from the loss of its last
+  controller, so a chain of restarts does not extend it.
+
+Stopping the daemon ends no hold early: a session keeps the time from its last
+renewal, in which the next daemon can take it. A session that a newer daemon has
+taken over is left to that daemon.
+
 ## Configuration
 
 The hold is opt-in and inert by default: a nil `ReadoptionHeldPastWindow`

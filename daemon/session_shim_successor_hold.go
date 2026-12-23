@@ -60,6 +60,9 @@ const (
 	// renewals can be lost before any hold lapses.
 	sessionShimHoldRenewMax = 30 * time.Second
 	sessionShimHoldRenewMin = time.Second
+	// sessionShimUnplacedDivisor is how often within an orphan deadline a session
+	// is asked for that could not be held yet.
+	sessionShimUnplacedDivisor = 9
 	// sessionShimLineageEndedConfirmSpacing is how far apart two negative
 	// LineageLive answers must be before an interactive lineage counts as
 	// ended.
@@ -141,9 +144,15 @@ type sessionShimPendingHold struct {
 	legacy bool
 	// failures counts consecutive renewals that could not reach the shim.
 	failures int
+	// unanswered records that the last exchange got no answer. The shim may have
+	// placed a new hold for it, with a generation this daemon has not learned.
+	unanswered bool
 	// pastCeiling records that an interactive session is held past the
 	// ceiling a headless one would stop at (logged once).
 	pastCeiling bool
+	// attached records that the shim refused a renewal during this daemon's own
+	// adoption pass: it has a controller, so it needs no hold.
+	attached bool
 }
 
 // sessionShimSuccessorHold is the startup hold over every released session.
@@ -173,12 +182,52 @@ type sessionShimSuccessorHold struct {
 	// lineageDoubts are interactive lineages whose LineageLive answered no
 	// and is not yet confirmed. Guarded by d.shims.mu.
 	lineageDoubts map[sessionshim.Identity]sessionShimLineageDoubt
+
+	// cfg is the configuration the held sessions are judged by. It is the
+	// hold's own, because a daemon waiting for its session setup has none.
+	cfg SessionShimConfig
+	// setupEnds is when a hold for a pending setup stops, or zero. It outlasts
+	// failed setups, each of which starts a new orphan episode in the shim.
+	setupEnds time.Time
+	// unplaced are sessions whose first hold could not be placed yet; they are
+	// asked for again. Guarded by d.shims.mu.
+	unplaced map[sessionshim.Identity]sessionShimUnplacedHold
+	// unheld are sessions whose shim refused a hold and has not left a request
+	// of this daemon unanswered since. It had no hold then, so one that is there
+	// later is a newer daemon's. Guarded by d.shims.mu.
+	unheld map[sessionshim.Identity]struct{}
+	// setupLimit is the announced limit that setupEnds results from. A session
+	// without a controller for that long ends even if several daemons held it in
+	// turn.
+	setupLimit time.Duration
+	// replaces marks a hold that follows an earlier one of this daemon, whose own
+	// adoption pass advanced the generation of its shims.
+	replaces bool
+	// stopAdoptionRenewal ends the renewal that runs during an adoption pass and
+	// waits for it, or is nil.
+	stopAdoptionRenewal func()
 }
 
-func newSessionShimSuccessorHold(d *Daemon, registry *sessionshim.Registry) *sessionShimSuccessorHold {
+// sessionShimUnplacedHold is a session whose first hold the shim refused, perhaps
+// only because it still sees its last controller, or did not answer.
+type sessionShimUnplacedHold struct {
+	record  sessionshim.Record
+	refused bool
+	// own marks a refusal by a shim that still has the controller of this
+	// daemon's last startup pass, which is closed.
+	own bool
+}
+
+func newSessionShimSuccessorHold(d *Daemon, registry *sessionshim.Registry, cfg SessionShimConfig) *sessionShimSuccessorHold {
+	holder := cfg.ControllerID
+	if holder == "" {
+		holder = d.shimIdentity().controllerID
+	}
 	return &sessionShimSuccessorHold{
-		d: d, registry: registry,
-		holder:     d.shimIdentity().controllerID,
+		d: d, registry: registry, cfg: cfg,
+		holder:     holder,
+		unplaced:   make(map[sessionshim.Identity]sessionShimUnplacedHold),
+		unheld:     make(map[sessionshim.Identity]struct{}),
 		firstScan:  d.shimNow(),
 		stop:       make(chan struct{}),
 		done:       make(chan struct{}),
@@ -191,15 +240,21 @@ func newSessionShimSuccessorHold(d *Daemon, registry *sessionshim.Registry) *ses
 }
 
 // beginSessionShimSuccessorHold scans the registry and holds every orphaned
-// shim. It returns nil when shim adoption is off or nothing is held, and never
-// fails Start: a hold that cannot be placed leaves the shim on its ordinary
-// deadline, exactly as before holds existed.
+// shim: for this daemon's own startup pass, or for a session setup its embedder
+// announced (Options.SessionShimPendingSetup). It returns the hold the startup
+// pass has to wait for, or nil, and never fails Start: a hold that cannot be
+// placed leaves the shim on its ordinary deadline, exactly as before holds
+// existed.
 func (d *Daemon) beginSessionShimSuccessorHold() *sessionShimSuccessorHold {
 	if d.shims == nil {
 		return nil
 	}
 	defer d.shims.holdScanned.Store(true)
-	if !d.sessionShimEnabled() || !d.sessionShimConfig().EnableAdoption {
+	cfg := d.sessionShimConfig()
+	if !d.sessionShimEnabled() || !cfg.EnableAdoption {
+		if announced := d.announceSessionShimSetup(); announced != nil {
+			d.holdReleasedSessionShims(announced.cfg, false)
+		}
 		return nil
 	}
 	registry, err := d.sessionShimRegistry()
@@ -207,36 +262,7 @@ func (d *Daemon) beginSessionShimSuccessorHold() *sessionShimSuccessorHold {
 		slog.Warn("session shim: successor hold could not open the registry", "error", err)
 		return nil
 	}
-	entries, err := registry.Scan()
-	if err != nil {
-		slog.Warn("session shim: successor hold could not scan the registry", "error", err)
-		return nil
-	}
-	h := newSessionShimSuccessorHold(d, registry)
-	d.shims.mu.Lock()
-	d.shims.successorHold = h
-	d.shims.mu.Unlock()
-	records := make([]sessionshim.Record, 0, len(entries))
-	for _, entry := range entries {
-		if entry.Err == nil {
-			records = append(records, entry.Record)
-		}
-	}
-	h.pruneLegacyFirstSeen(records)
-	h.holdAll(records, true)
-	d.shims.mu.Lock()
-	held := len(d.shims.pendingHolds)
-	if held == 0 && !h.isSuperseded() {
-		d.shims.successorHold = nil
-	}
-	d.shims.mu.Unlock()
-	if held == 0 && !h.isSuperseded() {
-		return nil
-	}
-	slog.Info("session shim: successor holds released sessions while it waits for authority",
-		"held", held, "holder", h.holder)
-	go h.renewLoop()
-	return h
+	return d.placeSessionShimHold(cfg, registry, nil, nil, false)
 }
 
 // holdCeiling is how long after controller loss this successor may keep a
@@ -253,8 +279,29 @@ func (d *Daemon) beginSessionShimSuccessorHold() *sessionShimSuccessorHold {
 // ceiling — but only where the existing readoption rule would also extend it:
 // no external threshold is declared, or the composing layer's LineageLive
 // still holds the lineage. Otherwise it stops at the same ceiling.
+//
+// A hold for an announced setup also ends when that setup's limit does, for
+// every session.
 func (h *sessionShimSuccessorHold) holdCeiling(rec sessionshim.Record) time.Duration {
-	cfg := h.d.sessionShimConfig()
+	ceiling := h.workloadCeiling(rec)
+	if h.setupEnds.IsZero() {
+		return ceiling
+	}
+	h.d.shims.mu.RLock()
+	since := h.d.shims.pendingHolds[rec.Identity()].orphanedSince
+	h.d.shims.mu.RUnlock()
+	if since.IsZero() {
+		since = h.d.shimNow()
+	}
+	limit := max(min(h.setupEnds.Sub(since), h.setupLimit), time.Nanosecond)
+	if ceiling > 0 {
+		limit = min(limit, ceiling)
+	}
+	return limit
+}
+
+func (h *sessionShimSuccessorHold) workloadCeiling(rec sessionshim.Record) time.Duration {
+	cfg := h.cfg
 	o := cfg.Orphan
 	ceiling := sessionShimBaseHoldCeiling(o)
 	if rec.Workload == sessionshim.WorkloadHeadless {
@@ -330,6 +377,11 @@ func sessionShimBaseHoldCeiling(o sessionshim.OrphanPolicy) time.Duration {
 func (h *sessionShimSuccessorHold) options(rec sessionshim.Record) sessionshim.HoldOptions {
 	h.d.shims.mu.RLock()
 	generation := h.d.shims.pendingHolds[rec.Identity()].generation
+	if _, ok := h.unheld[rec.Identity()]; ok {
+		// Zero would take the session from a newer daemon. A shim without a hold
+		// accepts any generation and assigns its own.
+		generation = max(generation, 1)
+	}
 	h.d.shims.mu.RUnlock()
 	return sessionshim.HoldOptions{
 		KeepAliveOptions: sessionshim.KeepAliveOptions{
@@ -366,23 +418,20 @@ func (h *sessionShimSuccessorHold) holdOne(rec sessionshim.Record, initial bool)
 	id := rec.Identity()
 	h.d.shims.holdExchanges.Add(1)
 	defer h.d.shims.holdExchanges.Add(-1)
+	h.d.shims.mu.RLock()
+	_, ended := h.d.shims.endedHolds[sessionShimRecordIncarnation(rec)]
+	h.d.shims.mu.RUnlock()
+	if ended {
+		h.drop(id, errors.New("this daemon has ended it"))
+		return
+	}
 	ctx, cancel := context.WithTimeout(h.d.shims.recoveryCtx, sessionshim.DefaultKeepAliveTimeout)
 	defer cancel()
-	opts := h.options(rec)
 	ceiling := h.holdCeiling(rec)
-	opts.Ceiling = ceiling
-	result, err := sessionshim.HoldOrphan(ctx, rec, opts)
+	result, err := h.exchange(ctx, rec, ceiling)
 	switch {
 	case err == nil:
-		h.store(id, initial, func(p *sessionShimPendingHold) {
-			p.hello, p.deadline, p.generation, p.failures = result.Hello, result.Deadline, result.Generation, 0
-			if !result.HeldSince.IsZero() {
-				p.heldSince = result.HeldSince
-			}
-			if !result.OrphanedSince.IsZero() {
-				p.orphanedSince = result.OrphanedSince
-			}
-		}, rec)
+		h.store(id, initial, func(p *sessionShimPendingHold) { p.renewed(result) }, rec)
 		h.notePastCeiling(id, rec)
 	case errors.Is(err, sessionshim.ErrHoldUnsupported):
 		h.keepAliveLegacy(ctx, rec, initial, ceiling)
@@ -394,7 +443,7 @@ func (h *sessionShimSuccessorHold) holdOne(rec sessionshim.Record, initial bool)
 		h.d.shims.mu.RLock()
 		prev, held := h.d.shims.pendingHolds[id]
 		h.d.shims.mu.RUnlock()
-		if held && result.Hello.SessionID == id.SessionID && result.Hello.Generation > prev.hello.Generation {
+		if held && !(initial && h.replaces) && result.Hello.SessionID == id.SessionID && result.Hello.Generation > prev.hello.Generation {
 			// Generation recheck: a controller committed a newer generation
 			// while this successor held the session. Another successor
 			// adopted it; adopting here would displace that controller.
@@ -405,9 +454,55 @@ func (h *sessionShimSuccessorHold) holdOne(rec sessionshim.Record, initial bool)
 		// A definite answer that the shim is not held-orphaned: a controller
 		// is attached or its deadline already fired. The adoption pass
 		// classifies it as before.
-		h.drop(id, err)
+		h.refuse(rec, initial, result.Hello.Generation, err)
 	default:
 		h.renewalFailed(rec, initial, err)
+	}
+}
+
+// refuse records that a shim has a controller or is ending. On a first exchange
+// it may only not have noticed yet that its controller is gone, so awaitReleased
+// or the next renewal asks again. generation is the last controller's, or zero.
+func (h *sessionShimSuccessorHold) refuse(rec sessionshim.Record, initial bool, generation shimwire.Generation, err error) {
+	if initial {
+		h.d.shims.mu.Lock()
+		own := generation != 0 && generation == h.d.shims.passGenerations[rec.Identity()]
+		h.unplaced[rec.Identity()] = sessionShimUnplacedHold{record: rec, refused: true, own: own}
+		h.unheld[rec.Identity()] = struct{}{}
+		h.d.shims.mu.Unlock()
+	}
+	if !initial || !h.replaces {
+		h.drop(rec.Identity(), err)
+	}
+}
+
+// exchange renews one hold. A shim ends a hold when a controller attaches and
+// numbers the next one anew, so when the answer to that one was lost, this
+// daemon's own hold looks like a newer daemon's. The next number tells them
+// apart: the shim answers it with the name of the holder.
+func (h *sessionShimSuccessorHold) exchange(ctx context.Context, rec sessionshim.Record, ceiling time.Duration) (sessionshim.HoldResult, error) {
+	opts := h.options(rec)
+	opts.Ceiling = ceiling
+	result, err := sessionshim.HoldOrphan(ctx, rec, opts)
+	h.d.shims.mu.RLock()
+	unanswered := h.d.shims.pendingHolds[rec.Identity()].unanswered
+	h.d.shims.mu.RUnlock()
+	if unanswered && opts.HolderGeneration > 0 && errors.Is(err, sessionshim.ErrHoldSuperseded) {
+		opts.HolderGeneration++
+		result, err = sessionshim.HoldOrphan(ctx, rec, opts)
+	}
+	return result, err
+}
+
+// renewed records the shim's answer to a hold.
+func (p *sessionShimPendingHold) renewed(result sessionshim.HoldResult) {
+	p.hello, p.deadline, p.generation = result.Hello, result.Deadline, result.Generation
+	p.failures, p.unanswered = 0, false
+	if !result.HeldSince.IsZero() {
+		p.heldSince = result.HeldSince
+	}
+	if !result.OrphanedSince.IsZero() {
+		p.orphanedSince = result.OrphanedSince
 	}
 }
 
@@ -442,7 +537,7 @@ func (h *sessionShimSuccessorHold) keepAliveLegacy(ctx context.Context, rec sess
 		h.drop(id, fmt.Errorf("record first sighting of a shim that predates holds: %w", serr))
 		return
 	}
-	estimate := seen.Add(-h.d.sessionShimConfig().Orphan.Deadline)
+	estimate := seen.Add(-h.cfg.Orphan.Deadline)
 	if ceiling > 0 && !h.d.shimNow().Before(estimate.Add(ceiling)) {
 		h.ceilingReached(rec, sessionshim.ErrHoldCeilingReached)
 		return
@@ -454,7 +549,7 @@ func (h *sessionShimSuccessorHold) keepAliveLegacy(ctx context.Context, rec sess
 			p.deadline, p.legacy, p.failures, p.orphanedSince = deadline, true, 0, estimate
 		}, rec)
 	case errors.Is(err, sessionshim.ErrKeepAliveRefused):
-		h.drop(id, err)
+		h.refuse(rec, initial, 0, err)
 	default:
 		h.renewalFailed(rec, initial, err)
 	}
@@ -468,11 +563,22 @@ func (h *sessionShimSuccessorHold) renewalFailed(rec sessionshim.Record, initial
 	id := rec.Identity()
 	now := h.d.shimNow()
 	h.d.shims.mu.Lock()
+	// The shim may have placed the hold although its answer was lost.
+	delete(h.unheld, id)
 	p, ok := h.d.shims.pendingHolds[id]
 	if !ok && initial && rec.OrphanDeadlineUnixNano > 0 {
 		// Never reached yet: the deadline its record publishes is the last one
 		// known.
 		p, ok = sessionShimPendingHold{record: rec, deadline: time.Unix(0, rec.OrphanDeadlineUnixNano)}, true
+	}
+	if !ok && initial {
+		// Its record was read before it lost its controller, so its deadline is
+		// not known.
+		h.unplaced[id] = sessionShimUnplacedHold{record: rec}
+		h.d.shims.mu.Unlock()
+		slog.Warn("session shim: a released session did not answer its first hold; asking again",
+			"session", id.String(), "error", err)
+		return
 	}
 	if !ok || !now.Before(p.deadline) {
 		if ok {
@@ -486,6 +592,7 @@ func (h *sessionShimSuccessorHold) renewalFailed(rec sessionshim.Record, initial
 		return
 	}
 	p.failures++
+	p.unanswered = true
 	h.d.shims.pendingHolds[id] = p
 	h.d.shims.mu.Unlock()
 	slog.Warn("session shim: hold renewal could not reach the shim; retrying before its deadline",
@@ -508,20 +615,27 @@ func (h *sessionShimSuccessorHold) ceilingReached(rec sessionshim.Record, err er
 	h.d.shims.mu.Unlock()
 	slog.Warn("session shim: hold ceiling reached before this daemon could adopt; the session ends",
 		"session", id.String(), "workload", string(rec.Workload), "error", err)
-	if !ok || p.orphanedSince.IsZero() {
+	reason := "This session was ended because the background service on its host restarted and could not " +
+		"reconnect it to the control plane in time."
+	switch {
+	case h.setupLimit > 0 && (ok || h.setupLimit >= h.cfg.Orphan.Deadline):
+		// The announced limit is the end, wherever the unheld deadline is. A
+		// session that an earlier daemon held up to it was never held by this
+		// one, but its shim has just confirmed how long it has been alone.
+		reason = fmt.Sprintf("This session was ended because the background service on its host restarted and "+
+			"did not become ready to reconnect it within %s.", h.setupLimit)
+	case !ok || p.orphanedSince.IsZero():
+		return
+	case h.d.shimNow().Before(p.orphanedSince.Add(h.cfg.Orphan.Deadline)):
+		// One whose unheld deadline is still ahead is not alive because of the
+		// hold.
 		return
 	}
-	if p.legacy || h.d.shimNow().Before(p.orphanedSince.Add(h.d.sessionShimConfig().Orphan.Deadline)) {
-		// A shim that predates holds cannot be cancelled; and one whose
-		// unheld deadline is still ahead is not alive because of the hold.
+	if p.legacy {
+		// A shim that predates holds cannot be cancelled.
 		return
 	}
-	ctx, cancel := context.WithTimeout(h.d.shims.recoveryCtx, sessionshim.DefaultKeepAliveTimeout)
-	defer cancel()
-	opts := h.options(rec)
-	opts.HolderGeneration = p.generation
-	opts.Reason = "successor hold ceiling reached before the control plane was reachable"
-	if _, cerr := sessionshim.CancelHeldOrphan(ctx, rec, opts); cerr != nil {
+	if cerr := h.cancelHeld(rec, p.generation, reason); cerr != nil {
 		slog.Warn("session shim: cancel at the hold ceiling failed; the last hold lapses on its own",
 			"session", id.String(), "error", cerr)
 	}
@@ -535,7 +649,7 @@ func (h *sessionShimSuccessorHold) notePastCeiling(id sessionshim.Identity, rec 
 	}
 	h.d.shims.mu.Lock()
 	p, ok := h.d.shims.pendingHolds[id]
-	ceiling := sessionShimBaseHoldCeiling(h.d.sessionShimConfig().Orphan)
+	ceiling := sessionShimBaseHoldCeiling(h.cfg.Orphan)
 	log := ok && !p.pastCeiling && !p.orphanedSince.IsZero() && !h.d.shimNow().Before(p.orphanedSince.Add(ceiling))
 	if log {
 		p.pastCeiling = true
@@ -638,7 +752,7 @@ func (h *sessionShimSuccessorHold) budgetEnd() time.Time {
 	defer h.d.shims.mu.RUnlock()
 	var end time.Time
 	for _, p := range h.d.shims.pendingHolds {
-		if end.IsZero() || p.deadline.Before(end) {
+		if !p.attached && (end.IsZero() || p.deadline.Before(end)) {
 			end = p.deadline
 		}
 	}
@@ -646,12 +760,44 @@ func (h *sessionShimSuccessorHold) budgetEnd() time.Time {
 }
 
 func (h *sessionShimSuccessorHold) renewInterval() time.Duration {
-	end := h.budgetEnd()
-	if end.IsZero() {
-		return sessionShimHoldRenewMax
+	end, now := h.budgetEnd(), h.d.shimNow()
+	interval := sessionShimHoldRenewMax
+	if !end.IsZero() {
+		interval = min(max(end.Sub(now)/3, h.renewMin()), interval)
 	}
-	interval := end.Sub(h.d.shimNow()) / 3
-	return min(max(interval, sessionShimHoldRenewMin), sessionShimHoldRenewMax)
+	if h.setupLimit > 0 {
+		// A session that still had its controller is asked for again in time,
+		// and the end of the limit is a renewal of its own: it ends what is
+		// still held.
+		interval = min(interval, h.cfg.Orphan.Deadline/3)
+		if left := h.limitEnd().Sub(now); left > 0 {
+			interval = min(interval, max(left, sessionShimHoldSettlePoll))
+		} else {
+			interval = min(interval, h.renewMin())
+		}
+		if h.hasUnplaced() {
+			interval = min(interval, h.cfg.Orphan.Deadline/sessionShimUnplacedDivisor)
+		}
+	}
+	return interval
+}
+
+// limitEnd is the earliest instant the announced limit ends a held session.
+func (h *sessionShimSuccessorHold) limitEnd() time.Time {
+	h.d.shims.mu.RLock()
+	defer h.d.shims.mu.RUnlock()
+	end := h.setupEnds
+	for _, p := range h.d.shims.pendingHolds {
+		if own := p.orphanedSince.Add(h.setupLimit); !p.attached && !p.orphanedSince.IsZero() && own.Before(end) {
+			end = own
+		}
+	}
+	return end
+}
+
+// renewMin is the shortest renewal interval, less for a very short deadline.
+func (h *sessionShimSuccessorHold) renewMin() time.Duration {
+	return min(sessionShimHoldRenewMin, h.cfg.Orphan.Deadline/3)
 }
 
 func (h *sessionShimSuccessorHold) pendingRecords() []sessionshim.Record {
@@ -659,7 +805,9 @@ func (h *sessionShimSuccessorHold) pendingRecords() []sessionshim.Record {
 	defer h.d.shims.mu.RUnlock()
 	records := make([]sessionshim.Record, 0, len(h.d.shims.pendingHolds))
 	for _, p := range h.d.shims.pendingHolds {
-		records = append(records, p.record)
+		if !p.attached {
+			records = append(records, p.record)
+		}
 	}
 	return records
 }
@@ -684,10 +832,111 @@ func (h *sessionShimSuccessorHold) renewLoop() {
 		default:
 		}
 		h.holdAll(h.pendingRecords(), false)
+		if h.setupLimit > 0 && !h.isSuperseded() {
+			// Its last controller may be gone by now.
+			h.holdAll(h.takeUnplaced(false), true)
+			if h.replaces {
+				h.leaveForeign()
+			}
+			if h.limitOver() {
+				return
+			}
+		}
 	}
 }
 
-// stopRenewing ends the renewal loop. Idempotent and nil-safe.
+// limitOver reports whether the announced limit has passed and left nothing to
+// ask for. One orphan deadline later, no session that this daemon did not reach
+// can be waiting for it.
+func (h *sessionShimSuccessorHold) limitOver() bool {
+	h.d.shims.mu.RLock()
+	defer h.d.shims.mu.RUnlock()
+	now := h.d.shimNow()
+	return !now.Before(h.setupEnds) && len(h.d.shims.pendingHolds) == 0 &&
+		(len(h.unplaced) == 0 || !now.Before(h.setupEnds.Add(h.cfg.Orphan.Deadline)))
+}
+
+// startAdoptionRenewal keeps the sessions an adoption pass has not reached
+// yet from their deadline: a pass over many sessions, or with a slow control
+// plane, can take longer than one. Each session is renewed on its own, because a
+// shim answers nobody else while the pass is connecting to it.
+func (h *sessionShimSuccessorHold) startAdoptionRenewal() {
+	if h.stopAdoptionRenewal != nil || h.isSuperseded() {
+		return
+	}
+	ctx, cancel := context.WithCancel(h.d.shims.recoveryCtx)
+	var renewals sync.WaitGroup
+	h.stopAdoptionRenewal = func() {
+		cancel()
+		renewals.Wait()
+	}
+	for _, rec := range h.pendingRecords() {
+		renewals.Go(func() {
+			for {
+				wait, held := h.adoptionRenewWait(rec.Identity())
+				if !held {
+					return
+				}
+				select {
+				case <-h.d.shimAfter(wait):
+				case <-ctx.Done():
+					return
+				}
+				h.renewDuringAdoption(ctx, rec)
+			}
+		})
+	}
+}
+
+// adoptionRenewWait returns how long id's next renewal can wait, or false when
+// it needs none.
+func (h *sessionShimSuccessorHold) adoptionRenewWait(id sessionshim.Identity) (time.Duration, bool) {
+	h.d.shims.mu.RLock()
+	p, ok := h.d.shims.pendingHolds[id]
+	h.d.shims.mu.RUnlock()
+	if !ok || p.attached {
+		return 0, false
+	}
+	return min(max(p.deadline.Sub(h.d.shimNow())/3, h.renewMin()), sessionShimHoldRenewMax), true
+}
+
+// renewDuringAdoption renews one hold while this daemon's own adoption pass may
+// be connecting to the same shim. Only a newer holder ends the hold here. A
+// refusal means that the shim has a controller, most likely this daemon's, and
+// every other answer is settled after the pass.
+func (h *sessionShimSuccessorHold) renewDuringAdoption(ctx context.Context, rec sessionshim.Record) {
+	id := rec.Identity()
+	ctx, cancel := context.WithTimeout(ctx, sessionshim.DefaultKeepAliveTimeout)
+	defer cancel()
+	h.d.shims.mu.RLock()
+	legacy := h.d.shims.pendingHolds[id].legacy
+	h.d.shims.mu.RUnlock()
+	var err error
+	var renewed func(*sessionShimPendingHold)
+	if legacy {
+		var deadline time.Time
+		deadline, err = sessionshim.KeepAlive(ctx, rec, h.options(rec).KeepAliveOptions)
+		renewed = func(p *sessionShimPendingHold) { p.deadline = deadline }
+	} else {
+		var result sessionshim.HoldResult
+		result, err = h.exchange(ctx, rec, h.holdCeiling(rec))
+		renewed = func(p *sessionShimPendingHold) { p.renewed(result) }
+	}
+	switch {
+	case err == nil:
+		h.store(id, false, renewed, rec)
+	case errors.Is(err, sessionshim.ErrHoldSuperseded):
+		h.lose(id, err)
+	case errors.Is(err, sessionshim.ErrKeepAliveRefused):
+		h.store(id, false, func(p *sessionShimPendingHold) { p.attached = true }, rec)
+	default:
+		h.store(id, false, func(p *sessionShimPendingHold) { p.unanswered = true }, rec)
+	}
+}
+
+// stopRenewing ends the renewals. Idempotent and nil-safe. A hold is stopped and
+// replaced only by the one goroutine that runs its setup, or under
+// sessionShimSetupMu while none runs.
 func (h *sessionShimSuccessorHold) stopRenewing() {
 	if h == nil {
 		return
@@ -696,6 +945,10 @@ func (h *sessionShimSuccessorHold) stopRenewing() {
 		close(h.stop)
 		<-h.done
 	})
+	if stop := h.stopAdoptionRenewal; stop != nil {
+		h.stopAdoptionRenewal = nil
+		stop()
+	}
 }
 
 // recheckBeforeAdoption stops the renewal loop and renews every hold once,
@@ -704,7 +957,8 @@ func (h *sessionShimSuccessorHold) stopRenewing() {
 // controller adopted meanwhile, is refused to this one and the pass leaves it
 // alone. Stopping the loop first keeps this successor's own adoption from
 // being misread as a competitor's. Every hold was just renewed, so each shim
-// has a full deadline for the pass.
+// has a full deadline for the pass, and one the pass has not reached by then is
+// renewed again (startAdoptionRenewal).
 func (h *sessionShimSuccessorHold) recheckBeforeAdoption() {
 	if h == nil {
 		return
@@ -712,6 +966,11 @@ func (h *sessionShimSuccessorHold) recheckBeforeAdoption() {
 	h.d.shims.adoptingHeld.Store(true)
 	h.stopRenewing()
 	h.holdAll(h.pendingRecords(), false)
+	if !h.isSuperseded() {
+		// The pass may reach these last, so they need a hold as well.
+		h.holdAll(h.takeUnplaced(false), true)
+	}
+	h.startAdoptionRenewal()
 }
 
 // release stops renewing and forgets every pending hold. Adopted sessions
@@ -729,6 +988,10 @@ func (h *sessionShimSuccessorHold) release() {
 		h.d.shims.successorHold = nil
 	}
 	h.d.shims.mu.Unlock()
+}
+
+func (d *Daemon) sessionShimHoldContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(d.shims.recoveryCtx, sessionshim.DefaultKeepAliveTimeout)
 }
 
 // cancelPendingSessionShim is the local cancel for a held session nobody has
@@ -753,11 +1016,7 @@ func (d *Daemon) cancelPendingSessionShim(sessionID string) (bool, error) {
 		return true, errors.New("bare session id is ambiguous across organizations")
 	}
 	rec := matches[0].record
-	ctx, cancel := context.WithTimeout(d.shims.recoveryCtx, sessionshim.DefaultKeepAliveTimeout)
-	defer cancel()
-	opts := h.options(rec)
-	opts.Reason = "stopped locally while held"
-	if _, err := sessionshim.CancelHeldOrphan(ctx, rec, opts); err != nil {
+	if err := h.cancelHeld(rec, matches[0].generation, "This session was stopped on its host while it waited to be reconnected."); err != nil {
 		return true, fmt.Errorf("cancel held session: %w", err)
 	}
 	d.shims.mu.Lock()

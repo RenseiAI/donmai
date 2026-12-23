@@ -624,6 +624,11 @@ type SessionShimTerminalEvidence struct {
 	Adoption                   *SessionShimAdoptionEvidence
 	DurableAdoptionCorrelation []byte
 	Tombstone                  sessionshim.Tombstone
+	// EndReason is a sentence for the person whose session this was. It is set
+	// when this host ended the session because it was held, and nothing could
+	// reconnect it in time, or because it was stopped while held. Show it with
+	// the ended session: nobody was connected to it at that moment.
+	EndReason string
 }
 
 // SessionShimConfig configures per-session shim ownership and daemon adoption
@@ -849,6 +854,12 @@ type SessionShimConfig struct {
 	// continuation check, and the attempt's own gate) plus one per paced tick.
 	// It runs off the daemon's lock, under its own bounded context.
 	LineageLive func(context.Context, sessionshim.Identity) bool
+
+	// RetryInstallFailure is asked before InstallSessionShimComposition tries
+	// again within one call. False returns the error at once, for a caller that
+	// installs another configuration instead. Nil retries. It is not asked about
+	// a typed refusal, which is never retried within the call.
+	RetryInstallFailure func(error) bool
 
 	// ReadoptionHeldPastWindow answers whether the COMPOSING layer holds this
 	// lineage on terms the lineage-live window does not bound. It is the opt-in
@@ -1763,6 +1774,12 @@ type sessionShimState struct {
 	// by mu. See session_shim_successor_hold.go.
 	pendingHolds  map[sessionshim.Identity]sessionShimPendingHold
 	successorHold *sessionShimSuccessorHold
+	// passGenerations are the generations of the controllers this daemon's last
+	// startup passes got. Guarded by mu.
+	passGenerations map[sessionshim.Identity]shimwire.Generation
+	// endedHolds are the shims this daemon has ended while it held them. A
+	// record can outlast its shim for a moment, and is not to be held again.
+	endedHolds map[shimIncarnation]struct{}
 	// holdExchanges counts hold exchanges in flight. Production never reads
 	// it; a test driving a fake clock holds time still while one runs, so a
 	// slow socket round trip cannot age a fake deadline past it.
@@ -1947,6 +1964,46 @@ type sessionShimState struct {
 	// see session_shim_recovery_owner.go.
 	recoveryClaims  map[sessionshim.Identity]*sessionShimRecoveryClaim
 	recoveryRetries map[sessionshim.Identity]*sessionShimRecoveryRetry
+	// startupFailures are sessions whose carrier the startup pass could not
+	// activate and whose controllers stay attached until the setup is over;
+	// startupRepairs bounds their recovery after that. Protected by mu. See
+	// session_shim_startup_activation.go.
+	startupFailures map[*sessionshim.Controller]*startupActivationFailure
+	startupRepairs  map[shimIncarnation]time.Time
+	// guardedLogs are the log files a startup pass already guards, so a second
+	// pass does not start a second guard. Protected by mu.
+	guardedLogs map[string]struct{}
+	// setupPending, while set, is the setup an embedder announced and has
+	// neither installed nor abandoned. Protected by mu. See session_shim_setup.go.
+	setupPending *sessionShimAnnouncedSetup
+	// setupClosed records that the announced setup succeeded or was abandoned.
+	// Protected by mu.
+	setupClosed bool
+	// uninstalledCarriers are activated carriers a failed setup let go of and
+	// the embedder has not been told about yet. Protected by mu.
+	uninstalledCarriers []sessionshim.Identity
+}
+
+// guardAdoptedShimLogLocked guards an adopted shim's log file until it is
+// removed. Callers hold mu.
+func (s *sessionShimState) guardAdoptedShimLogLocked(path string) {
+	if _, running := s.guardedLogs[path]; running {
+		return
+	}
+	s.guardedLogs[path] = struct{}{}
+	go func() {
+		runShimChildLogGuard(path)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.guardedLogs, path)
+	}()
+}
+
+// clearFailedActivationLocked records that an incarnation's carrier is active
+// after all. Callers hold mu.
+func (s *sessionShimState) clearFailedActivationLocked(incarnation shimIncarnation) {
+	delete(s.failedActivations, incarnation)
+	delete(s.startupRepairs, incarnation)
 }
 
 // activationFailureRecoverableLocked reports whether every publication failure
@@ -1972,7 +2029,12 @@ func newSessionShimState() *sessionShimState {
 		keepalives:           make(map[sessionshim.Identity]sessionShimKeepaliveState),
 		recoveryClaims:       make(map[sessionshim.Identity]*sessionShimRecoveryClaim),
 		recoveryRetries:      make(map[sessionshim.Identity]*sessionShimRecoveryRetry),
+		startupFailures:      make(map[*sessionshim.Controller]*startupActivationFailure),
+		startupRepairs:       make(map[shimIncarnation]time.Time),
+		guardedLogs:          make(map[string]struct{}),
 		pendingHolds:         make(map[sessionshim.Identity]sessionShimPendingHold),
+		passGenerations:      make(map[sessionshim.Identity]shimwire.Generation),
+		endedHolds:           make(map[shimIncarnation]struct{}),
 		forwarded:            make(map[sessionshim.Identity]uint64),
 		correlations:         make(map[shimIncarnation]sessionShimAdoptionCorrelation),
 		reportingTerminal:    make(map[shimIncarnation]sessionShimTerminalReport),
@@ -2049,7 +2111,11 @@ func shimIncarnationFor(evidence SessionShimAdoptionEvidence) shimIncarnation {
 // New, which is what lets a composition installed after startup take effect for
 // every caller at once (see session_shim_composition.go).
 func (d *Daemon) sessionShimConfig() SessionShimConfig {
-	cfg := *d.shimIdentity().config
+	return resolveSessionShimConfig(*d.shimIdentity().config)
+}
+
+// resolveSessionShimConfig fills the defaults of one configuration.
+func resolveSessionShimConfig(cfg SessionShimConfig) SessionShimConfig {
 	if cfg.RegistryDir == "" {
 		cfg.RegistryDir = defaultShimRegistryDir()
 	}
@@ -2866,9 +2932,13 @@ func (d *Daemon) sessionShimAdoptOptions(
 		inputs:   make(map[sessionshim.Identity]sessionshim.AdoptionPreparation),
 	}
 	if cfg.PrepareAdoption != nil || cfg.PrepareAdoptionV2 != nil || cfg.HostIDForOrg != nil {
+		served := sessionShimServedScopes(cfg)
 		opts.Prepare = func(prepareCtx context.Context, evidence sessionshim.AdoptionPreparation) (sessionshim.PreparedAdoption, error) {
 			hostID, hostErr := d.sessionShimHostID(prepareCtx, evidence.Identity.OrgID)
 			if hostErr != nil {
+				if _, ok := served[evidence.Identity.OrgID]; !ok {
+					hostErr = fmt.Errorf("%w: %w", errSessionShimOrganizationNotServed, hostErr)
+				}
 				return sessionshim.PreparedAdoption{}, hostErr
 			}
 			if prior, asked := preparations.prepared[evidence.Identity]; asked && preparations.readoption && prepareCtx.Err() == nil {
@@ -2896,10 +2966,13 @@ func (d *Daemon) sessionShimAdoptOptions(
 		}
 		// A composing authority's typed 409 is a decisive fact about this exact
 		// authenticated lineage. Keep it visible and capacity-consuming so the
-		// complete quarantine batch and restart fence can reconcile it. Every
-		// unanswered or malformed preparation remains host-wide fatal.
+		// complete quarantine batch and restart fence can reconcile it. So is an
+		// organization this host has no identity for. Any other failure is no
+		// answer; see AdoptOptions.RedialStalledLast for what a startup pass
+		// makes of one.
 		opts.QuarantinePreparationFailure = func(err error) bool {
-			return errors.Is(err, ErrSessionShimAdoptionPrepareConflict)
+			return errors.Is(err, ErrSessionShimAdoptionPrepareConflict) ||
+				errors.Is(err, errSessionShimOrganizationNotServed)
 		}
 	}
 	if cfg.ResumeFrom != nil {
@@ -2944,15 +3017,8 @@ func (d *Daemon) sessionShimAdoptOptions(
 	return opts, preparations, nil
 }
 
-// adoptSessionShims runs the §D4 startup pass: discover, classify, adopt every
-// compatible live shim, and account for every quarantined one.
-//
-// It MUST complete before the daemon registers, advertises ready capacity, or
-// claims work. Start calls it in exactly that position. Returning an error is a
-// startup failure rather than a warning: a daemon that could not determine what
-// is already running on this host cannot honestly advertise how much it can take.
-func (d *Daemon) adoptSessionShims(ctx context.Context) error {
-	cfg := d.sessionShimConfig()
+// validateSessionShimAdoption refuses a configuration no pass can run with.
+func (d *Daemon) validateSessionShimAdoption(cfg SessionShimConfig) error {
 	if err := cfg.validateSnapshotCarrier(); err != nil {
 		return err
 	}
@@ -2984,6 +3050,26 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 	if d.sessionShimEnabled() && cfg.OnAdoptionBatch == nil {
 		return errors.New("session shim: attested recovery requires OnAdoptionBatch")
 	}
+	return nil
+}
+
+// adoptSessionShims runs the §D4 startup pass: discover, classify, adopt every
+// compatible live shim, and account for every quarantined one.
+//
+// It MUST complete before the daemon registers, advertises ready capacity, or
+// claims work. Start calls it in exactly that position. Returning an error is a
+// startup failure rather than a warning: a daemon that could not determine what
+// is already running on this host cannot honestly advertise how much it can take.
+//
+// One session's failure is that session's alone: it is quarantined, or recovered
+// later on its own (session_shim_startup_activation.go). An error therefore means
+// something every session depends on. It leaves nothing behind that would refuse
+// a second pass, and adoptSessionShimsRetrying runs one.
+func (d *Daemon) adoptSessionShims(ctx context.Context) (err error) {
+	cfg := d.sessionShimConfig()
+	if err := d.validateSessionShimAdoption(cfg); err != nil {
+		return &sessionShimSetupInvalid{err: err}
+	}
 
 	if !cfg.EnableAdoption {
 		// §D11 step 1: inspection-only. The registry is still opened and scanned
@@ -2992,6 +3078,13 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 		// negotiated.
 		return nil
 	}
+
+	restoreFence := d.checkpointSessionShimAdoptionFence()
+	defer func() {
+		if err != nil {
+			restoreFence()
+		}
+	}()
 
 	registry, err := d.sessionShimRegistry()
 	if err != nil {
@@ -3033,6 +3126,7 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 		}
 		return fmt.Errorf("session shim: adopt: %w", err)
 	}
+	d.rememberPassControllers(result.Adopted)
 	carrierActivationSettled := false
 	defer func() {
 		if !carrierActivationSettled {
@@ -3079,12 +3173,24 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 		// itself still carries the adoption verdict.
 		gate, evidence, evidenceErr := d.startGatedAdoptionConsumer(ctx, c, preparation, hostByID[id])
 		if evidenceErr != nil {
-			// Host authority itself could not be resolved for this
-			// controller's organization — every OTHER lineage in that same
-			// organization would fail identically, so there is nothing
-			// narrower than the whole composition to abort here.
-			result.Close()
-			return fmt.Errorf("session shim: resolve adoption host for %s: %w", id, evidenceErr)
+			// The host identity of this session's organization could not be
+			// resolved. If this host serves the organization, its batch below
+			// needs the same identity and fails the pass; if it does not, this
+			// says nothing about any other session.
+			slog.Error("session shim: could not resolve the adoption host for one session; quarantining it",
+				"session", id.String(), "error", evidenceErr)
+			_ = c.Close()
+			hello := c.Hello()
+			adoptionFailures[id] = sessionshim.QuarantinedSession{
+				OrgID: id.OrgID, SessionID: id.SessionID,
+				ShimID: hello.ShimID, ProcessEpoch: hello.ProcessEpoch,
+				ControllerGeneration: uint64(c.Generation()),
+				ProtocolMin:          hello.Min, ProtocolMax: hello.Max, Phase: hello.Phase,
+				Reason:           sessionshim.QuarantineAdoptionFailed,
+				Detail:           fmt.Sprintf("resolve adoption host: %v", evidenceErr),
+				ConsumesCapacity: true,
+			}
+			continue
 		}
 		gates[c] = gate
 		// Two refusals are AMBIGUOUS evidence rather than a verdict on the
@@ -3158,12 +3264,28 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 	// fenced claim remained needlessly unreconciled. Unproven tombstones were
 	// classified as capacity-consuming quarantine by sessionshim.Adopt and never
 	// enter this loop.
+	//
+	// Evidence that is not accepted stays on disk and its session is declared
+	// quarantined, which is what the reconcile that hands it over again looks for.
 	terminalOutcomes := make([]SessionShimTerminalEvidence, 0, len(result.Tombstoned))
+	discharged := make([]sessionshim.Tombstone, 0, len(result.Tombstoned))
+	var undischarged []sessionshim.QuarantinedSession
+	keep := func(tombstone sessionshim.Tombstone, cause error) {
+		slog.Error("session shim: durable terminal evidence for one session was not accepted; keeping it to hand it over again",
+			"session", tombstone.Identity().String(), "error", cause)
+		undischarged = append(undischarged, sessionshim.QuarantinedSession{
+			OrgID: tombstone.OrgID, SessionID: tombstone.SessionID,
+			ShimID: tombstone.ShimID, ProcessEpoch: tombstone.ProcessEpoch,
+			Reason:           sessionshim.QuarantineAdoptionFailed,
+			Detail:           fmt.Sprintf("terminal evidence not accepted: %v", cause),
+			ConsumesCapacity: true,
+		})
+	}
 	for _, tombstone := range result.Tombstoned {
 		hostID, hostErr := d.sessionShimHostID(ctx, tombstone.OrgID)
 		if hostErr != nil {
-			result.Close()
-			return fmt.Errorf("session shim: resolve terminal host for %s: %w", tombstone.Identity(), hostErr)
+			keep(tombstone, hostErr)
+			continue
 		}
 		evidence := SessionShimTerminalEvidence{
 			Identity:     tombstone.Identity(),
@@ -3171,12 +3293,19 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 			ShimID:       tombstone.ShimID,
 			ProcessEpoch: tombstone.ProcessEpoch,
 			Tombstone:    tombstone,
+			EndReason:    d.sessionShimEndReason(tombstone),
 		}
 		if callbackErr := d.reportSessionShimTerminalEvidence(ctx, evidence); callbackErr != nil {
-			result.Close()
-			return fmt.Errorf("session shim: durable terminal evidence for %s: %w", tombstone.Identity(), callbackErr)
+			keep(tombstone, callbackErr)
+			continue
 		}
 		terminalOutcomes = append(terminalOutcomes, evidence)
+		discharged = append(discharged, tombstone)
+	}
+	if err := ctx.Err(); err != nil {
+		// What looks like a refusal above may only be the end of this pass.
+		result.Close()
+		return fmt.Errorf("session shim: startup adoption: %w", err)
 	}
 
 	// A stale record is the OTHER thing this pass can prove and could not
@@ -3218,8 +3347,8 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 	// the very same boot, in a batch that also carries the absent attestation
 	// which retired it. The two passes are one ordered pair: discharge what can
 	// be proven absent, declare only what is left.
-	staleDeclarations := sessionShimStaleLineageDeclarations(
-		result.Stale, sessionShimServedScopes(cfg), d.shimNow())
+	served := sessionShimServedScopes(cfg)
+	staleDeclarations := append(sessionShimStaleLineageDeclarations(result.Stale, served, d.shimNow()), undischarged...)
 
 	batchReceipts := make(map[string]SessionShimAdoptionBatchReceipt)
 	if cfg.OnAdoptionBatch != nil {
@@ -3274,7 +3403,19 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 		}
 		sort.Strings(scopeOrgIDs)
 		for _, orgID := range scopeOrgIDs {
+			_, required := served[orgID]
+			for _, entry := range entries {
+				required = required || entry.adoption.Identity.OrgID == orgID
+			}
 			hostID, hostErr := d.sessionShimHostID(ctx, orgID)
+			if hostErr != nil && !required {
+				// An organization this host no longer serves, whose sessions are
+				// all quarantined: nothing here could compose a batch for it, and
+				// nobody holds this host to one.
+				slog.Warn("session shim: leaving out the adoption batch of an organization this host does not serve",
+					"organization", orgID, "error", hostErr)
+				continue
+			}
 			if hostErr != nil {
 				result.Close()
 				return fmt.Errorf("session shim: resolve adoption batch host for organization %q: %w", orgID, hostErr)
@@ -3357,6 +3498,11 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 					ctx, batch, batchErr, entries, adoptionFailures)
 				declaredQuarantines = append(declaredQuarantines, declaredOmitted...)
 			}
+			if batchErr != nil && !required {
+				slog.Warn("session shim: the adoption batch of an organization this host does not serve was not accepted",
+					"organization", orgID, "error", batchErr)
+				continue
+			}
 			if batchErr != nil {
 				result.Close()
 				// Every bounded recovery is spent. ONLY a refusal whose shape
@@ -3382,6 +3528,13 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 		}
 	}
 
+	// The last moment at which a reason that concerns every carrier can still
+	// end this pass without anything published.
+	if err := d.sessionShimActivationReadiness(); err != nil {
+		result.Close()
+		return fmt.Errorf("session shim: activate published carriers: %w", err)
+	}
+
 	d.shims.mu.Lock()
 	d.shims.carrierActivationComplete = false
 	d.shims.registry = registry
@@ -3391,17 +3544,14 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 			evidence: entry.adoption,
 			receipt:  cloneSessionShimAdoptionReceipt(entry.adoptionReceipt),
 		}
-		// This entry is unconditionally in d.shims.adopted from this line on
-		// — nothing later in this function ever removes it again, even if a
-		// later step here fails and the whole call returns an error — so its
-		// eventual termination is already guaranteed to run through
-		// finishAdoptedShim (or a later reconciliation pass), which disposes
-		// of the log file and, by removing it, stops this goroutine. Without
-		// this, a daemon restart would silently stop enforcing the redaction
-		// scrub and the 4 MiB cap for every shim that outlives it — exactly
-		// the shim-outlives-daemon case startShimProcess's own doc comment
-		// cites as the reason this file is captured this way at all.
-		go runShimChildLogGuard(shimChildLogPath(registry.Dir(), id))
+		// This entry's eventual termination runs through finishAdoptedShim (or
+		// a later reconciliation pass), which disposes of the log file and, by
+		// removing it, stops this goroutine. Without this, a daemon restart
+		// would silently stop enforcing the redaction scrub and the 4 MiB cap
+		// for every shim that outlives it — exactly the shim-outlives-daemon
+		// case startShimProcess's own doc comment cites as the reason this file
+		// is captured this way at all.
+		d.shims.guardAdoptedShimLogLocked(shimChildLogPath(registry.Dir(), id))
 		c := entry.controller
 		if resumeFrom := c.ResumeFrom(); resumeFrom > 0 {
 			// ResumeFrom is exactly last_forwarded_seq + 1. Seed the replacement
@@ -3432,11 +3582,12 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 		// batch above already durably published for these lineages.
 		d.upsertShimQuarantineLocked(failed)
 	}
-	d.shims.tombstoned = append(d.shims.tombstoned, result.Tombstoned...)
+	d.shims.tombstoned = append(d.shims.tombstoned, discharged...)
 	for orgID, receipt := range batchReceipts {
 		d.shims.batchReceipts[orgID] = receipt
 	}
 	d.shims.mu.Unlock()
+	forgetSessionShimEndReasons(registry.Dir(), entries)
 	for c, gate := range gates {
 		if _, failed := adoptionFailures[c.Identity()]; failed {
 			// Never adopted: no controller authority granted, so its gate
@@ -3456,8 +3607,8 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 	d.shims.adoptionComplete = true
 	d.shims.adoptionCompletedAtUnixNano = time.Now().UTC().UnixNano()
 	d.shims.mu.Unlock()
-	if activationErr := d.activatePublishedSessionShimCarriers(ctx, entries); activationErr != nil {
-		result.Close()
+	if activationErr := d.activateStartupSessionShimCarriers(ctx, entries); activationErr != nil {
+		d.uninstallAdoptedSessionShims()
 		return fmt.Errorf("session shim: activate published carriers: %w", activationErr)
 	}
 	carrierActivationSettled = true
@@ -3465,7 +3616,7 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 	// scope it owns. Announce the activated set here so an embedder holding a
 	// lane donmai does not own can ring that one too.
 	d.notifySessionShimAdoptionActivated(ctx, d.sessionShimActivatedScopes())
-	for _, tombstone := range result.Tombstoned {
+	for _, tombstone := range discharged {
 		// Withdraw the liveness claim BEFORE disposing the proof. A shim
 		// publishes its tombstone and then removes its record, so a crash
 		// between the two leaves both on disk — and disposing first collapses
@@ -3493,8 +3644,9 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 		"adopted", len(entries),
 		"quarantined", len(result.Quarantined)+len(adoptionFailures)+len(staleDeclarations),
 		"failedDurableAdoption", len(adoptionFailures),
-		"tombstoned", len(result.Tombstoned),
-		"staleDeclared", len(staleDeclarations),
+		"tombstoned", len(discharged),
+		"terminalEvidenceKept", len(undischarged),
+		"staleDeclared", len(staleDeclarations)-len(undischarged),
 		// Without these two, staleDeclared simply drops from N to N-discharged
 		// with nothing on the line naming the difference — and "why is this
 		// host declaring fewer lineages than it found?" is the first question
@@ -3778,6 +3930,10 @@ func (d *Daemon) prepareSessionShimReadoption(
 	}
 	return d.askSessionShimAdoptionPreparation(ctx, hostID, evidence, SessionShimPrepareCauseInitial, 1)
 }
+
+// errSessionShimOrganizationNotServed marks a session of an organization this
+// host has neither configured nor any identity for.
+var errSessionShimOrganizationNotServed = errors.New("session shim: this host does not serve the session's organization")
 
 // errSessionShimRecoveryHeartbeatPending refuses a preparation behind the
 // raised readiness fence.
@@ -4114,6 +4270,9 @@ func (d *Daemon) reportSessionShimTerminalEvidence(ctx context.Context, evidence
 		adoption := cloneSessionShimAdoptionEvidence(*evidence.Adoption)
 		evidence.Adoption = &adoption
 	}
+	if evidence.Absent == nil && evidence.EndReason == "" {
+		evidence.EndReason = d.sessionShimEndReason(evidence.Tombstone)
+	}
 	evidence.DurableAdoptionCorrelation = append([]byte(nil), evidence.DurableAdoptionCorrelation...)
 	callbackCtx, cancel := d.sessionShimCallbackContext(ctx)
 	defer cancel()
@@ -4324,6 +4483,7 @@ func (d *Daemon) sessionShimProjectionBatch(orgID, hostID string) SessionShimAdo
 			batch.Tombstoned = append(batch.Tombstoned, SessionShimTerminalEvidence{
 				Identity: tombstone.Identity(), HostID: batch.HostID,
 				ShimID: tombstone.ShimID, ProcessEpoch: tombstone.ProcessEpoch, Tombstone: tombstone,
+				EndReason: d.sessionShimEndReason(tombstone),
 			})
 		}
 	}
@@ -4836,10 +4996,9 @@ func (d *Daemon) sessionShimPublishedBatchReceipts() []SessionShimPublishedBatch
 	return out
 }
 
-func (d *Daemon) activatePublishedSessionShimCarriers(
-	ctx context.Context,
-	entries map[sessionshim.Identity]adoptedShim,
-) error {
+// sessionShimActivationReadiness reports the host-wide reason no carrier may be
+// activated now, if there is one.
+func (d *Daemon) sessionShimActivationReadiness() error {
 	if d.sessionShimReadinessWithdrawn.Load() {
 		d.shims.mu.RLock()
 		awaitingPublicationHeartbeat := len(d.shims.pendingHeartbeatAcks) > 0
@@ -4852,46 +5011,66 @@ func (d *Daemon) activatePublishedSessionShimCarriers(
 		d.withdrawSessionShimProofV2Readiness()
 		return fmt.Errorf("session shim: proof-v2 activation readiness: %w", err)
 	}
-	carriers := make([]SessionShimCarrierActivation, 0, len(entries))
+	return nil
+}
+
+// publishedSessionShimCarrier returns the carrier one published entry still has
+// to activate. It reports false when the entry has none.
+func (d *Daemon) publishedSessionShimCarrier(id sessionshim.Identity, entry adoptedShim) (SessionShimCarrierActivation, bool, error) {
+	none := SessionShimCarrierActivation{}
 	d.shims.mu.RLock()
-	for id, entry := range entries {
-		current, adopted := d.shims.adopted[id]
-		if !adopted || current.controller != entry.controller {
-			d.shims.mu.RUnlock()
-			return fmt.Errorf("session shim: carrier activation publication is not the current adopted entry for %s", id)
+	defer d.shims.mu.RUnlock()
+	current, adopted := d.shims.adopted[id]
+	if !adopted || current.controller != entry.controller {
+		return none, false, fmt.Errorf("session shim: carrier activation publication is not the current adopted entry for %s", id)
+	}
+	_, pendingSnapshot := d.shims.pendingSnapshots[id]
+	carrier, ok, err := sessionShimCarrierActivationFor(entry.adoption)
+	if err != nil {
+		return none, false, err
+	}
+	candidate := ok && entry.adoption.CarrierCompatible
+	switch {
+	case !pendingSnapshot && current.consumedRecovery == nil:
+		if candidate && !current.carrierActivationResolved {
+			return none, false, fmt.Errorf("session shim: published carrier candidate has no pending Snapshot or consumed recovery for %s", id)
 		}
-		_, pendingSnapshot := d.shims.pendingSnapshots[id]
-		consumedRecovery := current.consumedRecovery != nil
-		carrier, ok, err := sessionShimCarrierActivationFor(entry.adoption)
+		return none, false, nil
+	case candidate:
+		return carrier, true, nil
+	case entry.adoption.CarrierCompatible && d.sessionShimConfig().RequireAuthoritativeSnapshot:
+		return none, false, errors.New("session shim: authoritative Snapshot carrier omitted carrier_epoch")
+	default:
+		return none, false, nil
+	}
+}
+
+// activatePublishedSessionShimCarriers activates every carrier of one dynamic
+// publication, or fails. The startup pass publishes many unrelated sessions at
+// once and uses activateStartupSessionShimCarriers instead.
+func (d *Daemon) activatePublishedSessionShimCarriers(
+	ctx context.Context,
+	entries map[sessionshim.Identity]adoptedShim,
+) error {
+	if err := d.sessionShimActivationReadiness(); err != nil {
+		return err
+	}
+	carriers := make([]SessionShimCarrierActivation, 0, len(entries))
+	for id, entry := range entries {
+		carrier, needed, err := d.publishedSessionShimCarrier(id, entry)
 		if err != nil {
-			d.shims.mu.RUnlock()
 			return err
 		}
-		if !pendingSnapshot && !consumedRecovery {
-			if current.carrierActivationResolved {
-				continue
-			}
-			if ok && entry.adoption.CarrierCompatible {
-				d.shims.mu.RUnlock()
-				return fmt.Errorf("session shim: published carrier candidate has no pending Snapshot or consumed recovery for %s", id)
-			}
-			continue
-		}
-		if ok && entry.adoption.CarrierCompatible {
+		if needed {
 			carriers = append(carriers, carrier)
-		} else if entry.adoption.CarrierCompatible && d.sessionShimConfig().RequireAuthoritativeSnapshot {
-			d.shims.mu.RUnlock()
-			return errors.New("session shim: authoritative Snapshot carrier omitted carrier_epoch")
 		}
 	}
-	d.shims.mu.RUnlock()
 	sortSessionShimCarrierActivations(carriers)
 	for i := 1; i < len(carriers); i++ {
 		if carriers[i-1] == carriers[i] {
 			return errors.New("session shim: duplicate carrier activation correlation")
 		}
 	}
-	hook := d.sessionShimConfig().OnAdoptionPublished
 	if len(carriers) == 0 {
 		d.shims.mu.RLock()
 		pending := len(d.shims.pendingSnapshots)
@@ -4904,20 +5083,58 @@ func (d *Daemon) activatePublishedSessionShimCarriers(
 		d.shims.mu.Unlock()
 		return nil
 	}
+	activated, err := d.askSessionShimCarrierActivation(ctx, carriers)
+	if err != nil {
+		return err
+	}
+	activatedSet := make([]SessionShimCarrierActivation, len(activated))
+	for i := range activated {
+		activatedSet[i] = activated[i].Activation
+	}
+	if !exactSessionShimCarrierActivationSet(carriers, activatedSet) {
+		return errors.New("session shim: carrier activation callback did not return the exact complete set")
+	}
+	d.shims.mu.RLock()
+	staged := len(d.shims.pendingSnapshots)
+	for _, carrier := range carriers {
+		if _, own := d.shims.pendingSnapshots[sessionshim.Identity{OrgID: carrier.OrgID, SessionID: carrier.SessionID}]; own {
+			staged--
+		}
+	}
+	d.shims.mu.RUnlock()
+	if staged != 0 {
+		return errors.New("session shim: carrier activation left a staged Snapshot unresolved")
+	}
+	if err := d.settleSessionShimCarrierActivations(entries, activated); err != nil {
+		return err
+	}
+	d.shims.mu.Lock()
+	d.shims.carrierActivationComplete = true
+	d.shims.mu.Unlock()
+	return nil
+}
+
+// askSessionShimCarrierActivation makes one OnAdoptionPublished call for carriers
+// and returns its receipts in carrier order. Receipts may accompany an error.
+func (d *Daemon) askSessionShimCarrierActivation(
+	ctx context.Context,
+	carriers []SessionShimCarrierActivation,
+) ([]SessionShimCarrierActivationReceipt, error) {
+	hook := d.sessionShimConfig().OnAdoptionPublished
 	if hook == nil {
-		return errors.New("session shim: carrier candidates require OnAdoptionPublished")
+		return nil, errors.New("session shim: carrier candidates require OnAdoptionPublished")
 	}
 	batches := d.sessionShimPublishedBatchReceipts()
 	batchScopes := make(map[string]bool, len(batches))
 	for _, batch := range batches {
 		if batch.Scope == "" || batch.AdoptionRevision == "" {
-			return errors.New("session shim: carrier activation is missing a complete published batch receipt")
+			return nil, errors.New("session shim: carrier activation is missing a complete published batch receipt")
 		}
 		batchScopes[batch.Scope] = true
 	}
 	for _, carrier := range carriers {
 		if !batchScopes[carrier.OrgID] {
-			return fmt.Errorf("session shim: carrier activation has no published batch for organization %q", carrier.OrgID)
+			return nil, fmt.Errorf("session shim: carrier activation has no published batch for organization %q", carrier.OrgID)
 		}
 	}
 	publication := SessionShimAdoptionPublication{
@@ -4928,9 +5145,6 @@ func (d *Daemon) activatePublishedSessionShimCarriers(
 	callbackCtx, cancel := d.sessionShimCallbackContext(ctx)
 	defer cancel()
 	activated, err := hook(callbackCtx, publication)
-	if err != nil {
-		return err
-	}
 	activated = append([]SessionShimCarrierActivationReceipt(nil), activated...)
 	sort.Slice(activated, func(i, j int) bool {
 		a, b := activated[i].Activation, activated[j].Activation
@@ -4942,13 +5156,16 @@ func (d *Daemon) activatePublishedSessionShimCarriers(
 		}
 		return a.CarrierEpoch < b.CarrierEpoch
 	})
-	activatedSet := make([]SessionShimCarrierActivation, len(activated))
-	for i := range activated {
-		activatedSet[i] = activated[i].Activation
-	}
-	if !exactSessionShimCarrierActivationSet(carriers, activatedSet) {
-		return errors.New("session shim: carrier activation callback did not return the exact complete set")
-	}
+	return activated, err
+}
+
+// settleSessionShimCarrierActivations records activated carriers of published
+// entries. Each receipt must resolve the exact staged Snapshot or consumed
+// recovery of the entry it names; the first that does not fails the call.
+func (d *Daemon) settleSessionShimCarrierActivations(
+	entries map[sessionshim.Identity]adoptedShim,
+	activated []SessionShimCarrierActivationReceipt,
+) error {
 	type resolvedActivation struct {
 		id                  sessionshim.Identity
 		sequence            uint64
@@ -4960,7 +5177,6 @@ func (d *Daemon) activatePublishedSessionShimCarriers(
 		recoveryReceipt     SessionShimAdoptionReceipt
 	}
 	resolved := make([]resolvedActivation, 0, len(activated))
-	resolvedPendingSnapshots := 0
 	d.shims.mu.Lock()
 	for _, activation := range activated {
 		id := sessionshim.Identity{
@@ -4980,7 +5196,6 @@ func (d *Daemon) activatePublishedSessionShimCarriers(
 				id: id, sequence: event.Seq, requestID: event.RequestID,
 				gate: d.shims.activationGates[id], ctrl: entry.controller,
 			})
-			resolvedPendingSnapshots++
 			continue
 		}
 		if ok || recovery == nil || recovery.stagedHighWater == 0 ||
@@ -4999,10 +5214,6 @@ func (d *Daemon) activatePublishedSessionShimCarriers(
 			consumedRecovery: true, recoveryPreStageAck: recovery.preStageAckSeq,
 			recoveryReceipt: cloneSessionShimAdoptionReceipt(recovery.adoptionReceipt),
 		})
-	}
-	if len(d.shims.pendingSnapshots) != resolvedPendingSnapshots {
-		d.shims.mu.Unlock()
-		return errors.New("session shim: carrier activation left a staged Snapshot unresolved")
 	}
 	d.shims.mu.Unlock()
 	for _, activation := range resolved {
@@ -5030,7 +5241,7 @@ func (d *Daemon) activatePublishedSessionShimCarriers(
 			current.consumedRecovery = nil
 			current.carrierActivationResolved = true
 			d.shims.adopted[activation.id] = current
-			delete(d.shims.failedActivations, shimIncarnationFor(current.adoption))
+			d.shims.clearFailedActivationLocked(shimIncarnationFor(current.adoption))
 			continue
 		}
 		current, pending := d.shims.pendingSnapshots[activation.id]
@@ -5048,15 +5259,12 @@ func (d *Daemon) activatePublishedSessionShimCarriers(
 		}
 		entry.carrierActivationResolved = true
 		d.shims.adopted[activation.id] = entry
-		delete(d.shims.failedActivations, shimIncarnationFor(entry.adoption))
+		d.shims.clearFailedActivationLocked(shimIncarnationFor(entry.adoption))
 	}
 	d.shims.mu.Unlock()
 	for _, activation := range resolved {
 		activation.gate.finish(true)
 	}
-	d.shims.mu.Lock()
-	d.shims.carrierActivationComplete = true
-	d.shims.mu.Unlock()
 	return nil
 }
 
@@ -5065,7 +5273,8 @@ func (d *Daemon) activatePublishedSessionShimCarriers(
 // Adopted AND quarantined shims count. §D7 is explicit that a quarantined shim
 // is still occupied capacity: its harness is running, this daemon simply has no
 // authority over it. Excluding it would advertise slots that are physically in
-// use and let the host claim work it cannot actually run.
+// use and let the host claim work it cannot actually run. A session held for a
+// setup that is still to come runs as well.
 func (d *Daemon) SessionShimOccupancy() int {
 	if d.shims == nil {
 		return 0
@@ -5073,7 +5282,7 @@ func (d *Daemon) SessionShimOccupancy() int {
 	d.reconcileQuarantinedTombstones()
 	d.shims.mu.RLock()
 	defer d.shims.mu.RUnlock()
-	return len(d.shims.adopted) + len(d.shims.quarantined)
+	return len(d.shims.adopted) + len(d.shims.quarantined) + len(d.pendingSessionShimHoldsNotAdoptedLocked())
 }
 
 // wireShimAdmission makes spawner admission see shim-held sessions: their
@@ -5117,6 +5326,9 @@ func (d *Daemon) shimOwnedSessionIDs() []string {
 	}
 	for _, q := range d.shims.quarantined {
 		seen[q.SessionID] = struct{}{}
+	}
+	for id := range d.shims.pendingHolds {
+		seen[id.SessionID] = struct{}{}
 	}
 	out := make([]string, 0, len(seen))
 	for id := range seen {
@@ -5384,6 +5596,10 @@ func (d *Daemon) SessionShimDiagnostics() afclient.DaemonSessionShimStatus {
 	cfg := d.sessionShimConfig()
 	status := afclient.DaemonSessionShimStatus{OwnershipMode: sessionShimOwnershipMode(cfg), ControllerID: d.controllerID()}
 	status.DurabilityRefusal = d.sessionShimDurabilityRefusalStatus()
+	if failure := d.sessionShimSetupFailure.Load(); failure != nil {
+		status.SetupFailure = *failure
+	}
+	status.Ended = d.endedSessionShims()
 	if d.shims == nil {
 		status.AdoptionComplete = !cfg.EnableAdoption
 		return status
@@ -5940,6 +6156,9 @@ func (d *Daemon) releaseAdoptedSessionShims(ctx context.Context) {
 			_ = entry.controller.Close()
 		}
 	}
+	// A consumer whose carrier was not activated during a setup that has not
+	// finished still waits for that.
+	d.failPendingSessionShimActivations()
 	// Join the event consumers: closing a controller ends its stream, and a
 	// consumer still recording bookkeeping while Stop returns would make
 	// "shut down" mean less than it says. A consumer can be held by an event
