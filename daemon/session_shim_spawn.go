@@ -463,6 +463,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 	rec, err := awaitShimRecord(ctx, shimDiscoveryWait{
 		registry: registry, id: id, launch: launch, started: started,
 		process:        launchProcess,
+		now:            d.shimDiscoveryClock(),
 		liveBound:      cfg.liveDiscoveryTimeout(),
 		prepStallBound: cfg.workspacePrepStallTimeout(),
 		prepMaxBound:   cfg.workspacePrepMaxTimeout(),
@@ -2181,7 +2182,7 @@ func awaitShimRecord(ctx context.Context, wait shimDiscoveryWait) (sessionshim.R
 	// One addressable wait for the whole call: the probe-error log below is
 	// once-per-launch state, and a value copy per phase would reset it.
 	w := &wait
-	start := time.Now()
+	start := w.clock()
 	tracker := &shimPrepTracker{}
 	ticker := time.NewTicker(shimRecordPollInterval)
 	defer ticker.Stop()
@@ -2194,7 +2195,7 @@ func awaitShimRecord(ctx context.Context, wait shimDiscoveryWait) (sessionshim.R
 		lastErr = err
 		select {
 		case <-ctx.Done():
-			tracker.poll(w, time.Now())
+			tracker.poll(w, w.clock())
 			if !tracker.inProgress() {
 				if rec, ok := awaitShimRecordPostDeadlineGrace(w.registry, w.id, w.launch, w.started); ok {
 					return rec, nil
@@ -2210,7 +2211,7 @@ func awaitShimRecord(ctx context.Context, wait shimDiscoveryWait) (sessionshim.R
 			if w.processIsGone() {
 				return sessionshim.Record{}, w.exitedError(lastErr)
 			}
-			now := time.Now()
+			now := w.clock()
 			tracker.poll(w, now)
 			if w.process != nil && w.liveBound > 0 {
 				if prepErr := w.checkPrepBounds(tracker, start, now); prepErr != nil {
@@ -2252,6 +2253,10 @@ type shimDiscoveryWait struct {
 	// onPrepUpdate is called whenever the launch's observed workspace-prep state
 	// advances or completes so the daemon can project "preparing workspace".
 	onPrepUpdate func(prep *sessionshim.WorkspacePrepRecord)
+	// now is the clock liveBound, prepStallBound and prepMaxBound are measured
+	// on. Nil uses time.Now. The launch clock (ctx) and the poll cadence stay on
+	// real time.
+	now func() time.Time
 	// probeErrorLogged makes the "could not probe the launched process" warning
 	// once-per-launch rather than once-per-poll. Owned by the single goroutine
 	// running the wait; never read after it returns.
@@ -2293,7 +2298,7 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 	if w.process == nil || w.liveBound <= 0 {
 		return sessionshim.Record{}, fmt.Errorf("waiting for discovery record: %w (last read: %v)", ctx.Err(), lastErr)
 	}
-	now := time.Now()
+	now := w.clock()
 	tracker.poll(w, now)
 	if !tracker.seen && !now.Before(start.Add(w.liveBound)) {
 		return sessionshim.Record{}, fmt.Errorf("waiting for discovery record: %w (last read: %v)", ctx.Err(), lastErr)
@@ -2315,7 +2320,7 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 		"session", w.id.String(), "pid", w.started.PID,
 		"preparingWorkspace", tracker.inProgress(),
 		"prepPhase", tracker.lastPhase,
-		"launchBoundElapsed", time.Since(start).String(), "liveBound", w.liveBound.String())
+		"launchBoundElapsed", w.since(start).String(), "liveBound", w.liveBound.String())
 	ticker := time.NewTicker(shimRecordPollInterval)
 	defer ticker.Stop()
 	for {
@@ -2325,7 +2330,7 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 			slog.Warn("session shim: discovery record appeared past the launch timeout while the launched process stayed "+
 				"alive; adopting it rather than failing the accept (shim-discovery-deadline-2026-09-02)",
 				"session", w.id.String(), "pid", rec.PID, "processEpoch", rec.ProcessEpoch,
-				"elapsed", time.Since(start).String())
+				"elapsed", w.since(start).String())
 			return rec, nil
 		case err == nil:
 			// A record exists but is not this launch's. Waiting longer cannot
@@ -2340,7 +2345,7 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 		default:
 			lastErr = err
 		}
-		now = time.Now()
+		now = w.clock()
 		wasCompleted := tracker.completed
 		tracker.poll(w, now)
 		if !wasCompleted && tracker.completed && !tracker.completionLogged {
@@ -2369,6 +2374,18 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 			return sessionshim.Record{}, w.exitedError(lastErr)
 		}
 	}
+}
+
+// clock is the wait's notion of now; since is its elapsed time on that clock.
+func (w *shimDiscoveryWait) clock() time.Time {
+	if w.now != nil {
+		return w.now()
+	}
+	return time.Now()
+}
+
+func (w *shimDiscoveryWait) since(start time.Time) time.Duration {
+	return w.clock().Sub(start)
 }
 
 // processIsGone reports whether the launched process has exited — and, because
@@ -2418,7 +2435,7 @@ func (w *shimDiscoveryWait) exitedError(lastErr error) error {
 // the caller answers with a stop.
 func (w *shimDiscoveryWait) abandonedLiveError(start time.Time, detail string) error {
 	return fmt.Errorf("waiting for discovery record: %w after %s (%s)",
-		errShimDiscoveryAbandonedLiveProcess, time.Since(start).Round(time.Millisecond), detail)
+		errShimDiscoveryAbandonedLiveProcess, w.since(start).Round(time.Millisecond), detail)
 }
 
 // awaitShimRecordPostDeadlineGrace polls a short, independently bounded

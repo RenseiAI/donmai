@@ -880,17 +880,17 @@ const envDaemonShimHelperNeverPublishMS = "DONMAI_TEST_SHIM_HELPER_NEVER_PUBLISH
 
 // envDaemonShimHelperPrepMode is a TEST-ONLY seam that scripts workspace-prep
 // sidecar updates before sessionshim.StartFromEnv in the real helper process:
-//   - "slow_clone": emits real progress chunks every 40ms for PREP_DURATION_MS
-//     (outliving liveBound), then calls Complete() and starts the shim.
+//   - "slow_clone": reports one real progress chunk each time the test releases
+//     the next step through PREP_GATE_DIR, then completes and starts the shim.
 //   - "hung_clone": emits Begin("clone") once and then blocks silently with zero
 //     further progress until killed.
-//   - "post_prep_hang": emits Begin + progress + Complete(), then hangs forever
-//     without publishing a discovery record.
+//   - "post_prep_hang": as slow_clone, but hangs after completing instead of
+//     publishing a discovery record.
 //   - "die_mid_prep": emits Begin("clone"), writes an error line to stderr, and
 //     exits non-zero immediately.
 const (
-	envDaemonShimHelperPrepMode       = "DONMAI_TEST_SHIM_HELPER_PREP_MODE"
-	envDaemonShimHelperPrepDurationMS = "DONMAI_TEST_SHIM_HELPER_PREP_DURATION_MS"
+	envDaemonShimHelperPrepMode    = "DONMAI_TEST_SHIM_HELPER_PREP_MODE"
+	envDaemonShimHelperPrepGateDir = "DONMAI_TEST_SHIM_HELPER_PREP_GATE_DIR"
 )
 
 // Linux installs a failure-only numeric snapshot; other platforms do nothing.

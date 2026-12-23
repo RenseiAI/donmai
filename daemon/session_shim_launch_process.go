@@ -110,6 +110,14 @@ func (d *Daemon) shimLaunchProcessControl(started sessionshim.ProcessIdentity) s
 	return newShimLaunchProcess(started)
 }
 
+// shimDiscoveryClock resolves the discovery wait's clock, honouring the test
+// seam when one is installed. Nil means time.Now.
+func (d *Daemon) shimDiscoveryClock() func() time.Time {
+	d.shims.mu.RLock()
+	defer d.shims.mu.RUnlock()
+	return d.shims.discoveryClock
+}
+
 // stopUnadoptedLaunchedShim stops the worker this daemon launched when the
 // launch fails AFTER the discovery record appeared but BEFORE adoption: a
 // spent prepare bound, a refused preparation (including the converting-branch

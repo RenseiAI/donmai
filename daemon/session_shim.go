@@ -1709,9 +1709,12 @@ type sessionShimState struct {
 	// startShimProcess releases the process handle by design. Set once, under mu,
 	// before the launch that reads it.
 	launchProcess func(sessionshim.ProcessIdentity) shimLaunchProcess
-	fence         *sessionshim.Fence
-	fences        map[string]sessionshim.Fence
-	fenceRequests map[string]sessionshim.FenceRequest
+	// discoveryClock is a test seam for the clock the discovery wait measures its
+	// liveness and workspace-preparation bounds on. Nil uses time.Now.
+	discoveryClock func() time.Time
+	fence          *sessionshim.Fence
+	fences         map[string]sessionshim.Fence
+	fenceRequests  map[string]sessionshim.FenceRequest
 	// forwarded is the highest output sequence this daemon durably forwarded per
 	// session — the resume point a LATER adoption asks the shim to replay from
 	// (§D5). The daemon records only this; it never allocates sequence.
