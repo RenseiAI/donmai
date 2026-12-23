@@ -437,19 +437,21 @@ func TestServer_Status_ReportsSavedProcessPriority(t *testing.T) {
 		t.Skip("process priority is not observable on " + runtime.GOOS)
 	}
 	t.Setenv("HOME", t.TempDir())
-	if err := servicepriority.Save(servicepriority.Background); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
 	_, srv, cleanup := mustStartDaemon(t)
 	defer cleanup()
 
-	var status afclient.DaemonStatusResponse
-	requireGet(t, srv.Addr(), "/api/daemon/status", &status)
-	if status.ProcessPriority == nil {
-		t.Fatal("ProcessPriority = nil, want an observed mode")
-	}
-	if status.ProcessPriority.ConfiguredMode != "background" {
-		t.Errorf("ConfiguredMode = %q, want background", status.ProcessPriority.ConfiguredMode)
+	for _, want := range []servicepriority.Mode{servicepriority.Background, servicepriority.Interactive} {
+		if err := servicepriority.Save(want); err != nil {
+			t.Fatalf("Save(%q): %v", want, err)
+		}
+		var status afclient.DaemonStatusResponse
+		requireGet(t, srv.Addr(), "/api/daemon/status", &status)
+		if status.ProcessPriority == nil {
+			t.Fatal("ProcessPriority = nil, want an observed mode")
+		}
+		if status.ProcessPriority.ConfiguredMode != string(want) {
+			t.Errorf("ConfiguredMode = %q, want %q", status.ProcessPriority.ConfiguredMode, want)
+		}
 	}
 }
 

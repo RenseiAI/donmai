@@ -108,6 +108,7 @@ func TestGeneratePlist_GoldenVariants(t *testing.T) {
 	}{
 		{name: "unset reads as default", priority: "", golden: "testdata/default.plist.golden"},
 		{name: "default", priority: servicepriority.Default, golden: "testdata/default.plist.golden"},
+		{name: "interactive", priority: servicepriority.Interactive, golden: "testdata/interactive.plist.golden"},
 		{name: "background", priority: servicepriority.Background, golden: "testdata/background.plist.golden"},
 	}
 	for _, tc := range cases {
@@ -158,26 +159,31 @@ func TestGeneratePlist_ProcessPriorityKeepsHostBinaryFirst(t *testing.T) {
 
 func TestGeneratePlist_ProcessPriorityKeysPerMode(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	keys := []string{"<key>ProcessType</key>", "<key>LowPriorityIO</key>", "<key>LowPriorityBackgroundIO</key>"}
+	lowIOKeys := []string{"<key>LowPriorityIO</key>", "<key>LowPriorityBackgroundIO</key>"}
 	for _, tc := range []struct {
-		priority servicepriority.Mode
-		want     bool
+		priority        servicepriority.Mode
+		wantProcessType string // empty means no ProcessType key
+		wantLowIO       bool
 	}{
-		{priority: "", want: false},
-		{priority: servicepriority.Default, want: false},
-		{priority: servicepriority.Background, want: true},
+		{priority: ""},
+		{priority: servicepriority.Default},
+		{priority: servicepriority.Interactive, wantProcessType: "Interactive"},
+		{priority: servicepriority.Background, wantProcessType: "Background", wantLowIO: true},
 	} {
 		out, err := GeneratePlistWithOptions("/usr/local/bin/af", "/tmp/o.log", "/tmp/e.log", InstallOptions{ProcessPriority: tc.priority})
 		if err != nil {
 			t.Fatalf("%q: GeneratePlistWithOptions: %v", tc.priority, err)
 		}
-		for _, key := range keys {
-			if got := strings.Contains(out, key); got != tc.want {
-				t.Errorf("mode %q: contains %s = %v, want %v", tc.priority, key, got, tc.want)
+		for _, key := range lowIOKeys {
+			if got := strings.Contains(out, key); got != tc.wantLowIO {
+				t.Errorf("mode %q: contains %s = %v, want %v", tc.priority, key, got, tc.wantLowIO)
 			}
 		}
-		if tc.want && !strings.Contains(out, "<string>Background</string>") {
-			t.Errorf("mode %q: ProcessType value is not Background", tc.priority)
+		if got, want := strings.Contains(out, "<key>ProcessType</key>"), tc.wantProcessType != ""; got != want {
+			t.Errorf("mode %q: contains ProcessType = %v, want %v", tc.priority, got, want)
+		}
+		if pair := "<key>ProcessType</key>\n  <string>" + tc.wantProcessType + "</string>"; tc.wantProcessType != "" && !strings.Contains(out, pair) {
+			t.Errorf("mode %q: ProcessType value is not %s", tc.priority, tc.wantProcessType)
 		}
 	}
 }

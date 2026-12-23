@@ -149,7 +149,7 @@ func newDaemonCmdWithFactory(factory daemonClientFactory, cfg Config) *cobra.Com
 func newDaemonInstallCmd(bin string) *cobra.Command {
 	var (
 		binPath            string // --bin-path overrides the host binary path resolved via os.Executable()
-		processPriority    string // --process-priority: default or background; empty keeps the saved mode
+		processPriority    string // --process-priority: default, interactive or background; empty keeps the saved mode
 		scopeUser          bool   // Linux systemd: --user  (user-scoped unit, default)
 		scopeSystem        bool   // Linux systemd: --system (system-scoped unit, requires root)
 		skipServiceManager bool   // hidden: --skip-service-manager (test/internal hermetic install)
@@ -168,12 +168,25 @@ func newDaemonInstallCmd(bin string) *cobra.Command {
 			"  " + bin + " host install --user    (user-scoped systemd unit, default)\n" +
 			"  " + bin + " host install --system  (system-scoped systemd unit, requires sudo)\n\n" +
 			"Process priority:\n" +
+			"  --process-priority interactive runs the daemon, and every process it spawns,\n" +
+			"  at the normal priority of an application (launchd ProcessType=Interactive on\n" +
+			"  macOS). On Linux the default service already has the normal priority, so there\n" +
+			"  it writes the same unit as default.\n\n" +
 			"  --process-priority background runs the daemon, and every process it spawns, at\n" +
 			"  the lowest CPU priority with throttled disk I/O (launchd ProcessType=Background\n" +
 			"  and LowPriorityIO on macOS; systemd Nice=19, CPUSchedulingPolicy=idle and\n" +
-			"  IOSchedulingClass=idle on Linux). --process-priority default restores the\n" +
-			"  normal priority. The mode is saved, so a later install without the flag keeps\n" +
-			"  it; `host status` shows the mode the running daemon actually has.",
+			"  IOSchedulingClass=idle on Linux).\n\n" +
+			"  --process-priority default writes no priority settings. On Linux that is the\n" +
+			"  normal priority. On macOS it is not: launchd runs such a service, and every\n" +
+			"  process it spawns, at a reduced CPU priority with throttled disk I/O.\n\n" +
+			"  Choose interactive on a machine that mainly hosts sessions; on a computer that\n" +
+			"  a person also works on, the sessions then compete with the open applications\n" +
+			"  for CPU and disk, so default or background keeps it more responsive.\n\n" +
+			"  The mode is saved, so a later install without the flag keeps it. It takes\n" +
+			"  effect when the daemon next starts: on macOS install restarts the daemon, on\n" +
+			"  Linux restart the service yourself. A session that keeps running across the\n" +
+			"  restart keeps the priority it started with. `host status` shows the mode the\n" +
+			"  running daemon actually has.",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			scope := installer.ScopeUser
@@ -248,7 +261,7 @@ func newDaemonInstallCmd(bin string) *cobra.Command {
 
 	cmd.Flags().StringVar(&binPath, "bin-path", "", "Path to the host binary (default: current executable)")
 	cmd.Flags().StringVar(&processPriority, "process-priority", "",
-		"Daemon service process priority: \"default\", or \"background\" (lowest CPU priority and throttled disk I/O for the daemon and everything it spawns). Omit to keep the saved mode")
+		"Daemon service process priority: \"default\" (reduced by launchd on macOS, normal on Linux), \"interactive\" (normal priority for the daemon and everything it spawns; same as default on Linux), or \"background\" (lowest CPU priority and throttled disk I/O for both). Omit to keep the saved mode")
 	cmd.Flags().BoolVar(&scopeUser, "user", false, "Install as user-scoped systemd unit (Linux)")
 	cmd.Flags().BoolVar(&scopeSystem, "system", false, "Install as system-scoped systemd unit, requires sudo (Linux)")
 	cmd.Flags().BoolVar(&skipServiceManager, "skip-service-manager", false,

@@ -38,8 +38,13 @@ const (
 type ProcessPriority = servicepriority.Mode
 
 const (
-	// ProcessPriorityDefault leaves the service definition unchanged.
+	// ProcessPriorityDefault leaves the service definition unchanged. That is
+	// the normal priority on Linux, and launchd's reduced one on macOS.
 	ProcessPriorityDefault = servicepriority.Default
+	// ProcessPriorityInteractive runs the daemon and everything it spawns at
+	// the normal priority: launchd ProcessType=Interactive on macOS, and the
+	// same unit as ProcessPriorityDefault on Linux.
+	ProcessPriorityInteractive = servicepriority.Interactive
 	// ProcessPriorityBackground runs the daemon and everything it spawns at
 	// the lowest CPU priority with throttled disk I/O: launchd ProcessType and
 	// LowPriorityIO keys on macOS, systemd Nice=/CPUSchedulingPolicy=/

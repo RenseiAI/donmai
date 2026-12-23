@@ -18,8 +18,20 @@ type Mode string
 
 const (
 	// Default leaves the service definition exactly as it is without this
-	// feature: no scheduling or I/O keys are emitted.
+	// feature: no scheduling or I/O keys are emitted. The operating system then
+	// decides. On Linux that is the normal priority. On macOS it is not: launchd
+	// applies light resource limits to a job without a ProcessType, so the
+	// daemon and every process it spawns run at utility priority with throttled
+	// disk I/O.
 	Default Mode = "default"
+
+	// Interactive runs the daemon, and every process it spawns, at the normal
+	// priority of an application, without resource limits. On macOS the launchd
+	// plist carries ProcessType=Interactive, which gives the mode its name. On
+	// Linux the default unit already has the normal priority, so the mode
+	// renders the same unit as Default. It applies to every session the daemon
+	// hosts, headless ones included, and never raises a process above normal.
+	Interactive Mode = "interactive"
 
 	// Background runs the daemon, and every process it spawns, at the lowest
 	// CPU priority with throttled disk I/O. On macOS the launchd plist carries
@@ -31,7 +43,7 @@ const (
 
 // Modes lists every selectable mode, in the order operators see them.
 func Modes() []Mode {
-	return []Mode{Default, Background}
+	return []Mode{Default, Interactive, Background}
 }
 
 // Parse normalises operator input (surrounding space and case are ignored).
@@ -48,10 +60,10 @@ func Parse(raw string) (Mode, error) {
 // and means "no preference".
 func Validate(mode Mode) error {
 	switch mode {
-	case "", Default, Background:
+	case "", Default, Interactive, Background:
 		return nil
 	default:
-		return fmt.Errorf("unsupported process priority %q (want default or background)", string(mode))
+		return fmt.Errorf("unsupported process priority %q (want default, interactive or background)", string(mode))
 	}
 }
 

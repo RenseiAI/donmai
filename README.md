@@ -324,6 +324,24 @@ nothing in the stock daemon.
 On Linux, `host install --system` selects a system-scoped unit and requires
 administrator privileges; `--user` selects the user-scoped unit.
 
+`host install --process-priority <mode>` sets the priority of the daemon and of
+every process it spawns, sessions included. The mode is saved, and updates and
+later installs keep it.
+
+| Mode | macOS | Linux |
+|---|---|---|
+| `default` | launchd's reduced priority for a service: utility CPU priority, throttled disk I/O | normal priority |
+| `interactive` | normal priority, like an application (`ProcessType=Interactive`) | same unit as `default` |
+| `background` | lowest CPU priority, throttled disk I/O | lowest CPU priority, idle disk I/O |
+
+Choose `interactive` on a machine that mainly hosts sessions; on a computer that
+a person also works on, the sessions then compete with the open applications for
+CPU and disk, so `default` or `background` keeps it more responsive.
+
+A new mode takes effect when the daemon next starts. On macOS `host install`
+restarts the daemon; on Linux restart the service yourself. A session that keeps
+running across the restart keeps the priority it started with.
+
 Supported capacity keys:
 
 ```bash

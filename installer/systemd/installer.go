@@ -469,7 +469,9 @@ var backgroundDirectives = []string{
 }
 
 // ProcessPriorityDirectives returns the [Service] directives that encode mode.
-// The default mode returns none. It is exported so an embedder that renders its
+// The default mode returns none, and neither does interactive: a unit without
+// these directives already runs at the normal priority (nice 0, SCHED_OTHER), and
+// going above that would need a negative nice value. It is exported so an embedder that renders its
 // own unit can emit the same directives.
 func ProcessPriorityDirectives(mode servicepriority.Mode) ([]string, error) {
 	if err := servicepriority.Validate(mode); err != nil {

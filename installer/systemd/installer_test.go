@@ -227,6 +227,24 @@ func TestGenerateUnitFile_ProcessPriorityPerMode(t *testing.T) {
 	}
 }
 
+// TestGenerateUnitFile_InteractiveIsTheDefaultUnit pins that the interactive
+// mode is accepted and renders the default unit, which already runs at the
+// normal priority: it adds no directive, and in particular no negative nice.
+func TestGenerateUnitFile_InteractiveIsTheDefaultUnit(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	want, err := GenerateUnitFile(ScopeUser, "/usr/local/bin/af", InstallOptions{ProcessPriority: servicepriority.Default})
+	if err != nil {
+		t.Fatalf("GenerateUnitFile(default): %v", err)
+	}
+	got, err := GenerateUnitFile(ScopeUser, "/usr/local/bin/af", InstallOptions{ProcessPriority: servicepriority.Interactive})
+	if err != nil {
+		t.Fatalf("GenerateUnitFile(interactive): %v", err)
+	}
+	if got != want {
+		t.Errorf("interactive unit differs from the default unit\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
 // TestGenerateUnitFile_DefaultPriorityIsByteIdentical pins that selecting the
 // default mode, explicitly or not, renders exactly the unit an install without
 // the feature always rendered.

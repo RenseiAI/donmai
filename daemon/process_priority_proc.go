@@ -28,7 +28,8 @@ const (
 
 // observeProcStatPriority classifies the process from its /proc stat line. The
 // systemd background mode sets CPUSchedulingPolicy=idle (SCHED_IDLE), which is
-// what this keys on; every other policy is the default mode.
+// what this keys on. Every other policy is the default mode and equally the
+// interactive one, because both modes render the same unit on Linux.
 func observeProcStatPriority(read func() ([]byte, error)) processPriorityObservation {
 	data, err := read()
 	if err != nil {
@@ -38,14 +39,15 @@ func observeProcStatPriority(read func() ([]byte, error)) processPriorityObserva
 	if err != nil {
 		return processPriorityObservation{warning: fmt.Sprintf("could not read the live scheduling policy: %v", err)}
 	}
-	mode := servicepriority.Default
+	obs := processPriorityObservation{
+		mode:       servicepriority.Default,
+		equivalent: servicepriority.Interactive,
+		evidence:   fmt.Sprintf("%s, nice %d", schedPolicyName(policy), nice),
+	}
 	if policy == schedIdle {
-		mode = servicepriority.Background
+		obs.mode, obs.equivalent = servicepriority.Background, ""
 	}
-	return processPriorityObservation{
-		mode:     mode,
-		evidence: fmt.Sprintf("%s, nice %d", schedPolicyName(policy), nice),
-	}
+	return obs
 }
 
 // parseProcStat extracts nice and the scheduling policy from a

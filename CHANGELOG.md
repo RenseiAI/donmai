@@ -12,6 +12,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 - Tell embedders when a prepared session adoption is abandoned before it commits, through the optional `SessionShimConfig.OnAdoptionPreparationAbandoned` hook
 - Let embedders choose how much of a re-adoption attempt is kept for that hook with `SessionShimReadoptionPolicy.AbandonedPreparationReserve`; leaving it zero keeps a quarter of the attempt, at most two seconds
+- `host install --process-priority interactive` runs the daemon and every process it spawns at the normal priority of an application. On macOS the launchd job gets `ProcessType=Interactive`; without it launchd runs the daemon and its sessions at utility CPU priority with throttled disk I/O. On Linux the default unit already has the normal priority, so the mode writes the same unit. `host status` recognizes the mode. The `default` service definition is unchanged; its help text now says that it is a reduced priority on macOS.
 
 ### Fixes
 

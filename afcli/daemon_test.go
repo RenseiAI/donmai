@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/installer/servicepriority"
 	"github.com/RenseiAI/donmai/internal/testexec"
 	"gopkg.in/yaml.v3"
 )
@@ -430,7 +431,7 @@ func priorityServiceMarkers(t *testing.T) []string {
 	switch runtime.GOOS {
 	case "darwin":
 		return []string{
-			"<key>ProcessType</key>", "<string>Background</string>",
+			"<key>ProcessType</key>\n  <string>Background</string>",
 			"<key>LowPriorityIO</key>", "<key>LowPriorityBackgroundIO</key>",
 		}
 	case "linux":
@@ -496,6 +497,7 @@ func TestDaemonInstallProcessPriority(t *testing.T) {
 	}{
 		{name: "flag omitted", args: nil, wantAbsent: "Process priority:"},
 		{name: "explicit default", args: []string{"--process-priority", "default"}, wantLine: "Process priority: default"},
+		{name: "interactive", args: []string{"--process-priority", "interactive"}, wantLine: "Process priority: interactive"},
 		{name: "background", args: []string{"--process-priority", "background"}, wantMarked: true, wantLine: "Process priority: background"},
 		{name: "case and space are ignored", args: []string{"--process-priority", " Background "}, wantMarked: true, wantLine: "Process priority: background"},
 	}
@@ -519,6 +521,63 @@ func TestDaemonInstallProcessPriority(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestDaemonInstallInteractivePriority pins what the interactive mode changes in
+// the service definition: exactly the ProcessType on macOS, nothing on Linux.
+// It also pins that a later install without the flag keeps the mode.
+func TestDaemonInstallInteractivePriority(t *testing.T) {
+	_ = priorityServiceMarkers(t) // skips where the installer is unsupported
+	const processType = "<key>ProcessType</key>\n  <string>Interactive</string>\n"
+	hostBin := isolatedHostBin(t)
+
+	_, defaultService := installWithArgs(t, hostBin)
+	_, service := installWithArgs(t, hostBin, "--process-priority", "interactive")
+	if runtime.GOOS == "linux" {
+		if service != defaultService {
+			t.Errorf("interactive unit differs from the default unit:\n%s", service)
+		}
+	} else {
+		if !strings.Contains(service, processType) {
+			t.Errorf("interactive plist has no ProcessType=Interactive:\n%s", service)
+		}
+		if strings.Contains(service, "<key>LowPriority") {
+			t.Errorf("interactive plist must not carry low-priority I/O keys:\n%s", service)
+		}
+	}
+
+	out, kept := installWithArgs(t, hostBin)
+	if kept != service {
+		t.Errorf("re-install without the flag changed the service definition:\n%s", kept)
+	}
+	if !strings.Contains(out, "Process priority: interactive (kept from the previous install") {
+		t.Errorf("re-install output must say the mode was kept:\n%s", out)
+	}
+}
+
+// TestDaemonInstallHelpExplainsProcessPriority pins that the help names every
+// mode and does not present default as the normal priority on macOS.
+func TestDaemonInstallHelpExplainsProcessPriority(t *testing.T) {
+	cmd := newDaemonInstallCmd("donmai")
+	help := cmd.Long + "\n" + cmd.Flags().Lookup("process-priority").Usage
+	for _, mode := range servicepriority.Modes() {
+		if !strings.Contains(cmd.Long, "--process-priority "+string(mode)) {
+			t.Errorf("long help does not explain mode %q", mode)
+		}
+		if usage := cmd.Flags().Lookup("process-priority").Usage; !strings.Contains(usage, `"`+string(mode)+`"`) {
+			t.Errorf("flag usage does not list mode %q: %s", mode, usage)
+		}
+	}
+	flat := strings.Join(strings.Fields(help), " ")
+	for _, want := range []string{
+		"it writes the same unit as default",
+		"On macOS it is not: launchd runs such a service",
+		"Choose interactive on a machine that mainly hosts sessions",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("help is missing %q:\n%s", want, cmd.Long)
+		}
 	}
 }
 
@@ -575,7 +634,7 @@ func TestDaemonInstallRejectsInvalidProcessPriority(t *testing.T) {
 			if want := "invalid --process-priority"; !strings.Contains(err.Error(), want) {
 				t.Fatalf("error = %v, want it to contain %q", err, want)
 			}
-			if !strings.Contains(err.Error(), "want default or background") {
+			if !strings.Contains(err.Error(), "want default, interactive or background") {
 				t.Fatalf("error = %v, want it to list the valid modes", err)
 			}
 		})
@@ -1417,11 +1476,12 @@ func TestFormatProcessPriorityStatus(t *testing.T) {
 		{name: "daemon does not report it", status: nil, want: "not reported"},
 		{name: "empty mode", status: &afclient.DaemonProcessPriorityStatus{}, want: "not reported"},
 		{name: "default", status: &afclient.DaemonProcessPriorityStatus{Mode: "default", Evidence: "ps PRI=20"}, want: "default"},
+		{name: "interactive", status: &afclient.DaemonProcessPriorityStatus{Mode: "interactive", Evidence: "ps PRI=31"}, want: "interactive"},
 		{name: "background", status: &afclient.DaemonProcessPriorityStatus{Mode: "background", Evidence: "ps PRI=4"}, want: "background"},
 		{
 			name:   "installed setting not applied yet",
-			status: &afclient.DaemonProcessPriorityStatus{Mode: "default", ConfiguredMode: "background", Warning: "installed setting is background but the running daemon is default; restart the daemon to apply it"},
-			want:   "default — installed setting is background but the running daemon is default; restart the daemon to apply it",
+			status: &afclient.DaemonProcessPriorityStatus{Mode: "default", ConfiguredMode: "background", Warning: "saved setting is background but the running daemon is default; restart the installed service to apply it (a daemon started from a terminal does not use it)"},
+			want:   "default — saved setting is background but the running daemon is default; restart the installed service to apply it (a daemon started from a terminal does not use it)",
 		},
 		{
 			name:   "observation failed",
