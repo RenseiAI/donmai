@@ -376,6 +376,57 @@ func TestLoginCheck_MissedScanKeepsAFreshVerdict(t *testing.T) {
 	}
 }
 
+// TestLoginCheck_MissedPeriodicChecksKeepAFreshVerdict: a declared home that
+// stops answering keeps its last result, under the time it was given, through
+// the quick retries. The next miss after that replaces it.
+func TestLoginCheck_MissedPeriodicChecksKeepAFreshVerdict(t *testing.T) {
+	isolateLoginHomes(t)
+	home := normalizeProbeHome(t.TempDir())
+	for _, harness := range []string{agent.UsageHarnessCodex, agent.UsageHarnessClaude} {
+		t.Run(harness, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q, login := &quotaState{}, &fakeLogin{}
+				result := func() (*agent.UsageAuthCheck, agent.UsageLimits) {
+					if harness == agent.UsageHarnessCodex {
+						attempt, _ := q.codexSlotAttempt(home)
+						return attempt.auth, attempt.limits
+					}
+					attempt, _ := q.claudeSlotAttempt(home)
+					return attempt.auth, attempt.limits
+				}
+				misses := func() int {
+					q.mu.Lock()
+					defer q.mu.Unlock()
+					return q.logins[loginKey{harness, home}].misses
+				}
+				poller := newQuotaPoller(q, map[string]quotaProbeFunc{harness: login.probe(harness, home)})
+				poller.Start()
+				defer poller.Stop()
+				time.Sleep(time.Minute)
+				answered, limits := result()
+				if answered == nil || !answered.OK || len(limits.Windows) == 0 {
+					t.Fatalf("first check = %+v, %+v, want a verified login", answered, limits)
+				}
+				login.set(func() { login.hangHomes = map[string]bool{home: true} })
+				time.Sleep(quotaConsumerFreshnessTTL - time.Minute)
+				if got, want := misses(), 1+loginRetryLimit; got != want {
+					t.Fatalf("%d misses in a row, want %d", got, want)
+				}
+				if auth, got := result(); auth == nil || *auth != *answered || got.CheckedAt != limits.CheckedAt || len(got.Windows) != len(limits.Windows) {
+					t.Errorf("after the quick retries = %+v, %+v, want %+v, %+v", auth, got, answered, limits)
+				}
+				time.Sleep(5 * time.Minute)
+				if got, want := misses(), 2+loginRetryLimit; got != want {
+					t.Fatalf("%d misses in a row, want %d", got, want)
+				}
+				if auth, got := result(); auth != nil || got.Unavailable == nil {
+					t.Errorf("a missed check kept a stale result: %+v, %+v", auth, got)
+				}
+			})
+		})
+	}
+}
+
 // TestLoginCheck_MissingLoginIsLoggedOnce: a login without a login file is
 // checked at the normal interval and logged once until it changes, never as
 // a check that got no answer.
