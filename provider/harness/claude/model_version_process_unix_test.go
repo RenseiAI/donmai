@@ -146,3 +146,46 @@ func TestRunOwnedProbe_UnreadableGroupIsNotProvenEnded(t *testing.T) {
 		})
 	}
 }
+
+// TestRunOwnedProbe_AnchorLostWhileObserving: a group that was once seen
+// without its unreaped leader is not proven ended, whatever later reads say.
+func TestRunOwnedProbe_AnchorLostWhileObserving(t *testing.T) {
+	t.Parallel()
+	reads := 0
+	quiescent, err := runOwnedProbe(t.Context(), exec.Command("/bin/sh", "-c", "exit 0"), ownedGroup{
+		check: func() error { return nil },
+		inspect: func(int) (processgroup.State, error) {
+			reads++
+			return processgroup.State{Anchored: reads > 1}, nil
+		},
+		signal: func(int, syscall.Signal) error { return nil },
+	})
+	if quiescent || err == nil {
+		t.Errorf("probe = quiescent %v, %v, want an unproven end", quiescent, err)
+	}
+}
+
+// TestStopModelVersionGroup_AnchorLost: a group without its unreaped leader
+// may belong to someone else, so it is neither signalled nor proven ended.
+func TestStopModelVersionGroup_AnchorLost(t *testing.T) {
+	t.Parallel()
+	for name, running := range map[string]bool{"running": true, "ended": false} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var sent []syscall.Signal
+				err := stopModelVersionGroup(1<<30, ownedGroup{
+					inspect: func(int) (processgroup.State, error) {
+						return processgroup.State{WritersRunning: running}, nil
+					},
+					signal: func(_ int, sig syscall.Signal) error {
+						sent = append(sent, sig)
+						return nil
+					},
+				})
+				if err == nil || len(sent) != 0 {
+					t.Errorf("stop = %v after signals %v, want an error and no signal", err, sent)
+				}
+			})
+		})
+	}
+}
