@@ -23,6 +23,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 - Keep one session's failed carrier activation from blocking every other session's re-adoption until a restart
 - Space a held session's re-adoptions at least one backoff apart, however the previous one ended
 - Report a session's carrier as unbound from the moment its controller closes, and re-adopt a session whose committed adoption revision could not be retained
+- A slow receiver no longer ends a live session. A heartbeat that was sent again because its receipt came late is answered twice, and the second receipt was taken for a protocol violation: the daemon dropped its connection to the session. A repeated receipt is now ignored; one for a heartbeat that was never sent is still refused
 - Give each session one recovery owner: a failed rebind no longer leaves a session with nobody recovering it, and a successful one cancels a retry that was waiting. A rebind asked while an automatic attempt is running is now refused as in progress
 - Dial a live session that stalled during startup once more, after every other session is answered, before quarantining it
 - Try a provider login check that got no answer again after a minute, up to three times in a row, instead of after five; a check that was answered, a rejected login included, keeps the five-minute interval
