@@ -38,9 +38,11 @@
 //
 // Restart contract (exit codes 3 and 4):
 //
-//	The unit file uses SuccessExitStatus=3 so that exit code 3 (the daemon's
-//	EXIT_CODE_RESTART contract) is treated as a clean restart request — the
-//	crash counter is not incremented but systemd still restarts the process.
+//	Exit code 3 (EXIT_CODE_RESTART) is the daemon's request to be started
+//	again, for example after a self-update replaced its binary.
+//	SuccessExitStatus=3 makes systemd count it as a clean exit and not as a
+//	failure. Restart=on-failure never restarts after a clean exit, so
+//	RestartForceExitStatus=3 is what starts the daemon again.
 //	Exit code 4 (EXIT_CODE_NEEDS_SETUP) is the fresh-host setup refusal:
 //	RestartPreventExitStatus=4 keeps the unit failed until the operator
 //	runs setup, instead of restarting every RestartSec while it waits.
@@ -375,10 +377,12 @@ func GenerateUnitFile(scope Scope, binPath string, opts InstallOptions) (string,
 		fmt.Sprintf("ExecStart=%s %s", binPath, DaemonSubcommand),
 		"Restart=on-failure",
 		"RestartSec=5s",
-		// Exit code 3 = EXIT_CODE_RESTART: treat as success so the crash
-		// counter is not incremented; because it is NOT in
-		// RestartPreventExitStatus, systemd still restarts the daemon.
+		// Exit code 3 = EXIT_CODE_RESTART: the daemon asks to be started
+		// again. SuccessExitStatus keeps the request from being reported as
+		// a failure, but it also makes it a clean exit, which on-failure
+		// does not restart. RestartForceExitStatus restarts it regardless.
 		"SuccessExitStatus=3",
+		"RestartForceExitStatus=3",
 		// Exit code 4 = EXIT_CODE_NEEDS_SETUP: the fresh-host seed
 		// refuses without a harness or repository profile until the
 		// operator runs setup. A failed start must stay failed — the

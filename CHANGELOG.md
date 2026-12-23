@@ -10,6 +10,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ### Fixes
 
+- On Linux, the service starts again after a self-update. The daemon asks for that with exit code 3, but the systemd unit counted it as a clean exit and left the service stopped. An installed service keeps its unit file: run `host install` again, with the same options as before, to get the change
 - Prove that the processes of a Claude or Codex login check have ended by reading their process group from the kernel instead of starting `ps`, which on a busy machine could take longer than the whole check. The same applies to stopping a Codex app server. A group that is still exiting when it refuses a signal gets two seconds to end; one that cannot be read is still never taken as ended
 - An interactive Claude session no longer stops at the workspace trust question just because many sessions start at once. Each waits up to 20 seconds instead of one for its turn to write its trust entry, and a lock left by a process that has died is taken over at once. If the entry still cannot be written, a warning is logged and the session starts, so that a person can answer the question. A run that is marked as headless fails to start instead, with the reason (`agent.ErrWorkspaceTrustNotRecorded`)
 
