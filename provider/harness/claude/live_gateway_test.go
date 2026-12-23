@@ -273,7 +273,7 @@ func TestSeedPinCleanup_HeadlessParity(t *testing.T) {
 	// The seed lands under the isolated home with UUID-keyed ledger rows,
 	// and session-end cleanup removes exactly those rows.
 	t.Setenv(claudeConfigDirEnv, cfgHome)
-	seed := seedWorkspaceTrust(projected)
+	seed := seedWorkspaceTrustForTest(t, projected)
 	if seed == nil {
 		t.Fatal("seedWorkspaceTrust seeded nothing")
 	}

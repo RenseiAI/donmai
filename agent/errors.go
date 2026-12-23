@@ -86,6 +86,14 @@ var (
 	// ErrNotAuthenticated.
 	ErrModelNotEntitled = errors.New("agent: model not entitled for this account")
 
+	// ErrWorkspaceTrustNotRecorded classifies a spawn failure where the
+	// provider could not record that a headless session may work in its
+	// directory. The session is not started, because nobody could answer
+	// the CLI's trust question. It is retryable: the usual cause is a
+	// lock that other starting sessions keep busy. Wrapped alongside
+	// ErrSpawnFailed.
+	ErrWorkspaceTrustNotRecorded = errors.New("agent: workspace trust not recorded")
+
 	// ErrPolicyExtensionSlowStart classifies a spawn failure where a
 	// healthy policy extension started too slowly to complete its
 	// handshake within the attempt deadline. It is retryable: the

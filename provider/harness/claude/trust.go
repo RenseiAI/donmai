@@ -1,12 +1,15 @@
 package claude
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,10 +37,10 @@ import (
 // (RepositoryAuthority.MutablePaths), which the runner authors — never
 // caller-supplied extras, never parents, never siblings.
 //
-// Best-effort throughout: the file may be absent, malformed, or unwritable,
-// and the config home may be redirected by CLAUDE_CONFIG_DIR. Any failure
-// leaves the session to the modal rather than failing the spawn — the modal
-// is the honest signal, a spawn failure would be a lie about what happened.
+// A seed that cannot be written is always logged. A person at the terminal
+// can answer the modal, so their session starts anyway. A headless session
+// would hang there unnoticed, so its spawn fails: that is reported and can be
+// tried again.
 
 // seededTrust records what one seedWorkspaceTrust call changed, so the
 // session-end cleanup can undo exactly that and nothing else. A directory
@@ -71,27 +74,84 @@ type seededTrust struct {
 }
 
 // seedWorkspaceTrust records trust for exactly the session's authorized
-// boundary. It never returns an error: every failure mode is silent, and
-// the session proceeds to the modal it would have seen without the seed.
-// The returned record names what was seeded so the caller can remove those
-// entries — and only those — at session end (see removeSeededTrust); nil
+// boundary. The returned record names what was seeded so the caller can remove
+// those entries — and only those — at session end (see removeSeededTrust); nil
 // means nothing was seeded and there is nothing to clean up.
-func seedWorkspaceTrust(spec agent.Spec) *seededTrust {
+//
+// It waits up to trustSeedWait for a busy lock, or until ctx ends. An error
+// means that the caller must not start the session: ctx ended, or the entry
+// could not be written and the spec marks a headless run, which nobody can
+// help past the modal. Any other session without its entry is only logged.
+//
+// The mark is the prompt mode. Spec.Autonomous cannot serve: callers also set
+// it for interactive sessions.
+func seedWorkspaceTrust(ctx context.Context, spec agent.Spec) (*seededTrust, error) {
+	cwdDirs := trustBoundaryDirs(agent.Spec{Cwd: spec.Cwd})
+	if len(cwdDirs) == 0 {
+		warnTrustNotSeeded(spec, "its directory is too broad to trust, or not set")
+	}
 	dirs := trustBoundaryDirs(spec)
 	if len(dirs) == 0 {
-		return nil
+		return nil, nil
 	}
 	home, err := claudeConfigHome(spec.Env)
 	if err != nil {
-		return nil
+		warnTrustNotSeeded(spec, err.Error())
+		return nil, nil
 	}
-	seed := seedTrustFile(filepath.Join(home, claudeTrustFileName), dirs)
+	path := filepath.Join(home, claudeTrustFileName)
+	seedCtx, cancel := context.WithTimeout(ctx, trustSeedWait)
+	defer cancel()
+	seed, err := seedTrustFile(seedCtx, path, dirs)
+	if err != nil {
+		// Whoever holds a busy lock may be about to remove the entry, so only
+		// a record that cannot be changed is taken as it is.
+		if seedCtx.Err() == nil && trustRecorded(path, cwdDirs) {
+			return nil, nil
+		}
+		err = fmt.Errorf("record workspace trust in %s: %w", path, err)
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		if agent.PromptModeForSpec(spec) != agent.PromptModeAutonomous {
+			warnTrustNotSeeded(spec, err.Error())
+			return nil, nil
+		}
+		slog.Warn("claude: workspace trust not recorded; the headless session is not started, because nobody could answer the trust question",
+			"sessionId", spec.SessionID, "cwd", spec.Cwd, "reason", err)
+		return nil, fmt.Errorf("%w: %w", agent.ErrWorkspaceTrustNotRecorded, err)
+	}
 	if seed == nil {
-		return nil
+		return nil, nil
 	}
 	seed.session = trustLedgerOwner(spec)
-	recordSeededTrustLedger(seed)
-	return seed
+	recordSeededTrustLedger(seedCtx, seed)
+	return seed, nil
+}
+
+func warnTrustNotSeeded(spec agent.Spec, reason string) {
+	slog.Warn("claude: workspace trust not recorded; the session may wait at the trust question",
+		"sessionId", spec.SessionID, "cwd", spec.Cwd, "reason", reason)
+}
+
+// trustRecorded reports whether the record at path already trusts every dir.
+func trustRecorded(path string, dirs []string) bool {
+	data, err := os.ReadFile(path) //nolint:gosec // config path, not session input
+	if err != nil {
+		return false
+	}
+	var record struct {
+		Projects map[string]map[string]any `json:"projects"`
+	}
+	if json.Unmarshal(data, &record) != nil {
+		return false
+	}
+	for _, dir := range dirs {
+		if record.Projects[dir][claudeTrustAcceptedKey] != true {
+			return false
+		}
+	}
+	return true
 }
 
 // removeSeededTrust undoes what seed changed at session end: entries the
@@ -289,9 +349,9 @@ const claudeTrustFileName = ".claude.json"
 // seedTrustFile adds dirs to the trust record at path, creating the file
 // when absent. A record that cannot be read or parsed is left untouched (no
 // seed); unknown fields are preserved; existing trust entries are kept.
-// Every failure is silent. The returned record names exactly the entries
-// this call created or flipped (nil when it wrote nothing), so the session-
-// end cleanup never removes trust the seed did not add.
+// Any dir left without trust is an error. The returned record names exactly
+// the entries this call created or flipped (nil when it wrote nothing), so the
+// session-end cleanup never removes trust the seed did not add.
 //
 // The read-modify-write merges under a sibling lock directory, so
 // concurrent sessions sharing one config home cannot lose each other's
@@ -299,13 +359,13 @@ const claudeTrustFileName = ".claude.json"
 // seed away and parks on the workspace-trust modal. The final write rides
 // a temp-file rename, so a concurrent reader never sees a half-written
 // record.
-func seedTrustFile(path string, dirs []string) *seededTrust {
+func seedTrustFile(ctx context.Context, path string, dirs []string) (*seededTrust, error) {
 	if path == "" || len(dirs) == 0 {
-		return nil
+		return nil, nil
 	}
-	release, ok := acquireTrustLock(path)
-	if !ok {
-		return nil
+	release, err := lockTrustRecord(ctx, path)
+	if err != nil {
+		return nil, err
 	}
 	defer release()
 	var record map[string]any
@@ -315,14 +375,14 @@ func seedTrustFile(path string, dirs []string) *seededTrust {
 		// The record is the CLI's whole config, not just trust: a file that
 		// does not parse (truncated, mid-write, hand-edited) is left exactly
 		// as found rather than replaced by a trust-only record that would
-		// drop every other field. The session meets the modal instead.
-		if json.Unmarshal(data, &record) != nil {
-			return nil
+		// drop every other field.
+		if err := json.Unmarshal(data, &record); err != nil {
+			return nil, fmt.Errorf("the record is not valid JSON: %w", err)
 		}
 	case errors.Is(err, os.ErrNotExist):
 		// absent → create below
 	default:
-		return nil // unreadable: never overwrite what cannot be read
+		return nil, err // unreadable: never overwrite what cannot be read
 	}
 	if record == nil {
 		record = make(map[string]any)
@@ -330,7 +390,7 @@ func seedTrustFile(path string, dirs []string) *seededTrust {
 	var projects map[string]any
 	if raw, ok := record[claudeTrustProjectsKey]; ok && raw != nil {
 		if projects, ok = raw.(map[string]any); !ok {
-			return nil // an unexpected shape is not ours to replace
+			return nil, errTrustRecordShape // not ours to replace
 		}
 	}
 	if projects == nil {
@@ -345,7 +405,7 @@ func seedTrustFile(path string, dirs []string) *seededTrust {
 			entry = make(map[string]any)
 			seed.dirs = append(seed.dirs, dir)
 		case !isMap:
-			continue // an unexpected shape is not ours to replace
+			return nil, errTrustRecordShape // not ours to replace
 		case entry[claudeTrustAcceptedKey] == true:
 			continue // already trusted: someone else's trust, never ours to remove
 		default:
@@ -361,35 +421,35 @@ func seedTrustFile(path string, dirs []string) *seededTrust {
 		projects[dir] = entry
 	}
 	if len(seed.dirs) == 0 && len(seed.flipped) == 0 {
-		return nil // nothing to add, nothing to write, nothing to clean up
+		return nil, nil // nothing to add, nothing to write, nothing to clean up
 	}
 	record[claudeTrustProjectsKey] = projects
 	body, err := json.Marshal(record)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil
+		return nil, err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".claude.json.tmp-*")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	tmpName := tmp.Name()
 	if _, err := tmp.Write(body); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return nil
+		return nil, err
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return nil
+		return nil, err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := renameTrustRecord(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
-		return nil
+		return nil, err
 	}
-	return seed
+	return seed, nil
 }
 
 // Lock interop: the CLI itself reads and writes this same record — it
@@ -408,53 +468,134 @@ func seedTrustFile(path string, dirs []string) *seededTrust {
 // read the home the seed wrote — so the lock, not isolation, is the
 // coordination.
 //
-// Trust-lock tuning: the seed holds the lock for one small read plus one
-// small write (milliseconds), so a lock older than trustLockStaleAfter can
-// only belong to a dead holder. Bounded retries keep a contended spawn
-// from stalling: losing the race skips the seed and the modal says so.
+// Trust-lock tuning: a holder does one small read plus one small write
+// (milliseconds), but on a busy machine many sessions can start at once and
+// each has to wait for its turn. A session start waits up to trustSeedWait,
+// which stays below the time the daemon gives a session to launch. The other
+// users of the lock clean up and may skip: they wait trustLockWait.
 const (
 	trustLockSuffix     = ".lock.d"
+	trustFileLockSuffix = ".lock.d.flock"
 	trustLockStaleAfter = 30 * time.Second
-	trustLockRetries    = 100
+	trustSeedWait       = 20 * time.Second
+	trustLockWait       = time.Second
 	trustLockRetryWait  = 10 * time.Millisecond
 )
 
-// acquireTrustLock serializes trust-record merges across every session
-// sharing the config home, in-process and cross-process: directory
-// creation is atomic, so exactly one contender wins the Mkdir. The
-// returned release removes the lock directory; ok is false when the lock
-// cannot be taken in time or the parent cannot be prepared — both silent
-// under the seed's best-effort contract.
+var (
+	errTrustLockBusy    = errors.New("another process holds the trust lock")
+	errTrustRecordShape = errors.New("the record has an unexpected shape")
+)
+
+// renameTrustRecord is a var so tests can make the write slow or fail.
+var renameTrustRecord = os.Rename
+
+// acquireTrustLock is lockTrustRecord for best-effort users: ok is false when
+// the lock cannot be taken within trustLockWait.
 func acquireTrustLock(path string) (release func(), ok bool) {
-	lockDir := path + trustLockSuffix
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, false
-	}
-	for range trustLockRetries {
-		if err := os.Mkdir(lockDir, 0o700); err == nil {
-			stampTrustLock(lockDir)
-			return func() { _ = os.RemoveAll(lockDir) }, true
-		} else if !errors.Is(err, os.ErrExist) {
-			return nil, false
-		}
-		if trustLockIsStale(lockDir) {
-			_ = os.RemoveAll(lockDir)
-			continue
-		}
-		time.Sleep(trustLockRetryWait)
-	}
-	return nil, false
+	ctx, cancel := context.WithTimeout(context.Background(), trustLockWait)
+	defer cancel()
+	release, err := lockTrustRecord(ctx, path)
+	return release, err == nil
 }
 
-// stampTrustLock records when this holder took the lock, so a contender
-// can tell a live merge (milliseconds old) from a dead holder's residue.
-// Best-effort: an unstamped lock simply never reads as stale.
+// lockTrustRecord serializes trust-record merges across every session sharing
+// the config home, in-process and cross-process. It waits until ctx ends.
+//
+// Two locks are taken. The kernel lock comes first: it ends with its holder,
+// and it leaves one process at a time to judge the lock directory, so nobody
+// removes a directory that a faster contender has just taken over. The
+// directory is the lock that earlier versions know; creating it is atomic. It
+// outlives a holder that dies, and is then taken over (trustLockIsAbandoned).
+func lockTrustRecord(ctx context.Context, path string) (release func(), err error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	unlock, err := tryTrustFileLock(path + trustFileLockSuffix)
+	for errors.Is(err, errTrustLockBusy) {
+		if err := waitForTrustLock(ctx); err != nil {
+			return nil, err
+		}
+		unlock, err = tryTrustFileLock(path + trustFileLockSuffix)
+	}
+	alone := err == nil
+	if !alone {
+		unlock = func() {} // no kernel lock on this system or file system
+	}
+	lockDir := path + trustLockSuffix
+	for {
+		err := os.Mkdir(lockDir, 0o700)
+		if err == nil {
+			stampTrustLock(lockDir)
+			return func() {
+				_ = os.RemoveAll(lockDir)
+				unlock()
+			}, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			unlock()
+			return nil, err
+		}
+		if trustLockIsStale(lockDir) || (alone && trustLockIsAbandoned(lockDir)) {
+			if err := os.RemoveAll(lockDir); err == nil {
+				continue
+			}
+		}
+		if err := waitForTrustLock(ctx); err != nil {
+			unlock()
+			return nil, err
+		}
+	}
+}
+
+// waitForTrustLock waits before the next try. It returns errTrustLockBusy,
+// with ctx's own error, once ctx has ended.
+func waitForTrustLock(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", errTrustLockBusy, ctx.Err())
+	case <-time.After(trustLockRetryWait):
+		return nil
+	}
+}
+
+// stampTrustLock records when this holder took the lock and who it is, so a
+// contender can tell a live merge from a dead holder's residue. Best-effort:
+// an unstamped lock reads as stale by its own age.
 func stampTrustLock(lockDir string) {
+	host, _ := os.Hostname()
 	_ = os.WriteFile( //nolint:gosec // harness-owned lock dir, fixed filename
 		filepath.Join(lockDir, "holder"),
-		[]byte(time.Now().UTC().Format(time.RFC3339Nano)),
+		[]byte(fmt.Sprintf("%s\n%d\n%s\n", time.Now().UTC().Format(time.RFC3339Nano), os.Getpid(), host)),
 		0o600,
 	)
+}
+
+// readTrustLockHolder returns the lines of the lock's stamp: the time, and
+// since the stamp names its holder, the process ID and the host.
+func readTrustLockHolder(lockDir string) []string {
+	raw, err := os.ReadFile(filepath.Join(lockDir, "holder")) //nolint:gosec // harness-owned lock dir, fixed filename
+	if err != nil {
+		return nil
+	}
+	return strings.Split(strings.TrimSpace(string(raw)), "\n")
+}
+
+// trustLockIsAbandoned reports whether the process that stamped the lock is
+// gone. A holder on another host, or one that left no process ID, is judged by
+// age alone.
+func trustLockIsAbandoned(lockDir string) bool {
+	holder := readTrustLockHolder(lockDir)
+	host, err := os.Hostname()
+	if err != nil || len(holder) != 3 || holder[2] != host {
+		return false
+	}
+	pid, err := strconv.Atoi(holder[1])
+	if err != nil {
+		return false
+	}
+	alive, err := trustLedgerPidAlive(pid)
+	return err == nil && !alive
 }
 
 // trustLockIsStale reports whether the lock directory belongs to a holder
@@ -463,9 +604,8 @@ func stampTrustLock(lockDir string) {
 // stamping it) — a lock directory that is itself old. A lock that cannot be
 // inspected at all reads as live.
 func trustLockIsStale(lockDir string) bool {
-	raw, err := os.ReadFile(filepath.Join(lockDir, "holder")) //nolint:gosec // harness-owned lock dir, fixed filename
-	if err == nil {
-		if stamped, perr := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(raw))); perr == nil {
+	if holder := readTrustLockHolder(lockDir); len(holder) > 0 {
+		if stamped, err := time.Parse(time.RFC3339Nano, holder[0]); err == nil {
 			return time.Since(stamped) > trustLockStaleAfter
 		}
 	}

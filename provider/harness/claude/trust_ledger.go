@@ -1,9 +1,11 @@
 package claude
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -176,8 +178,8 @@ func parseTrustLedgerPidOwner(session string) (int, bool) {
 }
 
 // recordSeededTrustLedger appends seed's entries to the per-config-home
-// ledger under the trust lock. Silent and best-effort: any failure leaves
-// the seed in place (the live-path cleanup still knows exactly what to
+// ledger under the trust lock, which it waits for until ctx ends. Best-effort:
+// any failure leaves the seed in place (the live-path cleanup still knows exactly what to
 // remove) and the session proceeds.
 //
 // When the seed lands under a config-home override the daemon process
@@ -195,12 +197,14 @@ func parseTrustLedgerPidOwner(session string) (int, bool) {
 // to name — the seed wrote beside the process home itself — or when the
 // process home is not absolute; discovery-link failure never disturbs the
 // seed itself.
-func recordSeededTrustLedger(seed *seededTrust) {
+func recordSeededTrustLedger(ctx context.Context, seed *seededTrust) {
 	if seed == nil || seed.path == "" || (len(seed.dirs) == 0 && len(seed.flipped) == 0) {
 		return
 	}
-	release, ok := acquireTrustLock(seed.path)
-	if !ok {
+	release, err := lockTrustRecord(ctx, seed.path)
+	if err != nil {
+		slog.Warn("claude: could not note the seeded workspace trust; it stays behind if this session crashes",
+			"record", seed.path, "err", err)
 		return
 	}
 	defer release()
@@ -808,8 +812,8 @@ func SeedWorkspaceTrustForSweepTest(workdir, overrideHome, sessionID string) See
 		Cwd:         workdir,
 		Env:         map[string]string{claudeConfigDirEnv: overrideHome},
 	}
-	seed := seedWorkspaceTrust(spec)
-	if seed == nil {
+	seed, err := seedWorkspaceTrust(context.Background(), spec)
+	if err != nil || seed == nil {
 		return SeededTrustForSweepTest{}
 	}
 	return SeededTrustForSweepTest{TrustRecordPath: seed.path}

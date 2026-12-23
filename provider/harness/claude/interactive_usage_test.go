@@ -144,7 +144,7 @@ func TestSpawnInteractive_ExitUsageWithoutStop(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = h.Stop(context.Background()) })
-			deadline := time.NewTimer(10 * time.Second)
+			deadline := time.NewTimer(time.Minute)
 			defer deadline.Stop()
 			poll := time.NewTicker(10 * time.Millisecond)
 			defer poll.Stop()
