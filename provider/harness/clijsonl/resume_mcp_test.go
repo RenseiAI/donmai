@@ -16,6 +16,10 @@ func TestResumeArgv_Limits(t *testing.T) {
 	const file = "/tmp/donmai-claude-mcp-1.json"
 	plugin := []string{"--plugin-dir", "/tmp/donmai-skills-1"}
 	tools := []string{"--max-turns", "7", "--allowedTools", "Read,Edit", "--disallowedTools", "Bash"}
+	session := []string{
+		"--add-dir", "/w/a", "--add-dir", "/w/b", "--plugin-dir", "/tmp/donmai-skills-1", "--model", "sonnet",
+		"--max-turns", "7", "--effort", "high", "--append-system-prompt", "- never push\n- be brief",
+	}
 	mcp := func(value string) []string { return []string{"--mcp-config", value, "--strict-mcp-config"} }
 	for _, tc := range []struct {
 		name        string
@@ -26,6 +30,12 @@ func TestResumeArgv_Limits(t *testing.T) {
 		{"tool limits", tools, tools},
 		{"everything", slices.Concat(plugin, tools, mcp(file)), slices.Concat(plugin, tools, mcp(file))},
 		{"in another order", slices.Concat(mcp(file), tools, plugin), slices.Concat(plugin, tools, mcp(file))},
+		{"whole session", slices.Concat(session, mcp(file)), slices.Concat(session, mcp(file))},
+		{"model twice", slices.Concat([]string{"--model", "opus"}, session), nil},
+		{"model is a flag", []string{"--model", "--verbose"}, nil},
+		{"directory is a flag", []string{"--add-dir", "--verbose"}, nil},
+		{"unknown effort", []string{"--effort", "minimal"}, nil},
+		{"empty instructions", []string{"--append-system-prompt", ""}, nil},
 		{"foreign file", mcp("/repo/.mcp.json"), nil},
 		{"relative file", mcp("donmai-claude-mcp-1.json"), nil},
 		{"unclean file", mcp("/tmp/x/../donmai-claude-mcp-1.json"), nil},
@@ -39,7 +49,7 @@ func TestResumeArgv_Limits(t *testing.T) {
 		{"tool list is a flag", []string{"--disallowedTools", "--model"}, nil},
 		{"tool list is empty", []string{"--allowedTools", ""}, nil},
 		{"no turn cap", []string{"--max-turns", "0"}, nil},
-		{"foreign pair", slices.Concat([]string{"--model", "x"}, tools), nil},
+		{"foreign pair", slices.Concat([]string{"--agent", "x"}, tools), nil},
 	} {
 		argv, _ := resumeArgv("sess-1", "follow up", tc.extra)
 		base, _ := resumeArgv("sess-1", "follow up", nil)

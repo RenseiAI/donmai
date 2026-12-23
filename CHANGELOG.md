@@ -16,6 +16,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ### Fixes
 
+- Repeat a Claude session's model, effort, appended instructions and working directories in its follow-up turns. By itself the CLI drops the effort and the directories at once, and the model and the instructions after it compacts the conversation
 - Keep a Claude session's limits in its follow-up turns: its allowed and disallowed tools, turn cap and MCP configuration now go to every process of the session. A follow-up turn that cannot repeat them is refused
 - Keep the MCP servers of the host user's own Claude settings out of every Claude session that has tool limits, also when the session has no MCP server of its own
 - On macOS, `host install` says when it waits for the running daemon to stop. If it cannot load the new service definition, it says that the service is not loaded and prints the command to load it. It no longer reports success when launchd refuses because an operation is already in progress

@@ -161,10 +161,7 @@ func buildArgsWithSkills(spec agent.Spec, mcpConfigPath, resumeSessionID, ownedS
 	// path is appended after, deduplicated case-sensitively against it.
 	// Read-only declaration paths are never granted here: without a proven
 	// executor boundary they must not enter the write scope.
-	addDirs := additionalWorkdirs(spec)
-	for _, dir := range addDirs {
-		argv = append(argv, "--add-dir", dir)
-	}
+	argv = append(argv, addDirArgs(spec)...)
 	argv = append(argv, skillArgs...)
 
 	if resumeSessionID != "" {
@@ -173,28 +170,7 @@ func buildArgsWithSkills(spec agent.Spec, mcpConfigPath, resumeSessionID, ownedS
 		argv = append(argv, "--session-id", ownedSessionID)
 	}
 
-	// The interactive spawn mode applies the SAME mapping — see
-	// interactive.go's interactiveArgsWith; the two must not diverge.
-	if spec.Model != "" {
-		argv = append(argv, "--model", spec.Model)
-	}
-
-	argv = append(argv, maxTurnsArgs(spec)...)
-
-	// Effort is emitted only when it is a level Claude recognises: an
-	// unrecognised stored value (e.g. another harness's "none" or
-	// "minimal") would be silently ignored by the CLI, which then falls
-	// back to the operator's saved level while the session records a
-	// different one. Omitting the flag leaves the operator's saved level in
-	// place — except on stamped headless sessions, where the forced effort
-	// env var (effort.go) carries the model default instead.
-	if spec.Effort.Known() {
-		argv = append(argv, "--effort", string(spec.Effort))
-	}
-
-	if spec.SystemPromptAppend != "" {
-		argv = append(argv, "--append-system-prompt", spec.SystemPromptAppend)
-	}
+	argv = append(argv, modelAndPromptArgs(spec)...)
 
 	// Permission mode: autonomous sessions get bypassPermissions so
 	// the CLI does not stall waiting for prompts when running in a
@@ -214,12 +190,42 @@ func buildArgsWithSkills(spec agent.Spec, mcpConfigPath, resumeSessionID, ownedS
 	return argv, stdinPrompt
 }
 
-// maxTurnsArgs renders the session's turn cap, which holds for one process.
-func maxTurnsArgs(spec agent.Spec) []string {
-	if spec.MaxTurns == nil || *spec.MaxTurns <= 0 {
-		return nil
+// addDirArgs renders the session's working directories.
+func addDirArgs(spec agent.Spec) []string {
+	var args []string
+	for _, dir := range additionalWorkdirs(spec) {
+		args = append(args, "--add-dir", dir)
 	}
-	return []string{"--max-turns", strconv.Itoa(*spec.MaxTurns)}
+	return args
+}
+
+// modelAndPromptArgs renders the session's model, turn cap, effort and
+// appended instructions. The interactive spawn mode applies the same mapping
+// for all but the turn cap — see interactive.go's interactiveArgsWith; the
+// two must not diverge.
+//
+// Effort is emitted only when it is a level Claude recognises: an
+// unrecognised stored value (e.g. another harness's "none" or "minimal")
+// would be silently ignored by the CLI, which then falls back to the
+// operator's saved level while the session records a different one. Omitting
+// the flag leaves the operator's saved level in place — except on stamped
+// headless sessions, where the forced effort env var (effort.go) carries the
+// model default instead.
+func modelAndPromptArgs(spec agent.Spec) []string {
+	var args []string
+	if spec.Model != "" {
+		args = append(args, "--model", spec.Model)
+	}
+	if spec.MaxTurns != nil && *spec.MaxTurns > 0 {
+		args = append(args, "--max-turns", strconv.Itoa(*spec.MaxTurns))
+	}
+	if spec.Effort.Known() {
+		args = append(args, "--effort", string(spec.Effort))
+	}
+	if spec.SystemPromptAppend != "" {
+		args = append(args, "--append-system-prompt", spec.SystemPromptAppend)
+	}
+	return args
 }
 
 // toolLimitArgs renders everything that decides which tools the session may
@@ -258,11 +264,13 @@ func toolLimitArgs(spec agent.Spec, mcpConfigPath string) []string {
 }
 
 // followUpArgs renders what every --resume process Inject starts must repeat
-// from the start of the session: the settings pin, the skill plugin directory
-// and the session's limits. Each process reads its limits from its own
-// arguments; nothing is left to what the CLI may restore from the session.
+// from the start of the session: everything but the flags that name the
+// session. Each process reads them from its own arguments; nothing is left to
+// what the CLI may restore. It keeps the model and the appended instructions
+// only until it compacts the conversation, and never the effort, the
+// directories or the tool limits.
 func followUpArgs(spec agent.Spec, skillArgs []string, mcpConfigPath string) []string {
-	return slices.Concat(resumePinArgs(spec), skillArgs, maxTurnsArgs(spec), toolLimitArgs(spec, mcpConfigPath))
+	return slices.Concat(resumePinArgs(spec), addDirArgs(spec), skillArgs, modelAndPromptArgs(spec), toolLimitArgs(spec, mcpConfigPath))
 }
 
 // hasToolLimits reports whether the session declares an allow or deny list.

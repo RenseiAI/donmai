@@ -138,24 +138,23 @@ func TestSpawn_MCPIsolationRidesEveryTurn(t *testing.T) {
 	}
 }
 
-// notLimits are the flags of a headless start that do not limit the session,
-// with whether a value follows. Any other flag counts as a limit in
-// TestSpawn_LimitsAreTheSameInEveryProcess, so a new flag fails that test
-// until it is repeated in the follow-up turns or listed here.
-var notLimits = map[string]bool{
+// notRepeated are the flags of a headless start that a follow-up turn or a
+// resume may lack or change, with whether a value follows. Any other flag must
+// be the same in every process, so a new flag fails
+// TestSpawn_ArgumentsAreTheSameInEveryProcess until it is repeated or listed.
+var notRepeated = map[string]bool{
 	"-p": false, "--verbose": false, "--output-format": true,
-	"--add-dir": true, "--name": true, "--session-id": true, "--resume": true,
-	"--model": true, "--effort": true, "--append-system-prompt": true,
+	"--name": true, "--session-id": true, "--resume": true,
 	// Every process also gets --dangerously-skip-permissions, which is
 	// compared and selects the same mode.
 	"--permission-mode": true,
 }
 
-// limitsOf returns argv without the flags in notLimits.
-func limitsOf(argv []string) []string {
+// repeatedOf returns argv without the flags in notRepeated.
+func repeatedOf(argv []string) []string {
 	var out []string
 	for i := 0; i < len(argv); i++ {
-		if hasValue, ok := notLimits[argv[i]]; !ok {
+		if hasValue, ok := notRepeated[argv[i]]; !ok {
 			out = append(out, argv[i])
 		} else if hasValue {
 			i++
@@ -164,15 +163,15 @@ func limitsOf(argv []string) []string {
 	return out
 }
 
-// TestSpawn_LimitsAreTheSameInEveryProcess compares the arguments a recording
+// TestSpawn_ArgumentsAreTheSameInEveryProcess compares the arguments a recording
 // CLI gets at the start of a session, in a follow-up turn and in a resume:
-// everything that limits the session is the same in all three.
-func TestSpawn_LimitsAreTheSameInEveryProcess(t *testing.T) {
+// everything but the flags in notRepeated is the same in all three.
+func TestSpawn_ArgumentsAreTheSameInEveryProcess(t *testing.T) {
 	t.Parallel()
 	turns := 7
 	full := agent.Spec{
 		Autonomous: true, SessionName: "worker", Model: "sonnet", Effort: agent.EffortHigh, Speed: agent.SpeedFast,
-		SystemPromptAppend: "be brief", MaxTurns: &turns,
+		SystemPromptAppend: "- be brief", MaxTurns: &turns,
 		AllowedTools: []string{"Read", "Bash(git status:*)"}, DisallowedTools: append([]string{"WebFetch"}, runnerDenyFloor...),
 		MCPToolNames: []string{"mcp__own__look"}, MCPServers: []agent.MCPServerConfig{{Name: "own", Command: "/bin/true"}},
 		Env: map[string]string{"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"},
@@ -183,7 +182,10 @@ func TestSpawn_LimitsAreTheSameInEveryProcess(t *testing.T) {
 		spec agent.Spec
 		want []string // flags that must be among the compared ones
 	}{
-		{"every limit", full, []string{"--settings", "--plugin-dir", "--max-turns", "--allowedTools", "--disallowedTools", "--mcp-config", "--strict-mcp-config"}},
+		{"every flag", full, []string{
+			"--settings", "--add-dir", "--plugin-dir", "--model", "--effort", "--append-system-prompt",
+			"--max-turns", "--allowedTools", "--disallowedTools", "--mcp-config", "--strict-mcp-config",
+		}},
 		{"denied tools only", agent.Spec{DisallowedTools: []string{"Bash"}}, []string{"--disallowedTools", "--mcp-config", "--strict-mcp-config"}},
 		{"runner deny floor only", agent.Spec{Autonomous: true, DisallowedTools: runnerDenyFloor}, []string{"--disallowedTools"}},
 		{"no limits", agent.Spec{}, nil},
@@ -235,16 +237,16 @@ func TestSpawn_LimitsAreTheSameInEveryProcess(t *testing.T) {
 			if len(runs) != 3 {
 				t.Fatalf("%d processes started, want 3: %q", len(runs), runs)
 			}
-			start := limitsOf(strings.Split(runs[0], "\n"))
+			start := repeatedOf(strings.Split(runs[0], "\n"))
 			for _, flag := range tc.want {
 				if !slices.Contains(start, flag) {
 					t.Errorf("the start has no %s: %q", flag, start)
 				}
 			}
 			for i, name := range []string{"follow-up turn", "resume"} {
-				got := limitsOf(strings.Split(runs[i+1], "\n"))
+				got := repeatedOf(strings.Split(runs[i+1], "\n"))
 				if !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(start))) {
-					t.Errorf("%s limits = %q, want those of the start %q", name, got, start)
+					t.Errorf("%s arguments = %q, want those of the start %q", name, got, start)
 				}
 			}
 		})

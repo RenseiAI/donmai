@@ -60,7 +60,7 @@ func TestResumeArgv_VetoesForeignPluginDirs(t *testing.T) {
 		"two plugin dirs":    {"--plugin-dir", "/tmp/donmai-skills-1", "--plugin-dir", "/tmp/donmai-skills-2"},
 		"dangling flag":      {"--plugin-dir"},
 		"foreign with pin":   {"--settings", pin, "--plugin-dir", "/repo/.claude/plugins/x"},
-		"plugin dir + model": {"--plugin-dir", "/tmp/donmai-skills-1", "--model", "opus"},
+		"plugin dir + agent": {"--plugin-dir", "/tmp/donmai-skills-1", "--agent", "other"},
 	}
 	for name, extra := range cases {
 		t.Run(name, func(t *testing.T) {

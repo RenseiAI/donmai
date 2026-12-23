@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -528,10 +529,11 @@ func (h *Handle) Events() <-chan agent.Event { return h.events }
 //   - A wrapped error from cmd.Start / cmd.Wait on subprocess failure.
 //   - ctx.Err on cancellation.
 //
-// The resume process runs in the parent's Cwd and Env and repeats the
-// session's limits (allowed and disallowed tools, turn cap, MCP
-// configuration) from resumeExtraArgs. The MCP config tmpfile of the parent
-// spawn stays in place until Stop, so MCP tools remain available.
+// The resume process runs in the parent's Cwd and Env and repeats what the
+// session started with (working directories, model, effort, appended
+// instructions, tool lists, turn cap, MCP configuration) from
+// resumeExtraArgs. The MCP config tmpfile of the parent spawn stays in place
+// until Stop, so MCP tools remain available.
 func (h *Handle) Inject(ctx context.Context, text string) error {
 	sid := h.SessionID()
 	if sid == "" {
@@ -938,7 +940,8 @@ func (b *boundedBuffer) String() string {
 // resumeExtraArgs is empty.
 //
 // resumeExtraArgs is what the harness repeats from the session's start:
-// the --settings pin, the skill plugin directory and the session's limits.
+// the --settings pin, the skill plugin directory, the model, the appended
+// instructions and the session's limits.
 // The headless stream-json flags come first, then the extras, then
 // --resume <id>, so the pin sits on the same layer the parent spawn's
 // --settings occupies and a repo-local settings file cannot redirect
@@ -947,7 +950,7 @@ func (b *boundedBuffer) String() string {
 // cross a trust boundary into this process, they must be exactly what
 // admitResumeArgs lists; anything else — a foreign flag anywhere, a
 // repeated flag, a non-pin envelope — vetoes the whole thing, so callee
-// input can never smuggle a model or second settings layer onto the
+// input can never smuggle a second model or settings layer onto the
 // resume turn. Inject refuses a turn whose extras were vetoed.
 func resumeArgv(sessionID, prompt string, resumeExtraArgs []string) (argv []string, stdinPrompt string) {
 	argv = []string{
@@ -962,23 +965,31 @@ func resumeArgv(sessionID, prompt string, resumeExtraArgs []string) (argv []stri
 }
 
 // admitResumeArgs admits only the flags a harness repeats on a resume turn,
-// each at most once and with a value of its own shape:
+// with a value of their own shape, and each but --add-dir at most once:
 //
 //   - --settings: a JSON envelope whose env names are exactly the session's
 //     own routing destinations (isRoutingPinJSON);
+//   - --add-dir: a directory;
 //   - --plugin-dir: the session's own skill plugin directory
 //     (isSkillPluginDir);
+//   - --model: a model name;
 //   - --max-turns: a positive number;
-//   - --allowedTools and --disallowedTools: a list that is not itself a flag;
+//   - --effort: a known level;
+//   - --append-system-prompt: any text, which may start with a dash;
+//   - --allowedTools and --disallowedTools: a tool list;
 //   - --mcp-config: the empty configuration or the session's own tmpfile
 //     (isSessionMCPConfig), always directly followed by --strict-mcp-config.
 //
+// Except for the appended text, no value may itself look like a flag.
 // Anything else vetoes the whole thing rather than being skipped, so nothing
 // can ride alongside. The whitelist is syntactic; the harness renders the
 // values from its own post-projection spec, never from callee input. The
 // flags are emitted in the order above.
 func admitResumeArgs(extra []string) []string {
-	order := []string{"--settings", "--plugin-dir", "--max-turns", "--allowedTools", "--disallowedTools", "--mcp-config"}
+	order := []string{
+		"--settings", "--add-dir", "--plugin-dir", "--model", "--max-turns", "--effort",
+		"--append-system-prompt", "--allowedTools", "--disallowedTools", "--mcp-config",
+	}
 	admitted := make(map[string][]string, len(order))
 	for len(extra) > 0 {
 		if len(extra) < 2 {
@@ -994,16 +1005,20 @@ func admitResumeArgs(extra []string) []string {
 		case "--max-turns":
 			n, err := strconv.Atoi(value)
 			ok = err == nil && n > 0
-		case "--allowedTools", "--disallowedTools":
+		case "--effort":
+			ok = agent.EffortLevel(value).Known()
+		case "--append-system-prompt":
+			ok = value != ""
+		case "--add-dir", "--model", "--allowedTools", "--disallowedTools":
 			ok = value != "" && !strings.HasPrefix(value, "-")
 		case "--mcp-config":
 			size = 3
 			ok = isSessionMCPConfig(value) && len(extra) >= size && extra[2] == "--strict-mcp-config"
 		}
-		if !ok || admitted[flag] != nil {
+		if !ok || (admitted[flag] != nil && flag != "--add-dir") {
 			return nil
 		}
-		admitted[flag], extra = extra[:size], extra[size:]
+		admitted[flag], extra = slices.Concat(admitted[flag], extra[:size]), extra[size:]
 	}
 	var out []string
 	for _, flag := range order {
