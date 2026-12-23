@@ -53,13 +53,13 @@ func CheckHostSessionLogin(ctx context.Context, binary string) error {
 // phrases, so a log line that names one never carries a path, CLI output or
 // account data.
 const (
-	causeStatusScratch   = "the login status read had no scratch directory"
-	causeStatusRunning   = "the login status processes could not be proven to have ended"
-	causeStatusTimeLimit = "the login status read reached its time limit"
-	causeStatusListing   = "the process listing behind the login status read did not finish"
-	causeStatusFailed    = "the login status command failed"
-	causeStatusUnread    = "the login status could not be understood"
-	causeStatusRefused   = "the login status names no usable login"
+	causeStatusScratch    = "the login status read had no scratch directory"
+	causeStatusRunning    = "the login status processes could not be proven to have ended"
+	causeStatusTimeLimit  = "the login status read reached its time limit"
+	causeStatusUnobserved = "the processes of the login status read could not be observed"
+	causeStatusFailed     = "the login status command failed"
+	causeStatusUnread     = "the login status could not be understood"
+	causeStatusRefused    = "the login status names no usable login"
 )
 
 // unansweredStatus is a login status read without an answer and its cause.
@@ -159,7 +159,7 @@ func runLoginStatus(ctx context.Context, binary string, baseEnv []string) (raw [
 	}
 	// The owned-process check could not run, so the CLI was never asked.
 	if errors.Is(err, agent.ErrProbeUnfinished) {
-		return nil, false, unansweredStatus{causeStatusListing, fmt.Errorf("%w: Claude host login: %w", agent.ErrProviderUnavailable, err)}
+		return nil, false, unansweredStatus{causeStatusUnobserved, fmt.Errorf("%w: Claude host login: %w", agent.ErrProviderUnavailable, err)}
 	}
 	// A cancelled or expired check never ran: it carries no verdict,
 	// even when the child also wrote a refusal-shaped line or document.

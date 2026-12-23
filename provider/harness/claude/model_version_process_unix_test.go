@@ -3,101 +3,146 @@
 package claude
 
 import (
-	"context"
 	"errors"
-	"io"
 	"os/exec"
-	"strings"
+	"slices"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/processgroup"
 )
 
-func TestModelVersionPSOutputCopyBound(t *testing.T) {
-	var output boundedModelVersionPSOutput
-	source := struct{ io.Reader }{strings.NewReader(strings.Repeat("x", modelVersionPSOutputMax+1))}
-	_, err := io.Copy(&output, source)
-	if err == nil || output.Len() > modelVersionPSOutputMax {
-		t.Fatalf("copy error=%v retained=%d; want refusal within %d bytes", err, output.Len(), modelVersionPSOutputMax)
-	}
-}
-
-// TestModelVersionPSTable_SlowListingIsTriedAgain: a process listing slower
-// than its first limit is tried again with more time until the check's own
-// limit ends. Any other error ends it at once.
-func TestModelVersionPSTable_SlowListingIsTriedAgain(t *testing.T) {
+// TestStopModelVersionGroup: a group gets SIGTERM, then SIGKILL, and is given
+// up only when it still runs after both, however late a busy machine lets the
+// loop run.
+func TestStopModelVersionGroup(t *testing.T) {
 	t.Parallel()
-	broken := errors.New("broken")
+	const never = syscall.Signal(-1)
+	both := []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL}
 	for name, tc := range map[string]struct {
-		takes, wantAfter time.Duration
-		listErr, wantErr error
+		readTakes time.Duration
+		endsOn    syscall.Signal
+		want      []syscall.Signal
+		wantAfter time.Duration // 0: not checked
+		wantErr   bool
 	}{
-		"fast":        {takes: 100 * time.Millisecond, wantAfter: 100 * time.Millisecond},
-		"slow":        {takes: 1500 * time.Millisecond, wantAfter: 3 * time.Second},
-		"never":       {takes: time.Hour, wantAfter: 5 * time.Second, wantErr: agent.ErrProbeUnfinished},
-		"other error": {takes: 100 * time.Millisecond, wantAfter: 100 * time.Millisecond, listErr: broken, wantErr: broken},
+		"ends on SIGTERM":                     {endsOn: syscall.SIGTERM, want: both[:1]},
+		"ends on SIGKILL":                     {endsOn: syscall.SIGKILL, want: both, wantAfter: modelVersionGroupGrace},
+		"never ends":                          {endsOn: never, want: both, wantAfter: modelVersionGroupMaxWait, wantErr: true},
+		"every read outlasts all the limits":  {endsOn: syscall.SIGKILL, readTakes: 2 * modelVersionGroupMaxWait, want: both},
+		"never ends and outlasts all of them": {endsOn: never, readTakes: 2 * modelVersionGroupMaxWait, want: both, wantErr: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-				defer cancel()
+				const group = 1 << 30
+				running := true
+				var sent []syscall.Signal
 				start := time.Now()
-				table, err := modelVersionPSTable(ctx, func(ctx context.Context) (string, error) {
-					select {
-					case <-time.After(tc.takes):
-						return "table", tc.listErr
-					case <-ctx.Done():
-						return "", ctx.Err()
-					}
+				err := stopModelVersionGroup(group, ownedGroup{
+					inspect: func(int) (processgroup.State, error) {
+						state := processgroup.State{Anchored: true, WritersRunning: running}
+						time.Sleep(tc.readTakes)
+						return state, nil
+					},
+					signal: func(pid int, sig syscall.Signal) error {
+						if pid != -group {
+							t.Errorf("signalled %d, want %d", pid, -group)
+						}
+						sent = append(sent, sig)
+						running = running && sig != tc.endsOn
+						return nil
+					},
 				})
-				if !errors.Is(err, tc.wantErr) || (err == nil) != (table == "table") || time.Since(start) != tc.wantAfter {
-					t.Errorf("listing = %q, %v after %v, want error %v after %v", table, err, time.Since(start), tc.wantErr, tc.wantAfter)
+				if (err != nil) != tc.wantErr || !slices.Equal(sent, tc.want) {
+					t.Errorf("stop = %v after %v, want error %v after %v", err, sent, tc.wantErr, tc.want)
+				}
+				if took := time.Since(start); tc.wantAfter != 0 && took != tc.wantAfter {
+					t.Errorf("stop took %v, want %v", took, tc.wantAfter)
 				}
 			})
 		})
 	}
 }
 
-// TestRunOwnedProbe_SurvivesSlowListings: listings that run out of time at any
-// stage of the check, the clean-up included, do not make it fail.
-func TestRunOwnedProbe_SurvivesSlowListings(t *testing.T) {
+// TestStopModelVersionGroup_RefusedSignal: a refused signal is an error unless
+// the group ends.
+func TestStopModelVersionGroup_RefusedSignal(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-	calls := 0
-	quiescent, err := runOwnedProbe(ctx, exec.CommandContext(ctx, "/bin/sh", "-c", "exit 0"), func(ctx context.Context) (string, error) {
-		if calls++; calls%2 == 1 {
-			return "", context.DeadlineExceeded
-		}
-		return listOwnedProcesses(ctx)
-	})
-	if !quiescent || err != nil {
-		t.Errorf("probe = quiescent %v, %v, want a clean end", quiescent, err)
+	for name, endsAfter := range map[string]time.Duration{"exiting": 200 * time.Millisecond, "running on": time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				err := stopModelVersionGroup(1<<30, ownedGroup{
+					inspect: func(int) (processgroup.State, error) {
+						return processgroup.State{Anchored: true, WritersRunning: time.Since(start) < endsAfter}, nil
+					},
+					signal: func(int, syscall.Signal) error { return syscall.EPERM },
+				})
+				if wantErr := endsAfter == time.Hour; (err != nil) != wantErr || wantErr && !errors.Is(err, syscall.EPERM) {
+					t.Errorf("stop = %v, want an error %v", err, wantErr)
+				}
+			})
+		})
 	}
 }
 
-// TestRunOwnedProbe_CleansUpAfterItsLimit: a listing that only finishes after
-// the check's limit still proves that the child has stopped.
-func TestRunOwnedProbe_CleansUpAfterItsLimit(t *testing.T) {
+// TestStopModelVersionGroup_LooksAgainAfterSIGKILL: a loop that only runs
+// again when all its limits have passed looks at the group before it gives up.
+// Which of the passed limits it sees first is random, so it is tried often.
+func TestStopModelVersionGroup_LooksAgainAfterSIGKILL(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	calls := 0
-	quiescent, _ := runOwnedProbe(ctx, exec.CommandContext(ctx, "/bin/sh", "-c", "exec sleep 60"), func(listCtx context.Context) (string, error) {
-		switch calls++; calls {
-		case 1:
-			return "", nil
-		case 2:
-			cancel() // the limit ends while the child runs
-			return "", listCtx.Err()
-		case 3:
-			return "", context.DeadlineExceeded
+	synctest.Test(t, func(t *testing.T) {
+		for range 64 {
+			killed, reads := false, 0
+			err := stopModelVersionGroup(1<<30, ownedGroup{
+				inspect: func(int) (processgroup.State, error) {
+					if killed {
+						reads++
+					}
+					if reads == 1 {
+						time.Sleep(modelVersionGroupMaxWait)
+					}
+					return processgroup.State{Anchored: true, WritersRunning: reads < 2}, nil
+				},
+				signal: func(_ int, sig syscall.Signal) error {
+					killed = sig == syscall.SIGKILL
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("stop = %v after %d reads, want the second read to prove the end", err, reads)
+			}
 		}
-		return listOwnedProcesses(listCtx)
 	})
-	if !quiescent || calls < 4 {
-		t.Errorf("quiescent = %v after %d listings, want the child proven stopped", quiescent, calls)
+}
+
+// TestRunOwnedProbe_UnreadableGroupIsNotProvenEnded: without an answer about
+// the group nothing is started, or what was started is not proven ended.
+func TestRunOwnedProbe_UnreadableGroupIsNotProvenEnded(t *testing.T) {
+	t.Parallel()
+	broken := errors.New("broken")
+	readable := func() error { return nil }
+	t.Run("before the start", func(t *testing.T) {
+		t.Parallel()
+		cmd := exec.Command("/bin/sh", "-c", "exit 0")
+		quiescent, err := runOwnedProbe(t.Context(), cmd, ownedGroup{check: func() error { return broken }})
+		if !quiescent || !errors.Is(err, broken) || !errors.Is(err, agent.ErrProbeUnfinished) || cmd.Process != nil {
+			t.Errorf("probe = quiescent %v, %v, started %v; want an unfinished check that started nothing", quiescent, err, cmd.Process != nil)
+		}
+	})
+	for name, inspect := range map[string]func(int) (processgroup.State, error){
+		"unreadable": func(int) (processgroup.State, error) { return processgroup.State{}, broken },
+		"empty":      func(int) (processgroup.State, error) { return processgroup.State{}, nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			quiescent, err := runOwnedProbe(t.Context(), exec.Command("/bin/sh", "-c", "exit 0"), ownedGroup{readable, inspect, syscall.Kill})
+			if quiescent || err == nil {
+				t.Errorf("probe = quiescent %v, %v, want an unproven end", quiescent, err)
+			}
+		})
 	}
 }

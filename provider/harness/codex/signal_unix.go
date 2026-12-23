@@ -8,11 +8,11 @@ import (
 	"math"
 	"os"
 	"os/exec"
-	"strconv"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/processgroup"
 )
 
 func syscallSIGTERM() os.Signal { return syscall.SIGTERM }
@@ -82,7 +82,7 @@ func (p *ownedProcess) wait() error {
 	if p.stopErr == nil {
 		p.stopErr = stopOwnedProcessGroupWithUpdates(p.cmd, grace, p.request, func() time.Duration {
 			return time.Duration(p.grace.Load())
-		}, p.graceStarted, ownedProcessGroupState, syscall.Kill)
+		}, p.graceStarted, processgroup.Inspect, syscall.Kill)
 	}
 	// On failure there is no quiescence proof. Return the error promptly and
 	// retain the home; the sole waiter still reaps the child when it exits.
@@ -100,22 +100,16 @@ func (p *ownedProcess) wait() error {
 	return err
 }
 
-type ownedGroupState struct {
-	anchored       bool
-	leaderRunning  bool
-	writersRunning bool
-}
-
 // The syscall seams exercise disappearance and refused signals without ever
 // targeting a foreign host process. They are local to this lifecycle operation.
 func stopOwnedProcessGroup(cmd *exec.Cmd, grace time.Duration,
-	inspect func(int) (ownedGroupState, error), signal func(int, syscall.Signal) error,
+	inspect func(int) (processgroup.State, error), signal func(int, syscall.Signal) error,
 ) error {
 	return stopOwnedProcessGroupWithUpdates(cmd, grace, nil, nil, nil, inspect, signal)
 }
 
 func stopOwnedProcessGroupWithUpdates(cmd *exec.Cmd, grace time.Duration, updates <-chan struct{}, shortestGrace func() time.Duration, graceStarted chan<- struct{},
-	inspect func(int) (ownedGroupState, error), signal func(int, syscall.Signal) error,
+	inspect func(int) (processgroup.State, error), signal func(int, syscall.Signal) error,
 ) error {
 	if cmd.Process == nil || cmd.ProcessState != nil || cmd.SysProcAttr == nil ||
 		!cmd.SysProcAttr.Setpgid || cmd.SysProcAttr.Pgid != 0 || cmd.Process.Pid <= 0 {
@@ -127,17 +121,17 @@ func stopOwnedProcessGroupWithUpdates(cmd *exec.Cmd, grace time.Duration, update
 		if err != nil {
 			return false, fmt.Errorf("inspect owned Codex writers: %w", err)
 		}
-		if !s.anchored {
+		if !s.Anchored {
 			return false, errors.New("owned Codex process group lost its unreaped leader")
 		}
-		return s.writersRunning, nil
+		return s.WritersRunning, nil
 	}
 	send := func(sig syscall.Signal) error {
 		if err := signal(-group, sig); err != nil {
-			// Some kernels refuse signals to a zombie-only group. Errno alone
-			// proves neither death nor ownership; inspect the still-pinned group.
-			running, inspectErr := state()
-			if inspectErr == nil && !running {
+			// Some kernels refuse signals to an exiting or zombie-only group. Errno
+			// alone proves neither death nor ownership; inspect the still-pinned group.
+			ended, inspectErr := processgroup.EndsAfterRefusedSignal(state)
+			if ended {
 				return nil
 			}
 			return errors.Join(fmt.Errorf("signal owned Codex process group: %w", err), inspectErr)
@@ -181,43 +175,4 @@ func stopOwnedProcessGroupWithUpdates(cmd *exec.Cmd, grace time.Duration, update
 		case <-tick.C:
 		}
 	}
-}
-
-func ownedProcessGroupState(group int) (ownedGroupState, error) {
-	// No signal-0 probe: it can return EPERM for a zombie-only group. Only
-	// non-secret process IDs and execution states are read.
-	out, err := exec.Command("ps", "-axo", "pid=,ppid=,pgid=,stat=").Output()
-	if err != nil {
-		return ownedGroupState{}, err
-	}
-	return parseOwnedProcessGroupState(string(out), group, os.Getpid())
-}
-
-func parseOwnedProcessGroupState(out string, group, parent int) (ownedGroupState, error) {
-	var state ownedGroupState
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		if len(fields) != 4 {
-			return state, errors.New("could not parse owned Codex writer status")
-		}
-		pid, pidErr := strconv.Atoi(fields[0])
-		ppid, parentErr := strconv.Atoi(fields[1])
-		pgid, groupErr := strconv.Atoi(fields[2])
-		if err := errors.Join(pidErr, parentErr, groupErr); err != nil {
-			return state, err
-		}
-		if pgid != group {
-			continue
-		}
-		running := !strings.HasPrefix(fields[3], "Z")
-		if pid == group {
-			state.anchored = ppid == parent
-			state.leaderRunning = running
-		}
-		state.writersRunning = state.writersRunning || running
-	}
-	return state, nil
 }

@@ -114,24 +114,9 @@ func TestCheckModelBinaryVersion_OwnLimitIsUnfinished(t *testing.T) {
 	if !errors.Is(err, agent.ErrProbeUnfinished) || !errors.Is(err, agent.ErrProviderUnavailable) {
 		t.Fatalf("own-limit version error = %v, want unfinished and provider-unavailable", err)
 	}
-	if elapsed := time.Since(start); unfinishedByOwnLimit(t, err, modelVersionTimeout) && elapsed < modelVersionTimeout {
-		t.Fatalf("own-limit version check returned after %s, before its %s limit", elapsed, modelVersionTimeout)
+	if elapsed := time.Since(start); elapsed < modelVersionTimeout || !strings.Contains(err.Error(), "did not answer within "+modelVersionTimeout.String()) {
+		t.Fatalf("own-limit version check returned %v after %s, want its %s limit named and used", err, elapsed, modelVersionTimeout)
 	}
-}
-
-// unfinishedByOwnLimit accepts each honest unfinished outcome of a check
-// that never answers: its own limit passed (reported true), or on a loaded
-// machine the process listing that proves the child stopped did not finish.
-func unfinishedByOwnLimit(t *testing.T, err error, limit time.Duration) bool {
-	t.Helper()
-	for _, wording := range []string{"did not answer within " + limit.String(), "could not prove child quiescence", "owned process listing did not finish within"} {
-		if strings.Contains(err.Error(), wording) {
-			t.Logf("unfinished outcome: %q", wording)
-			return strings.HasPrefix(wording, "did not answer")
-		}
-	}
-	t.Fatalf("unfinished error %v names neither the %s limit nor the process listing", err, limit)
-	return false
 }
 
 func TestCheckModelBinaryVersion_DoesNotLeaveWrapperDescendant(t *testing.T) {
