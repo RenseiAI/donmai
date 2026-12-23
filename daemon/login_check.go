@@ -132,6 +132,9 @@ type loginCheckResult struct {
 	// missing is true when there is no login to check, so no provider
 	// process was started.
 	missing bool
+	// cause says why the check got no answer, as a fixed phrase without
+	// account data; empty when the reader cannot tell.
+	cause string
 	// record publishes the result under the time the check started.
 	record func(at time.Time)
 }
@@ -166,7 +169,7 @@ func (q *quotaState) runLoginCheck(ctx context.Context, key loginKey, run loginC
 		result.record(at)
 	}
 	q.noteLoginMissing(key, result.missing)
-	q.logUnansweredCheck(key, at)
+	q.logUnansweredCheck(key, at, missCause(ctx, result))
 }
 
 // loginAnsweredRecently reports whether the login's last answer is still
@@ -242,9 +245,25 @@ func (q *quotaState) claimLoginCheck(ctx context.Context, key loginKey, dueOnly 
 	return nil, false
 }
 
-// logUnansweredCheck says that the check that started at at got no answer;
-// it says nothing about an answered one.
-func (q *quotaState) logUnansweredCheck(key loginKey, at time.Time) {
+// missCause is the logged cause of a check that got no answer: what its
+// reader said, else that the check ran out of time, else the fixed message
+// that goes with its result.
+func missCause(ctx context.Context, result loginCheckResult) string {
+	switch {
+	case result.cause != "":
+		return result.cause
+	case ctx.Err() != nil:
+		return "the check reached its time limit"
+	case result.limits.Unavailable != nil:
+		return result.limits.Unavailable.Message
+	default:
+		return ""
+	}
+}
+
+// logUnansweredCheck says that the check that started at at got no answer,
+// and why; it says nothing about an answered one.
+func (q *quotaState) logUnansweredCheck(key loginKey, at time.Time, cause string) {
 	q.mu.Lock()
 	clock := q.logins[key]
 	q.mu.Unlock()
@@ -254,6 +273,7 @@ func (q *quotaState) logUnansweredCheck(key loginKey, at time.Time) {
 	now := time.Now()
 	attrs := []any{
 		"harness", key.harness,
+		"cause", cause,
 		"waited", now.Sub(at).Round(time.Millisecond),
 		"unansweredInARow", clock.misses,
 		"nextTryIn", max(clock.next().Sub(now), 0).Round(time.Second),

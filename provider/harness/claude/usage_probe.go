@@ -18,6 +18,43 @@ import (
 	"github.com/RenseiAI/donmai/tempown"
 )
 
+// UsageRead is one usage read of a login.
+type UsageRead struct {
+	// AccountID is the opaque account identity, empty when the login check
+	// behind it did not name one.
+	AccountID string
+	Limits    agent.UsageLimits
+	// LoginRefused is true when the usage was read but the login check
+	// behind the identity answered that there is no usable login.
+	LoginRefused bool
+	// Names are the scoped-bucket names the response carried.
+	Names ScopedLimitNames
+	// Cause says why the usage or the account identity could not be read:
+	// one or two fixed phrases without paths, CLI output or account data.
+	// It is empty when both were read.
+	Cause string
+}
+
+// The causes of a usage read without an answer; see causeStatusScratch.
+const (
+	causeUsageSetup     = "the usage read could not be set up"
+	causeUsageHome      = "the login home could not be read"
+	causeUsageStart     = "the usage command could not be started"
+	causeUsageTimeLimit = "the usage read reached its time limit"
+	causeUsageNoReply   = "the usage command ended without a usage reply"
+)
+
+// ReadUsage is ProbeUsage with the cause of a read that got no answer.
+func ReadUsage(ctx context.Context, binary string) UsageRead {
+	return probeUsage(ctx, binary, "", true)
+}
+
+// ReadUsageForConfigDir is ProbeUsageForConfigDir with the cause of a read
+// that got no answer.
+func ReadUsageForConfigDir(ctx context.Context, binary, configDir string) UsageRead {
+	return probeUsage(ctx, binary, configDir, false)
+}
+
 // ProbeUsage runs one claude usage read: a short-lived CLI session in
 // stream-json mode that answers a single `get_usage` control request.
 // The control answer carries the same usage shape UsageResponseToLimits
@@ -45,7 +82,8 @@ import (
 // a stable hash of the login response, so the platform can correlate
 // the entry without ever seeing who signed in.
 func ProbeUsage(ctx context.Context, binary string) (accountID string, probed agent.UsageLimits, names ScopedLimitNames) {
-	return probeUsage(ctx, binary, "", true)
+	read := ReadUsage(ctx, binary)
+	return read.AccountID, read.Limits, read.Names
 }
 
 // ProbeUsageForConfigDir reads one caller-selected login's usage and
@@ -55,7 +93,8 @@ func ProbeUsage(ctx context.Context, binary string) (accountID string, probed ag
 // and never the ambient login. configDir must be absolute; an empty or
 // relative selection fails unanswered before any child launches.
 func ProbeUsageForConfigDir(ctx context.Context, binary, configDir string) (accountID string, probed agent.UsageLimits, names ScopedLimitNames) {
-	return probeUsage(ctx, binary, configDir, false)
+	read := ReadUsageForConfigDir(ctx, binary, configDir)
+	return read.AccountID, read.Limits, read.Names
 }
 
 // DefaultProbeConfigDir reports the default config directory the usage
@@ -96,14 +135,14 @@ func selectedConfigDirReadable(dir string) bool {
 // pins one absolute config directory. The whole attempt derives from
 // the caller under UsageProbeTimeout, and the status read behind the
 // identity and the refusal is capped at hostLoginTimeout inside it.
-func probeUsage(ctx context.Context, binary, configDir string, useDefault bool) (accountID string, probed agent.UsageLimits, names ScopedLimitNames) {
+func probeUsage(ctx context.Context, binary, configDir string, useDefault bool) UsageRead {
 	now := time.Now()
 	checkedAt := agent.ISOTime(now)
-	failed := func() (string, agent.UsageLimits, ScopedLimitNames) {
-		return "", agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, "Claude did not answer the usage request."), ScopedLimitNames{}
+	failed := func(cause string) UsageRead {
+		return UsageRead{Limits: agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, "Claude did not answer the usage request."), Cause: cause}
 	}
 	if strings.TrimSpace(binary) == "" {
-		return failed()
+		return failed(causeUsageSetup)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -111,30 +150,34 @@ func probeUsage(ctx context.Context, binary, configDir string, useDefault bool) 
 	// A selected home that is not resolved and absolute is a caller bug,
 	// not a login verdict: fail before launching any child.
 	if !useDefault && (strings.TrimSpace(configDir) == "" || !filepath.IsAbs(configDir) || !filepath.IsAbs(binary)) {
-		return failed()
+		return failed(causeUsageSetup)
 	}
 	// A selected home that is missing or unreadable answers no read: the
 	// status child would report it logged out, which is not a refusal of
 	// the selected login. Fail unanswered before launching any child.
 	if !useDefault && !selectedConfigDirReadable(configDir) {
-		return failed()
+		return failed(causeUsageHome)
 	}
 	baseEnv, err := loginBaseEnv(configDir, useDefault)
 	if err != nil {
-		return failed()
+		return failed(causeUsageSetup)
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, UsageProbeTimeout)
 	defer cancel()
-	raw, ok := readUsageControl(probeCtx, binary, baseEnv)
-	if !ok {
-		out := agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, "Claude did not answer the usage request.")
-		if loginRefused(probeCtx, binary, baseEnv) {
-			out.Unavailable.Answered = true
+	raw, cause := readUsageControl(probeCtx, binary, baseEnv)
+	if raw == nil {
+		out := failed(cause)
+		refused, statusCause := loginRefused(probeCtx, binary, baseEnv)
+		out.Limits.Unavailable.Answered = refused
+		if statusCause != "" {
+			out.Cause += "; " + statusCause
 		}
-		return "", out, ScopedLimitNames{}
+		return out
 	}
-	limits, scoped := UsageResponseToLimits(raw, checkedAt)
-	return loginAccountID(probeCtx, binary, baseEnv), limits, scoped
+	var out UsageRead
+	out.Limits, out.Names = UsageResponseToLimits(raw, checkedAt)
+	out.AccountID, out.LoginRefused, out.Cause = loginAccountID(probeCtx, binary, baseEnv)
+	return out
 }
 
 // usageControlRequest is the single control request the probe sends
@@ -204,13 +247,13 @@ func (b *boundedProbeOutput) Write(data []byte) (int, error) {
 // `control_response` line, which carries the rate_limits shape
 // UsageResponseToLimits maps. The child inherits the given locator
 // environment, so it answers as the same login the status read names.
-// It reports false when the child never produced one — a missing
-// binary, a timeout, an unreadable reply — which is never a login
-// verdict by itself.
-func readUsageControl(ctx context.Context, binary string, baseEnv []string) (json.RawMessage, bool) {
+// It returns no body and the fixed cause when the child never produced
+// one — a missing binary, a timeout, an unreadable reply — which is never
+// a login verdict by itself.
+func readUsageControl(ctx context.Context, binary string, baseEnv []string) (raw json.RawMessage, cause string) {
 	probeDir, err := tempown.MkdirTemp("", tempown.PrefixClaudeUsage)
 	if err != nil {
-		return nil, false
+		return nil, causeUsageSetup
 	}
 	defer func() { _ = os.RemoveAll(probeDir) }()
 	// nolint:gosec // binary is the resolved CLI path the provider probed at construction.
@@ -227,7 +270,17 @@ func readUsageControl(ctx context.Context, binary string, baseEnv []string) (jso
 	command.Stdout = &stdout
 	command.Stderr = &boundedProbeOutput{}
 	_ = command.Run()
-	return scanUsageControl(stdout.buffer.Bytes())
+	if raw, ok := scanUsageControl(stdout.buffer.Bytes()); ok {
+		return raw, ""
+	}
+	switch {
+	case ctx.Err() != nil:
+		return nil, causeUsageTimeLimit
+	case command.Process == nil:
+		return nil, causeUsageStart
+	default:
+		return nil, causeUsageNoReply
+	}
 }
 
 // scanUsageControl returns the usage body of the first
@@ -264,8 +317,8 @@ func scanUsageControl(output []byte) (json.RawMessage, bool) {
 
 // loginRefused reports whether the selected login answers with a refusal:
 // an explicit logged-out response or the CLI's own "not logged in". A
-// check that never ran is not a refusal.
-func loginRefused(ctx context.Context, binary string, baseEnv []string) bool {
+// check that never ran is not a refusal; its cause is returned instead.
+func loginRefused(ctx context.Context, binary string, baseEnv []string) (refused bool, cause string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -274,30 +327,32 @@ func loginRefused(ctx context.Context, binary string, baseEnv []string) bool {
 	// login timeout proving it, and never mistake the expiry for a
 	// refusal.
 	if ctx.Err() != nil {
-		return false
+		return false, ""
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, hostLoginTimeout)
 	defer cancel()
-	_, refused, _ := runLoginStatus(checkCtx, binary, baseEnv)
-	return refused && checkCtx.Err() == nil
+	_, refused, err := runLoginStatus(checkCtx, binary, baseEnv)
+	return refused && checkCtx.Err() == nil, statusCause(err)
 }
 
 // loginAccountID names the probed account opaquely: a stable hash of the
 // one owned login response. Only the hash leaves this function. A refused
 // status names no account, so logged-out hosts never merge into one entry.
-func loginAccountID(ctx context.Context, binary string, baseEnv []string) string {
-	if strings.TrimSpace(binary) == "" {
-		return ""
-	}
+// Without a name it returns the fixed cause, and whether the login check
+// answered with a refusal.
+func loginAccountID(ctx context.Context, binary string, baseEnv []string) (accountID string, refused bool, cause string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	statusCtx, cancel := context.WithTimeout(ctx, hostLoginTimeout)
 	defer cancel()
-	raw, _, err := runLoginStatus(statusCtx, binary, baseEnv)
-	if err != nil {
-		return ""
+	raw, refused, err := runLoginStatus(statusCtx, binary, baseEnv)
+	switch {
+	case refused:
+		return "", true, causeStatusRefused
+	case err != nil:
+		return "", false, statusCause(err)
 	}
 	sum := sha256.Sum256(raw)
-	return "claude-" + hex.EncodeToString(sum[:])
+	return "claude-" + hex.EncodeToString(sum[:]), false, ""
 }

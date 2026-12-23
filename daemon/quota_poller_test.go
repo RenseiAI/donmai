@@ -474,6 +474,12 @@ func TestQuotaPoller_ClaudeExpiredIdentityBecomesUnknown(t *testing.T) {
 	_ = os.Remove(statusLog)
 	_ = os.Remove(usageLog + ".survived")
 	rewindLoginChecks(d.quota, providercodex.RateLimitsProbeInterval+time.Second)
+	// Its last answer is too old to count; a fresh one would be kept.
+	d.quota.mu.Lock()
+	clock := d.quota.logins[loginKey{agent.UsageHarnessClaude, targetKey}]
+	clock.answeredAt = clock.answeredAt.Add(-quotaConsumerFreshnessTTL)
+	d.quota.logins[loginKey{agent.UsageHarnessClaude, targetKey}] = clock
+	d.quota.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
 	defer cancel()

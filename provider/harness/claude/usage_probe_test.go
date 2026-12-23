@@ -259,7 +259,7 @@ func TestLoginRefused_FalseOnCancelledContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if loginRefused(ctx, "/nonexistent-claude-binary", nil) {
+	if refused, _ := loginRefused(ctx, "/nonexistent-claude-binary", nil); refused {
 		t.Error("loginRefused = true on a cancelled context; an expired check never answered")
 	}
 }
@@ -849,5 +849,44 @@ func TestProbeUsageForConfigDir_MalformedStatusIsUnanswered(t *testing.T) {
 		if accountID != "" {
 			t.Errorf("%s: account id = %q, want empty without a validated login", tc.name, accountID)
 		}
+	}
+}
+
+// TestReadUsage_NamesTheCause: a read without an answer names a fixed cause
+// for each part that failed, never what the CLI printed or where it is.
+func TestReadUsage_NamesTheCause(t *testing.T) {
+	const (
+		usage    = `printf '{"type":"control_response","response":{"subtype":"success","response":{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":54}}}}}\n'`
+		noise    = `echo "someone@example.test /private/place" >&2; exit 3`
+		loggedIn = `printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}\n'`
+		signedIn = "claude-"
+	)
+	for name, tc := range map[string]struct {
+		usage, status       string
+		cause               string
+		read, named, refuse bool
+	}{
+		"both read":            {usage: usage, status: loggedIn, read: true, named: true},
+		"status failed":        {usage: usage, status: noise, cause: causeStatusFailed, read: true},
+		"status unreadable":    {usage: usage, status: "echo '{}'", cause: causeStatusUnread, read: true},
+		"status refused":       {usage: usage, status: `echo "Not logged in" >&2; exit 1`, cause: causeStatusRefused, read: true, refuse: true},
+		"no usage reply":       {usage: noise, status: loggedIn, cause: causeUsageNoReply},
+		"neither was read":     {usage: noise, status: noise, cause: causeUsageNoReply + "; " + causeStatusFailed},
+		"could not be started": {cause: causeUsageStart + "; " + causeStatusFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			binary := filepath.Join(t.TempDir(), "absent")
+			if tc.usage != "" {
+				binary = writeFakeCLI(t, "synthetic-claude-cause", "case \" $* \" in *\" auth status \"*) "+tc.status+" ;; *) "+tc.usage+" ;; esac")
+			}
+			got := ReadUsage(t.Context(), binary)
+			if got.Cause != tc.cause || got.LoginRefused != tc.refuse || (got.Limits.Unavailable == nil) != tc.read || strings.HasPrefix(got.AccountID, signedIn) != tc.named {
+				t.Errorf("read = %+v (unavailable %+v), want cause %q", got, got.Limits.Unavailable, tc.cause)
+			}
+		})
+	}
+	if got := ReadUsageForConfigDir(t.Context(), "/bin/sh", filepath.Join(t.TempDir(), "gone")); got.Cause != causeUsageHome {
+		t.Errorf("cause for a missing home = %q, want %q", got.Cause, causeUsageHome)
 	}
 }

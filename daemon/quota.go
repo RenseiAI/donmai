@@ -304,6 +304,20 @@ func (q *quotaState) noteClaudeProbe(accountID string, probed agent.UsageLimits,
 	}
 }
 
+// claudeSlotLimits is what a read says about one login slot. A usage read
+// without an attributable login is an unanswered one: its windows cannot be
+// attributed to any account, so it carries no windows and no verdict.
+func claudeSlotLimits(accountID string, probed agent.UsageLimits, at time.Time) agent.UsageLimits {
+	if probed.Unavailable != nil || accountID != "" {
+		return probed
+	}
+	checkedAt := probed.CheckedAt
+	if checkedAt == "" {
+		checkedAt = agent.ISOTime(at)
+	}
+	return agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, "Claude did not answer the identity request.")
+}
+
 func (q *quotaState) recordClaudeSlotAttempt(home, accountID string, probed agent.UsageLimits, at time.Time, isDefault bool) {
 	if q == nil {
 		return
@@ -318,20 +332,8 @@ func (q *quotaState) recordClaudeSlotAttempt(home, accountID string, probed agen
 	if existing, ok := q.claudeAttempts[home]; ok && existing.at.After(at) {
 		return
 	}
-	// A usage read without an attributable login is unknown, even when the
-	// slot previously verified: the windows cannot be attributed to any
-	// account, so the local attempt carries no windows and no verdict.
-	slotLimits := probed
-	slotAccountID := accountID
-	if probed.Unavailable == nil && accountID == "" {
-		checkedAt := probed.CheckedAt
-		if checkedAt == "" {
-			checkedAt = agent.ISOTime(at)
-		}
-		slotLimits = agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, "Claude did not answer the identity request.")
-		slotAccountID = ""
-	}
-	q.claudeAttempts[home] = claudeSlotAttempt{at: at, accountID: slotAccountID, limits: slotLimits, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessClaude, &slotLimits, at)}
+	slotLimits := claudeSlotLimits(accountID, probed, at)
+	q.claudeAttempts[home] = claudeSlotAttempt{at: at, accountID: accountID, limits: slotLimits, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessClaude, &slotLimits, at)}
 	if !isDefault {
 		q.noteLoginCheck(loginKey{agent.UsageHarnessClaude, home}, &slotLimits, at)
 		return

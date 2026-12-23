@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	providerclaude "github.com/RenseiAI/donmai/provider/harness/claude"
 	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 )
 
@@ -27,6 +28,10 @@ type fakeLogin struct {
 	// because the login has no login file.
 	absent *providercodex.QuotaAndPrograms
 	takes  time.Duration
+	// unnamed is why a Claude read could not name the account; the usage
+	// itself is read. unnamedRefused makes that a refusal.
+	unnamed        string
+	unnamedRefused bool
 	// hangHomes are declared homes whose reads never answer.
 	hangHomes map[string]bool
 	reads     fakeReads
@@ -98,8 +103,14 @@ func (f *fakeLogin) codex(ctx context.Context, home string) providercodex.QuotaA
 	return providercodex.QuotaAndPrograms{AccountID: "acct-codex", Plan: "plus", Limits: f.limits(ctx, home)}
 }
 
-func (f *fakeLogin) claude(ctx context.Context, home string) (string, agent.UsageLimits) {
-	return "acct-claude", f.limits(ctx, home)
+func (f *fakeLogin) claude(ctx context.Context, home string) providerclaude.UsageRead {
+	out := providerclaude.UsageRead{AccountID: "acct-claude", Limits: f.limits(ctx, home)}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.unnamed != "" {
+		out.AccountID, out.Cause, out.LoginRefused = "", f.unnamed, f.unnamedRefused
+	}
+	return out
 }
 
 func (f *fakeLogin) muse(ctx context.Context) error {
@@ -517,6 +528,53 @@ func TestLoginCheck_MissedPeriodicChecksKeepAFreshVerdict(t *testing.T) {
 	}
 }
 
+// TestLoginCheck_UnnamedAccountKeepsAFreshVerdict: a declared home whose
+// usage was read but whose account name was not keeps its fresh result under
+// the time it was given, is tried again soon and is logged with the cause. An
+// old result is replaced, and so is a fresh one when the login check refused.
+func TestLoginCheck_UnnamedAccountKeepsAFreshVerdict(t *testing.T) {
+	isolateLoginHomes(t)
+	lines := captureLoginLog(t)
+	home := normalizeProbeHome(t.TempDir())
+	const cause = "the login status read reached its time limit"
+	for name, refused := range map[string]bool{"no answer": false, "refused": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				before := len(lines())
+				q, login := &quotaState{}, &fakeLogin{}
+				poller := newQuotaPoller(q, map[string]quotaProbeFunc{agent.UsageHarnessClaude: login.probe(agent.UsageHarnessClaude, home)})
+				poller.Start()
+				defer poller.Stop()
+				time.Sleep(time.Minute)
+				answered, _ := q.claudeSlotAttempt(home)
+				if answered.auth == nil || !answered.auth.OK || answered.accountID == "" {
+					t.Fatalf("first check = %+v, want a verified login", answered)
+				}
+				login.set(func() { login.unnamed, login.unnamedRefused = cause, refused })
+				time.Sleep(5*time.Minute - 30*time.Second)
+				got, _ := q.claudeSlotAttempt(home)
+				if kept := got.auth != nil && got.at.Equal(answered.at) && got.accountID == answered.accountID; kept == refused {
+					t.Errorf("after an unnamed read = %+v, want the result of %v kept: %v", got, answered.at, !refused)
+				}
+				q.mu.Lock()
+				clock := q.logins[loginKey{agent.UsageHarnessClaude, home}]
+				q.mu.Unlock()
+				if clock.misses != 1 || clock.next().Sub(clock.at) != loginRetryInterval {
+					t.Errorf("clock = %+v, want one miss and a retry after %v", clock, loginRetryInterval)
+				}
+				logged := lines()[before:]
+				if len(logged) != 1 || !strings.Contains(logged[0], "cause=\""+cause+"\"") || !strings.Contains(logged[0], home) {
+					t.Errorf("log = %q, want one line with the cause for the declared home", logged)
+				}
+				time.Sleep(6 * time.Minute)
+				if got, _ := q.claudeSlotAttempt(home); got.auth != nil || got.limits.Unavailable == nil {
+					t.Errorf("unnamed reads kept an old result: %+v", got)
+				}
+			})
+		})
+	}
+}
+
 // TestLoginCheck_MissingLoginIsLoggedOnce: a login without a login file is
 // checked at the normal interval and logged once until it changes, never as
 // a check that got no answer.
@@ -574,10 +632,10 @@ func TestLoginCheck_MissingClaudeHomeIsNoMissedAnswer(t *testing.T) {
 	home := normalizeProbeHome(t.TempDir()) + "/gone"
 	synctest.Test(t, func(t *testing.T) {
 		q, login := &quotaState{}, &fakeLogin{}
-		read := func(ctx context.Context, dir string) (string, agent.UsageLimits) {
+		read := func(ctx context.Context, dir string) providerclaude.UsageRead {
 			if dir == home {
 				login.set(func() { login.reads.homes = append(login.reads.homes, dir) })
-				return "", agent.MakeUnavailableUsageLimits("", agent.UsageUnavailableProbeFailed, "no answer")
+				return providerclaude.UsageRead{Limits: agent.MakeUnavailableUsageLimits("", agent.UsageUnavailableProbeFailed, "no answer")}
 			}
 			return login.claude(ctx, "")
 		}
@@ -669,7 +727,7 @@ func TestLoginCheck_LogsWhatGotNoAnswer(t *testing.T) {
 			if len(got) != 1 {
 				t.Fatalf("%s: log = %q, want one line", harness, got)
 			}
-			for _, want := range []string{"level=WARN", "harness=" + harness, "waited=40s", "nextTryIn=20s"} {
+			for _, want := range []string{"level=WARN", "harness=" + harness, `cause="the check reached its time limit"`, "waited=40s", "nextTryIn=20s"} {
 				if !strings.Contains(got[0], want) {
 					t.Errorf("%s: log line %q lacks %q", harness, got[0], want)
 				}

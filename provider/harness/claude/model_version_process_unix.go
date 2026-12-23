@@ -22,8 +22,10 @@ const (
 	modelVersionGroupGrace   = 250 * time.Millisecond
 	modelVersionGroupMaxWait = 2 * time.Second
 	modelVersionObserveStep  = 10 * time.Millisecond
-	modelVersionPSTimeout    = 500 * time.Millisecond
-	modelVersionPSOutputMax  = 1 << 20
+	// modelVersionPSTimeout is the limit of the first process listing. A
+	// listing that needs longer is tried again (modelVersionPSTable).
+	modelVersionPSTimeout   = 500 * time.Millisecond
+	modelVersionPSOutputMax = 1 << 20
 )
 
 type modelVersionGroupState struct {
@@ -47,8 +49,16 @@ func (b *boundedModelVersionPSOutput) Write(p []byte) (int, error) {
 // unreaped through every group inspection and signal, pinning its PID against
 // reuse. The group's writers must be observed quiet before the private home
 // can be removed; an uncertain result is an error with quiescent=false.
+//
+// ctx is the probe's limit. A slow process listing is no failure before that:
+// it is tried again. The group still gets modelVersionGroupMaxWait to stop
+// once the limit has passed.
 func runOwnedModelVersionProbe(ctx context.Context, cmd *exec.Cmd) (quiescent bool, runErr error) {
-	if err := checkModelVersionPS(); err != nil {
+	return runOwnedProbe(ctx, cmd, listOwnedProcesses)
+}
+
+func runOwnedProbe(ctx context.Context, cmd *exec.Cmd, list processLister) (quiescent bool, runErr error) {
+	if err := checkModelVersionPS(ctx, list); err != nil {
 		return true, err // no probe process was started
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -61,7 +71,10 @@ func runOwnedModelVersionProbe(ctx context.Context, cmd *exec.Cmd) (quiescent bo
 	var observationErr error
 observe:
 	for {
-		state, err := inspectModelVersionGroup(group)
+		state, err := inspectModelVersionGroup(ctx, group, list)
+		if errors.Is(err, agent.ErrProbeUnfinished) {
+			break // the probe's limit passed
+		}
 		if err != nil {
 			observationErr = err
 			break
@@ -79,7 +92,11 @@ observe:
 		case <-tick.C:
 		}
 	}
-	stopErr := stopModelVersionGroup(group)
+	stopCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	release := context.AfterFunc(ctx, func() { time.AfterFunc(modelVersionGroupMaxWait, cancel) })
+	defer release()
+	stopErr := stopModelVersionGroup(stopCtx, group, list)
 	// No group operation follows Wait, including on inspection failure.
 	waitErr := cmd.Wait()
 	if observationErr != nil || stopErr != nil {
@@ -91,16 +108,38 @@ observe:
 	return true, waitErr
 }
 
-func checkModelVersionPS() error {
-	if _, err := modelVersionPSTable(); err != nil {
+func checkModelVersionPS(ctx context.Context, list processLister) error {
+	if _, err := modelVersionPSTable(ctx, list); err != nil {
 		return fmt.Errorf("inspect support for owned version probe: %w", err)
 	}
 	return nil
 }
 
-func modelVersionPSTable() (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), modelVersionPSTimeout)
-	defer cancel()
+// processLister returns one listing of the host's processes. It returns an
+// error that wraps ctx's own when ctx ends first.
+type processLister func(ctx context.Context) (string, error)
+
+// modelVersionPSTable lists the host's processes. On a busy machine a listing
+// can need longer than modelVersionPSTimeout: it is then tried again with
+// twice the time, until ctx ends. Only that is an unfinished check.
+func modelVersionPSTable(ctx context.Context, list processLister) (string, error) {
+	for limit := modelVersionPSTimeout; ; limit *= 2 {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("%w: no owned process listing finished in time", agent.ErrProbeUnfinished)
+		}
+		listCtx, cancel := context.WithTimeout(ctx, limit)
+		table, err := list(listCtx)
+		cancel()
+		if err == nil {
+			return table, nil
+		}
+		if !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return "", err
+		}
+	}
+}
+
+func listOwnedProcesses(ctx context.Context) (string, error) {
 	cmd := exec.CommandContext(ctx, "/bin/ps", "-axo", "pid=,ppid=,pgid=,stat=")
 	cmd.Dir = "/"
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
@@ -109,15 +148,15 @@ func modelVersionPSTable() (string, error) {
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
-			return "", fmt.Errorf("%w: owned process listing did not finish within %s", agent.ErrProbeUnfinished, modelVersionPSTimeout)
+			return "", fmt.Errorf("list owned version processes: %w", ctx.Err())
 		}
 		return "", fmt.Errorf("inspect owned version processes: %w", err)
 	}
 	return out.String(), nil
 }
 
-func inspectModelVersionGroup(group int) (modelVersionGroupState, error) {
-	table, err := modelVersionPSTable()
+func inspectModelVersionGroup(ctx context.Context, group int, list processLister) (modelVersionGroupState, error) {
+	table, err := modelVersionPSTable(ctx, list)
 	if err != nil {
 		return modelVersionGroupState{}, err
 	}
@@ -149,13 +188,13 @@ func inspectModelVersionGroup(group int) (modelVersionGroupState, error) {
 	return state, nil
 }
 
-func stopModelVersionGroup(group int) error {
+func stopModelVersionGroup(ctx context.Context, group int, list processLister) error {
 	selfGroup, err := syscall.Getpgid(os.Getpid())
 	if err != nil || group <= 1 || group == selfGroup {
 		return errors.New("refusing unsafe version probe process group")
 	}
 	inspect := func() (bool, error) {
-		state, err := inspectModelVersionGroup(group)
+		state, err := inspectModelVersionGroup(ctx, group, list)
 		if err != nil {
 			return false, err
 		}
@@ -202,6 +241,16 @@ func stopModelVersionGroup(group int) error {
 				killed = true
 			}
 		case <-deadline.C:
+			// A slow listing can outlast both timers; the group still gets
+			// its SIGKILL before it is given up.
+			if !killed {
+				if err := send(syscall.SIGKILL); err != nil {
+					return err
+				}
+				killed = true
+				deadline.Reset(modelVersionGroupGrace)
+				continue
+			}
 			return errors.New("owned version probe group did not quiesce")
 		case <-tick.C:
 		}

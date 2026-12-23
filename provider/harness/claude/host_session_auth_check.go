@@ -49,6 +49,37 @@ func CheckHostSessionLogin(ctx context.Context, binary string) error {
 	return err
 }
 
+// The causes of a login status read without an answer. They are fixed
+// phrases, so a log line that names one never carries a path, CLI output or
+// account data.
+const (
+	causeStatusScratch   = "the login status read had no scratch directory"
+	causeStatusRunning   = "the login status processes could not be proven to have ended"
+	causeStatusTimeLimit = "the login status read reached its time limit"
+	causeStatusListing   = "the process listing behind the login status read did not finish"
+	causeStatusFailed    = "the login status command failed"
+	causeStatusUnread    = "the login status could not be understood"
+	causeStatusRefused   = "the login status names no usable login"
+)
+
+// unansweredStatus is a login status read without an answer and its cause.
+type unansweredStatus struct {
+	cause string
+	error
+}
+
+func (e unansweredStatus) Unwrap() error { return e.error }
+
+// statusCause returns the fixed cause of a login status read that got no
+// answer, or "" when err carries none.
+func statusCause(err error) string {
+	var unanswered unansweredStatus
+	if errors.As(err, &unanswered) {
+		return unanswered.cause
+	}
+	return ""
+}
+
 // loginBaseEnv carries the operator's own login locators to the login and
 // usage children: the real home (the read is authenticated as the host
 // login), PATH, NO_COLOR, and USER (the keychain login lookup needs it on
@@ -106,7 +137,7 @@ func loginBaseEnv(configDir string, useDefault bool) ([]string, error) {
 func runLoginStatus(ctx context.Context, binary string, baseEnv []string) (raw []byte, refused bool, err error) {
 	probeDir, err := tempown.MkdirTemp("", tempown.PrefixClaudeLogin)
 	if err != nil {
-		return nil, false, fmt.Errorf("%w: create private Claude login probe: %w", agent.ErrProviderUnavailable, err)
+		return nil, false, unansweredStatus{causeStatusScratch, fmt.Errorf("%w: create private Claude login probe: %w", agent.ErrProviderUnavailable, err)}
 	}
 	quiescent := true
 	defer func() {
@@ -124,19 +155,19 @@ func runLoginStatus(ctx context.Context, binary string, baseEnv []string) (raw [
 	command.Stdout, command.Stderr = &stdout, &stderr
 	quiescent, err = runOwnedModelVersionProbe(probeCtx, command)
 	if !quiescent {
-		return nil, false, fmt.Errorf("%w: %w: Claude host login could not prove child quiescence: %v", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, err)
+		return nil, false, unansweredStatus{causeStatusRunning, fmt.Errorf("%w: %w: Claude host login could not prove child quiescence: %v", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, err)}
+	}
+	// The owned-process check could not run, so the CLI was never asked.
+	if errors.Is(err, agent.ErrProbeUnfinished) {
+		return nil, false, unansweredStatus{causeStatusListing, fmt.Errorf("%w: Claude host login: %w", agent.ErrProviderUnavailable, err)}
 	}
 	// A cancelled or expired check never ran: it carries no verdict,
 	// even when the child also wrote a refusal-shaped line or document.
 	if probeCtx.Err() != nil {
 		if ctx.Err() == nil {
-			return nil, false, fmt.Errorf("%w: %w: Claude host login did not answer within %s: %w", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, hostLoginTimeout, probeCtx.Err())
+			return nil, false, unansweredStatus{causeStatusTimeLimit, fmt.Errorf("%w: %w: Claude host login did not answer within %s: %w", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, hostLoginTimeout, probeCtx.Err())}
 		}
-		return nil, false, fmt.Errorf("%w: %w: Claude host login: %w", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, probeCtx.Err())
-	}
-	// The owned-process check could not run, so the CLI was never asked.
-	if errors.Is(err, agent.ErrProbeUnfinished) {
-		return nil, false, fmt.Errorf("%w: Claude host login: %w", agent.ErrProviderUnavailable, err)
+		return nil, false, unansweredStatus{causeStatusTimeLimit, fmt.Errorf("%w: %w: Claude host login: %w", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, probeCtx.Err())}
 	}
 	// An explicit logged-out status document answers even when the CLI
 	// exits nonzero: a signed-out `auth status --json` reports
@@ -153,7 +184,7 @@ func runLoginStatus(ctx context.Context, binary string, baseEnv []string) (raw [
 			if err == nil && stderr.buffer.Len() == 0 {
 				return append([]byte(nil), stdout.buffer.Bytes()...), false, nil
 			}
-			return nil, false, fmt.Errorf("%w: Claude host login status unavailable", agent.ErrProviderUnavailable)
+			return nil, false, unansweredStatus{causeStatusFailed, fmt.Errorf("%w: Claude host login status unavailable", agent.ErrProviderUnavailable)}
 		}
 	}
 	// The CLI answers a missing login on stderr with its own refusal
@@ -164,12 +195,12 @@ func runLoginStatus(ctx context.Context, binary string, baseEnv []string) (raw [
 		return nil, true, fmt.Errorf("%w: Claude runtime requires an authenticated first-party host login", agent.ErrProviderUnavailable)
 	}
 	if err != nil || stderr.buffer.Len() != 0 {
-		return nil, false, fmt.Errorf("%w: Claude host login status unavailable", agent.ErrProviderUnavailable)
+		return nil, false, unansweredStatus{causeStatusFailed, fmt.Errorf("%w: Claude host login status unavailable", agent.ErrProviderUnavailable)}
 	}
 	raw = append([]byte(nil), stdout.buffer.Bytes()...)
 	loggedIn, authMethod, apiProvider, ok := decodeLoginStatus(raw)
 	if !ok {
-		return nil, false, fmt.Errorf("%w: Claude host login status unreadable", agent.ErrProviderUnavailable)
+		return nil, false, unansweredStatus{causeStatusUnread, fmt.Errorf("%w: Claude host login status unreadable", agent.ErrProviderUnavailable)}
 	}
 	if !loggedIn || authMethod != "claude.ai" || apiProvider != "firstParty" {
 		return nil, true, fmt.Errorf("%w: Claude runtime requires an authenticated first-party host login", agent.ErrProviderUnavailable)
