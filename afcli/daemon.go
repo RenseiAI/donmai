@@ -206,6 +206,14 @@ func newDaemonInstallCmd(bin string) *cobra.Command {
 				ProcessPriority:    priority,
 				Scope:              scope,
 				SkipServiceManager: skipServiceManager,
+				OnUnloadWait: func(limit time.Duration) {
+					within := ""
+					if limit > 0 {
+						within = fmt.Sprintf(" (launchd allows %s)", limit)
+					}
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
+						"Waiting for the running daemon to stop%s. Do not interrupt: the service is not loaded until this finishes.\n", within)
+				},
 			})
 			if err != nil {
 				return fmt.Errorf("daemon install: %w", err)

@@ -16,6 +16,8 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ### Fixes
 
+- On macOS, `host install` says when it waits for the running daemon to stop. If it cannot load the new service definition, it says that the service is not loaded and prints the command to load it. It no longer reports success when launchd refuses because an operation is already in progress
+- `host status` reads the daemon's process priority on macOS in every locale
 - Keep one session's failed carrier activation from blocking every other session's re-adoption until a restart
 - Space a held session's re-adoptions at least one backoff apart, however the previous one ended
 - Report a session's carrier as unbound from the moment its controller closes, and re-adopt a session whose committed adoption revision could not be retained
