@@ -42,6 +42,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 - A drain, an update or a restart preparation that arrives while the daemon stops is refused at once, and the answer says that the daemon is stopping (refusal cause `daemon_stopping` for the last two). Before, the request hung until the stop ended, and some callers only saw a dropped connection
 - A stop no longer waits without limit for a session event that is still being recorded, and no longer reports an error because a helper process kept a finished session's output open
 - Programs that embed the daemon can give `Server.StopDaemon` a deadline. The wait for running sessions is shortened to fit; the zero time keeps the usual times
+- A second `Server.StopDaemon` call with an earlier deadline shortens a stop that is still waiting for sessions. It used to give up at its deadline while the first call went on waiting, so a program that then exited left its sessions no time to record their final state
 - Programs that install a launchd service of their own can load it with `launchd.Reload`, which waits for the old job as `host install` does
 - `host install` on macOS reports success only when launchd lists the service, also when launchd answers that it is "already" loaded
 

@@ -828,6 +828,7 @@ type Daemon struct {
 	// without exiting the test process.
 	autoUpdateRestartHook func()
 
+	stopCallers stopCallers
 	// stopWindowOverride replaces the session part of a stop in tests.
 	stopWindowOverride *stopWindow
 	// autoUpdateVerifier, when non-nil, overrides the default sigstore
@@ -3072,6 +3073,7 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	// must not push the end of the stop past the service manager's limit.
 	window := d.sessionStopWindow()
 	sessionDeadline := window.waitUntil(ctx, time.Now())
+	defer d.stopCallers.join(ctx)()
 
 	// A completed generation has an immutable result, including for callers whose
 	// own context has already expired.
@@ -3180,7 +3182,7 @@ func (d *Daemon) Stop(ctx context.Context) error {
 
 	var drainErr error
 	if spawner != nil {
-		drainErr = spawner.drainThenStop(ctx, sessionDeadline, window)
+		drainErr = spawner.drainThenStop(ctx, sessionDeadline, window, &d.stopCallers)
 	}
 
 	pollErr := errors.Join(waitCompletionContext(ctx, pollDone), waitCompletionContext(ctx, localDone))
