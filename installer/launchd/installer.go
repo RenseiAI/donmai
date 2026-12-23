@@ -617,9 +617,11 @@ func Reload(opts ReloadOptions) error {
 	// tells the operator about it, comes before the path form, unless the label
 	// form failed and there is nothing to wait for yet.
 	unload := func() bool {
+		wait.noteOld()
 		if out, err := r.Run("launchctl", "bootout", target); err == nil || launchctlInProgress(out) {
 			_ = wait.untilGone()
 		}
+		wait.noteOld()
 		_, _ = r.Run("launchctl", "bootout", domain, plistPath)
 		return wait.untilGone()
 	}
@@ -651,6 +653,12 @@ func Reload(opts ReloadOptions) error {
 			return nil
 		}
 	}
+	// Several reloads at once unload each other's jobs, and launchd refuses a
+	// load with the same words for a job that stops and for one that another
+	// caller has just loaded. The process tells them apart.
+	if refusedForAJob(out) && wait.replaced() {
+		return nil
+	}
 	reason := ""
 	if !gone {
 		reason = "the previous daemon is still stopping; "
@@ -661,6 +669,12 @@ func Reload(opts ReloadOptions) error {
 			"  launchctl bootstrap %s %s",
 		opts.Label, reason, err, out, domain, shellQuote(plistPath),
 	)
+}
+
+// refusedForAJob reports whether launchd refused a bootstrap because of a job
+// under the same label, and not because of the plist.
+func refusedForAJob(out string) bool {
+	return bootstrapNeedsRetry([]byte(out)) || strings.Contains(strings.ToLower(out), "already")
 }
 
 // launchctlInProgress reports whether a refusal says that another operation on
@@ -700,11 +714,16 @@ func loadedExitTimeout(r CommandRunner, target string) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+// printedPIDRegexp matches the process of the job itself in launchctl print
+// output.
+var printedPIDRegexp = regexp.MustCompile(`(?m)^\s*pid = (\d+)\s*$`)
+
 // unloadWait waits for launchd to finish unloading a job. One deadline covers
 // all waits of a reload.
 type unloadWait struct {
 	run      CommandRunner
 	target   string
+	old      map[string]bool // processes of the jobs this reload unloads
 	limit    time.Duration
 	deadline time.Time
 	now      func() time.Time
@@ -716,6 +735,7 @@ func newUnloadWait(opts ReloadOptions, r CommandRunner, target string) *unloadWa
 	w := &unloadWait{
 		run:    r,
 		target: target,
+		old:    make(map[string]bool),
 		limit:  loadedExitTimeout(r, target),
 		now:    opts.now,
 		sleep:  opts.sleep,
@@ -735,12 +755,38 @@ func newUnloadWait(opts ReloadOptions, r CommandRunner, target string) *unloadWa
 	return w
 }
 
-// untilGone returns true once launchd no longer lists the job, and false when
-// it still does at the deadline. A job that is not loaded costs one look.
+// look returns the process of the listed job, empty when it has none. launchctl
+// print fails for a label that launchd does not know.
+func (w *unloadWait) look() (pid string, listed bool) {
+	out, err := w.run.Run("launchctl", "print", w.target)
+	if err != nil {
+		return "", false
+	}
+	if match := printedPIDRegexp.FindSubmatch(out); match != nil {
+		pid = string(match[1])
+	}
+	return pid, true
+}
+
+// noteOld marks the job that is listed now as one that is being unloaded.
+func (w *unloadWait) noteOld() {
+	if pid, _ := w.look(); pid != "" {
+		w.old[pid] = true
+	}
+}
+
+// replaced reports whether launchd lists a job that runs in a process this
+// reload did not unload.
+func (w *unloadWait) replaced() bool {
+	pid, _ := w.look()
+	return pid != "" && !w.old[pid]
+}
+
+// untilGone returns true once launchd no longer lists the old job, and false
+// when it still does at the deadline. A job that is not loaded costs one look.
 func (w *unloadWait) untilGone() bool {
 	for {
-		// launchctl print fails for a label that launchd does not know.
-		if _, err := w.run.Run("launchctl", "print", w.target); err != nil {
+		if pid, listed := w.look(); !listed || (pid != "" && !w.old[pid]) {
 			return true
 		}
 		if !w.now().Before(w.deadline) {

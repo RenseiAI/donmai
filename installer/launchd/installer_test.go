@@ -2,6 +2,7 @@ package launchd
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -426,10 +427,12 @@ type stubLaunchd struct {
 	exitLimit   string        // the exit timeout line of launchctl print
 	refusals    []string      // bootstrap output for successive refusals once it is gone
 	otherCaller bool          // a refusal comes from a job that another caller loaded
+	intruders   int           // how often another caller loads its job once the label is free
 
 	stopping   bool
 	stopAt     time.Duration
 	newLoaded  bool
+	jobs       int // jobs that others have loaded; the process of the next is 100 more
 	bootstraps int
 	waits      []time.Duration
 	waitedAt   time.Duration // when OnUnloadWait was called
@@ -438,6 +441,11 @@ type stubLaunchd struct {
 func (l *stubLaunchd) listed() bool {
 	if l.stopping && !l.never && l.clock >= l.stopAt {
 		l.loaded, l.stopping = false, false
+		if l.intruders > 0 {
+			l.intruders--
+			l.jobs++
+			l.loaded = true
+		}
 	}
 	return l.loaded
 }
@@ -458,7 +466,7 @@ func (l *stubLaunchd) Run(_ string, args ...string) ([]byte, error) {
 		return nil, nil
 	case "print":
 		if l.listed() || l.newLoaded {
-			return []byte("gui/501/x = {\n\tstate = running\n" + l.exitLimit + "}\n"), nil
+			return fmt.Appendf(nil, "gui/501/x = {\n\tstate = running\n%s\tpid = %d\n}\n", l.exitLimit, 100*(l.jobs+1)), nil
 		}
 		return []byte("Could not find service"), errors.New("exit status 113")
 	case "bootstrap":
@@ -561,6 +569,38 @@ func TestInstall_RetriesOnAsyncTeardownRace(t *testing.T) {
 	}
 }
 
+// TestInstall_WithOtherCallers pins that a job which another caller loads during
+// the reload is not taken for the old one. The reload replaces it, without
+// waiting for it to go by itself, and when it is refused again because of yet
+// another one, the service is loaded all the same.
+func TestInstall_WithOtherCallers(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		intruders, wantBootstraps int
+		noBlock                   bool
+	}{
+		{"one", 1, 1, false},
+		{"one that bootout by path does not wait for", 1, 1, true},
+		{"two", 2, 2, false},
+		{"three", 3, 2, false},
+		{"always another", 1000, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := &stubLaunchd{loaded: true, stopsAfter: time.Second, noBlock: tc.noBlock, intruders: tc.intruders, exitLimit: "\texit timeout = 60\n"}
+			res, _, err := l.install(t, "test.plist")
+			if err != nil || !res.Loaded || !(l.listed() || l.newLoaded) {
+				t.Errorf("Install() = (%+v, %v), want a loaded service", res, err)
+			}
+			if l.bootstraps != tc.wantBootstraps {
+				t.Errorf("bootstrap ran %d times, want %d", l.bootstraps, tc.wantBootstraps)
+			}
+			if l.clock > 10*time.Second {
+				t.Errorf("waited %s for jobs that stop within a second", l.clock)
+			}
+		})
+	}
+}
+
 // TestInstall_SaysWhenTheServiceIsNotLoaded pins the failure report: it says
 // that the service is not loaded and prints the command that loads it.
 func TestInstall_SaysWhenTheServiceIsNotLoaded(t *testing.T) {
@@ -577,6 +617,7 @@ func TestInstall_SaysWhenTheServiceIsNotLoaded(t *testing.T) {
 		{name: "an operation stays in progress, with a code", launchd: &stubLaunchd{refusals: []string{"Bootstrap failed: 37: Operation already in progress", "Bootstrap failed: 37: Operation already in progress"}}, wantBootstraps: 2},
 		{name: "an operation is in progress after a refusal", launchd: &stubLaunchd{refusals: []string{refused, inProgress}}, wantBootstraps: 2},
 		{name: "a permanent failure is not retried", launchd: &stubLaunchd{refusals: []string{"Bootstrap failed: 125"}}, wantBootstraps: 1},
+		{name: "a permanent failure next to another caller's job", launchd: &stubLaunchd{refusals: []string{"Bootstrap failed: 125"}, otherCaller: true}, wantBootstraps: 1},
 		{name: "the old job outlives the exit timeout", launchd: &stubLaunchd{loaded: true, never: true, exitLimit: "\texit timeout = 60\n"}, wantBootstraps: 2, wantStopping: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
