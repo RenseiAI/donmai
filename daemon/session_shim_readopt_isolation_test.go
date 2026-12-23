@@ -22,7 +22,7 @@ import (
 type readoptIsolationFixture struct {
 	*shimSpawnFixture
 	probe *dynamicPublicationProbe
-	ids   [2]sessionshim.Identity
+	ids   []sessionshim.Identity
 
 	mu       sync.Mutex
 	releases []SessionShimPublishedBatchReceipt
@@ -67,17 +67,22 @@ func newReadoptIsolationFixture(
 	enableHostedFullHostFramesForTest(t, d, f.orgID)
 	f.probe.carrierEpoch.Store(200)
 	configureDynamicPublicationProbe(t, d, f.probe)
-	for i, name := range []string{"isolation-one", "isolation-two"} {
-		if _, err := d.spawner.AcceptWork(f.interactiveSpec(name)); err != nil {
-			t.Fatalf("launch %s: %v", name, err)
-		}
-		f.acknowledge(t)
-		f.ids[i] = f.identity(name)
-	}
+	f.launch(t, "isolation-one")
+	f.launch(t, "isolation-two")
 	if d.State() != StateRunning || !d.spawner.IsAccepting() {
 		t.Fatalf("fixture is not serving: state=%s accepting=%v", d.State(), d.spawner.IsAccepting())
 	}
 	return f
+}
+
+// launch adds one activated and acknowledged session.
+func (f *readoptIsolationFixture) launch(t *testing.T, name string) {
+	t.Helper()
+	if _, err := f.daemon.spawner.AcceptWork(f.interactiveSpec(name)); err != nil {
+		t.Fatalf("launch %s: %v", name, err)
+	}
+	f.acknowledge(t)
+	f.ids = append(f.ids, f.identity(name))
 }
 
 // acknowledge echoes the exact current heartbeat and returns its revision.
