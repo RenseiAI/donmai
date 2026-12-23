@@ -999,13 +999,11 @@ func (d *Daemon) sessionShimKeepaliveObservations(id sessionshim.Identity) sessi
 }
 
 // sessionShimIncarnationStillLive answers whether the exact incarnation still
-// has a live discovery record and no terminal tombstone.
+// has a live discovery record and no terminal tombstone. A registry that cannot
+// be read does not end a lineage: the attempts and their bound go on.
 func sessionShimIncarnationStillLive(registry *sessionshim.Registry, id sessionshim.Identity, shimID string, processEpoch uint64) bool {
-	if _, err := registry.GetTombstoneIncarnation(id, shimID, processEpoch); err == nil {
-		return false
-	}
-	live, err := registry.HasIncarnation(id, shimID, processEpoch)
-	return err == nil && live
+	_, over, _ := sessionShimStanding(registry, shimIncarnation{identity: id, shimID: shimID, processEpoch: processEpoch})
+	return !over
 }
 
 // readoptSessionShimOnce is one bounded attempt: the startup adoption pass

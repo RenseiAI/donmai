@@ -2530,7 +2530,10 @@ func TestShimLaunchLifecycleTransfersPreSpawnCleanupExactlyOnce(t *testing.T) {
 func TestShimControllerDisconnectDoesNotEmitTerminalLifecycle(t *testing.T) {
 	// Short, because this test waits for the shim to end itself, but long enough
 	// to look at the controller gap first.
-	f := newShimSpawnFixture(t, func(cfg *SessionShimConfig) { cfg.Orphan.Deadline = 5 * time.Second })
+	f := newShimSpawnFixture(t, func(cfg *SessionShimConfig) {
+		cfg.Orphan.Deadline = 5 * time.Second
+		cfg.Readoption.Disabled = true // or the live shim would be taken back
+	})
 	d := f.daemon
 	d.spawner.opts.ShimOwns = d.shimOwnsSession
 
