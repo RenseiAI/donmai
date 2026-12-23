@@ -557,6 +557,7 @@ func (d *Daemon) restoreSessionShimAdmissionAfterFailedInstall() {
 	if d.stopGen != nil || !d.sessionShimReadinessWithdrawn.CompareAndSwap(true, false) {
 		return
 	}
+	d.sessionShimProofWithdrawn.Store(false)
 	if d.State() == StateRecovering {
 		if d.spawner != nil {
 			d.spawner.Resume()
@@ -617,8 +618,10 @@ func (d *Daemon) clearOrphanedSessionShimHeartbeatFence() bool {
 			cleared = true
 		}
 	}
-	if cleared && len(d.shims.pendingHeartbeatAcks) == 0 {
-		d.sessionShimReadinessWithdrawn.Store(false)
+	// A failed activation holds the fence on its own once its scope's heartbeat
+	// is acknowledged, so an empty pending set is not enough to lower it.
+	if cleared && len(d.shims.pendingHeartbeatAcks) == 0 && len(d.shims.failedActivations) == 0 {
+		d.lowerSessionShimReadinessFence()
 	}
 	return cleared
 }
@@ -641,7 +644,7 @@ func (d *Daemon) standDownSessionShimAfterRefusedStartupFounding() {
 	d.shimIdentityRef.Store(newSessionShimIdentity(&standDown, true))
 	d.discardSessionShimCompositionState()
 	d.clearOrphanedSessionShimHeartbeatFence()
-	d.sessionShimReadinessWithdrawn.Store(false)
+	d.lowerSessionShimReadinessFence()
 	// Start owns the lifecycle lease throughout; take the lock only for the
 	// state read and the transition itself. Never touch stopGen here: a
 	// concurrent Stop owns the shutdown transition, and resurrecting a

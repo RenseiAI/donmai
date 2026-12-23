@@ -28,9 +28,10 @@ var (
 	// connection is gone, so nothing can be asked of the shim through it.
 	ErrSessionShimNoController = errors.New("has no live controller connection")
 	// ErrSessionShimRebindInProgress reports a rebind refused because another
-	// caller's re-adoption of the same lineage is still in flight. It is
-	// returned alongside SessionShimRebindInProgress so a caller that only
-	// checks the error still learns the refusal was benign.
+	// re-adoption of the same lineage, a caller's or the daemon's own attempt,
+	// is still in flight. It is returned alongside SessionShimRebindInProgress
+	// so a caller that only checks the error still learns the refusal was
+	// benign.
 	ErrSessionShimRebindInProgress = errors.New("a rebind of this lineage is already in flight")
 	// ErrSessionShimHarnessNotLive reports a rebind refused because the shim's
 	// latest published phase owns no live harness. Only running or orphaned
@@ -117,6 +118,10 @@ func (r SessionShimRebindResult) String() string {
 // SessionShimRebindInProgress rather than driving a second one — the claim and
 // the bind check are one critical section under d.shims.mu, and that lock is
 // released before any network work begins.
+//
+// An automatic re-adoption attempt counts as one in flight; one that is only
+// waiting out its backoff does not. A rebind that commits cancels it, and one
+// that fails leaves the session's recovery with it.
 func (d *Daemon) RebindAdoptedSessionShim(ctx context.Context, orgID, sessionID string) (SessionShimRebindResult, error) {
 	id := sessionshim.Identity{OrgID: orgID, SessionID: sessionID}
 	if err := id.Validate(); err != nil {
@@ -133,8 +138,8 @@ func (d *Daemon) RebindAdoptedSessionShim(ctx context.Context, orgID, sessionID 
 	if live, err := d.sessionShimHarnessLive(id); err == nil && !live {
 		return SessionShimHarnessNotLive, fmt.Errorf("session shim: rebind %s: %w", id, ErrSessionShimHarnessNotLive)
 	}
-	claimed, refusal := d.claimSessionShimRebind(id, entry)
-	if !claimed {
+	claim, refusal := d.claimSessionShimRebind(id, entry)
+	if claim == nil {
 		switch refusal {
 		case SessionShimAlreadyBound:
 			return SessionShimAlreadyBound, nil
@@ -144,27 +149,19 @@ func (d *Daemon) RebindAdoptedSessionShim(ctx context.Context, orgID, sessionID 
 			return SessionShimNotAdopted, fmt.Errorf("session shim: rebind %s: %w", id, ErrSessionShimNotAdopted)
 		}
 	}
-	defer d.releaseSessionShimRebindClaim(id, entry.controller)
-	return d.rebindAdoptedSessionShim(ctx, id, entry)
+	return d.rebindAdoptedSessionShim(ctx, id, entry, claim)
 }
 
-func (d *Daemon) rebindAdoptedSessionShim(ctx context.Context, id sessionshim.Identity, entry adoptedShim) (SessionShimRebindResult, error) {
-	registry, err := d.sessionShimRegistry()
-	if err != nil {
-		return SessionShimRebindUnknown, fmt.Errorf("session shim: rebind %s: %w", id, err)
-	}
+func (d *Daemon) rebindAdoptedSessionShim(
+	ctx context.Context, id sessionshim.Identity, entry adoptedShim, claim *sessionShimRecoveryClaim,
+) (SessionShimRebindResult, error) {
 	cfg := d.sessionShimConfig()
-	// The lost entry's own re-adoption instant is carried through UNCHANGED.
-	// Stamping "now" here would spend the automatic re-adoption budget on an
-	// audited human action: the re-entry guard refuses a second automatic
-	// re-adoption inside one window, so a carrier fault a minute after an
-	// operator repaired the binding would be quarantined instead of re-adopted,
-	// and the shim would reap a healthy harness. The guard exists to stop a
-	// flapping carrier from spending adoption revisions in a retry loop, which
-	// is not what a rebind is.
-	if err := d.readoptSessionShimOnce(
-		ctx, registry, cfg, id, entry, entry.controller.Hello(), entry.readoptedAtUnixNano,
-	); err != nil {
+	if err := d.readoptSessionShimForRebind(ctx, cfg, id, entry, claim); err != nil {
+		if errors.Is(err, errSessionShimReadoptionNotActivated) {
+			// The replacement is installed and repairs itself; this end of the
+			// superseded connection has no other owner left to close it.
+			_ = entry.controller.Close()
+		}
 		return SessionShimRebindUnknown, fmt.Errorf("session shim: rebind %s: %w", id, err)
 	}
 	// The shim closed the previous connection the moment the new generation
@@ -178,6 +175,29 @@ func (d *Daemon) rebindAdoptedSessionShim(ctx context.Context, id sessionshim.Id
 		}
 	}
 	return SessionShimRebound, nil
+}
+
+// readoptSessionShimForRebind runs the rebind's one attempt and ends its claim
+// with it, so the on-rebind hook never delays the replacement's own recovery.
+func (d *Daemon) readoptSessionShimForRebind(
+	ctx context.Context, cfg SessionShimConfig, id sessionshim.Identity, entry adoptedShim, claim *sessionShimRecoveryClaim,
+) error {
+	defer d.endSessionShimRebind(id, claim)
+	registry, err := d.sessionShimRegistry()
+	if err != nil {
+		return err
+	}
+	// The lost entry's own re-adoption instant is carried through UNCHANGED.
+	// Stamping "now" here would spend the automatic re-adoption budget on an
+	// audited human action: the re-entry guard refuses a second automatic
+	// re-adoption inside one window, so a carrier fault a minute after an
+	// operator repaired the binding would be quarantined instead of re-adopted,
+	// and the shim would reap a healthy harness. The guard exists to stop a
+	// flapping carrier from spending adoption revisions in a retry loop, which
+	// is not what a rebind is.
+	return d.readoptSessionShimOnce(
+		ctx, registry, cfg, id, entry, entry.controller.Hello(), entry.readoptedAtUnixNano,
+	)
 }
 
 // ReportAdoptedSessionShimCarrierTransportLostFor hands one exact, non-nil
@@ -248,41 +268,28 @@ func (d *Daemon) sessionShimHarnessLive(id sessionshim.Identity) (bool, error) {
 	return rec.Phase.HarnessLive(), nil
 }
 
-// claimSessionShimRebind takes the one in-flight rebind slot for a lineage, or
-// reports why it did not.
+// claimSessionShimRebind takes the one recovery claim for a lineage, or reports
+// why it did not. An automatic attempt or withdrawal in flight holds the same
+// claim, so a rebind never runs beside one.
 //
 // The bind check and the claim are ONE critical section deliberately: checking
 // "already bound" outside the lock and taking the claim inside it is how two
 // concurrent callers each passed the check and then each drove a re-adoption,
 // serialized only by the lock they took afterwards.
-func (d *Daemon) claimSessionShimRebind(id sessionshim.Identity, expected adoptedShim) (bool, SessionShimRebindResult) {
+func (d *Daemon) claimSessionShimRebind(id sessionshim.Identity, expected adoptedShim) (*sessionShimRecoveryClaim, SessionShimRebindResult) {
 	d.shims.mu.Lock()
 	defer d.shims.mu.Unlock()
+	if d.shims.recoveryClaims[id] != nil {
+		return nil, SessionShimRebindInProgress
+	}
 	current, ok := d.shims.adopted[id]
 	if !ok || current.controller != expected.controller {
-		return false, SessionShimNotAdopted
+		return nil, SessionShimNotAdopted
 	}
-	if current.rebinding {
-		return false, SessionShimRebindInProgress
+	if current.carrierHeld() {
+		return nil, SessionShimAlreadyBound
 	}
-	if current.carrierBound {
-		return false, SessionShimAlreadyBound
-	}
-	current.rebinding = true
-	d.shims.adopted[id] = current
-	return true, SessionShimRebindUnknown
-}
-
-// releaseSessionShimRebindClaim clears only the in-flight mark owned by the
-// controller that took it. A completed stale rebind must never clear a
-// replacement controller's claim.
-func (d *Daemon) releaseSessionShimRebindClaim(id sessionshim.Identity, claimed *sessionshim.Controller) {
-	d.shims.mu.Lock()
-	defer d.shims.mu.Unlock()
-	if current, ok := d.shims.adopted[id]; ok && current.controller == claimed && current.rebinding {
-		current.rebinding = false
-		d.shims.adopted[id] = current
-	}
+	return d.claimSessionShimRecoveryLocked(id, current.controller), SessionShimRebindUnknown
 }
 
 // noteSessionShimCarrierBindLost clears a lineage's bind state and stamps the
@@ -312,4 +319,18 @@ func (d *Daemon) raiseSessionShimCarrierBindLost(cfg SessionShimConfig, id sessi
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.callbackTimeout())
 	defer cancel()
 	cfg.OnSessionShimCarrierBindLost(ctx, id)
+}
+
+// loseSessionShimCarrier records that ctrl's carrier is unusable because of
+// cause, before ctrl is closed, so its consumer recovers the session instead of
+// reading its own stream end as a dead shim. It reports whether the binding was
+// still recorded as held. A replaced controller changes nothing.
+func (d *Daemon) loseSessionShimCarrier(id sessionshim.Identity, ctrl *sessionshim.Controller, cause error) bool {
+	d.shims.mu.Lock()
+	if current, ok := d.shims.adopted[id]; ok && current.controller == ctrl && current.carrierTransportLoss == nil {
+		current.carrierTransportLoss = cause
+		d.shims.adopted[id] = current
+	}
+	d.shims.mu.Unlock()
+	return d.noteSessionShimCarrierBindLost(id, ctrl)
 }

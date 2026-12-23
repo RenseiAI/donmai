@@ -497,6 +497,7 @@ func assertBeatAgreesWithPublishedBatch(t *testing.T, d *Daemon, fake *sessionSh
 //
 // RED before the fix: the beat/batch invariant breaks after the discharge.
 func TestAmbiguousLaunchReleaseSurvivesABurnedCallerBudget(t *testing.T) {
+	t.Parallel()
 	f := newAmbiguousLaunchFixture(t, "host-ambiguous-burned-budget")
 	d := f.daemon
 

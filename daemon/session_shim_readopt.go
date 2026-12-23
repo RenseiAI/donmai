@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -41,7 +42,8 @@ const (
 	// things, and an enum member whose name says the second while meaning the
 	// first is documentation that lies.
 	readoptionAttemptsSpent
-	// readoptionShutdown leaves the live lineage to final daemon release.
+	// readoptionShutdown ends the run without touching the lineage: final daemon
+	// release owns it, or the controller that replaced the lost one does.
 	readoptionShutdown
 	// readoptionComposingReleased is internal only: the composing layer no
 	// longer holds this lineage (LineageLive answered false inside the
@@ -120,6 +122,8 @@ func (d *Daemon) readoptSessionShimAfterCarrierLoss(
 	if policy.Disabled || lost.controller == nil {
 		return readoptionRefused
 	}
+	ctx, endRetry := d.beginSessionShimRecoveryRetry(id, lost.controller)
+	defer endRetry()
 	if err := policy.Validate(); err != nil {
 		// adoptSessionShims refuses to start on this, so reaching it here means
 		// a daemon that never ran startup adoption. Refuse the same way rather
@@ -128,9 +132,15 @@ func (d *Daemon) readoptSessionShimAfterCarrierLoss(
 		return readoptionRefused
 	}
 	window := policy.WorstCaseWindow()
+	hello := lost.controller.Hello()
 	reentered := false
-	if !platformPersistLoss && lost.readoptedAtUnixNano != 0 {
-		if since := d.shimNow().Sub(time.Unix(0, lost.readoptedAtUnixNano)); since < window {
+	if lost.readoptedAtUnixNano != 0 {
+		since := d.shimNow().Sub(time.Unix(0, lost.readoptedAtUnixNano))
+		// The window is measured from the START of the re-adoption, so one whose
+		// activation ran out its own timeout can end with the window already
+		// over. It never restored the carrier, so its age proves nothing: it
+		// counts as lost again however long it took to fail.
+		if (!platformPersistLoss && since < window) || d.sessionShimReadoptionNeverActivated(id, hello, lost) {
 			// Re-adopted inside the window and lost again: this carrier is not
 			// one a bounded retry can restore, and every further cycle costs an
 			// adoption revision the receiver has to re-attest. The bound is the
@@ -144,21 +154,20 @@ func (d *Daemon) readoptSessionShimAfterCarrierLoss(
 			// as an already-continued window, paced by one backoff before its
 			// first attempt, so a flapping carrier still costs at most one
 			// adoption revision per backoff.
-			if !d.sessionShimReadoptionHeldPastWindow(d.shims.recoveryCtx, cfg, id) {
+			if !d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id) {
 				slog.Warn("session shim: controller lost again inside the re-adoption window; quarantining rather than re-adopting",
 					"session", id.String(), "sinceReadoption", since, "window", window, "mode", policy.Mode)
 				return readoptionRefused
 			}
-			if d.shims.recoveryCtx.Err() != nil {
+			if ctx.Err() != nil {
 				return readoptionShutdown
 			}
 			slog.Warn("session shim: controller lost again inside the re-adoption window; the composing layer holds the lineage past the window, re-adopting",
 				"session", id.String(), "sinceReadoption", since, "window", window, "mode", policy.Mode)
 			// With attemptBudget > 0 (the durable-acknowledgement ambiguity
-			// path's last look) the policy below becomes fixed attempts, which
-			// run strictly inside the orphan deadline with no keepalive, so
-			// "reentered" has nothing to pace there and is dropped: the held
-			// lineage gets that bounded look instead of an outright refusal.
+			// path's last look) the policy below becomes fixed attempts: the
+			// held lineage gets that bounded look instead of an outright
+			// refusal, paced like every other re-entry.
 			reentered = true
 		}
 	}
@@ -173,16 +182,154 @@ func (d *Daemon) readoptSessionShimAfterCarrierLoss(
 			Attempts:       attemptBudget,
 			Backoff:        policy.Backoff,
 			AttemptTimeout: policy.AttemptTimeout,
+
+			AbandonedPreparationReserve: policy.AbandonedPreparationReserve,
 		}
 	}
-	hello := lost.controller.Hello()
+	// Every pass over a session can commit one adoption revision, so the spacing
+	// between passes follows from when the last publication ended, never from
+	// which window it fell in, why the stream ended, or which budget this run
+	// has: at most one revision per backoff.
+	due := d.sessionShimReadoptionPaceDue(id, hello, lost, policy.Backoff)
+	held := reentered || (due && d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id))
 	if policy.Mode == ReadoptionLineageLive {
-		return d.readoptSessionShimWithinLivenessWindow(registry, cfg, policy, id, lost, hello, reentered)
+		// The window's own keepalive covers the wait, held or not. A window too
+		// short to hold one backoff would end before its only attempt.
+		paced := reentered || (due && (held || policy.Backoff < policy.Window))
+		return d.readoptSessionShimWithinLivenessWindow(ctx, registry, cfg, policy, id, lost, hello, reentered, paced)
+	}
+	switch {
+	case !due:
+	case held:
+		if disposition, proceed := d.paceHeldSessionShimReadoption(ctx, registry, cfg, policy, id, hello, lost.readoption); !proceed {
+			return disposition
+		}
+	case policy.AttemptTimeout+policy.Backoff+policy.WorstCaseWindow() < cfg.orphanDeadlineOfResolvedConfig():
+		// Nothing may extend the orphan deadline of a session that is not held,
+		// so it is paced only when the wait and every attempt after it still fit
+		// inside that deadline. Otherwise it goes at once: a repeated activation
+		// failure was already refused above.
+		if !d.waitOutSessionShimReadoptionPace(ctx, lost.readoption, policy.Backoff) {
+			return readoptionShutdown
+		}
 	}
 	// A reduced run (attemptBudget > 0, the durable-acknowledgement ambiguity
 	// path's last look) never holds past its budget: the single look the
 	// ambiguity path buys stays a single look, even for a held lineage.
-	return d.readoptSessionShimWithinFixedAttempts(registry, cfg, policy, id, lost, hello, attemptBudget == 0)
+	return d.readoptSessionShimWithinFixedAttempts(ctx, registry, cfg, policy, id, lost, hello, attemptBudget == 0)
+}
+
+// errSessionShimReadoptionNotActivated reports a re-adoption whose batch
+// committed and whose controller is installed, but which failed before its
+// carrier could be activated.
+var errSessionShimReadoptionNotActivated = errors.New("session shim: the re-adoption committed but was not activated")
+
+// sessionShimReadoptionRun is one run of readoptSessionShimOnce, attached to the
+// entry it installed so that a later loss can be paced from the run's END. The
+// stream can be lost while the run is still publishing, and a run can outlast
+// the re-adoption window it started.
+type sessionShimReadoptionRun struct {
+	// automatic is false for an operator-driven rebind, which does not spend the
+	// automatic re-adoption budget.
+	automatic bool
+	// done closes when the run has returned; endedAt is written before that and
+	// may be read only after it. It is a real instant, not the injectable clock:
+	// fixed attempts wait on real timers.
+	done    chan struct{}
+	endedAt time.Time
+}
+
+func (r *sessionShimReadoptionRun) finish() {
+	r.endedAt = time.Now()
+	close(r.done)
+}
+
+// sessionShimReadoptionNeverActivated reports whether lost was installed by an
+// automatic re-adoption whose carrier activation failed and is still unresolved.
+func (d *Daemon) sessionShimReadoptionNeverActivated(id sessionshim.Identity, hello shimwire.Hello, lost adoptedShim) bool {
+	return lost.readoption != nil && lost.readoption.automatic && d.sessionShimActivationUnresolved(id, hello)
+}
+
+// sessionShimReadoptionPaceDue reports whether re-adopting now would follow the
+// session's last publication by less than one backoff. A re-adoption still
+// running counts, as does a launch whose activation failed.
+func (d *Daemon) sessionShimReadoptionPaceDue(
+	id sessionshim.Identity, hello shimwire.Hello, lost adoptedShim, backoff time.Duration,
+) bool {
+	prior := lost.readoption
+	if prior == nil {
+		return d.sessionShimActivationUnresolved(id, hello)
+	}
+	select {
+	case <-prior.done:
+		return time.Since(prior.endedAt) < backoff
+	default:
+		return true
+	}
+}
+
+// awaitSessionShimReadoptionEnd waits for prior to return, reporting false on
+// shutdown. A nil prior has nothing to wait for.
+func (d *Daemon) awaitSessionShimReadoptionEnd(ctx context.Context, prior *sessionShimReadoptionRun) bool {
+	if prior != nil {
+		select {
+		case <-prior.done:
+		case <-ctx.Done():
+		}
+	}
+	return ctx.Err() == nil
+}
+
+// waitOutSessionShimReadoptionPace waits until one backoff has passed since
+// prior ended, or since now without one. It reports false on shutdown.
+func (d *Daemon) waitOutSessionShimReadoptionPace(ctx context.Context, prior *sessionShimReadoptionRun, backoff time.Duration) bool {
+	if !d.awaitSessionShimReadoptionEnd(ctx, prior) {
+		return false
+	}
+	if prior != nil {
+		backoff -= time.Since(prior.endedAt)
+	}
+	return d.sleepSessionShimRecoveryBackoff(ctx, backoff)
+}
+
+// paceHeldSessionShimReadoption waits out the pace before a held session
+// re-enters its fixed attempts, reporting whether to proceed and, when not, the
+// disposition to return.
+//
+// The backoff may exceed the shim's orphan deadline, which nothing else extends
+// here, so the keepalive runs for the wait. It is gated on the composing layer
+// still holding the session past its window, and stops before the attempts
+// start: they are sized to run inside one unextended deadline. The last
+// extension can by then be a whole interval old, so one more hands the first
+// attempt a full deadline. A hold released during the wait gets neither.
+func (d *Daemon) paceHeldSessionShimReadoption(
+	ctx context.Context,
+	registry *sessionshim.Registry,
+	cfg SessionShimConfig,
+	policy SessionShimReadoptionPolicy,
+	id sessionshim.Identity,
+	hello shimwire.Hello,
+	prior *sessionShimReadoptionRun,
+) (sessionShimReadoptionDisposition, bool) {
+	held := func(ctx context.Context) bool { return d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id) }
+	stopKeepalive := d.startSessionShimOrphanKeepaliveWhile(ctx, registry, cfg, id, hello, held)
+	slept := d.waitOutSessionShimReadoptionPace(ctx, prior, policy.Backoff)
+	// Asked before the keepalive stops: the answer may itself take a while.
+	stillHeld := slept && held(ctx)
+	stopKeepalive()
+	if !slept {
+		return readoptionShutdown, false
+	}
+	if !stillHeld {
+		if ctx.Err() != nil {
+			return readoptionShutdown, false
+		}
+		slog.Warn("session shim: the composing layer released the lineage while its re-adoption was paced; quarantining rather than re-adopting",
+			"session", id.String())
+		return readoptionRefused, false
+	}
+	d.extendSessionShimOrphanDeadline(registry, id, hello)
+	return readoptionRefused, true
 }
 
 // readoptSessionShimWithinFixedAttempts is the 2026-09-02 bound: a fixed
@@ -200,6 +347,7 @@ func (d *Daemon) readoptSessionShimAfterCarrierLoss(
 // unbounded hold against a durable side the ambiguity design says cannot
 // answer it.
 func (d *Daemon) readoptSessionShimWithinFixedAttempts(
+	ctx context.Context,
 	registry *sessionshim.Registry,
 	cfg SessionShimConfig,
 	policy SessionShimReadoptionPolicy,
@@ -211,12 +359,12 @@ func (d *Daemon) readoptSessionShimWithinFixedAttempts(
 	backoff := policy.Backoff
 	for attempt := 1; attempt <= policy.Attempts; attempt++ {
 		if attempt > 1 {
-			if !d.sleepSessionShimRecoveryBackoff(backoff) {
+			if !d.sleepSessionShimRecoveryBackoff(ctx, backoff) {
 				return readoptionShutdown
 			}
 			backoff *= 2
 		}
-		disposition, done := d.readoptSessionShimAttempt(registry, cfg, id, lost, hello, attempt, policy.Attempts)
+		disposition, done := d.readoptSessionShimAttempt(ctx, registry, cfg, id, lost, hello, attempt, policy.Attempts)
 		if done {
 			if disposition == readoptionComposingReleased {
 				// The composing layer let go inside the bounded run: the
@@ -227,12 +375,12 @@ func (d *Daemon) readoptSessionShimWithinFixedAttempts(
 			return disposition
 		}
 	}
-	if allowHold && d.shims.recoveryCtx.Err() == nil &&
+	if allowHold && ctx.Err() == nil &&
 		sessionShimIncarnationStillLive(registry, id, hello.ShimID, hello.ProcessEpoch) &&
-		d.sessionShimReadoptionHeldPastWindow(d.shims.recoveryCtx, cfg, id) {
+		d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id) {
 		slog.Warn("session shim: bounded re-adoption attempts spent with the shim still observable and held; holding past the budget",
 			"session", id.String(), "attempts", policy.Attempts)
-		return d.holdFixedAttemptsPastBudget(registry, cfg, policy, id, lost, hello, policy.Attempts+1)
+		return d.holdFixedAttemptsPastBudget(ctx, registry, cfg, policy, id, lost, hello, policy.Attempts+1)
 	}
 	return readoptionAttemptsSpent
 }
@@ -255,7 +403,11 @@ func (d *Daemon) readoptSessionShimWithinFixedAttempts(
 // and every paced keepalive tick, so the instant the composing layer lets go
 // (a stop was requested, a duration quota ran out) the window ends the
 // ordinary way, through sessionShimWindowExhausted and the withdrawal.
+//
+// paced makes the first attempt wait one backoff too, counted from the end of
+// the re-adoption that installed the lost entry when that is still running.
 func (d *Daemon) readoptSessionShimWithinLivenessWindow(
+	ctx context.Context,
 	registry *sessionshim.Registry,
 	cfg SessionShimConfig,
 	policy SessionShimReadoptionPolicy,
@@ -263,11 +415,12 @@ func (d *Daemon) readoptSessionShimWithinLivenessWindow(
 	lost adoptedShim,
 	hello shimwire.Hello,
 	reentered bool,
+	paced bool,
 ) sessionShimReadoptionDisposition {
 	deadline := d.shimNow().Add(policy.Window)
 	var pastWindow atomic.Bool
 	pastWindow.Store(reentered)
-	stopKeepalive := d.startSessionShimOrphanKeepaliveWhile(registry, cfg, id, hello, func(ctx context.Context) bool {
+	stopKeepalive := d.startSessionShimOrphanKeepaliveWhile(ctx, registry, cfg, id, hello, func(ctx context.Context) bool {
 		if pastWindow.Load() {
 			return d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id)
 		}
@@ -277,22 +430,25 @@ func (d *Daemon) readoptSessionShimWithinLivenessWindow(
 	// windowEnded is the ONE place a window's end is decided: continue in place
 	// when the lineage is held past it, otherwise the exhaustion outcome.
 	windowEnded := func() (sessionShimReadoptionDisposition, bool) {
-		if d.shims.recoveryCtx.Err() != nil {
+		if ctx.Err() != nil {
 			return readoptionShutdown, true
 		}
 		if sessionShimIncarnationStillLive(registry, id, hello.ShimID, hello.ProcessEpoch) &&
-			d.sessionShimReadoptionHeldPastWindow(d.shims.recoveryCtx, cfg, id) {
+			d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id) {
 			slog.Warn("session shim: the re-adoption window ended with the shim still observable; the composing layer holds the lineage past the window, continuing",
 				"session", id.String(), "deadline", deadline)
 			pastWindow.Store(true)
 			deadline = d.shimNow().Add(policy.Window)
 			return readoptionRefused, false
 		}
-		return d.sessionShimWindowExhausted(registry, cfg, id, hello, deadline), true
+		return d.sessionShimWindowExhausted(ctx, registry, cfg, id, hello, deadline), true
+	}
+	if paced && !d.awaitSessionShimReadoptionEnd(ctx, lost.readoption) {
+		return readoptionShutdown
 	}
 	backoff := policy.Backoff
 	for attempt := 1; ; attempt++ {
-		if attempt > 1 || reentered {
+		if attempt > 1 || paced {
 			remaining := deadline.Sub(d.shimNow())
 			if remaining <= 0 || backoff >= remaining {
 				// Either the window is over, or the next attempt could not
@@ -305,7 +461,7 @@ func (d *Daemon) readoptSessionShimWithinLivenessWindow(
 					return disposition
 				}
 			}
-			if !d.sleepSessionShimWindowBackoff(backoff) {
+			if !d.sleepSessionShimWindowBackoff(ctx, backoff) {
 				return readoptionShutdown
 			}
 			if backoff *= 2; backoff > policy.BackoffCap {
@@ -317,13 +473,13 @@ func (d *Daemon) readoptSessionShimWithinLivenessWindow(
 				return disposition
 			}
 		}
-		if pastWindow.Load() && !d.sessionShimReadoptionHeldPastWindow(d.shims.recoveryCtx, cfg, id) {
+		if pastWindow.Load() && !d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id) {
 			// The window this attempt would run in exists only because the
 			// composing layer held the lineage past the last one, and it no
 			// longer does. That is this window ending.
-			return d.sessionShimWindowExhausted(registry, cfg, id, hello, deadline)
+			return d.sessionShimWindowExhausted(ctx, registry, cfg, id, hello, deadline)
 		}
-		disposition, done := d.readoptSessionShimAttempt(registry, cfg, id, lost, hello, attempt, 0)
+		disposition, done := d.readoptSessionShimAttempt(ctx, registry, cfg, id, lost, hello, attempt, 0)
 		if done {
 			if disposition == readoptionComposingReleased {
 				// The composing layer let go inside the window: the
@@ -340,6 +496,7 @@ func (d *Daemon) readoptSessionShimWithinLivenessWindow(
 // reporting whether the pass is over. Both modes share it so neither can come
 // to gate liveness differently from the other.
 func (d *Daemon) readoptSessionShimAttempt(
+	ctx context.Context,
 	registry *sessionshim.Registry,
 	cfg SessionShimConfig,
 	id sessionshim.Identity,
@@ -354,15 +511,21 @@ func (d *Daemon) readoptSessionShimAttempt(
 	if hook != nil && lost.carrierTransportLoss != nil {
 		hook()
 	}
+	// Waits out a rebind of the same controller, which may leave nothing to do.
+	claim, waited := d.awaitSessionShimRecoveryClaim(ctx, id, lost.controller)
+	if claim == nil {
+		return readoptionShutdown, true
+	}
+	defer d.releaseSessionShimRecoveryClaim(id, claim)
 	// This is the admission fence shared with Stop. A child of the lifetime
 	// context is cancelled synchronously, including when Stop wins immediately
 	// after admission; no scheduled channel watcher grants permission to start.
 	d.lifecycleMu.Lock()
-	if d.stopGen != nil || d.shims.recoveryCtx.Err() != nil {
+	if d.stopGen != nil || ctx.Err() != nil {
 		d.lifecycleMu.Unlock()
 		return readoptionShutdown, true
 	}
-	attemptCtx, cancel := context.WithCancel(d.shims.recoveryCtx)
+	attemptCtx, cancel := context.WithCancel(ctx)
 	d.lifecycleMu.Unlock()
 	defer cancel()
 	if !sessionShimIncarnationStillLive(registry, id, hello.ShimID, hello.ProcessEpoch) {
@@ -382,21 +545,31 @@ func (d *Daemon) readoptSessionShimAttempt(
 		// vanished answer on the same attempt.
 		slog.Warn("session shim: the composing layer no longer holds this lineage; stopping re-adoption",
 			"session", id.String(), "attempt", attempt)
-		if d.shims.recoveryCtx.Err() != nil {
+		if ctx.Err() != nil {
 			return readoptionShutdown, true
 		}
 		return readoptionComposingReleased, true
 	}
-	if d.shims.recoveryCtx.Err() != nil {
+	if ctx.Err() != nil {
 		return readoptionShutdown, true
 	}
+	if waited {
+		d.returnSessionShimRebindTime(attemptCtx, registry, cfg, id, lost)
+	}
 	err := d.readoptSessionShimOnce(attemptCtx, registry, cfg, id, lost, hello, d.shimNow().UnixNano())
-	if d.shims.recoveryCtx.Err() != nil {
+	if ctx.Err() != nil {
 		return readoptionShutdown, true
 	}
 	if err == nil {
 		slog.Info("session shim: re-adopted a live shim after controller loss",
 			"session", id.String(), "attempt", attempt)
+		return readoptionSucceeded, true
+	}
+	if errors.Is(err, errSessionShimReadoptionNotActivated) {
+		// This pass's lost controller has been replaced, so it has nothing left
+		// to retry: the replacement's own consumer re-adopts, paced from here.
+		slog.Error("session shim: a committed re-adoption could not be activated; its replacement controller takes over the repair",
+			"session", id.String(), "attempt", attempt, "error", err)
 		return readoptionSucceeded, true
 	}
 	var recorded *SessionShimAdoptionEvidenceRecorded
@@ -483,13 +656,14 @@ func callReadoptionHeldPastWindow(ctx context.Context, held func(context.Context
 // "fires exactly once per exhausted window" a property of the code shape rather
 // than of a flag every exit has to remember to set.
 func (d *Daemon) sessionShimWindowExhausted(
+	ctx context.Context,
 	registry *sessionshim.Registry,
 	cfg SessionShimConfig,
 	id sessionshim.Identity,
 	hello shimwire.Hello,
 	deadline time.Time,
 ) sessionShimReadoptionDisposition {
-	if d.shims.recoveryCtx.Err() != nil {
+	if ctx.Err() != nil {
 		return readoptionShutdown
 	}
 	if !sessionShimIncarnationStillLive(registry, id, hello.ShimID, hello.ProcessEpoch) {
@@ -498,11 +672,11 @@ func (d *Daemon) sessionShimWindowExhausted(
 	slog.Warn("session shim: the re-adoption window ended with the shim still observable",
 		"session", id.String(), "deadline", deadline)
 	if cfg.OnReadoptionWindowExhausted != nil {
-		ctx, cancel := context.WithTimeout(d.shims.recoveryCtx, cfg.callbackTimeout())
+		ctx, cancel := context.WithTimeout(ctx, cfg.callbackTimeout())
 		cfg.OnReadoptionWindowExhausted(ctx, id)
 		cancel()
 	}
-	if d.shims.recoveryCtx.Err() != nil {
+	if ctx.Err() != nil {
 		return readoptionShutdown
 	}
 	return readoptionWindowExhausted
@@ -533,8 +707,8 @@ func isSessionShimDecisiveRelease(err error) bool {
 // credential expiry ends the hold. The keepalive is gated on the same held-
 // past-window conjunction as a continued window, so the moment the composing
 // layer lets go the extensions stop at once and the lineage is withdrawn.
-func (d *Daemon) holdFixedAttemptsPastBudget(registry *sessionshim.Registry, cfg SessionShimConfig, policy SessionShimReadoptionPolicy, id sessionshim.Identity, lost adoptedShim, hello shimwire.Hello, firstAttempt int) sessionShimReadoptionDisposition {
-	stopKeepalive := d.startSessionShimOrphanKeepaliveWhile(registry, cfg, id, hello, func(ctx context.Context) bool {
+func (d *Daemon) holdFixedAttemptsPastBudget(ctx context.Context, registry *sessionshim.Registry, cfg SessionShimConfig, policy SessionShimReadoptionPolicy, id sessionshim.Identity, lost adoptedShim, hello shimwire.Hello, firstAttempt int) sessionShimReadoptionDisposition {
+	stopKeepalive := d.startSessionShimOrphanKeepaliveWhile(ctx, registry, cfg, id, hello, func(ctx context.Context) bool {
 		return d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id)
 	})
 	defer stopKeepalive()
@@ -547,65 +721,71 @@ func (d *Daemon) holdFixedAttemptsPastBudget(registry *sessionshim.Registry, cfg
 		backoff = backoffCap
 	}
 	for attempt := firstAttempt; ; attempt++ {
-		if attempt > firstAttempt {
-			if !d.sleepSessionShimWindowBackoff(backoff) {
-				return readoptionShutdown
-			}
-			if backoff *= 2; backoff > backoffCap {
-				backoff = backoffCap
-			}
+		// The first attempt past the budget waits as well: it follows the last
+		// budgeted one, and a spent budget is no reason to publish back to back.
+		if !d.sleepSessionShimWindowBackoff(ctx, backoff) {
+			return readoptionShutdown
 		}
-		disposition, done := d.readoptSessionShimAttempt(registry, cfg, id, lost, hello, attempt, 0)
+		if backoff *= 2; backoff > backoffCap {
+			backoff = backoffCap
+		}
+		if !d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id) {
+			// Released during the wait: publishing now would re-adopt a
+			// session nobody holds.
+			return d.sessionShimHoldReleased(ctx, registry, id, hello)
+		}
+		disposition, done := d.readoptSessionShimAttempt(ctx, registry, cfg, id, lost, hello, attempt, 0)
 		if done {
 			if disposition == readoptionComposingReleased {
 				// The attempt carries its own reason: the composing layer
-				// let go. While the shim stays observable that is the
-				// hold ending under the ordinary bound outcome, so it
-				// reports the spent budget, the way the bounded run
-				// would. A decisive released answer, an expired
-				// credential, recorded conflicting evidence, or a
-				// vanished shim keeps its own LineageGone whatever a
-				// predicate re-asked afterwards would say.
-				if sessionShimIncarnationStillLive(registry, id, hello.ShimID, hello.ProcessEpoch) {
-					return readoptionAttemptsSpent
-				}
-				return readoptionLineageGone
+				// let go. A decisive released answer, an expired credential,
+				// recorded conflicting evidence, or a vanished shim keeps its
+				// own LineageGone whatever a predicate re-asked afterwards
+				// would say.
+				return d.sessionShimHoldReleased(ctx, registry, id, hello)
 			}
 			return disposition
 		}
-		if !d.sessionShimReadoptionHeldPastWindow(d.shims.recoveryCtx, cfg, id) {
-			// Only the hold ended; the shim is still there. Withdrawing it
-			// under the dead-shim detail would tell the operator a carrier
-			// that never came back was a harness that died, so the hold
-			// ends the way the bounded budget would: the spent-budget
-			// outcome. A shim that vanished with the hold still withdraws
-			// as LineageGone.
-			if sessionShimIncarnationStillLive(registry, id, hello.ShimID, hello.ProcessEpoch) {
-				return readoptionAttemptsSpent
-			}
-			return readoptionLineageGone
+		if !d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id) {
+			return d.sessionShimHoldReleased(ctx, registry, id, hello)
 		}
 	}
 }
 
+// sessionShimHoldReleased is the outcome of a fixed-attempt hold the composing
+// layer let go. Only the hold ended: while the shim is still there, withdrawing
+// it under the dead-shim detail would tell the operator a carrier that never
+// came back was a harness that died, so the hold ends the way the bounded budget
+// would, as spent. A shim that vanished with the hold still withdraws as
+// LineageGone.
+func (d *Daemon) sessionShimHoldReleased(ctx context.Context, registry *sessionshim.Registry, id sessionshim.Identity, hello shimwire.Hello) sessionShimReadoptionDisposition {
+	if ctx.Err() != nil {
+		return readoptionShutdown
+	}
+	if sessionShimIncarnationStillLive(registry, id, hello.ShimID, hello.ProcessEpoch) {
+		return readoptionAttemptsSpent
+	}
+	return readoptionLineageGone
+}
+
 // sleepSessionShimRecoveryBackoff uses the fixed policy clock and recovery lifetime.
-func (d *Daemon) sleepSessionShimRecoveryBackoff(backoff time.Duration) bool {
+func (d *Daemon) sleepSessionShimRecoveryBackoff(ctx context.Context, backoff time.Duration) bool {
 	timer := time.NewTimer(backoff)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
-		return d.shims.recoveryCtx.Err() == nil
-	case <-d.shims.recoveryCtx.Done():
+		return ctx.Err() == nil
+	case <-ctx.Done():
 		return false
 	}
 }
 
 // sleepSessionShimWindowBackoff uses the injectable window clock and recovery lifetime.
-func (d *Daemon) sleepSessionShimWindowBackoff(backoff time.Duration) bool {
+func (d *Daemon) sleepSessionShimWindowBackoff(ctx context.Context, backoff time.Duration) bool {
 	select {
 	case <-d.shimAfter(backoff):
 		return true
-	case <-d.shims.recoveryCtx.Done():
+	case <-ctx.Done():
 		return false
 	}
 }
@@ -643,7 +823,7 @@ func (d *Daemon) startSessionShimOrphanKeepalive(
 	id sessionshim.Identity,
 	hello shimwire.Hello,
 ) func() {
-	return d.startSessionShimOrphanKeepaliveWhile(registry, cfg, id, hello, func(ctx context.Context) bool {
+	return d.startSessionShimOrphanKeepaliveWhile(d.shims.recoveryCtx, registry, cfg, id, hello, func(ctx context.Context) bool {
 		return d.sessionShimLineageHeldContext(ctx, cfg, id)
 	})
 }
@@ -652,6 +832,7 @@ func (d *Daemon) startSessionShimOrphanKeepalive(
 // the paced-tick predicate supplied by the window: LineageLive alone inside the
 // window, and the held-past-window conjunction once it has been continued.
 func (d *Daemon) startSessionShimOrphanKeepaliveWhile(
+	ctx context.Context,
 	registry *sessionshim.Registry,
 	cfg SessionShimConfig,
 	id sessionshim.Identity,
@@ -682,7 +863,7 @@ func (d *Daemon) startSessionShimOrphanKeepaliveWhile(
 		retry := min(sessionShimKeepaliveRetryInterval, interval)
 		paced := true
 		for {
-			if d.shims.recoveryCtx.Err() != nil {
+			if ctx.Err() != nil {
 				return
 			}
 			if paced {
@@ -692,7 +873,7 @@ func (d *Daemon) startSessionShimOrphanKeepaliveWhile(
 				// millisecond-scale fallback comes to drive a network call at
 				// the same rate. A fast probe cannot extend anything the paced
 				// tick before it was not already allowed to extend.
-				if !held(d.shims.recoveryCtx) {
+				if !held(ctx) {
 					// The composing layer let this lineage go. Stop extending
 					// at once: from here the shim's own deadline governs,
 					// unextended, which is what keeps the §D8 inequality true.
@@ -735,7 +916,7 @@ func (d *Daemon) startSessionShimOrphanKeepaliveWhile(
 			case <-d.shimKeepaliveAfter(wait):
 			case <-stop:
 				return
-			case <-d.shims.recoveryCtx.Done():
+			case <-ctx.Done():
 				return
 			}
 		}
@@ -854,13 +1035,42 @@ func (d *Daemon) readoptSessionShimOnce(
 	lostHello shimwire.Hello,
 	readoptedAtUnixNano int64,
 ) error {
-	ctx, cancel := context.WithTimeout(ctx, cfg.readoptionAttemptTimeout())
+	// Registered first of all so it runs last: the run has ended only once
+	// nothing below can still publish or call the embedder.
+	run := &sessionShimReadoptionRun{
+		automatic: readoptedAtUnixNano != lost.readoptedAtUnixNano, done: make(chan struct{}),
+	}
+	defer run.finish()
+	attemptCtx := ctx
+	attemptEnds := time.Now().Add(cfg.readoptionAttemptTimeout())
+	reserve := cfg.abandonedPreparationReserve()
+	ctx, cancel := context.WithDeadline(attemptCtx, attemptEnds.Add(-reserve))
 	defer cancel()
 	opts, preparations, err := d.sessionShimAdoptOptions(registry, cfg)
 	if err != nil {
 		return err
 	}
 	opts.Filter = func(candidate sessionshim.Identity) bool { return candidate == id }
+	preparations.readoption = true
+	adoptionAttempted, adoptionCommitted := false, false
+	// Registered before the publication so it runs after it: once the barrier is
+	// released and before the caller can start another attempt.
+	defer func() {
+		if adoptionCommitted {
+			return
+		}
+		abandoned := abandonedSessionShimPreparation(preparations.inputs[id], preparations.prepared[id])
+		abandoned.AdoptionAttempted = adoptionAttempted
+		// The hook runs inside the attempt's own bound, on the time reserved for
+		// it: between fixed attempts nothing extends the shim's orphan deadline.
+		// Work that overran its context still leaves the hook its reserve.
+		if floor := time.Now().Add(reserve); attemptEnds.Before(floor) {
+			attemptEnds = floor
+		}
+		hookCtx, cancelHook := context.WithDeadline(context.WithoutCancel(attemptCtx), attemptEnds)
+		defer cancelHook()
+		d.notifySessionShimPreparationAbandoned(hookCtx, abandoned)
+	}()
 	result, err := sessionshim.Adopt(ctx, opts)
 	if err != nil {
 		return fmt.Errorf("session shim: re-adopt: %w", err)
@@ -897,6 +1107,7 @@ func (d *Daemon) readoptSessionShimOnce(
 	serializedPublication := cfg.OnAdoptionPublished != nil
 	publicationSucceeded := !serializedPublication
 	publicationCommitted := false
+	activationFailed := false
 	ringPostActivationHeartbeat := false
 	ringCorrectingHeartbeat := false
 	defer func() {
@@ -912,7 +1123,7 @@ func (d *Daemon) readoptSessionShimOnce(
 	}()
 	if serializedPublication {
 		d.shims.publicationMu.Lock()
-		if d.shims.dynamicPublicationFailed {
+		if d.sessionShimReadoptionPublicationRefused() {
 			d.shims.publicationMu.Unlock()
 			evidence.SnapshotProxy.deactivate()
 			gate.finish(false)
@@ -923,7 +1134,7 @@ func (d *Daemon) readoptSessionShimOnce(
 		defer func() {
 			if !publicationSucceeded {
 				if publicationCommitted {
-					d.shims.dynamicPublicationFailed = true
+					d.latchSessionShimPublicationFailure(activationFailed)
 					d.restoreSessionShimHeartbeatLane(checkpoint)
 				} else {
 					d.rollbackSessionShimPublication(checkpoint)
@@ -945,6 +1156,7 @@ func (d *Daemon) readoptSessionShimOnce(
 		d.shims.carrierActivationComplete = false
 		d.shims.mu.Unlock()
 	}
+	adoptionAttempted = true
 	receipt, err := d.completeSessionShimAdoption(ctx, evidence, preparation)
 	evidence.SnapshotProxy.deactivate()
 	if err != nil {
@@ -953,6 +1165,7 @@ func (d *Daemon) readoptSessionShimOnce(
 		_ = ctrl.Close()
 		return fmt.Errorf("session shim: durable re-adoption: %w", err)
 	}
+	adoptionCommitted = true
 	evidence.SnapshotProxy = nil
 	readopted := adoptedShim{
 		controller:          ctrl,
@@ -964,6 +1177,7 @@ func (d *Daemon) readoptSessionShimOnce(
 		adoptionReceipt:     cloneSessionShimAdoptionReceipt(receipt),
 		consumedRecovery:    newSessionShimConsumedRecovery(preparation, receipt),
 		readoptedAtUnixNano: readoptedAtUnixNano,
+		readoption:          run,
 		// The re-adoption ran the whole publication pipeline, so the carrier
 		// binding holds again. The loss instant is carried forward: it is the
 		// answer to "when was this lineage last unbound", and a re-adoption is
@@ -996,10 +1210,21 @@ func (d *Daemon) readoptSessionShimOnce(
 	}
 	publicationCommitted = true
 	if err := d.updateSessionShimAdoptionRevision(id.OrgID, batchReceipt.AdoptionRevision, heartbeatBarrier); err != nil {
+		// The batch is committed and this entry is what the receiver holds, so
+		// it stays installed, exactly as after a failed activation: unbound, and
+		// owned by its own consumer, whose release re-adopts it. That repair
+		// retains a newer revision before it activates, or fails the same way.
+		if serializedPublication {
+			activationFailed = d.noteFailedSessionShimActivation(id, ctrl)
+		}
+		unbound := d.loseSessionShimCarrier(id, ctrl, err)
 		d.failPendingSessionShimActivations()
-		gate.finish(false)
 		_ = ctrl.Close()
-		return fmt.Errorf("session shim: retain re-adoption revision: %w", err)
+		gate.finish(true)
+		if unbound {
+			d.raiseSessionShimCarrierBindLost(cfg, id)
+		}
+		return fmt.Errorf("session shim: retain re-adoption revision: %w: %w", errSessionShimReadoptionNotActivated, err)
 	}
 	d.shims.mu.Lock()
 	if len(batchReceipt.DurableCorrelation) > 0 {
@@ -1015,6 +1240,9 @@ func (d *Daemon) readoptSessionShimOnce(
 			// claim and the visible capacity, withhold further claims.
 			slog.Error("session shim: post-publication carrier activation failed after re-adoption",
 				"session", id.String(), "error", activationErr)
+			// Recorded here, not left to the consumer: a sibling already queued
+			// on the publication barrier must see the failure classified.
+			activationFailed = d.noteFailedSessionShimActivation(id, ctrl)
 			d.failPendingSessionShimActivations()
 			_ = ctrl.Close()
 			// This is the exact state RebindAdoptedSessionShim exists to
@@ -1039,6 +1267,48 @@ func (d *Daemon) readoptSessionShimOnce(
 		d.ringSessionShimHeartbeatDetached()
 	}
 	return nil
+}
+
+// sessionShimActivationUnresolved reports whether this exact incarnation's last
+// committed activation failed and nothing has resolved it since.
+func (d *Daemon) sessionShimActivationUnresolved(id sessionshim.Identity, hello shimwire.Hello) bool {
+	d.shims.mu.RLock()
+	defer d.shims.mu.RUnlock()
+	_, failed := d.shims.failedActivations[shimIncarnation{
+		identity: id, shimID: hello.ShimID, processEpoch: hello.ProcessEpoch,
+	}]
+	return failed
+}
+
+// abandonedSessionShimPreparation describes an answered preparation for
+// OnAdoptionPreparationAbandoned.
+func abandonedSessionShimPreparation(
+	input sessionshim.AdoptionPreparation,
+	prepared SessionShimAdoptionPreparationResult,
+) SessionShimAbandonedPreparation {
+	abandoned := SessionShimAbandonedPreparation{
+		Identity: input.Identity, ShimID: input.ShimID, ProcessEpoch: input.ProcessEpoch, State: prepared.State,
+	}
+	if raw, ok := prepared.PreparedAdoption.Extensions.Get(shimwire.ExtCarrierEpoch); ok {
+		if epoch, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			abandoned.CarrierEpoch = epoch
+		}
+	}
+	return abandoned
+}
+
+// notifySessionShimPreparationAbandoned tells the embedder a preparation it
+// answered will not be used. A zero State means nothing was ever answered. The
+// hook is bounded by ctx and by CallbackTimeout, whichever ends first, so a
+// caller whose own context may be what ended the attempt passes another one.
+func (d *Daemon) notifySessionShimPreparationAbandoned(ctx context.Context, abandoned SessionShimAbandonedPreparation) {
+	hook := d.sessionShimConfig().OnAdoptionPreparationAbandoned
+	if hook == nil || abandoned.State == "" {
+		return
+	}
+	hookCtx, cancel := d.sessionShimCallbackContext(ctx)
+	defer cancel()
+	hook(hookCtx, abandoned)
 }
 
 // installReadoptedSessionShim swaps the re-adopted controller in for the lost

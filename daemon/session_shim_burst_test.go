@@ -645,6 +645,19 @@ func TestDropBoundReadoptsAndNeverPublishesSocketUnreachable(t *testing.T) {
 		}
 	}()
 
+	entry, err := daemon.adoptedShimEntry(id.OrgID, id.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entry.controller.Done():
+	case <-time.After(60 * time.Second):
+		t.Fatal("the stalled consumer never cost the session its controller")
+	}
+	if holding.Load() && reportedBound(t, daemon, id) {
+		t.Fatal("the dropped controller is still reported as a bound carrier while its consumer is stalled")
+	}
+
 	waitFor(t, 180*time.Second, "the drop bound to run the re-adoption path out", func() bool {
 		return len(daemon.QuarantinedSessions()) == 1
 	})

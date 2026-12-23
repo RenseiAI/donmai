@@ -539,7 +539,19 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 	var (
 		prepared       SessionShimAdoptionPreparationResult
 		preparedHostID string
+		preparedInput  sessionshim.AdoptionPreparation
 	)
+	adoptionAttempted, adoptionCommitted := false, false
+	// Registered before the publication barrier so it runs after its release.
+	defer func() {
+		if adoptionCommitted {
+			return
+		}
+		abandoned := abandonedSessionShimPreparation(preparedInput, prepared)
+		abandoned.AdoptionAttempted = adoptionAttempted
+		// The launch's own deadline is often what ended it.
+		d.notifySessionShimPreparationAbandoned(context.WithoutCancel(ctx), abandoned)
+	}()
 	baseControllerOpts := d.sessionShimLaunchControllerOptions(cfg, workarea, layout.Root.String())
 	if rec.Workload == sessionshim.WorkloadHeadless {
 		baseControllerOpts.Workload = sessionshim.WorkloadHeadless
@@ -564,6 +576,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 				}
 				preparedHostID = hostID
 				prepared = resolved
+				preparedInput = evidence
 				return resolved.PreparedAdoption, nil
 			}
 			return opts
@@ -665,6 +678,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 	serializedPublication := cfg.OnAdoptionPublished != nil
 	publicationSucceeded := !serializedPublication
 	publicationCommitted := false
+	activationFailed := false
 	if serializedPublication {
 		d.shims.publicationMu.Lock()
 		if d.shims.dynamicPublicationFailed {
@@ -684,7 +698,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 					// before — but the heartbeat lane is restored: a beat that
 					// attests the committed truth is the only channel through
 					// which this divergence can ever be repaired.
-					d.shims.dynamicPublicationFailed = true
+					d.latchSessionShimPublicationFailure(activationFailed)
 					d.restoreSessionShimHeartbeatLane(checkpoint)
 				} else {
 					// Nothing durable advanced: restore the last-committed
@@ -711,6 +725,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 		d.shims.carrierActivationComplete = false
 		d.shims.mu.Unlock()
 	}
+	adoptionAttempted = true
 	receipt, err := d.completeSessionShimAdoption(pubCtx, evidence, prepared)
 	evidence.SnapshotProxy.deactivate()
 	if err != nil {
@@ -719,6 +734,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 		_ = ctrl.Close()
 		return nil, fmt.Errorf("session shim: durable adoption %s: %w", id, err)
 	}
+	adoptionCommitted = true
 	// SnapshotProxy exists only for the synchronous carrier takeover callback.
 	// Published daemon state uses the stable lookup APIs instead.
 	evidence.SnapshotProxy = nil
@@ -786,6 +802,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 			// launch failure here would invite a duplicate session.
 			slog.Error("session shim: post-publication carrier activation failed",
 				"session", id.String(), "error", activationErr)
+			activationFailed = d.noteFailedSessionShimActivation(id, ctrl)
 			d.failPendingSessionShimActivations()
 			_ = ctrl.Close()
 			return &handle, nil
@@ -3696,21 +3713,36 @@ func (d *Daemon) releaseShimIfLive(id sessionshim.Identity, ctrl *sessionshim.Co
 		return
 	}
 	d.shims.mu.RLock()
+	if running := d.shims.recoveryClaims[id]; running != nil && ctrl != nil && running.lost == ctrl {
+		// A rebind owns this controller's recovery. The shim closes the old
+		// connection as soon as it accepts the new generation, so this end may
+		// be the rebind's own doing; if the rebind fails, this release is still
+		// owed.
+		d.shims.wg.Add(1)
+		d.shims.mu.RUnlock()
+		go d.releaseShimAfterRebind(id, ctrl, cause, running)
+		return
+	}
 	entry, ok := d.shims.adopted[id]
 	if ok && ctrl != nil && entry.controller != ctrl {
 		// A replacement controller already owns this identity. A consumer whose
 		// own connection ended must never evict the live one.
 		ok = false
 	}
-	if ok && ctrl != nil && entry.controller == ctrl && entry.rebinding {
-		// sessionshim.Adopt commits the new generation and closes this old
-		// controller before the daemon installs its replacement. The old
-		// consumer's EOF belongs to the active rebind claim, not to a dead
-		// harness; the rebind pipeline will settle the adopted entry.
-		ok = false
+	if ok && ctrl != nil && cause == shimStreamEnded && !entry.terminal && entry.rebindFailed && ctrl.StreamEndCause() == nil {
+		cause = shimStreamCarrierLost
 	}
 	if ok && ctrl != nil && entry.controller == ctrl && !entry.terminal && entry.carrierTransportLoss != nil && ctrl.StreamEndCause() == nil {
 		cause = shimStreamCarrierLost
+	}
+	if ok && ctrl != nil && !entry.terminal && ctrl.StreamEndCause() == nil {
+		if _, failed := d.shims.failedActivations[shimIncarnationFor(entry.adoption)]; failed {
+			// This daemon closed the stream itself after the activation failed. A
+			// consumer parked on a staged Snapshot reports that on its own; one
+			// with nothing staged, as after a consumed-candidate recovery, only
+			// sees the stream end and would condemn a reachable shim.
+			cause = shimStreamCarrierLost
+		}
 	}
 	d.shims.mu.RUnlock()
 	if !ok {
@@ -3780,13 +3812,21 @@ func (d *Daemon) releaseShimIfLive(id sessionshim.Identity, ctrl *sessionshim.Co
 	// re-adoption runs is what lets an embedder see the state DURING the
 	// window, which is the only time the observation is worth anything.
 	cfg := d.sessionShimConfig()
-	// ONLY a carrier loss loses the carrier bind. On the ambiguity path the
-	// carrier never refused anything — it was slow — so the binding is not gone
-	// and raising bind-lost would hand the composing layer a fact that did not
-	// happen, on the exact path whose whole point is not to assert what it
-	// cannot observe.
-	if cause == shimStreamCarrierLost && d.noteSessionShimCarrierBindLost(id, ctrl) {
-		d.raiseSessionShimCarrierBindLost(cfg, id)
+	// The recorded state changes for EVERY ending, because the connection the
+	// binding was made on is closed. Only a carrier loss raises the
+	// notification: on the ambiguity path the carrier never refused anything —
+	// it was slow — and raising bind-lost would hand the composing layer a
+	// fact that did not happen, on the exact path whose whole point is not to
+	// assert what it cannot observe.
+	if d.noteSessionShimCarrierBindLost(id, ctrl) {
+		// The re-adoption below restores and copies this entry, so it must
+		// carry the loss just recorded.
+		if current, err := d.adoptedShimEntry(id.OrgID, id.SessionID); err == nil && current.controller == entry.controller {
+			entry = current
+		}
+		if cause == shimStreamCarrierLost {
+			d.raiseSessionShimCarrierBindLost(cfg, id)
+		}
 	}
 	if cause == shimStreamCarrierLostPlatform {
 		slog.Warn("session shim: carrier-lost-platform; re-adopting without spending the quarantine window", "session", id.String())
@@ -3798,7 +3838,8 @@ func (d *Daemon) releaseShimIfLive(id sessionshim.Identity, ctrl *sessionshim.Co
 	switch readopt(id, entry, attemptBudget) {
 	case readoptionShutdown:
 		// Intentional drain cancellation is not evidence of a dead socket.
-		// Final release owns the adopted map and controller disposal.
+		// Final release owns the adopted map and controller disposal, or a
+		// rebind has replaced this controller and its consumer owns the session.
 		return
 	case readoptionSucceeded:
 		// The streak counts CONSECUTIVE endings that never recovered. A
@@ -3858,6 +3899,13 @@ func (d *Daemon) quarantineLostSessionShim(
 	if hook != nil {
 		hook()
 	}
+	// A rebind in flight settles first: it either replaces this controller, or
+	// fails and leaves the withdrawal to go ahead with no rebind half-way.
+	claim, _ := d.awaitSessionShimRecoveryClaim(d.shims.recoveryCtx, id, entry.controller)
+	if claim == nil {
+		return
+	}
+	defer d.releaseSessionShimRecoveryClaim(id, claim)
 	// Quarantine and Stop share one admission boundary. An outcome computed
 	// before Stop is not permission to mutate after Stop has won; publication
 	// for a quarantine already admitted may finish outside both locks.
@@ -3909,6 +3957,7 @@ func (d *Daemon) quarantineLostSessionShim(
 		q.ControllerGeneration = uint64(entry.controller.Generation())
 		d.upsertShimQuarantineLocked(q)
 	}
+	d.releaseSessionShimRecoveryClaimLocked(id, claim)
 	d.shims.mu.Unlock()
 	d.lifecycleMu.Unlock()
 	if ok {
