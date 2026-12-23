@@ -303,6 +303,77 @@ func TestStopFitsTheCallersDeadline(t *testing.T) {
 	}
 }
 
+// TestSecondStopShortensTheFirst pins that a stop which waits for sessions keeps
+// the earlier deadline of a second caller, and that both get its result.
+func TestSecondStopShortensTheFirst(t *testing.T) {
+	final := filepath.Join(t.TempDir(), "final")
+	script := fmt.Sprintf(`trap 'sleep 1; printf done > %q; exit 0' TERM; : > "$1"; while :; do sleep 0.05; done`, final)
+	d, pid := stopTestDaemon(t, script, stopWindow{wait: stopHangGuard, grace: 6 * time.Second, reap: time.Second, rest: time.Second})
+	server := NewServer(d)
+	first := make(chan error, 1)
+	go func() { first <- server.StopDaemon(time.Time{}) }()
+	waitStop(t, "the first stop to wait for sessions", func() bool {
+		d.stopCallers.mu.Lock()
+		defer d.stopCallers.mu.Unlock()
+		return d.stopCallers.joined != nil
+	})
+	deadline := time.Now().Add(12 * time.Second)
+	if err := server.StopDaemon(deadline); err != nil {
+		t.Errorf("second StopDaemon: %v", err)
+	}
+	if time.Now().After(deadline) {
+		t.Error("the stop missed the deadline of its second caller")
+	}
+	if err := <-first; err != nil {
+		t.Errorf("first StopDaemon: %v", err)
+	}
+	if raw, err := os.ReadFile(final); err != nil || string(raw) != "done" { //nolint:gosec // G304: a path in t.TempDir().
+		t.Errorf("final state = %q, %v; want it written before the stop ended", raw, err)
+	}
+	if !groupGone(pid) {
+		t.Error("the session outlived the stop")
+	}
+}
+
+// TestStopCallersKeepTheEarliestDeadline covers who counts.
+func TestStopCallersKeepTheEarliestDeadline(t *testing.T) {
+	t.Parallel()
+	var c stopCallers
+	start := time.Now()
+	in := func(d time.Duration) context.Context {
+		ctx, cancel := context.WithDeadline(context.Background(), start.Add(d))
+		t.Cleanup(cancel)
+		return ctx
+	}
+	check := func(what string, want time.Duration) {
+		t.Helper()
+		ctx, cancel, _ := c.within(context.Background())
+		defer cancel()
+		end, ok := ctx.Deadline()
+		if ok != (want != 0) || (ok && !end.Equal(start.Add(want))) {
+			t.Errorf("%s: deadline %s after the start (set: %v), want %s", what, end.Sub(start), ok, want)
+		}
+	}
+	c.join(context.Background())
+	check("no deadline", 0)
+	c.join(in(3 * time.Hour))
+	leave := c.join(in(time.Hour))
+	c.join(in(2 * time.Hour))
+	check("three callers", time.Hour)
+	c.join(in(-time.Hour))
+	check("a caller whose time is over", time.Hour)
+	leave()
+	check("the earliest has left", 2*time.Hour)
+
+	_, _, joined := c.within(context.Background())
+	c.join(in(time.Hour))
+	select {
+	case <-joined:
+	default:
+		t.Error("a stop that waits is not told about a new caller")
+	}
+}
+
 // TestStopFitsADeadlineShorterThanTheGrace pins that such a stop skips the wait
 // and still force-ends a session before the deadline.
 func TestStopFitsADeadlineShorterThanTheGrace(t *testing.T) {

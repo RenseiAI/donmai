@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -67,6 +68,60 @@ func (w stopWindow) graceWithin(ctx context.Context, now time.Time) time.Duratio
 	return max(min(w.grace, left-min(w.reap+w.rest, left/4)), sessionTerminationGrace)
 }
 
+// stopCallers holds the deadlines of the callers that wait for a stop now. One
+// of them runs the stop and the others wait for it, so it has to be over at the
+// earliest of their deadlines.
+type stopCallers struct {
+	mu     sync.Mutex
+	ends   map[*time.Time]struct{}
+	joined chan struct{} // closed when another caller joins
+}
+
+// join adds the deadline of ctx until leave is called. A deadline that is over
+// is left out: no stop can keep it, and it must not cost the sessions their time.
+func (c *stopCallers) join(ctx context.Context) (leave func()) {
+	end, ok := ctx.Deadline()
+	if !ok || ctx.Err() != nil {
+		return func() {}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ends == nil {
+		c.ends = make(map[*time.Time]struct{})
+	}
+	c.ends[&end] = struct{}{}
+	if c.joined != nil {
+		close(c.joined)
+		c.joined = nil
+	}
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.ends, &end)
+	}
+}
+
+// within returns ctx with the earliest deadline of all callers, and a channel
+// that is closed when another caller joins.
+func (c *stopCallers) within(ctx context.Context) (context.Context, context.CancelFunc, <-chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.joined == nil {
+		c.joined = make(chan struct{})
+	}
+	var first *time.Time
+	for end := range c.ends {
+		if first == nil || end.Before(*first) {
+			first = end
+		}
+	}
+	if first == nil {
+		return ctx, func() {}, c.joined
+	}
+	ctx, cancel := context.WithDeadline(ctx, *first)
+	return ctx, cancel, c.joined
+}
+
 // StopDaemon stops the daemon and then closes the HTTP server. The server stays
 // up while sessions finish, because they renew their credentials and report
 // their final state through it, and because closing it first would wait for an
@@ -78,7 +133,8 @@ func (w stopWindow) graceWithin(ctx context.Context, now time.Time) time.Duratio
 // manager allows, minus the cleanup that comes after. An earlier deadline
 // shortens the wait for sessions first; they keep their time to record their
 // final state unless the deadline is too short even for that. The zero time, or
-// a later deadline, changes nothing. The parameter is not a context because the
+// a later deadline, changes nothing. A call while another stop is waiting for
+// sessions shortens that stop in the same way. The parameter is not a context because the
 // one at hand in a signal handler has often been cancelled by the signal.
 func (s *Server) StopDaemon(deadline time.Time) error {
 	stopLimit, serverLimit := StopTimeout, stopServerTimeout
@@ -108,21 +164,43 @@ func (s *WorkerSpawner) cutOutput() {
 // drainThenStop closes admission and waits until deadline for sessions to exit
 // on their own. It then sends the rest SIGTERM; the reaper kills what still runs
 // after the grace. It returns nil once every session is gone, so that the daemon
-// does not exit before they are. ctx bounds the whole call.
-func (s *WorkerSpawner) drainThenStop(ctx context.Context, deadline time.Time, w stopWindow) error {
-	waitCtx, cancelWait := context.WithDeadline(ctx, deadline)
-	err := s.awaitDrained(waitCtx)
-	cancelWait()
+// does not exit before they are. ctx bounds the whole call. A caller that joins
+// while it waits can shorten the wait and the grace.
+func (s *WorkerSpawner) drainThenStop(ctx context.Context, deadline time.Time, w stopWindow, callers *stopCallers) error {
 	var incomplete *DrainIncompleteError
-	if !errors.As(err, &incomplete) {
-		return err
+	for {
+		within, cancel, joined := callers.within(ctx)
+		until := w.waitUntil(within, time.Now())
+		if deadline.Before(until) {
+			until = deadline
+		}
+		waitCtx, cancelWait := context.WithDeadline(within, until)
+		go func() {
+			select {
+			case <-joined:
+				cancelWait()
+			case <-waitCtx.Done():
+			}
+		}()
+		err := s.awaitDrained(waitCtx)
+		again := errors.Is(waitCtx.Err(), context.Canceled) && ctx.Err() == nil
+		cancelWait()
+		cancel()
+		if !errors.As(err, &incomplete) {
+			return err
+		}
+		if !again {
+			break
+		}
 	}
-	grace := w.graceWithin(ctx, time.Now())
+	soonest, cancelSoonest, _ := callers.within(ctx)
+	defer cancelSoonest()
+	grace := w.graceWithin(soonest, time.Now())
 	slog.Info("daemon stop: ending the sessions that still run",
 		"activeSessions", incomplete.ActiveSessions, "grace", grace.String())
 	s.stopAllSessions(grace)
 	reap := w.reap
-	if end, ok := ctx.Deadline(); ok {
+	if end, ok := soonest.Deadline(); ok {
 		reap = min(reap, time.Until(end)-grace)
 	}
 	// A helper that outlived its session can keep the session's output open.
