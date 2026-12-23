@@ -3791,11 +3791,8 @@ func (d *Daemon) releaseShimIfLive(id sessionshim.Identity, ctrl *sessionshim.Co
 	if cause == shimStreamCarrierLostPlatform {
 		slog.Warn("session shim: carrier-lost-platform; re-adopting without spending the quarantine window", "session", id.String())
 	}
-	readopt := d.readoptSessionShimAfterControllerLoss
-	if cause == shimStreamCarrierLostPlatform {
-		readopt = d.readoptSessionShimAfterPlatformCarrierLoss
-	}
-	switch readopt(id, entry, attemptBudget) {
+	outcome := d.readoptSessionShimAfterCarrierLoss(id, entry, attemptBudget, cause == shimStreamCarrierLostPlatform)
+	switch outcome.disposition {
 	case readoptionShutdown:
 		// Intentional drain cancellation is not evidence of a dead socket.
 		// Final release owns the adopted map and controller disposal.
@@ -3814,6 +3811,16 @@ func (d *Daemon) releaseShimIfLive(id sessionshim.Identity, ctrl *sessionshim.Co
 		// streak advances together.
 		d.clearDurableAckAmbiguityCycles(id)
 		return
+	case readoptionLineageConflict:
+		// The composing authority permanently refused this exact lineage:
+		// quarantine with the distinct reason and the refusal text as detail,
+		// withdraw the adopted entry, and leave the harness alone so the
+		// shim's own orphan deadline decides its fate.
+		detail := ""
+		if outcome.err != nil {
+			detail = outcome.err.Error()
+		}
+		d.quarantineLostSessionShim(id, entry, sessionshim.QuarantineLineageConflict, cmp.Or(detail, sessionShimControllerLostDetail))
 	case readoptionWindowExhausted:
 		// The window ended with the shim still observable — an outcome the
 		// dead-shim path cannot produce, so it does not get the dead-shim
