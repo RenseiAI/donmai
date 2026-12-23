@@ -133,7 +133,9 @@ func (d *Daemon) readoptSessionShimAfterCarrierLoss(
 	}
 	window := policy.WorstCaseWindow()
 	hello := lost.controller.Hello()
-	reentered := false
+	repairUntil, repairing := d.startupRepairDeadline(cfg, lost)
+	repairing = repairing && attemptBudget == 0
+	reentered, refused := false, false
 	if lost.readoptedAtUnixNano != 0 {
 		since := d.shimNow().Sub(time.Unix(0, lost.readoptedAtUnixNano))
 		// The window is measured from the START of the re-adoption, so one whose
@@ -154,7 +156,11 @@ func (d *Daemon) readoptSessionShimAfterCarrierLoss(
 			// as an already-continued window, paced by one backoff before its
 			// first attempt, so a flapping carrier still costs at most one
 			// adoption revision per backoff.
-			if !d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id) {
+			//
+			// The other is a session whose activation failed at startup: its
+			// recovery is bounded by startupRepairDeadline instead.
+			refused = !d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id)
+			if refused && !repairing {
 				slog.Warn("session shim: controller lost again inside the re-adoption window; quarantining rather than re-adopting",
 					"session", id.String(), "sinceReadoption", since, "window", window, "mode", policy.Mode)
 				return readoptionRefused
@@ -162,13 +168,15 @@ func (d *Daemon) readoptSessionShimAfterCarrierLoss(
 			if ctx.Err() != nil {
 				return readoptionShutdown
 			}
-			slog.Warn("session shim: controller lost again inside the re-adoption window; the composing layer holds the lineage past the window, re-adopting",
-				"session", id.String(), "sinceReadoption", since, "window", window, "mode", policy.Mode)
-			// With attemptBudget > 0 (the durable-acknowledgement ambiguity
-			// path's last look) the policy below becomes fixed attempts: the
-			// held lineage gets that bounded look instead of an outright
-			// refusal, paced like every other re-entry.
-			reentered = true
+			if !refused {
+				slog.Warn("session shim: controller lost again inside the re-adoption window; the composing layer holds the lineage past the window, re-adopting",
+					"session", id.String(), "sinceReadoption", since, "window", window, "mode", policy.Mode)
+				// With attemptBudget > 0 (the durable-acknowledgement ambiguity
+				// path's last look) the policy below becomes fixed attempts: the
+				// held lineage gets that bounded look instead of an outright
+				// refusal, paced like every other re-entry.
+				reentered = true
+			}
 		}
 	}
 	registry, err := d.sessionShimRegistry()
@@ -185,6 +193,10 @@ func (d *Daemon) readoptSessionShimAfterCarrierLoss(
 
 			AbandonedPreparationReserve: policy.AbandonedPreparationReserve,
 		}
+	}
+	if repairing && (refused || (policy.Mode == ReadoptionFixedAttempts && !reentered &&
+		!d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id))) {
+		return d.repairStartupActivation(ctx, registry, cfg, policy, id, lost, repairUntil)
 	}
 	// Every pass over a session can commit one adoption revision, so the spacing
 	// between passes follows from when the last publication ended, never from

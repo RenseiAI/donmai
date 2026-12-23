@@ -698,7 +698,7 @@ func newRetryPolicyDaemon(t *testing.T, clock *fakeclock.Clock, resolve func() (
 	}})
 	d.shims.setSessionShimClock(clock.Now, clock.After)
 	d.shims.readinessJitter = func(delay time.Duration) time.Duration { return delay }
-	h := newSessionShimSuccessorHold(d, nil)
+	h := newSessionShimSuccessorHold(d, nil, d.sessionShimConfig())
 	close(h.done)
 	d.shims.mu.Lock()
 	d.shims.pendingHolds[sessionshim.Identity{OrgID: successorOrg, SessionID: "held"}] = sessionShimPendingHold{

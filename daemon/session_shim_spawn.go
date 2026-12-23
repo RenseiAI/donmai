@@ -3713,7 +3713,7 @@ func (d *Daemon) releaseShimIfLive(id sessionshim.Identity, ctrl *sessionshim.Co
 	if hook != nil {
 		defer hook()
 	}
-	if d.shims.recoveryCtx.Err() != nil {
+	if d.shims.recoveryCtx.Err() != nil || !d.awaitStartupActivationRelease(ctrl) {
 		return
 	}
 	d.shims.mu.RLock()
@@ -4862,8 +4862,10 @@ func (d *Daemon) shimNow() time.Time {
 			return clock.now()
 		}
 	}
-	if d.spawner != nil && d.spawner.opts.Now != nil {
-		return d.spawner.opts.Now()
+	// The options, not the spawner built from them: a hold reads this clock while
+	// Start is still assigning the spawner.
+	if now := d.opts.SpawnerOptions.Now; now != nil {
+		return now()
 	}
 	return time.Now()
 }
@@ -4895,16 +4897,18 @@ func (d *Daemon) openedShimRegistry() *sessionshim.Registry {
 	return d.shims.registry
 }
 
-// sessionShimRegistry opens the registry once and reuses it for the daemon's
-// lifetime, so the launch path and the startup adoption pass cannot end up
+// sessionShimRegistry opens the configured registry once and reuses it, so the launch path and the startup adoption pass cannot end up
 // pointed at two different directories.
 func (d *Daemon) sessionShimRegistry() (*sessionshim.Registry, error) {
 	d.shims.mu.Lock()
 	defer d.shims.mu.Unlock()
-	if d.shims.registry != nil {
+	// A setup installed later may name another directory than the one the daemon
+	// looked at before.
+	dir := d.sessionShimConfig().RegistryDir
+	if d.shims.registry != nil && d.shims.registry.Dir() == filepath.Clean(dir) {
 		return d.shims.registry, nil
 	}
-	registry, err := sessionshim.NewRegistry(d.sessionShimConfig().RegistryDir)
+	registry, err := sessionshim.NewRegistry(dir)
 	if err != nil {
 		return nil, fmt.Errorf("session shim: open registry: %w", err)
 	}

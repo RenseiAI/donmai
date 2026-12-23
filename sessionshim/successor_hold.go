@@ -148,8 +148,9 @@ func exchangeHold(ctx context.Context, rec Record, opts HoldOptions, cancel bool
 	if answer.Hold == nil {
 		return result, fmt.Errorf("%w: shim answered a hold without echoing it", ErrKeepAliveRefused)
 	}
-	if answer.Hold.HolderID != opts.HolderID ||
-		(opts.HolderGeneration != 0 && answer.Hold.HolderGeneration != opts.HolderGeneration) {
+	// The shim refuses a stale generation itself. A newer one for the same holder
+	// means that a controller ended the earlier hold and is gone again.
+	if answer.Hold.HolderID != opts.HolderID || answer.Hold.HolderGeneration < opts.HolderGeneration {
 		return result, fmt.Errorf("%w: shim honours holder %q generation %d", ErrHoldSuperseded,
 			answer.Hold.HolderID, answer.Hold.HolderGeneration)
 	}

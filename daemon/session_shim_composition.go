@@ -209,16 +209,38 @@ func (d *Daemon) SessionShimCompositionPending() bool {
 // SessionShimDurabilityRefusal() and the diagnostics surface, so an operator
 // who sees `off` can see why without the process log.
 //
+// A session whose own carrier cannot be activated does not fail the install: the
+// call succeeds and that session goes through the ordinary reconnect, for at most
+// one orphan deadline.
+//
+// Released sessions are held while the install runs, and a failure that concerns
+// all of them is tried again within the call, for most of one orphan deadline.
+// With an announced setup (Options.SessionShimPendingSetup) that is a third of
+// one, because the caller retries by itself: it may call this again, also with
+// another configuration, and the sessions stay held in between until an install
+// succeeds, AbandonSessionShimSetup is called, or the announced limit is reached.
+//
 // It is safe to call from a goroutine started after Start returned. It admits
 // one install at a time and refuses a second composition outright.
 func (d *Daemon) InstallSessionShimComposition(ctx context.Context, cfg SessionShimConfig) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if !d.installingComposition.CompareAndSwap(false, true) {
+	d.sessionShimSetupMu.Lock()
+	admitted := d.installingComposition.CompareAndSwap(false, true)
+	d.sessionShimSetupMu.Unlock()
+	if !admitted {
 		return errors.New("session shim: a composition install is already in flight")
 	}
-	defer d.installingComposition.Store(false)
+	succeeded, attempted := false, false
+	defer func() {
+		d.sessionShimSetupMu.Lock()
+		defer d.sessionShimSetupMu.Unlock()
+		d.installingComposition.Store(false)
+		if attempted {
+			d.finishSessionShimHold(succeeded)
+		}
+	}()
 
 	if state := d.State(); state != StateRunning {
 		return fmt.Errorf("session shim: composition install requires a running daemon, not %q", state)
@@ -239,7 +261,43 @@ func (d *Daemon) InstallSessionShimComposition(ctx context.Context, cfg SessionS
 	if !pending.attestation.enabled() {
 		return errors.New("session shim: composition install requires a composed host attestation")
 	}
+	resolved := resolveSessionShimConfig(cfg)
+	announced := d.announcedSessionShimSetup()
+	if err := sessionShimSetupRegistryMismatch(announced, resolved); err != nil {
+		return err
+	}
+	attempted = true
+	if d.currentSessionShimHold() == nil {
+		d.holdReleasedSessionShims(resolved, false)
+	}
+	deadline := resolved.Orphan.Deadline
+	retry := sessionShimSetupRetry{budget: deadline - startupDeadlineReserve(deadline), wanted: cfg.RetryInstallFailure}
+	if announced != nil {
+		retry.budget = deadline / sessionShimAnnouncedRetryDivisor
+	}
+	for {
+		err := d.installSessionShimCompositionOnce(ctx, resolved, prior, pending)
+		if err == nil {
+			succeeded = true
+			d.sessionShimSetupFailure.Store(nil)
+			// The first heartbeat has been answered, so a session whose carrier
+			// could not be activated may now publish its own recovery.
+			d.releaseStartupActivationFailures()
+			return nil
+		}
+		if !retry.again(ctx, d, resolved, err) {
+			return err
+		}
+	}
+}
 
+// installSessionShimCompositionOnce is one attempt of
+// InstallSessionShimComposition. When it fails, every session it adopted is
+// released and held again before anything else happens, and the daemon is back in
+// the posture prior describes.
+func (d *Daemon) installSessionShimCompositionOnce(
+	ctx context.Context, cfg SessionShimConfig, prior, pending *sessionShimIdentity,
+) error {
 	// Everything past this point is reversible, and the deferred rollback is
 	// what makes it safe to install first and validate against the control
 	// plane second. `declared` distinguishes the two rollbacks: before the
@@ -255,6 +313,11 @@ func (d *Daemon) InstallSessionShimComposition(ctx context.Context, cfg SessionS
 		if installed {
 			return
 		}
+		// First of all, because the rest can take a while: no session may reach
+		// its orphan deadline meanwhile.
+		d.uninstallAdoptedSessionShims()
+		d.holdReleasedSessionShims(cfg, true)
+		d.reportUninstalledSessionShimCarriers(cfg)
 		d.shimIdentityRef.Store(prior)
 		d.discardSessionShimCompositionState()
 		// Before the stand-down goes back on the wire: admission is local and
@@ -286,7 +349,7 @@ func (d *Daemon) InstallSessionShimComposition(ctx context.Context, cfg SessionS
 		return err
 	}
 
-	if err := d.adoptSessionShims(ctx); err != nil {
+	if err := d.adoptHeldSessionShims(ctx); err != nil {
 		var refused *SessionShimDurabilityRefused
 		if errors.As(err, &refused) {
 			// DEGRADED, NOT TERMINAL — and said so in a way a caller can act

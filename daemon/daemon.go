@@ -301,6 +301,16 @@ type Options struct {
 	// silently preferring one would make the wire disagree with the config.
 	SessionShimStandDown bool
 
+	// SessionShimPendingSetup announces that a session setup will be installed
+	// after Start (InstallSessionShimComposition). It goes with
+	// SessionShimStandDown. From its start the daemon then holds the sessions a
+	// predecessor released, instead of leaving them to their orphan deadline
+	// while the setup is prepared. Call AbandonSessionShimSetup when none will
+	// follow after all.
+	//
+	// Nil means that no setup is announced and nothing is held.
+	SessionShimPendingSetup *SessionShimPendingSetup
+
 	// EnableGateway starts the translating-gateway loopback host (the
 	// ModelEndpoint host kind "gateway", ADR-2026-07-24 / 08) alongside the
 	// daemon. Off by default: the gateway is experimental at M1 and is only
@@ -615,6 +625,12 @@ type Daemon struct {
 	// to the process log of a host that had already lost the feature — see
 	// session_shim_boot_tolerance.go.
 	sessionShimDurabilityRefusal atomic.Pointer[SessionShimDurabilityRefusal]
+	// sessionShimSetupFailure is the last error of a setup that failed for every
+	// session, or nil.
+	sessionShimSetupFailure atomic.Pointer[string]
+	// sessionShimSetupMu orders the end of a setup attempt against
+	// AbandonSessionShimSetup, so that exactly one of them releases the hold.
+	sessionShimSetupMu sync.Mutex
 
 	// readinessMu guards readinessCache; readinessResolveMu single-flights the
 	// resolution itself. The resolver is embedder code and is called under
@@ -1837,8 +1853,17 @@ func (d *Daemon) Start(ctx context.Context) error {
 	// plane call, then wait for readiness inside the orphan budget the holds
 	// protect (session_shim_successor_hold.go). The holds end once the
 	// adoption pass below has run, or with any earlier return.
+	//
+	// A hold for a setup that is still to come stays when Start succeeds.
 	successorHold := d.beginSessionShimSuccessorHold()
-	defer successorHold.release()
+	started := false
+	defer func() {
+		d.sessionShimSetupMu.Lock()
+		defer d.sessionShimSetupMu.Unlock()
+		if !started || d.announcedSessionShimSetup() == nil {
+			d.currentSessionShimHold().release()
+		}
+	}()
 	if err := d.awaitSessionShimStartupReadiness(ctx, successorHold); err != nil {
 		return fmt.Errorf("session shim readiness gate: %w", err)
 	}
@@ -2033,12 +2058,8 @@ func (d *Daemon) Start(ctx context.Context) error {
 	// and the pass requires one. The daemon proceeds as a host that does not
 	// do durable sessions; a later deferred install with another composed
 	// configuration runs its own adoption when it founds the composition.
-	successorHold.recheckBeforeAdoption()
-	if successorHold.isSuperseded() {
-		return fmt.Errorf("session shim: %w", ErrSessionShimSuccessorSuperseded)
-	}
 	if !startupFoundingRefused {
-		if err := d.adoptSessionShims(ctx); err != nil {
+		if err := d.adoptSessionShimsAtStartup(ctx); err != nil {
 			return err
 		}
 	}
@@ -2654,6 +2675,10 @@ func (d *Daemon) Start(ctx context.Context) error {
 	// fails, so a failed Start can never leak the loop.
 	d.startAutoUpdateScheduler()
 	localStarted = true
+	started = true
+	// The first heartbeat has been answered, so a session whose carrier could
+	// not be activated above may now publish its own recovery.
+	d.releaseStartupActivationFailures()
 	return nil
 }
 

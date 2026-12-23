@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -360,8 +361,8 @@ func TestTheExtraDialsShareOneTimeout(t *testing.T) {
 }
 
 // TestAFailedPreparationInTheExtraDialCostsOneSession pins that the last chance
-// cannot do harm. Inside the walk an unanswered preparation aborts the pass; in
-// the extra dial that would lose every session already adopted.
+// cannot do harm: an unanswered preparation there must not lose every session
+// already adopted.
 func TestAFailedPreparationInTheExtraDialCostsOneSession(t *testing.T) {
 	t.Parallel()
 	if !peerCredSupported() {
@@ -395,6 +396,84 @@ func TestAFailedPreparationInTheExtraDialCostsOneSession(t *testing.T) {
 			}
 			if got := strings.Contains(result.Quarantined[0].Detail, refusal.Error()); got != decisive {
 				t.Fatalf("quarantine detail = %q, names the refusal = %t, want %t", result.Quarantined[0].Detail, got, decisive)
+			}
+		})
+	}
+}
+
+// TestAnUnpreparedShimCostsOnlyItself covers a session whose preparation keeps
+// failing, in every position of the walk. Aborting the pass for it leaves every
+// other shim on the host to its orphan deadline.
+func TestAnUnpreparedShimCostsOnlyItself(t *testing.T) {
+	t.Parallel()
+	if !peerCredSupported() {
+		t.Skip("session shim adoption is unsupported on this platform")
+	}
+	ids := []Identity{{OrgID: "org", SessionID: "a"}, {OrgID: "org", SessionID: "b"}, {OrgID: "org", SessionID: "c"}}
+	refusal := errors.New("no answer from the control plane")
+	tests := []struct {
+		name string
+		// failing maps a session to how many of its preparations fail.
+		failing map[string]int
+		// hang makes a failing preparation wait for its context.
+		hang        bool
+		off         bool
+		wantAdopted int
+		wantErr     bool
+	}{
+		{name: "first", failing: map[string]int{"a": 99}, wantAdopted: 2},
+		{name: "middle", failing: map[string]int{"b": 99}, wantAdopted: 2},
+		{name: "last", failing: map[string]int{"c": 99}, wantAdopted: 2},
+		{name: "hanging", failing: map[string]int{"a": 99}, hang: true, wantAdopted: 2},
+		{name: "answered the second time", failing: map[string]int{"b": 1}, wantAdopted: 3},
+		{name: "all answered the second time", failing: map[string]int{"a": 1, "b": 1, "c": 1}, wantAdopted: 3},
+		{name: "none", failing: map[string]int{"a": 99, "b": 99, "c": 99}, wantErr: true},
+		{name: "not a startup pass", off: true, failing: map[string]int{"b": 99}, wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			dir := shortTempDir(t)
+			reg, err := NewRegistry(dir)
+			if err != nil {
+				t.Fatalf("NewRegistry: %v", err)
+			}
+			for _, id := range ids {
+				startInProcessShim(t, reg, dir, id, 1)
+			}
+			failing := maps.Clone(test.failing)
+			result, err := Adopt(context.Background(), AdoptOptions{
+				Registry: reg, ControllerID: "controller-unprepared",
+				DialTimeout: 2 * time.Second, RedialStalledLast: !test.off,
+				Prepare: func(ctx context.Context, evidence AdoptionPreparation) (PreparedAdoption, error) {
+					if failing[evidence.Identity.SessionID] == 0 {
+						return PreparedAdoption{}, nil
+					}
+					failing[evidence.Identity.SessionID]--
+					if test.hang {
+						<-ctx.Done()
+					}
+					return PreparedAdoption{}, refusal
+				},
+			})
+			if test.wantErr {
+				if !errors.Is(err, refusal) || !errors.Is(err, ErrAdoptionPreparation) {
+					t.Fatalf("Adopt = %v, want the preparation failure", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Adopt: %v", err)
+			}
+			defer result.Close()
+			if len(result.Adopted) != test.wantAdopted || result.OccupiedSlots() != len(ids) {
+				t.Fatalf("adopted %d, quarantined %+v; want %d adopted and every session accounted for",
+					len(result.Adopted), result.Quarantined, test.wantAdopted)
+			}
+			for _, q := range result.Quarantined {
+				if test.failing[q.SessionID] == 0 || q.Reason != QuarantineAdoptionFailed || !strings.Contains(q.Detail, refusal.Error()) {
+					t.Fatalf("quarantined %+v, want only the unprepared session, with its reason", q)
+				}
 			}
 		})
 	}
