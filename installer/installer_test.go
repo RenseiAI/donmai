@@ -59,7 +59,7 @@ func backgroundMarkers(t *testing.T) []string {
 	switch runtime.GOOS {
 	case "darwin":
 		return []string{
-			"<key>ProcessType</key>", "<string>Background</string>",
+			"<key>ProcessType</key>\n  <string>Background</string>",
 			"<key>LowPriorityIO</key>", "<key>LowPriorityBackgroundIO</key>",
 		}
 	case "linux":
@@ -111,6 +111,7 @@ func TestInstall_ProcessPriorityPerMode(t *testing.T) {
 	}{
 		{name: "unset", priority: "", wantMode: ProcessPriorityDefault, wantSource: ProcessPrioritySourceDefault},
 		{name: "default", priority: ProcessPriorityDefault, wantMode: ProcessPriorityDefault, wantSource: ProcessPrioritySourceExplicit},
+		{name: "interactive", priority: ProcessPriorityInteractive, wantMode: ProcessPriorityInteractive, wantSource: ProcessPrioritySourceExplicit},
 		{name: "background", priority: ProcessPriorityBackground, wantMode: ProcessPriorityBackground, wantSource: ProcessPrioritySourceExplicit, wantMarked: true},
 	}
 	for _, tc := range cases {

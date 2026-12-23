@@ -17,6 +17,10 @@ const processPriorityUnknown = "unknown"
 type processPriorityObservation struct {
 	// mode is the observed mode; empty when the observation failed.
 	mode servicepriority.Mode
+	// equivalent is a second mode that the observed priority fits just as well,
+	// because this OS renders both the same way; empty when mode is the only
+	// one that fits.
+	equivalent servicepriority.Mode
 	// evidence is the raw observation behind mode.
 	evidence string
 	// warning is set when the observation failed.
@@ -70,7 +74,8 @@ func daemonProcessPriorityStatus() *afclient.DaemonProcessPriorityStatus {
 }
 
 // composeProcessPriorityStatus combines the observed mode with the configured
-// one into the wire status.
+// one into the wire status. When the observation fits two modes and the
+// configured one is among them, the status names that one and is no mismatch.
 func composeProcessPriorityStatus(obs processPriorityObservation, configured servicepriority.Mode, haveConfigured bool) *afclient.DaemonProcessPriorityStatus {
 	status := &afclient.DaemonProcessPriorityStatus{
 		Mode:     string(obs.mode),
@@ -84,8 +89,12 @@ func composeProcessPriorityStatus(obs processPriorityObservation, configured ser
 		return status
 	}
 	status.ConfiguredMode = string(configured)
+	if obs.equivalent != "" && configured == obs.equivalent {
+		status.Mode = string(configured)
+		return status
+	}
 	if obs.mode != "" && configured != obs.mode {
-		status.Warning = fmt.Sprintf("installed setting is %s but the running daemon is %s; restart the daemon to apply it", configured, obs.mode)
+		status.Warning = fmt.Sprintf("saved setting is %s but the running daemon is %s; restart the installed service to apply it (a daemon started from a terminal does not use it)", configured, obs.mode)
 	}
 	return status
 }

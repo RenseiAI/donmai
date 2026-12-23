@@ -41,7 +41,7 @@ func TestComposeProcessPriorityStatus(t *testing.T) {
 			haveConfigured: true,
 			wantMode:       "default",
 			wantConfigured: "background",
-			wantWarning:    "restart the daemon",
+			wantWarning:    "restart the installed service",
 		},
 		{
 			name:           "saved default but the daemon is demoted",
@@ -50,7 +50,55 @@ func TestComposeProcessPriorityStatus(t *testing.T) {
 			haveConfigured: true,
 			wantMode:       "background",
 			wantConfigured: "default",
-			wantWarning:    "restart the daemon",
+			wantWarning:    "restart the installed service",
+		},
+		{
+			name:           "observed interactive matches the saved mode",
+			obs:            processPriorityObservation{mode: servicepriority.Interactive, evidence: "ps PRI=31"},
+			configured:     servicepriority.Interactive,
+			haveConfigured: true,
+			wantMode:       "interactive",
+			wantConfigured: "interactive",
+		},
+		{
+			name:           "saved interactive but the daemon still has the default priority",
+			obs:            processPriorityObservation{mode: servicepriority.Default, evidence: "ps PRI=20"},
+			configured:     servicepriority.Interactive,
+			haveConfigured: true,
+			wantMode:       "default",
+			wantConfigured: "interactive",
+			wantWarning:    "saved setting is interactive but the running daemon is default; restart the installed service",
+		},
+		{
+			name:           "saved default but the daemon is still interactive",
+			obs:            processPriorityObservation{mode: servicepriority.Interactive, evidence: "ps PRI=31"},
+			configured:     servicepriority.Default,
+			haveConfigured: true,
+			wantMode:       "interactive",
+			wantConfigured: "default",
+			wantWarning:    "restart the installed service",
+		},
+		{
+			name:           "saved interactive where it equals the default priority",
+			obs:            processPriorityObservation{mode: servicepriority.Default, equivalent: servicepriority.Interactive, evidence: "SCHED_OTHER, nice 0"},
+			configured:     servicepriority.Interactive,
+			haveConfigured: true,
+			wantMode:       "interactive",
+			wantConfigured: "interactive",
+		},
+		{
+			name:           "saved background where default and interactive are equal",
+			obs:            processPriorityObservation{mode: servicepriority.Default, equivalent: servicepriority.Interactive, evidence: "SCHED_OTHER, nice 0"},
+			configured:     servicepriority.Background,
+			haveConfigured: true,
+			wantMode:       "default",
+			wantConfigured: "background",
+			wantWarning:    "restart the installed service",
+		},
+		{
+			name:     "nothing saved where default and interactive are equal",
+			obs:      processPriorityObservation{mode: servicepriority.Default, equivalent: servicepriority.Interactive, evidence: "SCHED_OTHER, nice 0"},
+			wantMode: "default",
 		},
 		{
 			name:        "failed observation reports unknown with the reason",
@@ -181,6 +229,15 @@ func TestObserveProcStatPriority(t *testing.T) {
 			}
 			if got.warning != "" || got.mode != tc.wantMode || got.evidence != tc.wantEvidence {
 				t.Fatalf("observation = %+v, want mode %q evidence %q", got, tc.wantMode, tc.wantEvidence)
+			}
+			// Default and interactive render the same unit, so an observed
+			// default is equally interactive; background is only background.
+			wantEquivalent := servicepriority.Interactive
+			if tc.wantMode == servicepriority.Background {
+				wantEquivalent = ""
+			}
+			if got.equivalent != wantEquivalent {
+				t.Errorf("equivalent = %q, want %q", got.equivalent, wantEquivalent)
 			}
 		})
 	}

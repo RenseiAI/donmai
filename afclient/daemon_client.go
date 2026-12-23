@@ -240,18 +240,20 @@ type SeatBudgetStatus struct {
 
 // DaemonProcessPriorityStatus is the daemon's self-observed process-priority
 // state. It is additive and secret-free so status/doctor readers can show
-// whether the running daemon is demoted, and whether that matches what was
+// which priority the running daemon has, and whether that matches what was
 // installed.
 type DaemonProcessPriorityStatus struct {
 	// Mode is the effective mode, derived from what the running process
 	// observably has rather than from what was configured: "default",
-	// "background", or "unknown" when the observation failed (see Warning).
+	// "interactive", "background", or "unknown" when the observation failed (see
+	// Warning). On Linux default and interactive are the same priority; the
+	// daemon reports the configured one of the two, or "default".
 	Mode string `json:"mode"`
 	// ConfiguredMode is the mode saved by the last explicit install. Empty when
 	// none was saved.
 	ConfiguredMode string `json:"configuredMode,omitempty"`
-	// Evidence is the raw observation behind Mode, for example "ps PRI=4" on
-	// macOS or "SCHED_IDLE, nice 19" on Linux.
+	// Evidence is the raw observation behind Mode, for example "ps PRI=4 (12 of
+	// 12 threads)" on macOS or "SCHED_IDLE, nice 19" on Linux.
 	Evidence string `json:"evidence,omitempty"`
 	// Warning is a bounded note: the observation failed, or ConfiguredMode and
 	// Mode disagree (for example the service was reinstalled but not restarted).

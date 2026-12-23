@@ -45,7 +45,11 @@
 //	LowPriorityBackgroundIO to the plist (ProcessPriorityPlistKeys). launchd
 //	applies them to the daemon and every process it spawns, and
 //	ProgramArguments is unchanged, so the host binary stays its first
-//	argument. The default mode leaves the plist byte-for-byte as it was.
+//	argument. servicepriority.Interactive adds only ProcessType=Interactive,
+//	which lifts the light resource limits launchd applies to a job without a
+//	ProcessType. The default mode leaves the plist byte-for-byte as it was,
+//	and so keeps those limits. A running job never changes: launchd applies
+//	the keys when it starts a process from the newly loaded plist.
 package launchd
 
 import (
@@ -267,8 +271,8 @@ func GeneratePlist(hostBinPath, logPath, errorLogPath string) (string, error) {
 
 // GeneratePlistWithOptions renders the launchd plist for the process-priority
 // mode in opts. The default mode renders exactly what GeneratePlist always
-// has; background adds the launchd keys from ProcessPriorityPlistKeys and
-// leaves ProgramArguments untouched.
+// has; the other modes add the launchd keys from ProcessPriorityPlistKeys and
+// leave ProgramArguments untouched.
 func GeneratePlistWithOptions(hostBinPath, logPath, errorLogPath string, opts InstallOptions) (string, error) {
 	if hostBinPath == "" {
 		return "", fmt.Errorf("launchd: GeneratePlist: hostBinPath is required")
@@ -420,6 +424,23 @@ const backgroundPlistKeys = `  <!--
 
 `
 
+// interactivePlistKeys is the plist fragment for servicepriority.Interactive.
+//
+// launchd applies light resource limits (utility CPU priority and throttled
+// disk I/O) to a job without a ProcessType, and to every child it spawns.
+// ProcessType=Interactive removes them. The low-priority I/O keys stay out:
+// they would bring the disk throttling back.
+const interactivePlistKeys = `  <!--
+    Process priority "interactive": the daemon and every process it spawns
+    run at the normal priority of an application. Without a ProcessType,
+    launchd runs them at utility priority with throttled disk I/O.
+    ProgramArguments is unchanged.
+  -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
+`
+
 // ProcessPriorityPlistKeys returns the plist <key>/<value> fragment that
 // encodes mode, ready to splice into the top-level <dict>. The default mode
 // returns the empty string. It is exported so an embedder that renders its own
@@ -428,10 +449,14 @@ func ProcessPriorityPlistKeys(mode servicepriority.Mode) (string, error) {
 	if err := servicepriority.Validate(mode); err != nil {
 		return "", fmt.Errorf("launchd: %w", err)
 	}
-	if servicepriority.Effective(mode) == servicepriority.Background {
+	switch servicepriority.Effective(mode) {
+	case servicepriority.Interactive:
+		return interactivePlistKeys, nil
+	case servicepriority.Background:
 		return backgroundPlistKeys, nil
+	default:
+		return "", nil
 	}
-	return "", nil
 }
 
 // escapeXML returns s with the five XML predefined entities escaped.
