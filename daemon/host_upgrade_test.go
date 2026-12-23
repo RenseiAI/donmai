@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -945,51 +946,61 @@ func TestHostUpgradeCrashPendingDoesNotReswap(t *testing.T) {
 
 func TestHostUpgradeExpiryAfterPreflightRefusesWithoutSwap(t *testing.T) {
 	t.Parallel()
-	d := hostUpgradeTestDaemon(t, nil)
-	// Hold a spawn reservation so restart preflight waits past consent
-	// expiry. This drives the real preflight wait, not a helper.
-	d.spawner.mu.Lock()
-	d.spawner.spawnReservations["block-expiry"] = struct{}{}
-	d.spawner.mu.Unlock()
-	t.Cleanup(func() {
+	// The bubble's clock moves only while everything in it waits, so a busy
+	// machine can spend none of the consent before admission.
+	synctest.Test(t, func(t *testing.T) {
+		d := hostUpgradeTestDaemon(t, nil)
+		// Hold a spawn reservation so restart preflight waits past consent
+		// expiry. This drives the real preflight wait, not a helper.
 		d.spawner.mu.Lock()
-		delete(d.spawner.spawnReservations, "block-expiry")
+		d.spawner.spawnReservations["block-expiry"] = struct{}{}
 		d.spawner.mu.Unlock()
+		release := func() {
+			d.spawner.mu.Lock()
+			delete(d.spawner.spawnReservations, "block-expiry")
+			d.spawner.mu.Unlock()
+		}
+		t.Cleanup(release)
+		var calls atomic.Int32
+		d.runPreparedUpdate = func(context.Context, AutoUpdateConfig, string) (*UpdateResult, error) {
+			calls.Add(1)
+			return &UpdateResult{Updated: true, Version: "8.0.0", Reason: "update-applied"}, nil
+		}
+		const consent = 2 * time.Second
+		expiresAt := time.Now().Add(consent).UTC().Format(time.RFC3339Nano)
+		m := hostUpgradeMutation("up-expiry-preflight", map[string]any{"consented": true, "expiresAt": expiresAt})
+		if applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{m}); len(applied) != 0 || len(failures) != 0 {
+			t.Fatalf("first applied/failures = %v/%v, want pending (valid at admission)", applied, failures)
+		}
+		// Preflight must be what the upgrade is waiting in when the consent
+		// expires: just before that it has begun draining and has no outcome.
+		time.Sleep(consent - time.Millisecond)
+		d.hostUpgradeMu.Lock()
+		early, done := d.hostUpgradeDone["up-expiry-preflight"]
+		d.hostUpgradeMu.Unlock()
+		if done || d.State() != StateDraining {
+			t.Fatalf("before expiry: outcome=%+v (done=%v) state=%s, want an upgrade blocked in preflight", early, done, d.State())
+		}
+		// Let the consent expire while preflight is still blocked, then let
+		// preflight proceed. Execution must revalidate and refuse without a
+		// swap.
+		time.Sleep(time.Second)
+		release()
+		outcome := waitForHostUpgradeDone(t, d, "up-expiry-preflight")
+		if outcome.Applied {
+			t.Fatalf("expired-after-preflight outcome = %+v, want refusal", outcome)
+		}
+		if !strings.Contains(strings.ToLower(outcome.Error), "expired") {
+			t.Fatalf("failure %q should name expiry", outcome.Error)
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("update calls = %d, want 0 (no swap after expiry)", got)
+		}
+		applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{m})
+		if len(applied) != 0 || len(failures) != 1 {
+			t.Fatalf("redelivery applied/failures = %v/%v, want failure", applied, failures)
+		}
 	})
-	var calls atomic.Int32
-	d.runPreparedUpdate = func(context.Context, AutoUpdateConfig, string) (*UpdateResult, error) {
-		calls.Add(1)
-		return &UpdateResult{Updated: true, Version: "8.0.0", Reason: "update-applied"}, nil
-	}
-	// RFC3339Nano keeps the sub-second margin: second-precision formatting
-	// can truncate almost a whole second off the admission margin. A 2s
-	// deadline with Nano keeps ~2s of margin while the 3s wait still lands
-	// safely past it.
-	expiresAt := time.Now().Add(2 * time.Second).UTC().Format(time.RFC3339Nano)
-	m := hostUpgradeMutation("up-expiry-preflight", map[string]any{"consented": true, "expiresAt": expiresAt})
-	if applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{m}); len(applied) != 0 || len(failures) != 0 {
-		t.Fatalf("first applied/failures = %v/%v, want pending (valid at admission)", applied, failures)
-	}
-	// Wait past expiry while preflight is still blocked, then let preflight
-	// proceed. Execution must revalidate and refuse without a swap.
-	time.Sleep(3 * time.Second)
-	d.spawner.mu.Lock()
-	delete(d.spawner.spawnReservations, "block-expiry")
-	d.spawner.mu.Unlock()
-	outcome := waitForHostUpgradeDone(t, d, "up-expiry-preflight")
-	if outcome.Applied {
-		t.Fatalf("expired-after-preflight outcome = %+v, want refusal", outcome)
-	}
-	if !strings.Contains(strings.ToLower(outcome.Error), "expired") {
-		t.Fatalf("failure %q should name expiry", outcome.Error)
-	}
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("update calls = %d, want 0 (no swap after expiry)", got)
-	}
-	applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{m})
-	if len(applied) != 0 || len(failures) != 1 {
-		t.Fatalf("redelivery applied/failures = %v/%v, want failure", applied, failures)
-	}
 }
 
 func TestHostUpgradeProductionSourceWithConfiguredCDN(t *testing.T) {
