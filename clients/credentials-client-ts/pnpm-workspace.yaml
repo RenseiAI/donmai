@@ -9,13 +9,16 @@ allowBuilds:
 # Security: force minimum versions for DEV-only transitive deps with known CVEs.
 # These deps enter via vitest; there are no direct vite/esbuild/postcss dependencies.
 overrides:
-  # HIGH + 2 MEDIUM: vite dev-server path traversal / fs.deny bypass - fixed in 6.4.3.
-  # Pinned to the ^6 line to stay within vitest@3.2.6's vite peer range (^5 || ^6 || ^7);
-  # a jump to 7.x/8.x would break vitest's peer contract.
-  vite: '^6.4.3'
+  # CRITICAL + HIGH + others: remote code execution through a network-exposed dev
+  # server, and command injection in its launch-editor - fixed in 6.4.6.
+  # Pinned to the ^6 line, which is inside vitest@4's vite range (^6 || ^7 || ^8).
+  vite: '^6.4.6'
   # MEDIUM: esbuild dev-server enables any website to send requests and read the
   # response - fixed in 0.25.0. Transitive via vite/vitest (dev-only, not in any bundle).
   esbuild: '^0.25.0'
   # HIGH: previous source-map auto-loading can disclose traversed-to .map files.
   # Fixed in 8.5.18. Transitive via vite/vitest (dev-only, not in any bundle).
   postcss: '^8.5.18'
+  # HIGH: custom generators can loop forever when the size is zero.
+  # Fixed in 3.3.18. Transitive via postcss (dev-only, not in any bundle).
+  nanoid: '^3.3.18'
