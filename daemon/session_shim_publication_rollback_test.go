@@ -217,6 +217,7 @@ func TestFailedDynamicPublicationRollsBackAndKeepsTheHeartbeatAlive(t *testing.T
 // callback that outlives the configured launch clock — but stays inside the
 // flow's budget — completes, and the adoption succeeds instead of NACKing.
 func TestDurableAdoptionPublicationOutlivesTheLaunchClock(t *testing.T) {
+	t.Parallel()
 	const launchClock = 6 * time.Second
 	f := newShimSpawnFixture(t)
 	d := f.daemon

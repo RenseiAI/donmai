@@ -621,6 +621,7 @@ func TestExhaustedWindowQuarantinesUnderItsOwnReason(t *testing.T) {
 // the lineage is still adopted, and occupancy comes back to zero on its own
 // once the shim's terminal proof lands.
 func TestExhaustedWindowNeverStrandsTheLineage(t *testing.T) {
+	t.Parallel()
 	// The shim must still be there when the window ends, however slowly the
 	// window's one attempt runs, and then reap itself while the test waits.
 	const orphanDeadline = 5 * time.Second
@@ -1000,6 +1001,7 @@ func TestStartupRefusesLineageLiveWithoutALineagePredicateUnderAnExternalThresho
 // go, for up to thirty seconds. That extension is exactly the one §D8's
 // inequality forbids.
 func TestKeepaliveStopsAsSoonAsTheLineageIsReleased(t *testing.T) {
+	t.Parallel()
 	// The orphan deadline is long enough that the shim cannot reap during the
 	// test whatever the machine is doing: this pin is about the predicate
 	// stopping the loop, and a reap would stop it for the wrong reason.

@@ -14,6 +14,7 @@ import (
 // GET /api/daemon/sessions is self-sufficient for a local reader. Uses a
 // long-lived stub worker so the handle is observable via ActiveSessions.
 func TestSpawner_HandleEnrichment(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "acme", Repository: "github.com/acme/web"}},
@@ -54,6 +55,7 @@ func TestSpawner_HandleEnrichment(t *testing.T) {
 }
 
 func TestSpawnerHandlePublishesNestedRootAndSelectedRepositoryCWD(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	spawner := NewWorkerSpawner(SpawnerOptions{
 		Projects: []ProjectConfig{
@@ -112,6 +114,7 @@ func TestSpawnerHandlePublishesNestedRootAndSelectedRepositoryCWD(t *testing.T) 
 // left empty (a reader falls back to a per-session detail call) but the
 // other enrichment fields are still populated.
 func TestSpawner_HandleEnrichment_NoParentLeavesPathEmpty(t *testing.T) {
+	t.Parallel()
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "acme", Repository: "github.com/acme/web"}},
 		MaxConcurrentSessions: 1,
@@ -140,6 +143,7 @@ func TestSpawner_HandleEnrichment_NoParentLeavesPathEmpty(t *testing.T) {
 // onto the SessionHandle so GET /api/daemon/sessions is self-sufficient for
 // a local reader with no per-session fetch.
 func TestSpawner_HandleDisplayMetadata(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "acme", Repository: "github.com/acme/web"}},

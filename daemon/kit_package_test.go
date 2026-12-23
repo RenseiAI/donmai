@@ -58,6 +58,7 @@ func newPackageTestRegistry(t *testing.T, roots map[string]string) *KitRegistry 
 }
 
 func TestReleasedKitPackagesVerifyAndInstall(t *testing.T) {
+	t.Parallel()
 	names := make([]string, 0, len(releasedKitIDs))
 	for name := range releasedKitIDs {
 		names = append(names, name)
@@ -94,6 +95,7 @@ func TestReleasedKitPackagesVerifyAndInstall(t *testing.T) {
 }
 
 func TestReleasedKitPackageInstallsThroughRealGitFetcher(t *testing.T) {
+	t.Parallel()
 	fixtureRoot := filepath.Join("testdata", "released-kit-packages", "go")
 	var files []fixtureFile
 	if err := filepath.WalkDir(fixtureRoot, func(name string, entry fs.DirEntry, err error) error {
@@ -135,6 +137,7 @@ func TestReleasedKitPackageInstallsThroughRealGitFetcher(t *testing.T) {
 }
 
 func TestKitPackageParsesExactVerifiedManifestSnapshot(t *testing.T) {
+	t.Parallel()
 	root := copyReleasedFixture(t, "go")
 	original, err := os.ReadFile(filepath.Join(root, "kit.toml"))
 	if err != nil {
@@ -165,6 +168,7 @@ func TestKitPackageParsesExactVerifiedManifestSnapshot(t *testing.T) {
 }
 
 func TestKitPackageTamperAndClosureFailuresLeaveGenerationUnchanged(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		mutate func(*testing.T, string)
@@ -234,6 +238,7 @@ func TestKitPackageSignatureFailureIsNotPackageVerified(t *testing.T) {
 }
 
 func TestActivePackageTamperFailsClosedWithoutLegacyFallback(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join("testdata", "released-kit-packages", "go")
 	registry := newPackageTestRegistry(t, map[string]string{"default/go": root})
 	result, err := registry.Install("default/go", afclient.KitInstallRequest{Version: "1.0.0", Source: &afclient.KitInstallSource{Kind: "git", URL: "fixture"}})
@@ -257,6 +262,7 @@ func TestActivePackageTamperFailsClosedWithoutLegacyFallback(t *testing.T) {
 }
 
 func TestActivePackageReevaluatesCurrentTrustPolicy(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join("testdata", "released-kit-packages", "go")
 	registry := newPackageTestRegistry(t, map[string]string{"default/go": root})
 	if _, err := registry.Install("default/go", afclient.KitInstallRequest{Version: "1.0.0", Source: &afclient.KitInstallSource{Kind: "git", URL: "fixture"}}); err != nil {
@@ -347,6 +353,7 @@ func TestKitPackageDescriptorRejectsDuplicateJSONMember(t *testing.T) {
 }
 
 func TestKitPackageConcurrentActivationAndRollback(t *testing.T) {
+	t.Parallel()
 	roots := map[string]string{
 		"default/go":     filepath.Join("testdata", "released-kit-packages", "go"),
 		"default/python": filepath.Join("testdata", "released-kit-packages", "python"),
@@ -382,6 +389,7 @@ func TestKitPackageConcurrentActivationAndRollback(t *testing.T) {
 }
 
 func TestKitPackageCrossRegistryRaceSerializesOnStoreLock(t *testing.T) {
+	t.Parallel()
 	scan := t.TempDir()
 	newRegistry := func(id, root string) *KitRegistry {
 		registry := NewKitRegistryWithTrust([]string{scan}, TrustConfig{Mode: TrustModeSignedByAllowlist, IssuerSet: defaultVendorIssuerSet()})
@@ -521,6 +529,7 @@ func TestKitPackageGenerationCASAndCrashCleanup(t *testing.T) {
 }
 
 func TestKitPackageDurabilityFaultsLeavePriorGenerationActive(t *testing.T) {
+	t.Parallel()
 	points := []string{"before-stage-sync", "after-stage-sync", "after-package-rename", "before-current-switch"}
 	for _, point := range points {
 		t.Run(point, func(t *testing.T) {

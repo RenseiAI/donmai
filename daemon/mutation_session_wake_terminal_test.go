@@ -14,6 +14,7 @@ import (
 // hold its synchronous listener precisely while the terminal entry is retained.
 // A retained snapshot transport must not admit another wake mutation.
 func TestWakeRefusesTerminalTargetWhileListenerRetainsController(t *testing.T) {
+	t.Parallel()
 	for _, op := range []string{"session.wake", "session.restart-harness"} {
 		for _, scoped := range []bool{true, false} {
 			name := op + "/scoped"

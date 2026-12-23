@@ -466,6 +466,7 @@ func TestRuntimeBindingWorkerOwnerRefusesInvalidHostedIdentityBeforeEffects(t *t
 }
 
 func TestRuntimeBindingWorkerOwnerNilPreservesPrimaryOnlyBehavior(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		workerID    string
@@ -568,6 +569,7 @@ func TestRuntimeBindingV2MaterializesConfigBeforeSameRegistrationCredentialAndSp
 }
 
 func TestRuntimeBindingV2PersistsProtectedRuntimeMCPV3BeforeRegistrationCredentialAndSpawn(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	order := []string{}
 	detail, binding := v2Detail(t)

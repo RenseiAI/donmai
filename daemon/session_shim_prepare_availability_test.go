@@ -300,6 +300,7 @@ func snapshotHostInvariants(t *testing.T, d *Daemon, scope string) invariantSnap
 //  3. a later launch whose preparation IS answered adopts and republishes with
 //     no daemon restart in between.
 func TestAnUnansweredPreparationIsBoundedAndCostsOneLineageOnly(t *testing.T) {
+	t.Parallel()
 	f := newShimSpawnFixture(t)
 	d := f.daemon
 	d.setState(StateRunning)

@@ -91,6 +91,7 @@ func (s *localHTTPTestSource) Publish(_ context.Context, task LocalPublicationTa
 }
 
 func TestLocalPendingPublicationSurvivesIntakeErrorWithCurrentPolicy(t *testing.T) {
+	t.Parallel()
 	for _, policy := range []string{"current", "invalid", "stale-source"} {
 		t.Run(policy, func(t *testing.T) {
 			source := &localHTTPTestSource{}
@@ -857,6 +858,7 @@ func localOperatorControlClient(t *testing.T, fixture *localHTTPFixture) *afclie
 }
 
 func TestLocalOperatorControlsUseVerifiedBearer(t *testing.T) {
+	t.Parallel()
 	configure := func(d *Daemon) {
 		d.opts.RequireControlToken = true
 		d.opts.ControlToken = "synthetic-installed-control-only"

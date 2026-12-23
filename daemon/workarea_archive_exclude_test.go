@@ -110,6 +110,7 @@ func writeExcludeSource(t *testing.T, root string) {
 // capture: regenerable directories never reach the archived tree, the
 // manifest records them, and the archived size covers the filtered tree.
 func TestWorkareaArchiveRegistry_SkipsRegenerableDependencyDirs(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	source := t.TempDir()
 	writeExcludeSource(t, source)
@@ -196,6 +197,7 @@ func TestWorkareaArchiveRegistry_SkipsRegenerableDependencyDirs(t *testing.T) {
 // content varies. Git-aware slimming itself is pinned by the
 // dependency-dirs test above.
 func TestWorkareaArchiveRegistry_DigestCoversFilteredTreeOnly(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	source := t.TempDir()
 	writeExcludeSource(t, source)
@@ -245,6 +247,7 @@ func TestWorkareaArchiveRegistry_DigestCoversFilteredTreeOnly(t *testing.T) {
 // slim archive restores: real content comes back and regenerable
 // directories stay absent.
 func TestWorkareaArchiveRegistry_RestoreFilteredArchiveRoundTrip(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	source := t.TempDir()
 	writeExcludeSource(t, source)
@@ -274,6 +277,7 @@ func TestWorkareaArchiveRegistry_RestoreFilteredArchiveRoundTrip(t *testing.T) {
 // skipped directories, and the strict restore (physical-size and digest
 // reconciliation against the manifest) still accepts the filtered tree.
 func TestWorkareaArchiveRegistry_SessionRootArchiveSkipsRegenerableDirs(t *testing.T) {
+	t.Parallel()
 	archiveRoot := t.TempDir()
 	worktreeParent := t.TempDir()
 	sourceRoot := filepath.Join(worktreeParent, "session-root")
@@ -436,6 +440,7 @@ func writeGitProbeSource(t *testing.T, dir string) (base string) {
 // survive the capture, and the archived checkout still resolves HEAD with
 // the unpushed commit reachable.
 func TestWorkareaArchiveRegistry_KeepsTrackedSourceUnderExcludedNames(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not on PATH")
 	}
@@ -510,6 +515,7 @@ func TestWorkareaArchiveRegistry_KeepsTrackedSourceUnderExcludedNames(t *testing
 // pins the `ignored` check, which the tracked-only fixtures above would
 // otherwise mask.
 func TestWorkareaArchiveRegistry_SkipsIgnoredUntrackedDependencyDirs(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not on PATH")
 	}
@@ -566,6 +572,7 @@ func TestWorkareaArchiveRegistry_SkipsIgnoredUntrackedDependencyDirs(t *testing.
 // pointing at the parent's modules directory — and the Lstat boundary
 // sees it the same way, so the nested-clone fixture covers both.
 func TestWorkareaArchiveRegistry_KeepsNestedRepositoryContent(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not on PATH")
 	}
