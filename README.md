@@ -324,6 +324,10 @@ nothing in the stock daemon.
 On Linux, `host install --system` selects a system-scoped unit and requires
 administrator privileges; `--user` selects the user-scoped unit.
 
+Only `host install` writes the service file; an update replaces the binary and
+keeps the installed file. On Linux, run `host install` again, with the same
+`--user` or `--system`, to get changes to the unit.
+
 `host install --process-priority <mode>` sets the priority of the daemon and of
 every process it spawns, sessions included. The mode is saved, and updates and
 later installs keep it.

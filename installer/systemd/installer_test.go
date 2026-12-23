@@ -2,11 +2,14 @@ package systemd
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/RenseiAI/donmai/daemon"
 	"github.com/RenseiAI/donmai/installer/servicepriority"
 )
 
@@ -81,6 +84,32 @@ func TestGenerateUnitFile_User(t *testing.T) {
 	}
 	if !strings.HasSuffix(out, "\n") {
 		t.Errorf("unit file must end with a newline")
+	}
+}
+
+// The daemon exits with ExitCodeRestart after a self-update and relies on the
+// unit to start it again. SuccessExitStatus makes that a clean exit, which
+// Restart=on-failure leaves stopped, so the unit has to force the restart.
+func TestGenerateUnitFile_RestartsOnTheRestartExitCode(t *testing.T) {
+	for _, scope := range []Scope{ScopeUser, ScopeSystem} {
+		t.Run(string(scope), func(t *testing.T) {
+			out, err := GenerateUnitFile(scope, "/usr/local/bin/donmai", InstallOptions{})
+			if err != nil {
+				t.Fatalf("GenerateUnitFile: %v", err)
+			}
+			_, rest, found := strings.Cut(out, "[Service]\n")
+			if !found {
+				t.Fatalf("unit has no [Service] section:\n%s", out)
+			}
+			service, _, _ := strings.Cut(rest, "\n[")
+			lines := strings.Split(service, "\n")
+			for _, directive := range []string{"SuccessExitStatus", "RestartForceExitStatus"} {
+				want := fmt.Sprintf("%s=%d", directive, daemon.ExitCodeRestart)
+				if !slices.Contains(lines, want) {
+					t.Errorf("[Service] has no line %q:\n%s", want, service)
+				}
+			}
+		})
 	}
 }
 
