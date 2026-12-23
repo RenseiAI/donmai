@@ -19,6 +19,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 - Space a held session's re-adoptions at least one backoff apart, however the previous one ended
 - Report a session's carrier as unbound from the moment its controller closes, and re-adopt a session whose committed adoption revision could not be retained
 - Give each session one recovery owner: a failed rebind no longer leaves a session with nobody recovering it, and a successful one cancels a retry that was waiting. A rebind asked while an automatic attempt is running is now refused as in progress
+- Dial a live session that stalled during startup once more, after every other session is answered, before quarantining it
 
 ## v0.73.39 — 2026-12-20
 

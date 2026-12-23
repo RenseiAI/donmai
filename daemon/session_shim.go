@@ -3001,6 +3001,9 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Nothing dials a lineage this pass quarantines again, so its shim would
+	// end the harness at the orphan deadline. A re-adoption retries by itself.
+	opts.RedialStalledLast = true
 	preparedByID := preparations.prepared
 	hostByID := preparations.hosts
 	d.shims.mu.RLock()
