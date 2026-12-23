@@ -769,7 +769,8 @@ func TestAbsentAttestationRefusalThrottlesTheProbe(t *testing.T) {
 // goes away — which a test calling the producer directly, or scanning the
 // source for an identifier, could not see. It asserts both halves at once: the
 // absent lineage is discharged, and the fixture's own shim — which is alive and
-// whose controller was just lost — is quarantined and left alone.
+// whose controller was just lost — is quarantined and left alone. Re-adoption is
+// disabled, because it would take the live shim back.
 //
 // The absent lineage is a SEPARATE identity because the fixture's shim runs
 // in-process and therefore cannot vanish: doctoring its record to name a dead
@@ -781,6 +782,7 @@ func TestControllerLossDrivesTheAbsenceSweep(t *testing.T) {
 	var mu sync.Mutex
 	var terminals []SessionShimTerminalEvidence
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
+		policy: SessionShimReadoptionPolicy{Disabled: true},
 		onTerminalEvidence: func(_ context.Context, evidence SessionShimTerminalEvidence) error {
 			mu.Lock()
 			defer mu.Unlock()

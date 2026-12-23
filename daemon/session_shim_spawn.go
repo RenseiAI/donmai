@@ -3089,8 +3089,9 @@ type shimStreamEndCause uint8
 var ErrSessionShimCarrierLostPlatform = errors.New("session shim carrier lost at platform persistence")
 
 const (
-	// shimStreamEnded: the shim, or its socket, ended the stream — or this
-	// daemon closed it because the shim broke the sequence contract.
+	// shimStreamEnded: the stream ended and nothing says why. releaseShimIfLive
+	// makes it shimStreamDropped unless the shim itself is gone or has another
+	// owner.
 	shimStreamEnded shimStreamEndCause = iota
 	// shimStreamCarrierLost: this daemon closed the stream because its
 	// durable carrier refused an append or an acknowledgement. The shim and
@@ -3121,6 +3122,9 @@ const (
 	// same disposition, and must: re-adopt first, and withdraw (if at all)
 	// under a reason that is not a claim about the socket.
 	shimStreamConsumerStalled
+	// shimStreamDropped: the connection ended for a reason no other cause names,
+	// and the shim is still there. See shimDropRecovers.
+	shimStreamDropped
 )
 
 func classifySessionShimCarrierLoss(err error) shimStreamEndCause {
@@ -3696,12 +3700,12 @@ func awaitTombstone(
 // observation. The session is NOT reported as ended: only a terminal receipt or
 // matching tombstone closes the loop (§D7/§D10).
 //
-// A CARRIER loss — this daemon closed the stream because its durable carrier
-// refused — is re-adopted first, through the same pipeline the startup pass
-// runs, and the lineage stays adopted under a strictly newer generation when
-// that succeeds. Every other ending, and a carrier loss whose re-adoption
-// fails inside its bound, withdraws authority and moves the exact live shim
-// into visible, capacity-consuming quarantine.
+// Whatever ended the stream, a shim that is still there is re-adopted first,
+// through the same pipeline the startup pass runs, and the lineage stays adopted
+// under a strictly newer generation when that succeeds. A shim that is gone, has
+// ended its session, or has another owner (see shimDropRecovers), and a
+// re-adoption that fails inside its bound, withdraw authority and move the exact
+// lineage into visible, capacity-consuming quarantine.
 func (d *Daemon) releaseShimIfLive(id sessionshim.Identity, ctrl *sessionshim.Controller, cause shimStreamEndCause) {
 	d.shims.mu.RLock()
 	hook := d.shims.afterReleaseShimIfLive
@@ -3750,6 +3754,12 @@ func (d *Daemon) releaseShimIfLive(id sessionshim.Identity, ctrl *sessionshim.Co
 	}
 	if entry.controller != nil {
 		_ = entry.controller.Close()
+		if cause == shimStreamEnded && !entry.terminal && d.shimDropRecovers(id, entry.controller) {
+			cause = shimStreamDropped
+		}
+		if d.shims.recoveryCtx.Err() != nil {
+			return
+		}
 		slog.Info("session shim: controller connection ended without a terminal observation; the shim retains its harness",
 			"session", id.String(), "carrierLost", cause == shimStreamCarrierLost,
 			"consumerStalled", cause == shimStreamConsumerStalled,
@@ -3832,7 +3842,9 @@ func (d *Daemon) releaseShimIfLive(id sessionshim.Identity, ctrl *sessionshim.Co
 		slog.Warn("session shim: carrier-lost-platform; re-adopting without spending the quarantine window", "session", id.String())
 	}
 	readopt := d.readoptSessionShimAfterControllerLoss
-	if cause == shimStreamCarrierLostPlatform {
+	if cause == shimStreamCarrierLostPlatform || cause == shimStreamDropped {
+		// Neither says that the carrier cannot be restored, so a second one soon
+		// after a re-adoption is tried again, one backoff later.
 		readopt = d.readoptSessionShimAfterPlatformCarrierLoss
 	}
 	switch readopt(id, entry, attemptBudget) {

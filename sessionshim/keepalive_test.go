@@ -448,3 +448,39 @@ func TestOrphanKeepaliveRefusesADeadlineThatHasAlreadyFired(t *testing.T) {
 		t.Fatalf("precondition: phase = %q, want the shim still orphaned so the phase guard is not what refused", phase)
 	}
 }
+
+// TestObserveLeavesTheShimAsItWas pins that looking at a shim adopts nothing and
+// does not touch its orphan clock.
+func TestObserveLeavesTheShimAsItWas(t *testing.T) {
+	if !peerCredSupported() {
+		t.Skip("session shim adoption is unsupported on this platform")
+	}
+	t.Parallel()
+	reg, shim, id, ctrl := startKeepaliveShim(t, time.Minute)
+	record, err := reg.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attached, err := Observe(context.Background(), record, KeepAliveOptions{})
+	if err != nil || attached.Phase != shimwire.PhaseRunning || attached.Generation != ctrl.Generation() {
+		t.Fatalf("Observe of an adopted shim = %+v, %v", attached, err)
+	}
+	if ctrl.Closed() {
+		t.Fatal("looking at the shim ended its controller's connection")
+	}
+	_ = ctrl.Close()
+	waitForPhase(t, shim, shimwire.PhaseOrphaned, 10*time.Second)
+	before := waitForPublishedOrphanDeadline(t, reg, id, 10*time.Second)
+	time.Sleep(20 * time.Millisecond)
+	orphaned, err := Observe(context.Background(), before, KeepAliveOptions{ExpectedShimID: before.ShimID})
+	if err != nil || orphaned.Phase != shimwire.PhaseOrphaned || orphaned.Generation != ctrl.Generation() {
+		t.Fatalf("Observe of an orphaned shim = %+v, %v", orphaned, err)
+	}
+	after, err := reg.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.OrphanDeadlineUnixNano != before.OrphanDeadlineUnixNano {
+		t.Errorf("looking at the shim moved its orphan deadline from %d to %d", before.OrphanDeadlineUnixNano, after.OrphanDeadlineUnixNano)
+	}
+}
