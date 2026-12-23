@@ -50,9 +50,9 @@ func TestResumeArgv_DropsNonPinFragments(t *testing.T) {
 	pin := `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:1/v1"}}`
 	cases := map[string][]string{
 		"dangling flag":        {"--settings"},
-		"foreign flag":         {"--model", "opus"},
-		"foreign flag + pin":   {"--model", "opus", "--settings", pin},
-		"pin + trailing flag":  {"--settings", pin, "--model", "opus"},
+		"foreign flag":         {"--agent", "other"},
+		"foreign flag + pin":   {"--agent", "other", "--settings", pin},
+		"pin + trailing flag":  {"--settings", pin, "--agent", "other"},
 		"pin + trailing value": {"--settings", pin, "stray"},
 		"two settings":         {"--settings", pin, "--settings", pin},
 		"empty settings value": {"--settings", ""},

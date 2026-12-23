@@ -125,8 +125,11 @@ injection (F.2.3-cap-flip). Each `Inject(ctx, text)` call:
 3. Spawns `claude --resume <session-id> --output-format stream-json
    --verbose --dangerously-skip-permissions -p <text>` and streams
    its JSONL output onto the same `Events()` channel.
-   The process repeats the session's limits (tool lists, turn cap, MCP
-   configuration): the CLI does not restore them from the session.
+   The process repeats everything the session started with (working
+   directories, model, effort, appended instructions, tool lists, turn
+   cap, MCP configuration). By itself the CLI keeps only the model and
+   the appended instructions, and only until it compacts the
+   conversation.
 4. Returns when the resume subprocess exits cleanly, or with
    `ctx.Err` on cancellation.
 
