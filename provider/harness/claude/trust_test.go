@@ -1,8 +1,12 @@
 package claude
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -107,7 +112,7 @@ func TestSeedTrustFile_AddOnlyPreservesUnknownFields(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	seedTrustFile(path, []string{"/session/worktree"})
+	seedTrustForTest(t, path, []string{"/session/worktree"})
 	afterRaw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -137,8 +142,8 @@ func TestSeedTrustFile_AddOnlyPreservesUnknownFields(t *testing.T) {
 // that does not parse — or whose projects field has an unexpected shape — is
 // left byte-for-byte as found. The record is the CLI's whole config (account
 // state, servers, per-project settings), so replacing it with a trust-only
-// record would wipe the operator's configuration; the session meets the
-// modal instead.
+// record would wipe the operator's configuration; the seed reports an error
+// instead.
 func TestSeedTrustFile_NeverOverwritesARecordItCannotParse(t *testing.T) {
 	t.Parallel()
 	for name, body := range map[string]string{
@@ -146,6 +151,7 @@ func TestSeedTrustFile_NeverOverwritesARecordItCannotParse(t *testing.T) {
 		"truncated":       `{"oauthAccount":{"id":"x"},"projects":{`,
 		"empty":           "",
 		"projects-string": `{"oauthAccount":{"id":"x"},"projects":"unexpected"}`,
+		"entry-string":    `{"projects":{"/session/worktree":"unexpected"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -153,7 +159,9 @@ func TestSeedTrustFile_NeverOverwritesARecordItCannotParse(t *testing.T) {
 			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			seedTrustFile(path, []string{"/session/worktree"})
+			if _, err := seedTrustFile(t.Context(), path, []string{"/session/worktree"}); err == nil {
+				t.Error("seed reported success without recording trust")
+			}
 			raw, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
@@ -190,61 +198,315 @@ func TestAcquireTrustLock_BreaksAnOldUnstampedLock(t *testing.T) {
 	release()
 }
 
-// TestSeedTrustFile_ConcurrentSeedsKeepEveryEntry drives the PRODUCTION
-// merge under fleet-daemon concurrency: N sessions sharing one config home
-// each seed one distinct directory at once, and all N entries — plus a
-// pre-existing one — must survive. A read-modify-write merge with no lock
-// parks the loser on the workspace-trust modal, the exact defect the seed
-// exists to close.
-func TestSeedTrustFile_ConcurrentSeedsKeepEveryEntry(t *testing.T) {
-	const sessions = 16
-	path := filepath.Join(t.TempDir(), ".claude.json")
-	if raw, err := json.Marshal(map[string]any{
-		"projects": map[string]any{"/pre/existing": map[string]any{claudeTrustAcceptedKey: true}},
-	}); err != nil {
-		t.Fatal(err)
-	} else if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
+// seedTrustForTest seeds dirs and fails the test when that is not possible.
+func seedTrustForTest(t *testing.T, path string, dirs []string) *seededTrust {
+	t.Helper()
+	seed, err := seedTrustFile(t.Context(), path, dirs)
+	if err != nil {
+		t.Fatalf("seed %q: %v", dirs, err)
 	}
+	return seed
+}
 
-	dirs := make([]string, sessions)
-	for i := range dirs {
-		dirs[i] = filepath.Join(string(filepath.Separator), "session", "worktree-"+strings.Repeat("x", i+1))
-	}
-	var wg sync.WaitGroup
-	for _, dir := range dirs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			seedTrustFile(path, []string{dir})
-		}()
-	}
-	wg.Wait()
-
-	raw, err := os.ReadFile(path)
+// seedWorkspaceTrustForTest seeds spec's boundary and fails the test when that
+// is not possible.
+func seedWorkspaceTrustForTest(t *testing.T, spec agent.Spec) *seededTrust {
+	t.Helper()
+	seed, err := seedWorkspaceTrust(t.Context(), spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var after map[string]any
-	if err := json.Unmarshal(raw, &after); err != nil {
-		t.Fatalf("concurrent seed left an unparseable record: %v", err)
+	return seed
+}
+
+// stampTrustLockForTest leaves a lock directory taken now by pid on host.
+func stampTrustLockForTest(t *testing.T, path string, pid int, host string) {
+	t.Helper()
+	lockDir := path + trustLockSuffix
+	if err := os.Mkdir(lockDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	projects, _ := after["projects"].(map[string]any)
-	if projects == nil {
-		t.Fatalf("concurrent seed dropped the projects record: %v", after)
+	stamp := fmt.Sprintf("%s\n%d\n%s\n", time.Now().UTC().Format(time.RFC3339Nano), pid, host)
+	if err := os.WriteFile(filepath.Join(lockDir, "holder"), []byte(stamp), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	var missing []string
-	if _, ok := projects["/pre/existing"]; !ok {
-		missing = append(missing, "/pre/existing")
+}
+
+// deadPID is a process ID that no system hands out.
+const deadPID = 1<<31 - 1
+
+// TestSeedTrustFile_ConcurrentSeedsKeepEveryEntry drives the PRODUCTION
+// merge under fleet-daemon concurrency on a starved machine: N sessions
+// sharing one config home each seed one distinct directory at once, every
+// write is slow, and all N entries — plus a pre-existing one — must survive.
+// With a lock that a dead process left behind, all of them must also agree on
+// who takes it over.
+func TestSeedTrustFile_ConcurrentSeedsKeepEveryEntry(t *testing.T) {
+	const (
+		sessions   = 64
+		slowWrite  = 200 * time.Millisecond
+		preexisted = "/pre/existing"
+	)
+	renameTrustRecord = func(from, to string) error {
+		time.Sleep(slowWrite)
+		return os.Rename(from, to)
 	}
-	for _, dir := range dirs {
-		entry, _ := projects[dir].(map[string]any)
-		if accepted, _ := entry[claudeTrustAcceptedKey].(bool); !accepted {
-			missing = append(missing, dir)
-		}
+	t.Cleanup(func() { renameTrustRecord = os.Rename })
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(missing) > 0 {
-		t.Fatalf("concurrent seed lost %d/%d entries: %q", len(missing), sessions+1, missing)
+	for name, deadHolder := range map[string]bool{"free lock": false, "lock of a dead process": true} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), ".claude.json")
+			writeTrustRecord(t, path, map[string]any{preexisted: map[string]any{claudeTrustAcceptedKey: true}})
+			dirs := make([]string, sessions)
+			for i := range dirs {
+				dirs[i] = filepath.Join(string(filepath.Separator), "session", fmt.Sprintf("worktree-%d", i))
+			}
+			synctest.Test(t, func(t *testing.T) {
+				if deadHolder {
+					stampTrustLockForTest(t, path, deadPID, host)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), trustSeedWait)
+				defer cancel()
+				var wg sync.WaitGroup
+				for _, dir := range dirs {
+					wg.Go(func() {
+						if _, err := seedTrustFile(ctx, path, []string{dir}); err != nil {
+							t.Errorf("seed %s: %v", dir, err)
+						}
+					})
+				}
+				wg.Wait()
+			})
+			projects := readTrustProjects(t, path)
+			var missing []string
+			for _, dir := range append(dirs, preexisted) {
+				if !trustedEntry(projects, dir) {
+					missing = append(missing, dir)
+				}
+			}
+			if len(missing) > 0 {
+				t.Fatalf("concurrent seed lost %d/%d entries: %q", len(missing), sessions+1, missing)
+			}
+		})
+	}
+}
+
+// TestLockTrustRecord_TakesOverOnlyADeadHolder: a lock whose process is gone
+// does not cost a new session its start; any other fresh lock is respected.
+// Only the holder of the kernel lock takes over, or a second session could
+// remove the lock that the first one has just taken.
+func TestLockTrustRecord_TakesOverOnlyADeadHolder(t *testing.T) {
+	t.Parallel()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		pid       int
+		host      string
+		contended bool
+		takeOver  bool
+	}{
+		"dead":                     {pid: deadPID, host: host, takeOver: true},
+		"dead, another takes over": {pid: deadPID, host: host, contended: true},
+		"running":                  {pid: os.Getpid(), host: host},
+		"unknown on another host":  {pid: deadPID, host: host + "-other"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), ".claude.json")
+			synctest.Test(t, func(t *testing.T) {
+				stampTrustLockForTest(t, path, tc.pid, tc.host)
+				if tc.contended {
+					unlock, err := tryTrustFileLock(path + trustFileLockSuffix)
+					if errors.Is(err, errors.ErrUnsupported) {
+						t.Skip("no kernel lock on this system")
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer unlock()
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), trustSeedWait)
+				defer cancel()
+				start := time.Now()
+				release, err := lockTrustRecord(ctx, path)
+				took := time.Since(start)
+				if tc.takeOver {
+					if err != nil || took != 0 {
+						t.Fatalf("lock = %v after %v, want it at once", err, took)
+					}
+					release()
+					return
+				}
+				if !errors.Is(err, errTrustLockBusy) || took != trustSeedWait {
+					t.Fatalf("lock = %v after %v, want busy after %v", err, took, trustSeedWait)
+				}
+			})
+		})
+	}
+}
+
+// TestSeedWorkspaceTrust_KeepsARecordItCannotChange: a config home that
+// cannot be written is no obstacle when it trusts the directory already.
+func TestSeedWorkspaceTrust_KeepsARecordItCannotChange(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	for name, trusted := range map[string]bool{"trusted": true, "not trusted": false} {
+		t.Run(name, func(t *testing.T) {
+			home, workdir := t.TempDir(), t.TempDir()
+			projects := map[string]any{}
+			for _, dir := range trustBoundaryDirs(agent.Spec{Cwd: workdir}) {
+				projects[dir] = map[string]any{claudeTrustAcceptedKey: trusted}
+			}
+			writeTrustRecord(t, filepath.Join(home, claudeTrustFileName), projects)
+			if err := os.Chmod(home, 0o500); err != nil { //nolint:gosec // a directory needs its execute bit
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(home, 0o700) }) //nolint:gosec // a directory needs its execute bit
+			seed, err := seedWorkspaceTrust(t.Context(), agent.Spec{Cwd: workdir, Env: map[string]string{claudeConfigDirEnv: home}, PromptMode: agent.PromptModeAutonomous})
+			if seed != nil || (err == nil) != trusted {
+				t.Errorf("seed = %+v, %v, want no seed and success %v", seed, err, trusted)
+			}
+		})
+	}
+}
+
+// breakTrustRecord makes every write of the trust record fail with the
+// returned error, and collects what is logged.
+func breakTrustRecord(t *testing.T) (*bytes.Buffer, error) {
+	t.Helper()
+	var logged bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	broken := errors.New("broken")
+	renameTrustRecord = func(string, string) error { return broken }
+	t.Cleanup(func() {
+		slog.SetDefault(before)
+		renameTrustRecord = os.Rename
+	})
+	return &logged, broken
+}
+
+// TestSpawnInteractive_HeadlessNeedsItsTrustEntry: a headless session whose
+// trust entry cannot be written is not started, the error says why, a warning
+// is logged and no file stays behind. A cancelled start, headless or not, does
+// not wait for the lock.
+func TestSpawnInteractive_HeadlessNeedsItsTrustEntry(t *testing.T) {
+	logged, broken := breakTrustRecord(t)
+	for name, tc := range map[string]struct {
+		cancelAfter, wantAfter time.Duration
+		freeLock               bool
+		mode                   agent.PromptSessionMode
+		wantErr                error
+		wantRefused            bool
+	}{
+		"busy lock":                {cancelAfter: time.Hour, wantAfter: trustSeedWait, mode: agent.PromptModeAutonomous, wantErr: context.DeadlineExceeded, wantRefused: true},
+		"failed write":             {cancelAfter: time.Hour, freeLock: true, mode: agent.PromptModeAutonomous, wantErr: broken, wantRefused: true},
+		"cancelled start":          {cancelAfter: 3 * time.Second, wantAfter: 3 * time.Second, mode: agent.PromptModeAutonomous, wantErr: context.Canceled},
+		"cancelled attended start": {cancelAfter: 3 * time.Second, wantAfter: 3 * time.Second, mode: agent.PromptModeHumanControlled, wantErr: context.Canceled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logged.Reset()
+			home, workdir, temp := t.TempDir(), t.TempDir(), t.TempDir()
+			p := newFakeInteractiveProvider(t, `: > "$PWD/started"`)
+			t.Setenv("TMPDIR", temp)
+			synctest.Test(t, func(t *testing.T) {
+				release, err := lockTrustRecord(t.Context(), filepath.Join(home, claudeTrustFileName))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.freeLock {
+					release()
+				} else {
+					defer release()
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				defer time.AfterFunc(tc.cancelAfter, cancel).Stop()
+				start := time.Now()
+				h, err := p.Spawn(ctx, agent.Spec{
+					Cwd: workdir, Env: map[string]string{claudeConfigDirEnv: home},
+					PromptMode:  tc.mode,
+					Interactive: &agent.InteractiveSpec{Cols: 80, Rows: 24},
+					MCPServers:  []agent.MCPServerConfig{{Name: "test", Command: "/bin/true"}},
+				})
+				if took := time.Since(start); h != nil || took != tc.wantAfter {
+					t.Errorf("Spawn = %v after %v, want no session after %v", h, took, tc.wantAfter)
+				}
+				for _, want := range []error{agent.ErrSpawnFailed, tc.wantErr} {
+					if !errors.Is(err, want) {
+						t.Errorf("Spawn error = %v, want it to be %v", err, want)
+					}
+				}
+				if got := errors.Is(err, agent.ErrWorkspaceTrustNotRecorded); got != tc.wantRefused {
+					t.Errorf("Spawn error = %v, refused for its trust entry = %v, want %v", err, got, tc.wantRefused)
+				}
+			})
+			if _, err := os.Stat(filepath.Join(workdir, "started")); !os.IsNotExist(err) {
+				t.Errorf("the session was started: %v", err)
+			}
+			if left, err := os.ReadDir(temp); err != nil || len(left) != 0 {
+				t.Errorf("the refused start left %v, %v", left, err)
+			}
+			if got := strings.Contains(logged.String(), "headless session is not started"); got != tc.wantRefused {
+				t.Errorf("warning logged = %v, want %v; log: %s", got, tc.wantRefused, logged.String())
+			}
+		})
+	}
+}
+
+// TestSpawnInteractive_AttendedStartsWithoutItsTrustEntry: a session that a
+// person can answer starts although its trust entry cannot be written, and a
+// warning is logged. Autonomous alone does not make it headless.
+func TestSpawnInteractive_AttendedStartsWithoutItsTrustEntry(t *testing.T) {
+	logged, _ := breakTrustRecord(t)
+	const warning = "the session may wait at the trust question"
+	for name, spec := range map[string]agent.Spec{
+		"human controlled":              {PromptMode: agent.PromptModeHumanControlled},
+		"no mode, marked as autonomous": {Autonomous: true},
+	} {
+		spec.Env = map[string]string{claudeConfigDirEnv: t.TempDir()}
+		spec.Cwd = t.TempDir()
+		spec.Interactive = &agent.InteractiveSpec{Cols: 80, Rows: 24}
+		t.Run(name, func(t *testing.T) {
+			logged.Reset()
+			h, err := newFakeInteractiveProvider(t, `: > "$PWD/started"`).Spawn(t.Context(), spec)
+			if err != nil {
+				t.Fatalf("Spawn = %v, want a started session", err)
+			}
+			t.Cleanup(func() { _ = h.Stop(context.Background()) })
+			for range h.Events() { //nolint:revive // drain until the session ends
+			}
+			if _, err := os.Stat(filepath.Join(spec.Cwd, "started")); err != nil {
+				t.Errorf("the session did not run: %v", err)
+			}
+			if !strings.Contains(logged.String(), warning) || !strings.Contains(logged.String(), "broken") {
+				t.Errorf("log = %s, want the warning with its reason", logged.String())
+			}
+		})
+		t.Run(name+", busy lock", func(t *testing.T) {
+			logged.Reset()
+			synctest.Test(t, func(t *testing.T) {
+				release, err := lockTrustRecord(t.Context(), filepath.Join(spec.Env[claudeConfigDirEnv], claudeTrustFileName))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer release()
+				start := time.Now()
+				seed, err := seedWorkspaceTrust(t.Context(), spec)
+				if took := time.Since(start); seed != nil || err != nil || took != trustSeedWait {
+					t.Errorf("seed = %+v, %v after %v, want a start without an entry after %v", seed, err, took, trustSeedWait)
+				}
+			})
+			if !strings.Contains(logged.String(), warning) {
+				t.Errorf("log = %s, want the warning", logged.String())
+			}
+		})
 	}
 }
 
@@ -309,7 +571,7 @@ func TestTrustBoundaryDirs_NeverSeedsHomeRootOrAncestors(t *testing.T) {
 	}
 
 	cfg := t.TempDir()
-	seedWorkspaceTrust(agent.Spec{Cwd: home, Env: map[string]string{claudeConfigDirEnv: cfg}})
+	seedWorkspaceTrustForTest(t, agent.Spec{Cwd: home, Env: map[string]string{claudeConfigDirEnv: cfg}})
 	if _, err := os.Stat(filepath.Join(cfg, claudeTrustFileName)); !os.IsNotExist(err) {
 		t.Errorf("seeding a home-rooted session wrote a trust record (stat err = %v); want none", err)
 	}

@@ -49,11 +49,15 @@ func (p *Provider) spawnInteractive(ctx context.Context, spec agent.Spec) (agent
 	// there is no flag that skips it — pre-seeding the record is the only
 	// unattended path. Seed exactly the platform-authorized boundary
 	// (the session cwd plus its declared mutable paths, resolved) before
-	// the child starts. Best-effort: a seed that cannot be written still
-	// spawns, and the modal — not a spawn failure — says so. The seed record
-	// is kept so the session-end cleanup removes exactly these entries and
+	// the child starts. A seed that cannot be written fails the spawn of a
+	// headless run only; a person can answer the modal. The seed record is
+	// kept so the session-end cleanup removes exactly these entries and
 	// leaves pre-existing trust untouched (see removeSeededTrust).
-	seed := seedWorkspaceTrust(spec)
+	seed, err := seedWorkspaceTrust(ctx, spec)
+	if err != nil {
+		_ = clijsonl.RemoveMCPConfig(mcpPath)
+		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+	}
 
 	// The Stop-hook notice channel is BEST EFFORT at spawn time and load-
 	// bearing at delivery time. A drop directory that cannot be created is a
