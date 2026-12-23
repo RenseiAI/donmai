@@ -3956,6 +3956,7 @@ func (d *Daemon) quarantineLostSessionShim(
 		}, reason, detail, now)
 		q.ControllerGeneration = uint64(entry.controller.Generation())
 		d.upsertShimQuarantineLocked(q)
+		d.noteQuarantinedDetailLocked(shimIncarnation{identity: id, shimID: entry.shimID, processEpoch: hello.ProcessEpoch})
 	}
 	d.releaseSessionShimRecoveryClaimLocked(id, claim)
 	d.shims.mu.Unlock()
@@ -4299,6 +4300,7 @@ func (d *Daemon) handOffQuarantinedTerminalProof(
 		forget = true
 		return false
 	}
+	d.endQuarantinedSession(key, tombstone.ObservedAt())
 
 	// The daemon's quarantine set just changed, and the receiver's did not:
 	// accepting the terminal evidence resolved this lineage's obligation but

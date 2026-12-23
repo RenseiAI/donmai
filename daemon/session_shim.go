@@ -1860,6 +1860,7 @@ type sessionShimState struct {
 	// correlations survive a controller disconnect so the later exact tombstone
 	// callback still receives the same opaque durable adoption receipt.
 	correlations       map[shimIncarnation]sessionShimAdoptionCorrelation
+	quarantinedDetails map[shimIncarnation]sessionDetailLease
 	batchReceipts      map[string]SessionShimAdoptionBatchReceipt
 	credentialReceipts map[string]SessionShimScopeCredentialReceipt
 	// declaringComposition is set only while a deferred composition install is
