@@ -604,6 +604,11 @@ type Daemon struct {
 	// the lifecycle state/spawner are closed and clears only after a newly
 	// acknowledged exact recovery heartbeat.
 	sessionShimReadinessWithdrawn atomic.Bool
+	// sessionShimProofWithdrawn records that a definite proof-v2 not-ready is
+	// among the reasons the fence above is raised, even when a publication
+	// raised it first. A re-adoption that repairs a failed activation may cross
+	// a fence raised only by that failure, never one this flag stands behind.
+	sessionShimProofWithdrawn atomic.Bool
 	// sessionShimDurabilityRefusal retains WHY this host's durable sessions are
 	// off when a boot adoption batch was refused unresolvably. A boolean
 	// posture with no reason on any operator surface is what sent an operator
@@ -2350,7 +2355,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		// instead of registering a second one (session_shim_composition.go).
 		d.mu.Lock()
 		d.credentials = credentials
-		d.registrationReloadCtx, d.registrationReloadCancel = context.WithCancel(context.Background())
+		d.registrationReloadCtx, d.registrationReloadCancel = context.WithCancel(context.Background()) //nolint:gosec // G118: Stop calls the stored cancel.
 		d.mu.Unlock()
 
 		// Heartbeat. OnReregister handles reactive credential rejection (the

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net"
@@ -33,6 +34,8 @@ type readoptFixtureOptions struct {
 	// orphan is the REAL shim's orphan policy. Zero uses a deadline long enough
 	// that a test never races the shim's own reaper.
 	orphan sessionshim.OrphanPolicy
+	// callbackTimeout is SessionShimConfig.CallbackTimeout. Zero is 5 s.
+	callbackTimeout time.Duration
 	// lineageLive, onWindowExhausted, onBindLost and onRebind are the composing
 	// seams under test. Nil leaves each unconfigured.
 	lineageLive       func(context.Context, sessionshim.Identity) bool
@@ -110,7 +113,7 @@ func newReadoptFixtureWithOptions(t *testing.T, opts readoptFixtureOptions) *rea
 	}
 	f.daemon = New(Options{SkipRegistration: true, SessionShim: SessionShimConfig{
 		RegistryDir:     filepath.Join(dir, "registry"),
-		CallbackTimeout: 5 * time.Second,
+		CallbackTimeout: cmp.Or(opts.callbackTimeout, 5*time.Second),
 		Orphan:          orphan,
 		HostIDForOrg:    func(context.Context, string) (string, error) { return "wh_readopt_host", nil },
 		OnAdoption: func(ctx context.Context, evidence SessionShimAdoptionEvidence) (SessionShimAdoptionReceipt, error) {

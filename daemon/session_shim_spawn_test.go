@@ -1599,6 +1599,17 @@ func TestQueuedDynamicPublicationStopsAfterPriorActivationFailure(t *testing.T) 
 	probe := &dynamicPublicationProbe{prepareBarrier: barrier}
 	probe.carrierEpoch.Store(90)
 	configureDynamicPublicationProbe(t, d, probe)
+	// Only the two queued launches are under test. The failed session's own
+	// re-adoption may proceed, so refuse its preparations: it would otherwise
+	// re-enter the two-party barrier and race the assertions below.
+	prepare := d.opts.SessionShim.PrepareAdoption
+	var prepares atomic.Int64
+	d.opts.SessionShim.PrepareAdoption = func(ctx context.Context, p SessionShimAdoptionPreparation) (sessionshim.PreparedAdoption, error) {
+		if prepares.Add(1) > 2 {
+			return sessionshim.PreparedAdoption{}, errors.New("repair is held for this test")
+		}
+		return prepare(ctx, p)
+	}
 	d.opts.SessionShim.OnAdoptionPublished = func(_ context.Context, publication SessionShimAdoptionPublication) ([]SessionShimCarrierActivationReceipt, error) {
 		probe.recordPublication(publication)
 		return nil, errors.New("first serialized activation refused")

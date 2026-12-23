@@ -45,6 +45,9 @@ While the hold is armed (`SessionShimConfig.ReadoptionHeldPastWindow` plus
   otherwise quarantine: a lineage-live window continues in place with the
   keepalive still armed and the backoff still capped, and a spent
   fixed-attempt budget holds with the keepalive running and capped backoff;
+- re-adoptions of one session stay at least one `Backoff` apart, counted from
+  the end of the previous one, whether it succeeded, was refused, failed, or
+  timed out, and across the end of a window or attempt budget;
 - harness output stays buffered on the host in the shim ring and the
   controller backlog, both bounded by payload bytes; overflow evicts oldest
   first and declares an explicit gap, and crossing the stall deadline
@@ -81,6 +84,27 @@ decisive exits.
 | holding | duration quota reached (signalled via release or stop) | withdrawn, harness reaps on ordinary deadline | composing layer release or stop path |
 | holding | outage persists | holding | `readoptSessionShimWithinLivenessWindow` window continuation, `holdFixedAttemptsPastBudget` |
 
+## Who owns recovery
+
+A live adopted session always has exactly one recovery owner. A bind that
+commits replaces the controller, and any retry still pending for the replaced
+one is cancelled.
+
+| Owner | Event | Next owner |
+|---|---|---|
+| controller's consumer | connection ends, no rebind running | automatic re-adoption |
+| automatic re-adoption, waiting | explicit rebind asked | the rebind |
+| automatic re-adoption, attempting or withdrawing | explicit rebind asked | unchanged; the rebind is refused as in progress |
+| automatic re-adoption | replacement installed | the replacement's consumer |
+| automatic re-adoption | bound spent, session not held | none; the session is withdrawn and quarantined |
+| explicit rebind | the old connection ends, or a retry comes due | unchanged; both wait for the rebind |
+| explicit rebind | commits a replacement | the replacement's consumer; the old retry is cancelled |
+| explicit rebind | fails, times out, or is cancelled | the release or retry that waited, at once; otherwise the old controller's consumer |
+| replacement's consumer | the old connection ends late | unchanged |
+| any | daemon shutdown | shutdown; waits end and nothing is withdrawn |
+
+The code is in `session_shim_recovery_owner.go`.
+
 ## Configuration
 
 The hold is opt-in and inert by default: a nil `ReadoptionHeldPastWindow`
@@ -91,6 +115,12 @@ and the derived keepalive interval (`BackoffCap`/`KeepaliveInterval` stay
 refused in fixed mode). Declaring an external release threshold with the hold
 (in either mode) requires `LineageLive`, so the extension continues only while
 the daemon still holds the lineage.
+
+`SessionShimReadoptionPolicy.AbandonedPreparationReserve` is the part of each
+attempt's timeout kept for the optional `OnAdoptionPreparationAbandoned` hook.
+Zero keeps a quarter of the effective attempt timeout, at most two seconds. A
+configured value is used as given, and startup refuses one that is not below
+the effective attempt timeout or that exceeds `CallbackTimeout`.
 
 ## Platform mirror (placeholder)
 

@@ -1101,6 +1101,20 @@ func (c *Controller) Events() <-chan ControllerEvent { return c.events }
 // Done is closed when the controller's read loop has finished.
 func (c *Controller) Done() <-chan struct{} { return c.done }
 
+// Closed reports whether this connection is over: closed by either end, or
+// dropped by the controller itself. Unlike Done it is already true when Close
+// returns, and it does not wait for a consumer to drain Events.
+func (c *Controller) Closed() bool {
+	select {
+	case <-c.closing:
+		return true
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // WriteInput sends attributed input bytes under this controller's generation.
 func (c *Controller) WriteInput(data []byte) error {
 	return c.w.Write(shimwire.TypeInput, shimwire.EncodeInput(c.gen, data))

@@ -8,7 +8,17 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
-No unreleased changes.
+### Features
+
+- Tell embedders when a prepared session adoption is abandoned before it commits, through the optional `SessionShimConfig.OnAdoptionPreparationAbandoned` hook
+- Let embedders choose how much of a re-adoption attempt is kept for that hook with `SessionShimReadoptionPolicy.AbandonedPreparationReserve`; leaving it zero keeps a quarter of the attempt, at most two seconds
+
+### Fixes
+
+- Keep one session's failed carrier activation from blocking every other session's re-adoption until a restart
+- Space a held session's re-adoptions at least one backoff apart, however the previous one ended
+- Report a session's carrier as unbound from the moment its controller closes, and re-adopt a session whose committed adoption revision could not be retained
+- Give each session one recovery owner: a failed rebind no longer leaves a session with nobody recovering it, and a successful one cancels a retry that was waiting. A rebind asked while an automatic attempt is running is now refused as in progress
 
 ## v0.73.39 — 2026-12-20
 

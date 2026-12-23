@@ -1420,6 +1420,7 @@ autoUpdate:
 // The ignore-with-warning helpers name the key only inside longer
 // identifiers and string literals, which none of the shapes match.
 func TestRetiredCloneStrategySettingIsUnread(t *testing.T) {
+	t.Parallel()
 	root, err := moduleRoot(t)
 	if err != nil {
 		t.Fatalf("module root: %v", err)
