@@ -401,6 +401,55 @@ func TestRenewalsAfterTheLimitAreSpaced(t *testing.T) {
 	}
 }
 
+// TestASilentShimMayBelongToANewerDaemon: a shim does not answer the first hold
+// after a failed setup, and has a newer daemon's controller when it does. Whoever
+// asks it next must leave the session to that daemon.
+func TestASilentShimMayBelongToANewerDaemon(t *testing.T) {
+	t.Parallel()
+	for name, ask := range map[string]func(*testing.T, *sessionShimSuccessorHold, sessionshim.Identity){
+		"renewal": func(t *testing.T, h *sessionShimSuccessorHold, _ sessionshim.Identity) {
+			go h.renewLoop()
+			t.Cleanup(h.stopRenewing)
+		},
+		"before the adoption pass": func(t *testing.T, h *sessionShimSuccessorHold, id sessionshim.Identity) {
+			close(h.done) // No renewals run.
+			h.recheckBeforeAdoption(context.Background())
+			t.Cleanup(h.stopRenewing)
+			if !h.lostSession(id) {
+				t.Fatal("the pass would take the session back")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newSuccessorFixture(t, 1)
+			d := f.newDaemon("controller-successor")
+			d.shims.setSessionShimClock(time.Now, time.After)
+			registry, err := sessionshim.NewRegistry(f.registryDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := registry.Get(f.ids[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec.OrphanDeadlineUnixNano = 0
+			cfg := d.sessionShimConfig()
+			cfg.Orphan.Deadline = 300 * time.Millisecond
+			h := newSessionShimSuccessorHold(d, registry, cfg)
+			h.replaces, h.setupLimit, h.setupEnds = true, time.Hour, time.Now().Add(time.Hour)
+			h.renewalFailed(rec, true, context.DeadlineExceeded)
+			newer, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "controller-newer"})
+			if err != nil || len(newer.Adopted) != 1 {
+				t.Fatalf("adopt = %+v, %v", newer, err)
+			}
+			t.Cleanup(newer.Close)
+			ask(t, h, f.ids[0])
+			waitForSuccessor(t, "the session to be left to the newer daemon", func() bool { return h.lostSession(f.ids[0]) })
+		})
+	}
+}
+
 // TestASlowReleaseIsNotANewerDaemon: after a failed setup a shim still reports a
 // controller. If that is this daemon's own, the session is asked for again;
 // another one's is left alone.

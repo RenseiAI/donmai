@@ -273,7 +273,7 @@ func (d *Daemon) adoptSessionShimsAtStartup(ctx context.Context) error {
 func (d *Daemon) adoptHeldSessionShims(ctx context.Context) error {
 	if d.sessionShimConfig().EnableAdoption {
 		hold := d.currentSessionShimHold()
-		hold.recheckBeforeAdoption()
+		hold.recheckBeforeAdoption(ctx)
 		if hold.isSuperseded() {
 			return fmt.Errorf("session shim: %w", ErrSessionShimSuccessorSuperseded)
 		}
