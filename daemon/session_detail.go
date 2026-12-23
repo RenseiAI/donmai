@@ -355,6 +355,10 @@ type SessionDetail struct {
 	// Mode / InitialPrompt.
 	RecordingEnabled *bool `json:"recordingEnabled,omitempty"`
 
+	// Attendance forwards PollWorkItem.Attendance onto the runner's
+	// QueuedWork. Opaque forwarder only.
+	Attendance agent.Attendance `json:"attendance,omitempty"`
+
 	// ContinuePullRequest forwards the named pull request to continue from
 	// PollWorkItem onto the runner's QueuedWork. nil/absent preserves
 	// today's new-PR behaviour. Opaque forwarder only.

@@ -120,6 +120,9 @@ func TestSpecFieldCoverage(t *testing.T) {
 		// NewSpawnPlan's own translation table is correctly untouched by
 		// Interactive; the field just never reaches it.
 		"Interactive",
+		// Attendance decides only what a provider does when a terminal
+		// session would stop at a question; it is not a thread/start param.
+		"Attendance",
 		// RequiresLiveNotice (the notice-delivery axis) is an ADMISSION input,
 		// not a translation input: agent.ValidateSpecCapabilities refuses the
 		// Spec before Spawn when the selected harness declares no way to be
