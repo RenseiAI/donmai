@@ -44,6 +44,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 - Name the reason and the time when a Codex session ends because the account's quota is used up. The result's `upstreamError` now has HTTP status 429, the code `usageLimitExceeded`, and as `resetAt` the time at which the account can be used again. Before, there was only an error text
 - Give `upstreamError.resetAt` always as an RFC 3339 time in UTC. Some harnesses reported a unix timestamp in seconds or milliseconds; it is converted. A wait counts from the time of the error if its field says that it is in seconds. A value that cannot be read is left out
 - Start no turn for a waiting message after the model provider refused a request because of a quota, also when the refusal names no reset time. The session then ends as failed, and the sender hears that the message was not delivered
+- Start without waiting for a session whose shim does not answer. The other sessions waited for it for up to 30 seconds, and it was not reconnected when it answered later. It now shows as quarantined until its shim answers, and is then reconnected on its own
 
 ## v0.73.41 — 2026-12-24
 

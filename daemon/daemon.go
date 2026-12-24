@@ -1876,7 +1876,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		d.sessionShimSetupMu.Lock()
 		defer d.sessionShimSetupMu.Unlock()
 		if !started || d.announcedSessionShimSetup() == nil {
-			d.currentSessionShimHold().release()
+			d.releaseSessionShimSetupHold()
 		}
 	}()
 	if err := d.awaitSessionShimStartupReadiness(ctx, successorHold); err != nil {
@@ -2699,6 +2699,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	// The first heartbeat has been answered, so a session whose carrier could
 	// not be activated above may now publish its own recovery.
 	d.releaseStartupActivationFailures()
+	d.adoptUnansweredSessionShims()
 	return nil
 }
 

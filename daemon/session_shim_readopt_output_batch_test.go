@@ -422,7 +422,7 @@ func TestReadoptPathBufferedOutputFlowsThroughTakeoverEmit(t *testing.T) {
 
 	// The production entry point for the incident path: one bounded
 	// re-adoption attempt for exactly this identity.
-	if err := d.readoptSessionShimOnce(ctx, registry, d.sessionShimConfig(), id, lost, lostHello, d.shimNow().UnixNano(), 0); err != nil {
+	if err := d.readoptSessionShimOnce(ctx, registry, d.sessionShimConfig(), id, lost, lostHello, d.shimNow().UnixNano(), 0, nil); err != nil {
 		t.Fatalf("re-adoption with buffered output: %v", err)
 	}
 	if stored := emitErr.Load(); stored != nil {

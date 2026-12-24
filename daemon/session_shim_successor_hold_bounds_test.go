@@ -688,10 +688,18 @@ func TestASilentShimMayBelongToANewerDaemon(t *testing.T) {
 		},
 		"before the adoption pass": func(t *testing.T, h *sessionShimSuccessorHold, id sessionshim.Identity) {
 			close(h.done) // No renewals run.
-			h.recheckBeforeAdoption(context.Background())
+			h.recheckBeforeAdoption()
 			t.Cleanup(h.stopRenewing)
-			if !h.lostSession(id) {
+			if !h.lostSession(id) && !h.silent(id) {
 				t.Fatal("the pass would take the session back")
+			}
+			rec, err := h.registry.Get(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.adoptWhenAnswered(rec)
+			if !h.lostSession(id) {
+				t.Fatal("the late adoption would take the session back")
 			}
 		},
 	} {

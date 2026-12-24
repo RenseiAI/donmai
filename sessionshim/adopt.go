@@ -124,6 +124,10 @@ type AdoptOptions struct {
 	// refuses it too, and is otherwise classified by its earlier dials. Unlike the
 	// other callbacks it is called concurrently, for different records.
 	RedialAllowed func(ctx context.Context, rec Record) bool
+	// Silent reports a shim that the caller has asked and that did not answer. The
+	// pass does not dial it, because every other session would wait for that. It is
+	// quarantined as unreachable and listed in AdoptionResult.Unanswered.
+	Silent func(Identity) bool
 	// ProtocolMin/ProtocolMax optionally narrow the adopting controller range.
 	ProtocolMin uint32
 	ProtocolMax uint32
@@ -295,6 +299,11 @@ type AdoptionResult struct {
 	// durable proof. These do not consume capacity — the workload is over — but
 	// they still require a terminal report before any claim is released.
 	Tombstoned []Tombstone
+	// Unanswered are the live shims among Quarantined that did not answer: Silent
+	// named them, or every dial of them ended without an answer. A caller may adopt
+	// one later, when it answers. Their quarantine begins with this pass, so its
+	// AgeSeconds is zero.
+	Unanswered []Record
 	// Stale are records whose process is gone with no tombstone. Nothing is
 	// signalled for these: a PID whose start identity no longer matches is a
 	// DIFFERENT process, and §D10 forbids signalling a reused pid.
@@ -496,6 +505,12 @@ func Adopt(ctx context.Context, opts AdoptOptions) (AdoptionResult, error) {
 						rec.ProtocolMin, rec.ProtocolMax, recordMin, recordMax), now))
 			log.Warn("sessionshim: quarantined protocol-incompatible shim (not killed)",
 				"session", id.String(), "shimRange", fmt.Sprintf("[%d,%d]", rec.ProtocolMin, rec.ProtocolMax))
+			continue
+		}
+
+		if opts.Silent != nil && opts.Silent(id) {
+			result.quarantineUnanswered(rec, QuarantineSocketUnreachable, "the shim does not answer")
+			log.Warn("sessionshim: quarantined a shim that does not answer (not killed)", "session", id.String())
 			continue
 		}
 
@@ -713,6 +728,11 @@ func (r *AdoptionResult) settle(rec Record, ctrl *Controller, adoptErr error, op
 	} else if opts.abortsPass(adoptErr) {
 		return adoptErr
 	}
+	if isSocketUnreachable(adoptErr) || isRetryableAdoptionFailure(adoptErr) {
+		r.quarantineUnanswered(rec, reason, detail)
+		log.Warn(message, "session", id.String(), "reason", reason, "error", adoptErr)
+		return nil
+	}
 	quarantined := NewQuarantinedSession(rec, reason, detail, now)
 	if generation, ok := authenticatedHelloGeneration(adoptErr); ok {
 		quarantined.ControllerGeneration = uint64(generation)
@@ -720,6 +740,15 @@ func (r *AdoptionResult) settle(rec Record, ctrl *Controller, adoptErr error, op
 	r.Quarantined = append(r.Quarantined, quarantined)
 	log.Warn(message, "session", id.String(), "reason", reason, "error", adoptErr)
 	return nil
+}
+
+// quarantineUnanswered records a live shim that did not answer. Its generation is
+// published as unknown even if an earlier dial got its Hello: the receiver finds a
+// later adoption by an unknown generation, and an unknown one never contradicts
+// what an earlier pass of the same daemon published.
+func (r *AdoptionResult) quarantineUnanswered(rec Record, reason QuarantineReason, detail string) {
+	r.Quarantined = append(r.Quarantined, NewQuarantinedSession(rec, reason, detail, rec.CreatedAt()))
+	r.Unanswered = append(r.Unanswered, rec)
 }
 
 const (

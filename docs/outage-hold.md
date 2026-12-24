@@ -114,7 +114,7 @@ belongs to, and nothing else:
 
 | What fails | What happens |
 |---|---|
-| a held shim does not answer | it is asked again before anything is prepared, for about 30 seconds in all; the other sessions stay held and wait. One that is still silent is dialed in the adoption pass and quarantined if that fails |
+| a held shim does not answer | the others do not wait for it: the adoption pass leaves it out and publishes it as quarantined (`socket_unreachable`). After the setup the daemon keeps asking the shim and adopts the session as soon as it answers, unless its deadline passes first |
 | the answer to a hold is lost, or a shim does not answer the first dials of the adoption pass | the shim is asked who holds the session; one that a newer daemon has is left to it |
 | preparing or adopting one session | that session is quarantined, after one more try if its preparation failed; the others continue |
 | activating one carrier | the session stays adopted; its carrier is asked for once more on its own, and after the setup it goes through the ordinary re-adoption for at most one orphan deadline |

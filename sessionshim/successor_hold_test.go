@@ -3,6 +3,7 @@ package sessionshim
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -354,5 +355,50 @@ func TestSuccessorHoldCeilingBoundsTheHarness(t *testing.T) {
 	case <-shim.TerminalDone():
 	case <-time.After(5 * time.Second):
 		t.Fatal("harness still running after the last hold before the ceiling lapsed")
+	}
+}
+
+// TestAHoldEndsWithItsContext: a daemon that stops does not wait for the answer of
+// a silent shim.
+func TestAHoldEndsWithItsContext(t *testing.T) {
+	t.Parallel()
+	if !peerCredSupported() {
+		t.Skip("session shim adoption is unsupported on this platform")
+	}
+	dir, err := os.MkdirTemp("/tmp", "hold")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := dir + "/silent.sock"
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	device, inode, err := statSocket(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ended := make(chan struct{})
+	defer close(ended)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		cancel()
+		<-ended
+	}()
+	const timeout = time.Minute
+	began := time.Now()
+	_, err = HoldOrphan(ctx, Record{SocketPath: socket, SocketDevice: device, SocketInode: inode}, HoldOptions{
+		HolderID: "controller", KeepAliveOptions: KeepAliveOptions{Timeout: timeout},
+	})
+	if !errors.Is(err, ErrKeepAliveUnobservable) || time.Since(began) >= timeout {
+		t.Errorf("the hold ended after %v with %v", time.Since(began), err)
 	}
 }

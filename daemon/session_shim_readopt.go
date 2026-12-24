@@ -596,7 +596,7 @@ func (d *Daemon) readoptSessionShimAttempt(
 	}
 	err := turnErr
 	if err == nil {
-		err = d.readoptSessionShimOnce(attemptCtx, registry, cfg, id, lost, hello, d.shimNow().UnixNano(), turn.asking)
+		err = d.readoptSessionShimOnce(attemptCtx, registry, cfg, id, lost, hello, d.shimNow().UnixNano(), turn.asking, nil)
 	}
 	if ctx.Err() != nil {
 		return readoptionShutdown, true
@@ -1065,6 +1065,11 @@ func sessionShimIncarnationStillLive(registry *sessionshim.Registry, id sessions
 // AUTOMATIC re-adoption. The window passes "now"; an operator-driven rebind
 // passes the lost entry's own value, so a repair does not spend the automatic
 // budget — see RebindAdoptedSessionShim.
+//
+// quarantineAgain is for a session that this daemon has never adopted and holds as
+// quarantined (session_shim_late.go), and nil for a lost one. It undoes the
+// adoption when the batch is not committed. The caller then publishes the
+// quarantine.
 func (d *Daemon) readoptSessionShimOnce(
 	ctx context.Context,
 	registry *sessionshim.Registry,
@@ -1074,6 +1079,7 @@ func (d *Daemon) readoptSessionShimOnce(
 	lostHello shimwire.Hello,
 	readoptedAtUnixNano int64,
 	asking time.Duration,
+	quarantineAgain func(adopted adoptedShim, cause error),
 ) error {
 	// Registered first of all so it runs last: the run has ended only once
 	// nothing below can still publish or call the embedder.
@@ -1226,11 +1232,17 @@ func (d *Daemon) readoptSessionShimOnce(
 		carrierBoundAtUnixNano: d.shimNow().UnixNano(),
 		carrierLostAtUnixNano:  lost.carrierLostAtUnixNano,
 	}
-	if !d.installReadoptedSessionShim(id, lost.controller, readopted) {
+	install := func() bool { return d.installReadoptedSessionShim(id, lost.controller, readopted) }
+	restore := func() { d.restoreLostSessionShim(id, readopted, lost) }
+	if quarantineAgain != nil {
+		install = func() bool { return d.installLateSessionShim(registry, id, readopted) }
+		restore = func() { quarantineAgain(readopted, err) }
+	}
+	if !install() {
 		d.cancelStagedSessionShimSnapshot(id)
 		gate.finish(false)
 		_ = ctrl.Close()
-		return errors.New("session shim: the lost controller is no longer the adopted entry")
+		return errors.New("session shim: the session to re-adopt is no longer the one that was lost")
 	}
 	batchReceipt, err := d.completeSessionShimAdoptionBatch(ctx, d.sessionShimProjectionBatch(id.OrgID, evidence.HostID))
 	if err != nil {
@@ -1239,7 +1251,7 @@ func (d *Daemon) readoptSessionShimOnce(
 		// the projection presents exactly what the receiver holds, and let an
 		// OUTCOME-UNKNOWN answer reach the reconciliation pass that learns the
 		// committed revision through the refresher.
-		d.restoreLostSessionShim(id, readopted, lost)
+		restore()
 		d.failPendingSessionShimActivations()
 		gate.finish(false)
 		_ = ctrl.Close()

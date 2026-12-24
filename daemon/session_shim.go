@@ -1785,10 +1785,9 @@ type sessionShimState struct {
 	// endedHolds are the shims this daemon has ended while it held them. A
 	// record can outlast its shim for a moment, and is not to be held again.
 	endedHolds map[shimIncarnation]struct{}
-	// silentWaitEnds is when this daemon stops waiting for silent shims, set by
-	// the first wait. silentLimit replaces sessionShimSilentLimit in tests.
-	silentWaitEnds time.Time
-	silentLimit    time.Duration
+	// unanswered are the sessions the startup pass quarantined because their shim
+	// did not answer (session_shim_late.go).
+	unanswered []sessionshim.Record
 	// holdExchanges counts hold exchanges in flight. Production never reads
 	// it; a test driving a fake clock holds time still while one runs, so a
 	// slow socket round trip cannot age a fake deadline past it.
@@ -3104,8 +3103,8 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	// Nothing dials a lineage this pass quarantines again, so its shim would
-	// end the harness at the orphan deadline. A re-adoption retries by itself.
+	// A session this pass has to quarantine reaches its user again only after the
+	// setup, on its own (session_shim_late.go).
 	opts.RedialStalledLast = true
 	preparedByID := preparations.prepared
 	hostByID := preparations.hosts
@@ -3123,6 +3122,7 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) (err error) {
 			return filter == nil || filter(id)
 		}
 		opts.RedialAllowed = hold.stillOurs
+		opts.Silent = hold.silent
 	}
 
 	result, err := sessionshim.Adopt(ctx, opts)
@@ -3573,6 +3573,7 @@ func (d *Daemon) adoptSessionShims(ctx context.Context) (err error) {
 		}
 	}
 	d.shims.quarantined = result.QuarantinedProjection()
+	d.shims.unanswered = result.Unanswered
 	for _, stale := range staleDeclarations {
 		// The batch above published these; the live projection has to agree
 		// with it beat for beat, because the receiver compares every heartbeat

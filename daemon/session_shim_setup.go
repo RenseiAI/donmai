@@ -151,7 +151,15 @@ func (d *Daemon) finishSessionShimHold(succeeded bool) {
 	keep := d.shims.setupPending != nil
 	d.shims.mu.Unlock()
 	if !keep {
-		d.currentSessionShimHold().release()
+		d.releaseSessionShimSetupHold()
+	}
+}
+
+// releaseSessionShimSetupHold ends the hold of a setup. One over sessions that are
+// adopted later ends by itself.
+func (d *Daemon) releaseSessionShimSetupHold() {
+	if h := d.currentSessionShimHold(); h != nil && !h.late {
+		h.release()
 	}
 }
 
@@ -273,7 +281,7 @@ func (d *Daemon) adoptSessionShimsAtStartup(ctx context.Context) error {
 func (d *Daemon) adoptHeldSessionShims(ctx context.Context) error {
 	if d.sessionShimConfig().EnableAdoption {
 		hold := d.currentSessionShimHold()
-		hold.recheckBeforeAdoption(ctx)
+		hold.recheckBeforeAdoption()
 		if hold.isSuperseded() {
 			return fmt.Errorf("session shim: %w", ErrSessionShimSuccessorSuperseded)
 		}
@@ -325,6 +333,7 @@ func (d *Daemon) uninstallAdoptedSessionShims() {
 	adopted, failures := d.shims.adopted, d.shims.startupFailures
 	d.shims.adopted = make(map[sessionshim.Identity]adoptedShim)
 	d.shims.quarantined = nil
+	d.shims.unanswered = nil
 	d.shims.startupFailures = make(map[*sessionshim.Controller]*startupActivationFailure)
 	for id, entry := range adopted {
 		d.shims.clearFailedActivationLocked(shimIncarnationFor(entry.adoption))
@@ -383,7 +392,7 @@ func (d *Daemon) currentSessionShimHold() *sessionShimSuccessorHold {
 // the attempt.
 func (d *Daemon) holdReleasedSessionShims(cfg SessionShimConfig, afterFailure bool) {
 	previous := d.currentSessionShimHold()
-	previous.stopRenewing()
+	previous.quiesce()
 	if previous.isSuperseded() {
 		return
 	}
@@ -444,6 +453,7 @@ func (d *Daemon) placeSessionShimHold(
 		// Keeps what inDoubt below cannot know: that a shim had no hold when it was
 		// asked, so that every one since is a newer daemon's, whatever the clock says.
 		maps.Copy(h.asked, previous.asked)
+		maps.Copy(h.quiet, previous.quiet)
 		// A shim answers a renewal with the holder it knows, so the name stays,
 		// whatever controller id the setup itself uses.
 		h.holder = previous.holder
@@ -471,13 +481,17 @@ func (d *Daemon) placeSessionShimHold(
 		h.pruneLegacyFirstSeen(records)
 		pruneSessionShimEndReasons(registry.Dir(), d.shimNow())
 	}
-	h.holdAll(records, true)
+	h.holdAnswering(records, true)
 	if h.replaces {
 		h.awaitReleased()
 	}
 	d.shims.mu.Lock()
 	held := len(d.shims.pendingHolds)
-	idle := held == 0 && !(h.setupLimit > 0 && len(h.unplaced) > 0)
+	idle := held == 0
+	for _, u := range h.unplaced {
+		// Without an announced setup, nobody asks a shim again that refused.
+		idle = idle && u.refused && h.setupLimit == 0
+	}
 	if idle && len(h.lost) == 0 {
 		d.shims.successorHold = nil
 	}
@@ -488,6 +502,7 @@ func (d *Daemon) placeSessionShimHold(
 			// Kept so that the sessions a newer daemon took over stay lost.
 			return h
 		}
+		h.cancel()
 		return nil
 	}
 	slog.Info("session shim: successor holds released sessions while it waits for authority",
@@ -559,7 +574,7 @@ func (h *sessionShimSuccessorHold) takeUnplaced(refusedOnly bool) []sessionshim.
 	defer h.d.shims.mu.Unlock()
 	taken := make([]sessionshim.Record, 0, len(h.unplaced))
 	for id, u := range h.unplaced {
-		if u.refused || !refusedOnly {
+		if !u.asking && (u.refused || !refusedOnly) {
 			taken = append(taken, u.record)
 			delete(h.unplaced, id)
 		}

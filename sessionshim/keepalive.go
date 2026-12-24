@@ -201,6 +201,9 @@ func readShimHello(ctx context.Context, conn *net.UnixConn, rec Record, opts Kee
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
+	// Every caller ends ctx with its exchange, and a caller that no longer wants
+	// the answer must not wait for it.
+	context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
 	r := shimwire.NewReader(conn)
 	msg, err := r.Read()
 	if err != nil {

@@ -28,12 +28,15 @@ package daemon
 //  3. The normal fenced adoption then runs once. Its own handshake rereads
 //     each shim's generation and proposes a strictly greater one, so a hold
 //     never substitutes for the fence.
+//  4. A session whose shim does not answer is left out of that adoption, so that
+//     the others do not wait for it, and adopted later (session_shim_late.go).
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -68,10 +71,9 @@ const (
 	// sessionShimUnplacedDivisor is how often within an orphan deadline a session
 	// is asked for that could not be held yet.
 	sessionShimUnplacedDivisor = 9
-	// sessionShimSilentLimit is how long, in all, a starting daemon waits for held
-	// shims that do not answer before it adopts. Nothing dials a session again
-	// that the pass had to quarantine.
-	sessionShimSilentLimit = 30 * time.Second
+	// sessionShimSilentPause is how long a daemon that asks many shims waits for the
+	// next answer before it goes on without the rest, and the first pause between
+	// two questions to one that does not answer.
 	sessionShimSilentPause = time.Second
 	// sessionShimLineageEndedConfirmSpacing is how far apart two negative
 	// LineageLive answers must be before an interactive lineage counts as
@@ -223,6 +225,29 @@ type sessionShimSuccessorHold struct {
 	// stopAdoptionRenewal ends the renewal that runs during an adoption pass and
 	// waits for it, or is nil.
 	stopAdoptionRenewal func()
+
+	// ctx ends the questions of this hold, and asks counts those in flight.
+	ctx    context.Context
+	cancel context.CancelFunc
+	asks   sync.WaitGroup
+	// asking has the question of each session that is being asked. Guarded by
+	// d.shims.mu.
+	asking map[sessionshim.Identity]*sessionShimQuestion
+	// quiet are the sessions whose shim left its last question unanswered, also
+	// while it is asked again. Guarded by d.shims.mu.
+	quiet map[sessionshim.Identity]bool
+	// released marks a hold whose answers no longer count. Guarded by d.shims.mu.
+	released bool
+	// late marks a hold that outlives its setup (session_shim_late.go).
+	late bool
+}
+
+// sessionShimQuestion is a hold exchange in flight.
+type sessionShimQuestion struct {
+	done chan struct{} // closed at the end
+	// passedOver marks one that holdAnswering went on without. Guarded by
+	// d.shims.mu.
+	passedOver bool
 }
 
 // sessionShimUnplacedHold is a session whose first hold the shim refused, perhaps
@@ -230,6 +255,8 @@ type sessionShimSuccessorHold struct {
 type sessionShimUnplacedHold struct {
 	record  sessionshim.Record
 	refused bool
+	// asking marks a session that is being asked for the first time.
+	asking bool
 	// own marks a refusal by a shim that still has the controller of this
 	// daemon's last startup pass, which is closed.
 	own bool
@@ -246,8 +273,12 @@ func newSessionShimSuccessorHold(d *Daemon, registry *sessionshim.Registry, cfg 
 	}
 	firstScan := d.shims.firstHoldScan
 	d.shims.mu.Unlock()
+	ctx, cancel := context.WithCancel(d.shims.recoveryCtx)
 	return &sessionShimSuccessorHold{
 		d: d, registry: registry, cfg: cfg,
+		ctx: ctx, cancel: cancel,
+		asking:     make(map[sessionshim.Identity]*sessionShimQuestion),
+		quiet:      make(map[sessionshim.Identity]bool),
 		holder:     holder,
 		unplaced:   make(map[sessionshim.Identity]sessionShimUnplacedHold),
 		asked:      make(map[sessionshim.Identity]time.Time),
@@ -413,15 +444,129 @@ func (h *sessionShimSuccessorHold) options(rec sessionshim.Record) sessionshim.H
 // holdAll places (initial) or renews every hold in parallel, so one shim that
 // cannot be reached costs the others nothing.
 func (h *sessionShimSuccessorHold) holdAll(records []sessionshim.Record, initial bool) {
-	var wg sync.WaitGroup
 	for _, rec := range records {
-		wg.Add(1)
+		h.ask(rec, initial)
+	}
+	h.awaitAsks(nil, nil)
+}
+
+// holdAnswering is holdAll without the wait for silent shims: once one has answered,
+// it returns when no other has for sessionShimSilentPause. The questions go on. It
+// is for the first questions, before anybody knows which shims are silent. Until one
+// answers, the machine may be slow, and going on would serve nobody sooner.
+func (h *sessionShimSuccessorHold) holdAnswering(records []sessionshim.Record, initial bool) {
+	answered := make(chan struct{}, len(records))
+	for _, rec := range records {
+		done := h.ask(rec, initial)
 		go func() {
-			defer wg.Done()
-			h.holdOne(rec, initial)
+			<-done
+			answered <- struct{}{}
 		}()
 	}
-	wg.Wait()
+	var pause <-chan time.Time
+	for range records {
+		select {
+		case <-answered:
+			pause = time.After(sessionShimSilentPause)
+		case <-pause:
+			h.passOver()
+			return
+		}
+	}
+}
+
+// passOver marks the questions in flight, so that nobody waits for them again. A
+// session that is still held from an earlier setup counts as unanswered from now
+// on: the pass must not dial it before its shim has said that no newer daemon took
+// it meanwhile.
+func (h *sessionShimSuccessorHold) passOver() {
+	h.d.shims.mu.Lock()
+	defer h.d.shims.mu.Unlock()
+	for id, q := range h.asking {
+		q.passedOver = true
+		if p, held := h.d.shims.pendingHolds[id]; held {
+			p.unanswered = true
+			h.d.shims.pendingHolds[id] = p
+		}
+	}
+}
+
+// renewAnswering is holdAll without the wait for silent shims (quietNow). One that
+// falls silent now costs a whole exchange, once. It returns early when the renewals
+// are to end.
+func (h *sessionShimSuccessorHold) renewAnswering(records []sessionshim.Record, initial bool) {
+	quiet := h.quietNow()
+	for _, rec := range records {
+		h.ask(rec, initial)
+	}
+	h.awaitAsks(quiet, h.stop)
+}
+
+// quietNow returns the sessions whose shim left its last question unanswered, or
+// has been passed over and still owes the answer.
+func (h *sessionShimSuccessorHold) quietNow() map[sessionshim.Identity]bool {
+	h.d.shims.mu.RLock()
+	defer h.d.shims.mu.RUnlock()
+	quiet := maps.Clone(h.quiet)
+	for id, q := range h.asking {
+		if q.passedOver {
+			quiet[id] = true
+		}
+	}
+	return quiet
+}
+
+// ask runs holdOne in the background, unless id's shim is already being asked, and
+// returns a channel that closes at its end.
+func (h *sessionShimSuccessorHold) ask(rec sessionshim.Record, initial bool) <-chan struct{} {
+	id := rec.Identity()
+	h.d.shims.mu.Lock()
+	defer h.d.shims.mu.Unlock()
+	if running := h.asking[id]; running != nil {
+		return running.done
+	}
+	done := make(chan struct{})
+	if h.released {
+		close(done)
+		return done
+	}
+	h.asking[id] = &sessionShimQuestion{done: done}
+	if _, held := h.d.shims.pendingHolds[id]; initial && !held {
+		h.unplaced[id] = sessionShimUnplacedHold{record: rec, asking: true}
+	}
+	h.asks.Go(func() {
+		defer func() {
+			h.d.shims.mu.Lock()
+			defer h.d.shims.mu.Unlock()
+			if h.unplaced[id].asking {
+				delete(h.unplaced, id) // It is held now, or needs no hold.
+			}
+			delete(h.asking, id)
+			close(done)
+		}()
+		h.holdOne(rec, initial)
+	})
+	return done
+}
+
+// awaitAsks waits for the questions in flight, but not for those to skipped
+// sessions, and no longer than until stop closes.
+func (h *sessionShimSuccessorHold) awaitAsks(skipped map[sessionshim.Identity]bool, stop <-chan struct{}) {
+	h.d.shims.mu.RLock()
+	var running []chan struct{}
+	for id, q := range h.asking {
+		if !skipped[id] {
+			running = append(running, q.done)
+		}
+	}
+	h.d.shims.mu.RUnlock()
+	for _, done := range running {
+		select {
+		case <-done:
+		case <-stop:
+			return
+		}
+	}
 }
 
 // holdOne places (initial) or renews the hold on one shim and records the
@@ -450,10 +595,18 @@ func (h *sessionShimSuccessorHold) askOne(rec sessionshim.Record, initial, keepP
 		h.drop(id, errors.New("this daemon has ended it"))
 		return
 	}
-	ctx, cancel := context.WithTimeout(h.d.shims.recoveryCtx, sessionshim.DefaultKeepAliveTimeout)
+	ctx, cancel := context.WithTimeout(h.ctx, sessionshim.DefaultKeepAliveTimeout)
 	defer cancel()
+	free, ok := h.turn(ctx, id)
+	if !ok {
+		return // Its shim owes an answer to another question.
+	}
+	defer free()
 	ceiling := h.holdCeiling(rec)
 	result, err := h.exchange(ctx, rec, ceiling)
+	h.d.shims.mu.Lock()
+	delete(h.quiet, id) // renewalFailed puts it back.
+	h.d.shims.mu.Unlock()
 	switch {
 	case err == nil:
 		h.store(id, initial, func(p *sessionShimPendingHold) { p.renewed(result) }, rec)
@@ -577,7 +730,7 @@ func (h *sessionShimSuccessorHold) store(id sessionshim.Identity, initial bool, 
 	h.d.shims.mu.Lock()
 	defer h.d.shims.mu.Unlock()
 	p, ok := h.d.shims.pendingHolds[id]
-	if !ok && !initial {
+	if h.released || (!ok && !initial) {
 		return
 	}
 	if !ok {
@@ -630,6 +783,11 @@ func (h *sessionShimSuccessorHold) renewalFailed(rec sessionshim.Record, initial
 	now := h.d.shimNow()
 	h.d.shims.mu.Lock()
 	h.inDoubt(id)
+	h.quiet[id] = true
+	if h.released {
+		h.d.shims.mu.Unlock()
+		return
+	}
 	p, ok := h.d.shims.pendingHolds[id]
 	if !ok && initial && rec.OrphanDeadlineUnixNano > 0 {
 		// Never reached yet: the deadline its record publishes is the last one
@@ -896,10 +1054,10 @@ func (h *sessionShimSuccessorHold) renewLoop() {
 			return
 		default:
 		}
-		h.holdAll(h.pendingRecords(), false)
+		h.renewAnswering(h.pendingRecords(), false)
 		if h.setupLimit > 0 && !h.isSuperseded() {
 			// Its last controller may be gone by now.
-			h.holdAll(h.takeUnplaced(false), true)
+			h.renewAnswering(h.takeUnplaced(false), true)
 			if h.replaces {
 				h.leaveForeign()
 			}
@@ -929,7 +1087,7 @@ func (h *sessionShimSuccessorHold) startAdoptionRenewal() {
 	if h.stopAdoptionRenewal != nil || h.isSuperseded() {
 		return
 	}
-	ctx, cancel := context.WithCancel(h.d.shims.recoveryCtx)
+	ctx, cancel := context.WithCancel(h.ctx)
 	var renewals sync.WaitGroup
 	h.stopAdoptionRenewal = func() {
 		cancel()
@@ -1110,26 +1268,34 @@ func (h *sessionShimSuccessorHold) stopRenewing() {
 // synchronously, immediately before the adoption pass. That final exchange is
 // the generation recheck: a session a newer successor holds, or another
 // controller adopted meanwhile, is refused to this one and the pass leaves it
-// alone. It is repeated if silent shims made the daemon wait meanwhile. Stopping
-// the loop first keeps this successor's own adoption from
+// alone. Stopping the loop first keeps this successor's own adoption from
 // being misread as a competitor's. Every hold was just renewed, so each shim
 // has a full deadline for the pass, and one the pass has not reached by then is
 // renewed again (startAdoptionRenewal).
-func (h *sessionShimSuccessorHold) recheckBeforeAdoption(ctx context.Context) {
+//
+// Nobody waits here for a shim that is known to be silent (quietNow):
+// the pass leaves it out (silent), and its session is adopted later on its own
+// (session_shim_late.go). One that falls silent just now costs one exchange.
+func (h *sessionShimSuccessorHold) recheckBeforeAdoption() {
 	if h == nil {
 		return
 	}
 	h.d.shims.adoptingHeld.Store(true)
 	h.stopRenewing()
-	h.holdAll(h.pendingRecords(), false)
 	checked := time.Now()
+	silent := h.quietNow()
+	for _, rec := range h.pendingRecords() {
+		h.ask(rec, false)
+	}
+	h.awaitAsks(silent, nil)
 	if !h.isSuperseded() {
 		// The pass may reach these last, so they need a hold as well.
-		h.holdAll(h.takeUnplaced(false), true)
+		for _, rec := range h.takeUnplaced(false) {
+			h.ask(rec, true)
+		}
+		h.awaitAsks(silent, nil)
 	}
-	h.awaitSilent(ctx)
 	if h.replaces {
-		// One that was silent may turn out to have a newer daemon's controller.
 		h.awaitReleased()
 	}
 	if time.Since(checked) >= sessionShimSilentPause {
@@ -1138,58 +1304,20 @@ func (h *sessionShimSuccessorHold) recheckBeforeAdoption(ctx context.Context) {
 	h.startAdoptionRenewal()
 }
 
-// awaitSilent asks the shims that did not answer again, side by side, until each
-// has answered or sessionShimSilentLimit has passed once for this daemon. The
-// other sessions stay held meanwhile. It runs before anything is prepared: a
-// preparation can expire, and the sessions that did answer must not lose theirs
-// to one that does not.
-func (h *sessionShimSuccessorHold) awaitSilent(ctx context.Context) {
-	silent := h.silentRecords()
-	if len(silent) == 0 {
-		return
+// silent reports whether the pass has to leave id's shim out: it owes this daemon an
+// answer, or it answered too late that it still has a controller, which after an
+// earlier pass of this daemon can be a newer daemon's. Nil-safe.
+func (h *sessionShimSuccessorHold) silent(id sessionshim.Identity) bool {
+	if h == nil {
+		return false
 	}
-	shims := h.d.shims
-	shims.mu.Lock()
-	if shims.silentWaitEnds.IsZero() {
-		limit := shims.silentLimit
-		if limit <= 0 {
-			limit = sessionShimSilentLimit
-		}
-		shims.silentWaitEnds = time.Now().Add(limit)
+	h.d.shims.mu.RLock()
+	defer h.d.shims.mu.RUnlock()
+	if p, held := h.d.shims.pendingHolds[id]; held {
+		return p.unanswered && !p.attached
 	}
-	ends := shims.silentWaitEnds
-	shims.mu.Unlock()
-	if !time.Now().Before(ends) {
-		return
-	}
-	slog.Warn("session shim: held sessions do not answer; asking them again before any session is adopted",
-		"silent", len(silent), "until", ends)
-	allHeld := time.Now()
-	for len(silent) > 0 && !h.isSuperseded() && time.Now().Before(ends) {
-		select {
-		case <-time.After(sessionShimSilentPause):
-		case <-ctx.Done():
-			return
-		case <-shims.recoveryCtx.Done():
-			return
-		}
-		if h.limitPassed() {
-			// The announced limit ends the held sessions, whoever is silent.
-			break
-		}
-		if time.Since(allHeld) >= min(h.cfg.Orphan.Deadline/3, sessionShimHoldRenewMax) {
-			allHeld, silent = time.Now(), h.pendingRecords()
-		}
-		h.holdAll(silent, false)
-		h.holdAll(h.takeUnplaced(false), true)
-		silent = h.silentRecords()
-	}
-	slog.Info("session shim: done waiting for silent sessions", "silent", len(silent))
-}
-
-// limitPassed reports whether the announced limit is over.
-func (h *sessionShimSuccessorHold) limitPassed() bool {
-	return h.setupLimit > 0 && !h.d.shimNow().Before(h.limitEnd())
+	u, unplaced := h.unplaced[id]
+	return unplaced && (!u.refused || h.replaces)
 }
 
 // recheckAnswering asks the held shims that answered last time once more, because
@@ -1211,24 +1339,6 @@ func (h *sessionShimSuccessorHold) recheckAnswering() {
 	asks.Wait()
 }
 
-// silentRecords returns the shims whose last exchange got no answer.
-func (h *sessionShimSuccessorHold) silentRecords() []sessionshim.Record {
-	h.d.shims.mu.RLock()
-	defer h.d.shims.mu.RUnlock()
-	var silent []sessionshim.Record
-	for _, p := range h.d.shims.pendingHolds {
-		if p.unanswered && !p.attached {
-			silent = append(silent, p.record)
-		}
-	}
-	for _, u := range h.unplaced {
-		if !u.refused {
-			silent = append(silent, u.record)
-		}
-	}
-	return silent
-}
-
 // release stops renewing and forgets every pending hold. Adopted sessions
 // are now controlled; anything left lapses one deadline after its last
 // renewal. Idempotent and nil-safe.
@@ -1237,13 +1347,26 @@ func (h *sessionShimSuccessorHold) release() {
 		return
 	}
 	h.stopRenewing()
+	h.cancel()
 	h.d.shims.adoptingHeld.Store(false)
 	h.d.shims.mu.Lock()
+	h.released = true
 	clear(h.d.shims.pendingHolds)
 	if h.d.shims.successorHold == h {
 		h.d.shims.successorHold = nil
 	}
 	h.d.shims.mu.Unlock()
+}
+
+// quiesce stops renewing and ends every question, so that another hold can take
+// over what this one knows. Nil-safe.
+func (h *sessionShimSuccessorHold) quiesce() {
+	if h == nil {
+		return
+	}
+	h.stopRenewing()
+	h.cancel()
+	h.asks.Wait()
 }
 
 func (d *Daemon) sessionShimHoldContext() (context.Context, context.CancelFunc) {
@@ -1345,7 +1468,7 @@ func (d *Daemon) pendingSessionShimHoldsNotAdoptedLocked() []sessionshim.Identit
 // session it is the single resolution it always was. With held sessions it
 // retries as the file comment describes.
 func (d *Daemon) awaitSessionShimStartupReadiness(ctx context.Context, hold *sessionShimSuccessorHold) error {
-	if hold == nil {
+	if hold.holdsNothing() {
 		return d.sessionShimReadinessGate(sessionShimReadinessResolveNow)
 	}
 	pendingLogged := false
@@ -1400,6 +1523,23 @@ func (d *Daemon) awaitSessionShimStartupReadiness(ctx context.Context, hold *ses
 			return fmt.Errorf("session shim readiness: no held session remains: %w", err)
 		}
 	}
+}
+
+// holdsNothing reports that there is no session to wait for the control plane with.
+// One whose first answer is still due counts. Nil-safe.
+func (h *sessionShimSuccessorHold) holdsNothing() bool {
+	if h == nil {
+		return true
+	}
+	nothing := func() bool {
+		h.d.shims.mu.RLock()
+		defer h.d.shims.mu.RUnlock()
+		return len(h.d.shims.pendingHolds) == 0 && len(h.lost) == 0
+	}
+	if nothing() {
+		h.awaitAsks(nil, nil)
+	}
+	return nothing()
 }
 
 // sessionShimStartupReadinessBackoff is the jittered delay after attempt n:
