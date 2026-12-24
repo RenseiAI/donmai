@@ -637,3 +637,57 @@ func TestSubscribeRateLimits_PartialNotificationKeepsPlan(t *testing.T) {
 		t.Fatalf("windows = %+v, want the monthly window at 85", got.Windows)
 	}
 }
+
+// TestAUsedUpQuotaNamesItsReset: the turn that Codex refuses for the account's
+// quota carries the time from which the account can be used again.
+func TestAUsedUpQuotaNamesItsReset(t *testing.T) {
+	soon, later := time.Now().Add(time.Hour).Unix(), time.Now().Add(72*time.Hour).Unix()
+	window := func(used int, resetsAt int64) map[string]any {
+		return map[string]any{"usedPercent": used, "resetsAt": resetsAt}
+	}
+	for _, tc := range []struct {
+		name    string
+		updates []map[string]any
+		cause   string
+		reset   int64 // 0: none.
+	}{
+		{"one window", []map[string]any{{"primary": window(100, soon), "secondary": window(40, later)}}, usageLimitExceeded, soon},
+		{"both windows", []map[string]any{{"primary": window(100, soon), "secondary": window(100, later)}}, usageLimitExceeded, later},
+		{"windows in two updates", []map[string]any{{"secondary": window(100, later)}, {"primary": window(100, soon)}}, usageLimitExceeded, later},
+		{"no window reported", nil, usageLimitExceeded, 0},
+		{"no window used up", []map[string]any{{"primary": window(99, soon)}}, usageLimitExceeded, 0},
+		{"no reset time", []map[string]any{{"primary": window(100, soon), "secondary": map[string]any{"usedPercent": 100}}}, usageLimitExceeded, 0},
+		{"reset time in the past", []map[string]any{{"primary": window(100, time.Now().Add(-time.Hour).Unix())}}, usageLimitExceeded, 0},
+		{"a limit of one model", []map[string]any{{"limitId": "one-model", "primary": window(100, soon)}}, usageLimitExceeded, 0},
+		{"another cause", []map[string]any{{"primary": window(100, soon)}}, "serverOverloaded", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &mapperState{}
+			for _, update := range tc.updates {
+				params, _ := json.Marshal(map[string]any{"rateLimits": update})
+				mapNotification("account/rateLimits/updated", params, state, nil)
+			}
+			params, _ := json.Marshal(map[string]any{"turn": map[string]any{
+				"id": "t1", "status": "failed", "error": map[string]any{"message": "You've hit your usage limit.", "codexErrorInfo": tc.cause},
+			}})
+			events := mapNotification("turn/completed", params, state, nil)
+			result, ok := events[len(events)-1].(agent.ResultEvent)
+			if !ok {
+				t.Fatalf("events = %+v", events)
+			}
+			if tc.reset < 0 {
+				if result.Upstream != nil {
+					t.Fatalf("upstream = %+v, want none", result.Upstream)
+				}
+				return
+			}
+			want := agent.UpstreamError{HTTPStatus: 429, ProviderCode: usageLimitExceeded, ProviderMessage: "You've hit your usage limit."}
+			if tc.reset > 0 {
+				want.ResetAt = time.Unix(tc.reset, 0).UTC().Format(time.RFC3339)
+			}
+			if result.Upstream == nil || *result.Upstream != want {
+				t.Fatalf("upstream = %+v, want %+v", result.Upstream, want)
+			}
+		})
+	}
+}

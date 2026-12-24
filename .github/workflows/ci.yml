@@ -194,9 +194,10 @@ jobs:
           messages_log="${RUNNER_TEMP}/codex-real-messages.log"
           CODEX_BIN="${launcher}" GOWORK=off \
             go test -race -tags codex_integration \
-              -run '^TestIntegration_RealCodexMessages$' \
+              -run '^TestIntegration_RealCodex(Messages|Quota)$' \
               -count=1 -v ./runner | tee "${messages_log}"
           grep -q -- '^--- PASS: TestIntegration_RealCodexMessages ' "${messages_log}"
+          grep -q -- '^--- PASS: TestIntegration_RealCodexQuota ' "${messages_log}"
 
       # Piped through scripts/test-summary.py so the run reports how many
       # tests SKIPPED. `go test ./...` reports a skipped test the same way it

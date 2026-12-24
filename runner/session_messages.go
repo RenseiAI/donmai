@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -396,6 +397,13 @@ func (m *sessionMessages) unfinishedLocked() {
 		m.reportLocked(msg.DeliveryID, messageTurnUnfinished)
 	}
 	m.running = nil
+}
+
+// quotaUsedUp reports whether the model provider refused requests because of a
+// quota, with or without a time at which it ends. No message starts a turn after
+// that: it would be refused as well.
+func quotaUsedUp(upstream *agent.UpstreamError) bool {
+	return waitsForQuota(upstream) || upstream != nil && upstream.HTTPStatus == http.StatusTooManyRequests
 }
 
 // reopensLater reports whether the session ended on a refusal that passes: the

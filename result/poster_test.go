@@ -1612,7 +1612,7 @@ func TestPosterPost_StatusUpstreamErrorSerialized(t *testing.T) {
 		{
 			name: "429 with code and reset",
 			in:   &agent.UpstreamError{HTTPStatus: 429, ProviderCode: "usage_limit", ProviderMessage: "Rate limited: quota exhausted", ResetAt: "1777673400"},
-			want: `{"httpStatus":429,"providerCode":"usage_limit","providerMessage":"Rate limited: quota exhausted","resetAt":"1777673400"}`,
+			want: `{"httpStatus":429,"providerCode":"usage_limit","providerMessage":"Rate limited: quota exhausted","resetAt":"2026-05-01T22:10:00Z"}`,
 		},
 		{
 			name: "status only",

@@ -644,8 +644,15 @@ func TestAFailedTurnDoesNotSettleItsMessage(t *testing.T) {
 // session is over.
 func TestAMessageStaysWithASessionThatWaitsForItsQuota(t *testing.T) {
 	t.Parallel()
+	upstream := func(resetAt string) *agent.UpstreamError {
+		return &agent.UpstreamError{HTTPStatus: 429, ProviderCode: "usage_limit", ResetAt: resetAt}
+	}
 	refusal := func(resetAt string) agent.Event {
-		return agent.ErrorEvent{Message: "usage limit reached", Upstream: &agent.UpstreamError{HTTPStatus: 429, ProviderCode: "usage_limit", ResetAt: resetAt}}
+		return agent.ErrorEvent{Message: "usage limit reached", Upstream: upstream(resetAt)}
+	}
+	// Codex reports the refusal as the result of the turn.
+	refused := func(resetAt string) agent.Event {
+		return agent.ResultEvent{Errors: []string{"usage limit reached"}, ErrorSubtype: "usageLimitExceeded", Upstream: upstream(resetAt)}
 	}
 	for _, tc := range []struct {
 		name        string
@@ -656,7 +663,12 @@ func TestAMessageStaysWithASessionThatWaitsForItsQuota(t *testing.T) {
 	}{
 		{"the message waits", refusal("1798080000"), nil, nil, nil, ""},
 		{"its turn runs", nil, refusal("1798080000"), []string{"m1"}, nil, messageSending},
+		{"the message waits, refused turn", refused("1798080000"), nil, nil, nil, ""},
+		{"its turn runs, refused turn", nil, refused("1798080000"), []string{"m1"}, nil, messageSending},
 		{"no reset time", nil, refusal(""), []string{"m1"}, []string{"m1:turn_unfinished"}, messageNotDelivered},
+		{"no reset time, refused turn", nil, refused("retry after 30 seconds"), []string{"m1"}, []string{"m1:turn_unfinished"}, messageNotDelivered},
+		// The quota is used up all the same, so no turn starts, and the sender hears it.
+		{"the message waits, no reset time", refused("retry after 30 seconds"), nil, nil, []string{"m1:session_ended"}, messageNotDelivered},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -667,14 +679,14 @@ func TestAMessageStaysWithASessionThatWaitsForItsQuota(t *testing.T) {
 				p.nextEnds = [][]agent.Event{{tc.next}}
 			}
 			res, _ := l.run(t)
-			if res.Status != "failed" || res.Upstream == nil {
-				t.Fatalf("status = %q, upstream = %+v; want a refused session", res.Status, res.Upstream)
+			if res.Status != "failed" || res.FailureMode != FailureProviderError || res.Error != "usage limit reached" || res.Upstream == nil {
+				t.Fatalf("status = %q (%s: %s), upstream = %+v; want a refused session", res.Status, res.FailureMode, res.Error, res.Upstream)
 			}
 			assertMessages(t, p, tc.turns...)
 			assertOutcomes(t, server, tc.outcomes...)
 			server.mu.Lock()
 			for _, n := range server.notices {
-				if n["code"] == agent.MessageDeliveryNoticeCode {
+				if n["code"] == agent.MessageDeliveryNoticeCode && !slices.Contains(tc.outcomes, "m1:session_ended") {
 					t.Errorf("notice %v", n)
 				}
 			}
@@ -683,6 +695,30 @@ func TestAMessageStaysWithASessionThatWaitsForItsQuota(t *testing.T) {
 				t.Fatalf("the run recorded %+v, want %q", past, tc.later)
 			}
 		})
+	}
+}
+
+// TestAMessageTurnThatRecoversFromItsQuotaEndsWell: the provider refuses a request
+// of the message's turn, and the turn still succeeds.
+func TestAMessageTurnThatRecoversFromItsQuotaEndsWell(t *testing.T) {
+	t.Parallel()
+	server := newMessageServer(t, message("m1"))
+	l, p := newMessageLaunch(t, server)
+	p.nextEnds = [][]agent.Event{{
+		agent.SystemEvent{
+			Subtype: agent.SystemSubtypeProviderError, Message: "usage limit reached",
+			Upstream: &agent.UpstreamError{HTTPStatus: 429, ProviderCode: "usage_limit", ResetAt: "1798080000"},
+		},
+		agent.ResultEvent{Success: true},
+	}}
+	res, _ := l.run(t)
+	if res.Status != "completed" || res.FailureMode != "" {
+		t.Fatalf("status = %q (%s: %s), want a completed session", res.Status, res.FailureMode, res.Error)
+	}
+	assertMessages(t, p, "m1")
+	assertOutcomes(t, server, "m1:delivered")
+	if past := l.h.runner.newSessionMessages(l.work.SessionID, true).ledger.get("m1"); past.State != messageDelivered {
+		t.Fatalf("the run recorded %+v, want %q", past, messageDelivered)
 	}
 }
 

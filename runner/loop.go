@@ -1994,7 +1994,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 			pulser.Sync(ctx)
 		}
 		for messages.any() && !streamRes.blocked && budgetStop == nil && streamCtx.Err() == nil &&
-			!waitsForQuota(lastTurn.upstream) {
+			!quotaUsedUp(lastTurn.upstream) {
 			next, running := r.deliverSessionMessages(ctx, provider, handle, spec, qw, res, messages)
 			handle = next
 			if !running {
@@ -2015,6 +2015,10 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 			turn.applyTo(res, provider.Name())
 			applyFollowUp(turn)
 			lastTurn, lastTurnFollowUp = turn, true
+			if res.Status == "" && !turn.terminalSuccess && quotaUsedUp(turn.upstream) {
+				res.Status, res.FailureMode = "failed", FailureProviderError
+				res.Error, res.Upstream = terminalProviderErrorMessage(turn.terminalEvent), turn.upstream
+			}
 			budgetStop = budget
 			pulser.Sync(ctx)
 		}
@@ -2647,6 +2651,9 @@ tailRecovery:
 				} else {
 					res.FailureMode = FailureSilentExit
 				}
+			}
+			if res.FailureMode == FailureProviderError && res.Upstream == nil {
+				res.Upstream = agent.CanonicalUpstreamError(streamRes.upstream)
 			}
 		}
 	}
