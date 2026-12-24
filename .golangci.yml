@@ -66,7 +66,6 @@ linters:
           - github.com/digitorus/pkcs7
           - github.com/digitorus/timestamp
           - github.com/emirpasic/gods
-          - github.com/fsnotify/fsnotify
           - github.com/go-git/gcfg
           - github.com/go-git/go-billy/v5
           - github.com/go-git/go-git/v5

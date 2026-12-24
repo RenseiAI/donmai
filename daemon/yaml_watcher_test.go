@@ -1,10 +1,8 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,66 +13,6 @@ import (
 	"testing"
 	"time"
 )
-
-type invalidReloadSignalWriter struct {
-	once   sync.Once
-	failed chan struct{}
-}
-
-func (w *invalidReloadSignalWriter) Write(p []byte) (int, error) {
-	if bytes.Contains(p, []byte("[yaml-watcher] reload failed")) {
-		w.once.Do(func() { close(w.failed) })
-	}
-	return len(p), nil
-}
-
-func TestStartYamlWatcher_InvalidReloadKeepsLastKnownGoodState(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "daemon.yaml")
-	initial := &Config{
-		APIVersion:   "v1",
-		Kind:         "DaemonConfig",
-		Machine:      MachineConfig{ID: "m1"},
-		Capacity:     CapacityConfig{MaxConcurrentSessions: 1},
-		Orchestrator: OrchestratorConfig{URL: "https://example.test", AuthToken: "stub"},
-		Projects:     []ProjectConfig{{ID: "alpha", Repository: "github.com/x/alpha"}},
-	}
-	if err := WriteConfig(path, initial); err != nil {
-		t.Fatalf("seed yaml: %v", err)
-	}
-	d := &Daemon{config: initial}
-	signal := &invalidReloadSignalWriter{failed: make(chan struct{})}
-	priorLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(signal, nil)))
-	defer slog.SetDefault(priorLogger)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	applied := make(chan struct{}, 1)
-	stop, err := startYamlWatcher(ctx, path, func(cfg *Config) {
-		d.onYamlChanged(cfg)
-		applied <- struct{}{}
-	})
-	if err != nil {
-		t.Fatalf("start watcher: %v", err)
-	}
-	defer stop()
-	if err := os.WriteFile(path, []byte("projects: [\n"), 0o600); err != nil {
-		t.Fatalf("write invalid yaml: %v", err)
-	}
-	select {
-	case <-signal.failed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("watcher did not report the invalid reload")
-	}
-	select {
-	case <-applied:
-		t.Fatal("invalid YAML reached the reload callback")
-	default:
-	}
-	if len(d.config.Projects) != 1 || d.config.Projects[0].ID != "alpha" {
-		t.Fatalf("last-good project config changed after invalid YAML: %+v", d.config.Projects)
-	}
-}
 
 func TestOnYamlChanged_ModeOnlyReload(t *testing.T) {
 	initial := &Config{
@@ -204,141 +142,6 @@ func TestOnYamlChanged_ModeOnlyEditRegistersWithoutRestart(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("mode-only edit made no registration request")
-	}
-}
-
-func TestStartYamlWatcher_FiresOnWrite(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	path := filepath.Join(dir, "daemon.yaml")
-	initial := &Config{
-		APIVersion:   "v1",
-		Kind:         "DaemonConfig",
-		Machine:      MachineConfig{ID: "m1"},
-		Capacity:     CapacityConfig{MaxConcurrentSessions: 1},
-		Orchestrator: OrchestratorConfig{URL: "https://example.test", AuthToken: "stub"},
-		Projects: []ProjectConfig{
-			{ID: "alpha", Repository: "github.com/x/alpha"},
-		},
-	}
-	if err := WriteConfig(path, initial); err != nil {
-		t.Fatalf("seed yaml: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	var (
-		mu      sync.Mutex
-		fires   int
-		lastCfg *Config
-	)
-	stop, err := startYamlWatcher(ctx, path, func(cfg *Config) {
-		mu.Lock()
-		defer mu.Unlock()
-		fires++
-		lastCfg = cfg
-	})
-	if err != nil {
-		t.Fatalf("startYamlWatcher: %v", err)
-	}
-	defer stop()
-
-	// Give fsnotify a beat to subscribe before we mutate.
-	time.Sleep(50 * time.Millisecond)
-
-	updated := &Config{
-		APIVersion:   "v1",
-		Kind:         "DaemonConfig",
-		Machine:      MachineConfig{ID: "m1"},
-		Capacity:     CapacityConfig{MaxConcurrentSessions: 1},
-		Orchestrator: OrchestratorConfig{URL: "https://example.test", AuthToken: "stub"},
-		Projects: []ProjectConfig{
-			{ID: "alpha", Repository: "github.com/x/alpha"},
-			{ID: "beta", Repository: "github.com/x/beta"},
-		},
-	}
-	if err := WriteConfig(path, updated); err != nil {
-		t.Fatalf("update yaml: %v", err)
-	}
-
-	// Coalesce window is 250ms; allow comfortable slack for CI jitter.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		got := fires
-		mu.Unlock()
-		if got >= 1 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if fires == 0 {
-		t.Fatal("expected at least one fire after write")
-	}
-	if lastCfg == nil || len(lastCfg.Projects) != 2 {
-		t.Fatalf("lastCfg projects = %+v, want 2 entries", lastCfg)
-	}
-	if lastCfg.Projects[1].ID != "beta" {
-		t.Errorf("lastCfg.Projects[1].ID = %q, want beta", lastCfg.Projects[1].ID)
-	}
-}
-
-func TestStartYamlWatcher_EmptyPathRejected(t *testing.T) {
-	t.Parallel()
-	_, err := startYamlWatcher(context.Background(), "", func(*Config) {})
-	if err == nil {
-		t.Fatal("want error for empty path")
-	}
-}
-
-func TestStartYamlWatcher_IgnoresUnrelatedFiles(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	path := filepath.Join(dir, "daemon.yaml")
-	if err := WriteConfig(path, &Config{
-		APIVersion:   "v1",
-		Kind:         "DaemonConfig",
-		Machine:      MachineConfig{ID: "m1"},
-		Capacity:     CapacityConfig{MaxConcurrentSessions: 1},
-		Orchestrator: OrchestratorConfig{URL: "https://example.test", AuthToken: "stub"},
-	}); err != nil {
-		t.Fatalf("seed yaml: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	var fires int
-	var mu sync.Mutex
-	stop, err := startYamlWatcher(ctx, path, func(*Config) {
-		mu.Lock()
-		fires++
-		mu.Unlock()
-	})
-	if err != nil {
-		t.Fatalf("startYamlWatcher: %v", err)
-	}
-	defer stop()
-
-	time.Sleep(50 * time.Millisecond)
-
-	// Write a SIBLING file — should NOT trigger the callback.
-	sibling := filepath.Join(dir, "other.yaml")
-	if err := os.WriteFile(sibling, []byte("apiVersion: v1\nkind: Other\n"), 0o600); err != nil {
-		t.Fatalf("write sibling: %v", err)
-	}
-	time.Sleep(400 * time.Millisecond) // past coalesce window
-
-	mu.Lock()
-	defer mu.Unlock()
-	if fires != 0 {
-		t.Errorf("fires = %d, want 0 for sibling write", fires)
 	}
 }
 
