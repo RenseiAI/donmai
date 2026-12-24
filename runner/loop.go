@@ -2035,6 +2035,7 @@ tailRecovery:
 			newHandle, err := r.attemptSteering(ctx, provider, handle, spec, caps, qw, steerView, res)
 			if err != nil {
 				r.logger.Warn("steering failed", "sessionId", qw.SessionID, "err", err)
+				followUps.noteNotDelivered(err)
 				break tailRecovery
 			}
 			// attemptSteering returns the handle to keep draining: unchanged
@@ -2125,6 +2126,7 @@ tailRecovery:
 		if err != nil || !delivered {
 			r.logger.Warn("follow-up prompt not delivered; ending tail recovery",
 				"sessionId", qw.SessionID, "err", err)
+			followUps.noteNotDelivered(err)
 			break tailRecovery
 		}
 		if wrapUp {

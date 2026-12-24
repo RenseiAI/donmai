@@ -330,7 +330,21 @@ type turnFollowUps struct {
 	// latest turn's work (sessionPullRequestVerifier.undelivered); "" when
 	// it did, or when the turn did not end on one.
 	undelivered string
+	// notDelivered is why the last follow-up prompt did not reach the agent.
+	notDelivered string
 }
+
+// noteNotDelivered records that a follow-up prompt started no turn; err is why,
+// or nil when the harness took no prompt.
+func (f *turnFollowUps) noteNotDelivered(err error) {
+	f.notDelivered = "the session takes no further prompt"
+	if err != nil {
+		f.notDelivered = truncateUTF8(boundedFailureTail(err.Error()), maxNotDeliveredBytes)
+	}
+}
+
+// maxNotDeliveredBytes bounds the reason noteNotDelivered puts on the result.
+const maxNotDeliveredBytes = 500
 
 // newTurnFollowUps resolves the configured bounds. For each, zero is the
 // default; a negative limit disables continuations and retries, a negative
@@ -493,7 +507,7 @@ func (f *turnFollowUps) fail(res *Result) {
 // report is the counts for Result.TurnContinuations; nil when no follow-up
 // of either kind was needed.
 func (f *turnFollowUps) report() *agent.TurnContinuations {
-	if f.continued == 0 && f.retried == 0 && !f.exhausted {
+	if f.continued == 0 && f.retried == 0 && !f.exhausted && f.notDelivered == "" {
 		return nil
 	}
 	return &agent.TurnContinuations{
@@ -503,6 +517,7 @@ func (f *turnFollowUps) report() *agent.TurnContinuations {
 		Limit:        f.limit,
 		Ceiling:      f.ceiling,
 		Exhausted:    f.exhausted,
+		NotDelivered: f.notDelivered,
 	}
 }
 

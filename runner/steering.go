@@ -236,11 +236,15 @@ func (r *Runner) resumeWithDirective(
 	}
 
 	// The resumed turn's directive is the same steering prompt Inject
-	// would have delivered — only the transport changes. Copying spec
-	// (a value type) preserves every other field the session was spawned
+	// would have delivered — only the transport changes. It takes the place of
+	// the session's task in the prompt plan too, because an adapter delivers
+	// the plan's prompt. Every other field stays as the session was spawned
 	// with (Cwd, Env, MCPServers, tool permissions, AdditionalExtensions, …).
-	resumeSpec := spec
-	resumeSpec.Prompt = steerText
+	resumeSpec := agent.WithUserPrompt(spec, steerText)
+	// The session's own conversation is resumed here, not the one it was
+	// started from: bringing that one in again would replace what this session
+	// has added to it.
+	resumeSpec.NativeResume = nil
 
 	newHandle, err := provider.Resume(ctx, sessionID, resumeSpec)
 	if err != nil {
@@ -279,6 +283,27 @@ func (r *Runner) resumeWithDirective(
 // whether to log-and-continue or abort). All Inject calls flow through here
 // on the single runner goroutine — never call Inject concurrently.
 func (r *Runner) injectDirective(ctx context.Context, qw QueuedWork, handle agent.Handle, text string, origin injectOrigin) error {
+	err := r.sendDirective(ctx, qw, handle, text, origin)
+	switch {
+	case errors.Is(err, agent.ErrDeliveryUnknown), errors.Is(err, agent.ErrNoTurnRunning):
+		return err
+	case errors.Is(err, agent.ErrUnsupported):
+		r.logger.Debug("inject skipped: provider does not support injection")
+		return nil
+	case errors.Is(err, clijsonl.ErrSessionNotReady):
+		r.logger.Debug("inject skipped: session not ready (no InitEvent yet)")
+		return nil
+	case errors.Is(err, clijsonl.ErrInjectInFlight):
+		r.logger.Debug("inject skipped: a previous inject is still in flight")
+		return nil
+	default:
+		return err
+	}
+}
+
+// sendDirective is injectDirective without its soft failures: it returns every
+// error of the inject, for a caller that owes the sender the outcome.
+func (r *Runner) sendDirective(ctx context.Context, qw QueuedWork, handle agent.Handle, text string, origin injectOrigin) error {
 	// A message the platform or runner originated starts a turn in an idle
 	// session: wake_inject must allow it. A message a person typed is the
 	// person's own turn and is not gated. A refused message is not sent.
@@ -286,27 +311,7 @@ func (r *Runner) injectDirective(ctx context.Context, qw QueuedWork, handle agen
 		return errPolicyRefused
 	}
 	if err := handle.Inject(ctx, text); err != nil {
-		switch {
-		case errors.Is(err, agent.ErrDeliveryUnknown):
-			// The message reached the agent unconfirmed: final. The caller
-			// reports it and never sends it again.
-			return fmt.Errorf("inject: %w", err)
-		case errors.Is(err, agent.ErrNoTurnRunning):
-			// The handle had no running turn: nothing was delivered, and
-			// the caller must wake the session or report the message.
-			return fmt.Errorf("inject: %w", err)
-		case errors.Is(err, agent.ErrUnsupported):
-			r.logger.Debug("inject skipped: provider does not support injection")
-			return nil
-		case errors.Is(err, clijsonl.ErrSessionNotReady):
-			r.logger.Debug("inject skipped: session not ready (no InitEvent yet)")
-			return nil
-		case errors.Is(err, clijsonl.ErrInjectInFlight):
-			r.logger.Debug("inject skipped: a previous inject is still in flight")
-			return nil
-		default:
-			return fmt.Errorf("inject: %w", err)
-		}
+		return fmt.Errorf("inject: %w", err)
 	}
 	return nil
 }
