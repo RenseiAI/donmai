@@ -191,6 +191,7 @@ func TestFailedActivationDoesNotStrandSiblingReadoption(t *testing.T) {
 				held := p.Identity == failed
 				mu.Unlock()
 				// Both sessions are prepared before either publishes.
+				letNextSessionGoAhead(d)
 				select {
 				case <-bothIn:
 				case <-ctx.Done():

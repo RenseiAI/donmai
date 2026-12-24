@@ -1333,6 +1333,7 @@ func configureDynamicPublicationProbe(t *testing.T, d *Daemon, probe *dynamicPub
 	d.opts.SessionShim.CallbackTimeout = 5 * time.Second
 	d.opts.SessionShim.PrepareAdoption = func(_ context.Context, preparation SessionShimAdoptionPreparation) (sessionshim.PreparedAdoption, error) {
 		if probe.prepareBarrier != nil {
+			letNextSessionGoAhead(d)
 			probe.prepareBarrier.Done()
 			probe.prepareBarrier.Wait()
 		}

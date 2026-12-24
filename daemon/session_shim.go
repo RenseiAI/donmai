@@ -1736,6 +1736,9 @@ type sessionShimState struct {
 	// are global across served scopes, so overlapping dynamic publications would
 	// otherwise each validate a transient incomplete set.
 	publicationMu sync.Mutex
+	// turns lets the sessions of this host reconnect one after another. A turn is
+	// taken before publicationMu, never under it.
+	turns sessionShimTurns
 	// dynamicPublicationFailed is protected by publicationMu. A launch already
 	// queued across the old admission edge must not publish after an earlier
 	// serialized activation failed and closed readiness.

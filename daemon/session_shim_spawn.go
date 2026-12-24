@@ -541,6 +541,14 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 		preparedHostID string
 		preparedInput  sessionshim.AdoptionPreparation
 	)
+	// Before a reconnect that waits, because a new session has a caller. The wait is
+	// not part of the launch clock.
+	deadline, _ := ctx.Deadline()
+	left := time.Until(deadline)
+	turn, _ := d.takeSessionShimTurn(context.WithoutCancel(ctx), id, true, sessionShimTurnWait{limit: cfg.callbackTimeout()})
+	defer turn.end()
+	ctx, cancelDial := context.WithTimeout(context.WithoutCancel(ctx), left)
+	defer cancelDial()
 	adoptionAttempted, adoptionCommitted := false, false
 	// Registered before the publication barrier so it runs after its release.
 	defer func() {

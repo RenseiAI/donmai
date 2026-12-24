@@ -118,8 +118,9 @@ var fastReadoption = SessionShimReadoptionPolicy{
 }
 
 // TestSessionsDroppedTogetherReconnect loses the carriers of all sessions at
-// once, as after a relay restart. All are prepared before the first one is
-// adopted, so the receiver must refuse the first batches.
+// once, as after a relay restart. They reconnect one after another, and the
+// receiver refuses the first batches. No later batch may name an adoption that the
+// refused ones have replaced.
 func TestSessionsDroppedTogetherReconnect(t *testing.T) {
 	t.Parallel()
 	for _, sessions := range []int{2, 6} {
@@ -129,31 +130,8 @@ func TestSessionsDroppedTogetherReconnect(t *testing.T) {
 			for i := len(f.ids); i < sessions; i++ {
 				f.launch(t, fmt.Sprintf("dropped-%d", i))
 			}
-			var (
-				mu    sync.Mutex
-				first = make(map[sessionshim.Identity]bool)
-				allIn = make(chan struct{})
-			)
-			receiver := &strictReceiver{adoption: func(_ sessionshim.Identity, commit func()) error {
-				<-allIn
-				commit()
-				return nil
-			}}
+			receiver := &strictReceiver{refuse: sessions}
 			receiver.install(t, f)
-			prepare := f.daemon.opts.SessionShim.PrepareAdoption
-			f.daemon.opts.SessionShim.PrepareAdoption = func(ctx context.Context, p SessionShimAdoptionPreparation) (sessionshim.PreparedAdoption, error) {
-				prepared, err := prepare(ctx, p)
-				mu.Lock()
-				defer mu.Unlock()
-				if !first[p.Identity] {
-					first[p.Identity] = true
-					if len(first) == sessions {
-						close(allIn)
-					}
-				}
-				return prepared, err
-			}
-			f.daemon.refreshSessionShimIdentity()
 
 			pids := make(map[sessionshim.Identity]int)
 			generations := make(map[sessionshim.Identity]shimwire.Generation)
@@ -177,6 +155,12 @@ func TestSessionsDroppedTogetherReconnect(t *testing.T) {
 				}
 				return true
 			})
+			receiver.mu.Lock()
+			unused := receiver.refuse
+			receiver.mu.Unlock()
+			if unused != 0 {
+				t.Fatalf("%d batches were not refused", unused)
+			}
 			if stale := receiver.staleBatches(); len(stale) != 0 {
 				t.Fatalf("%d batches named an adoption that is not the latest, the first: %s", len(stale), stale[0])
 			}
