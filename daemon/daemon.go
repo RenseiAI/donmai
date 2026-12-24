@@ -735,7 +735,7 @@ type Daemon struct {
 	// re-register against pool X" without parsing daemon.log. Phase 2e.
 	lastHostStatus *HostStatusDetail
 
-	// yamlWatcherStop is the cancel function for the fsnotify goroutine
+	// yamlWatcherStop is the cancel function for the goroutine
 	// that hot-reloads daemon.yaml on direct edits. Phase 3b — nil when
 	// either ConfigPath is empty or the watcher failed to start.
 	yamlWatcherStop func()
@@ -2626,8 +2626,8 @@ func (d *Daemon) Start(ctx context.Context) error {
 	// Phase 3b: hot-reload daemon.yaml on direct edits. Without this,
 	// `vim ~/.donmai/daemon.yaml` then :w leaves the running daemon with
 	// stale in-memory state until restart — a real silent-staleness gap
-	// the design doc flagged. fsnotify-driven reload makes operator edits
-	// take effect within a coalesce window and pushes the new allowlist
+	// the design doc flagged. The watcher makes operator edits
+	// take effect within half a second and pushes the new allowlist
 	// into the spawner. The platform sees the changed hash on the next
 	// heartbeat and emits daemon.allowlist.reported automatically.
 	if d.opts.ConfigPath != "" {
@@ -2726,7 +2726,7 @@ func (d *Daemon) GatewayStatus() gateway.Status {
 	return g.Status(ledger)
 }
 
-// onYamlChanged is the fsnotify callback wired in Start(). It publishes
+// onYamlChanged is the config watcher's callback wired in Start(). It publishes
 // project, local-source and exact session-ceiling changes while preserving
 // restart-bound capacity fields and the orchestrator URL.
 func (d *Daemon) onYamlChanged(cfg *Config) {
