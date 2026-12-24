@@ -35,6 +35,18 @@ var Inventory = []Entry{
 	{Job: "linux-confinement", Snippet: "live_linux_test.go"},
 }
 
+// SplitSuite lists the commands that together run every test once. The packages
+// in SPLIT_PACKAGES are left out of the first command and tested in two parts.
+// The parts share one pattern, once as -run and once as -skip, so that no test
+// can be in neither of them.
+var SplitSuite = []string{
+	`packages="$(go list ./... | grep -vxF "$(go list ${SPLIT_PACKAGES})")"`,
+	`go test -race -coverprofile=coverage.out -json ${packages} \`,
+	`go test -race -run "${SPLIT_TESTS}" -coverprofile=coverage-1.out -json ${SPLIT_PACKAGES} \`,
+	`go test -race -skip "${SPLIT_TESTS}" -coverprofile=coverage-2.out -json ${SPLIT_PACKAGES} \`,
+	`tail -q -n +2 coverage-1.out coverage-2.out >> coverage.out`,
+}
+
 // Marker is the verbatim decision line the verified workflow must carry.
 const Marker = "flake-policy-decision: no-retry"
 
@@ -71,6 +83,8 @@ var (
 	// `if:` (job- or step-level) whose expression contains a standalone
 	// `false` is a disable, never a retry, and is rejected outright.
 	disabledCondRe = regexp.MustCompile(`(?i)^\s*if\s*:.*\bfalse\b`)
+	conditionRe    = regexp.MustCompile(`(?m)^\s*(- )?if\s*:`)
+	splitValueRe   = regexp.MustCompile(`\bSPLIT_(PACKAGES|TESTS)["']?\s*[:=]`)
 	setPlusRe      = regexp.MustCompile(`set\s+\+`)
 	jobHeaderRe    = regexp.MustCompile(`^  [A-Za-z0-9_.-]+:`)
 	// Shell loops may put `do` on the next line, so the loop shape is
@@ -329,6 +343,42 @@ func hasConfinementRun(block string) bool {
 		}
 	}
 	return false
+}
+
+// ValidateSplit verifies that the test job runs every command of SplitSuite,
+// that all of them read the same two values, and that no condition leaves one
+// out.
+func ValidateSplit(text string) error {
+	code := stripComments(text)
+	block, ok := jobBlock(code, "test")
+	if !ok {
+		return fmt.Errorf("the job of the split suite is missing")
+	}
+	if n := len(splitValueRe.FindAllString(code, -1)); n != 2 {
+		return fmt.Errorf("the packages and the pattern of the split suite are set %d times, want once each", n)
+	}
+	chunks := stepChunks(block)
+	if conditionRe.MatchString(chunks[0]) {
+		return fmt.Errorf("the job of the split suite has a condition")
+	}
+	for _, command := range SplitSuite {
+		found := 0
+		for _, chunk := range chunks {
+			for _, line := range strings.Split(chunk, "\n") {
+				if strings.TrimSpace(line) != command {
+					continue
+				}
+				found++
+				if conditionRe.MatchString(chunk) {
+					return fmt.Errorf("a step of the split suite has a condition: %s", command)
+				}
+			}
+		}
+		if found != 1 {
+			return fmt.Errorf("the split suite has this command %d times, want once: %s", found, command)
+		}
+	}
+	return nil
 }
 
 func hasShellRetry(code string) bool {
