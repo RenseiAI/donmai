@@ -27,23 +27,29 @@ import (
 // tests) out of the time the upload may take, so each limit names what ran
 // out.
 
-// Limits of the backstop. Variables so that a test can prove them without
-// waiting for them.
-var (
-	// backstopStepTimeout bounds the local git work before the push, and
-	// separately the pull request calls after it.
+// Limits of the backstop. Each is applied with withLimit, so that a test can
+// prove it without waiting for it.
+const (
+	// backstopStepTimeout bounds the local git work before the commit, the
+	// checks between the commit and the push, and the pull request calls
+	// after it, each separately.
 	backstopStepTimeout = 90 * time.Second
-	// backstopHookTimeout bounds step 1. Pre-push hooks that take 20 minutes
-	// on a busy host are known; a hook that hangs must still end.
+	// backstopHookTimeout bounds each step that runs the repository's hooks:
+	// the backstop's commit, and step 1. Hooks that take 20 minutes on a busy
+	// host are known; a hook that hangs must still end.
 	backstopHookTimeout = 30 * time.Minute
 	// backstopUploadTimeout bounds step 2, which runs no hook.
 	backstopUploadTimeout = 5 * time.Minute
+)
+
+// Waits of the backstop. Variables so that a test can shorten them.
+var (
 	// backstopAuthRetryDelay is the pause before the one repeat of a refused
 	// push, so that a replacement token can be published and accepted.
 	backstopAuthRetryDelay = 10 * time.Second
-	// backstopPushWaitDelay bounds the wait for output pipes that a process the
+	// backstopWaitDelay bounds the wait for output pipes that a process the
 	// hook left behind keeps open after git has ended.
-	backstopPushWaitDelay = 5 * time.Second
+	backstopWaitDelay = 5 * time.Second
 )
 
 // errBackstopStopped ends a running backstop when the session loses its right
@@ -61,7 +67,7 @@ var pushAuthRefusedRE = regexp.MustCompile(`(?m)^(fatal: Authentication failed f
 // or loses its ownership in that time stops the backstop: it may no longer
 // push. A cancellation counts also after the session's time is over.
 func backstopContext(ctx context.Context, lostOwnership <-chan struct{}) (context.Context, context.CancelFunc) {
-	backstopCtx, cancel := context.WithCancelCause(context.Background())
+	backstopCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	ctx = callerContext(ctx)
 	done := ctx.Done()
 	if ctx.Err() != nil {
@@ -109,9 +115,8 @@ type ownershipCheckKey struct{}
 
 // ownershipCheckTimeout bounds the question whether the session still holds
 // its claim. A refusal must last this long to count: as long as the three
-// failed heartbeats that end a session otherwise. A variable so a test does
-// not have to wait for it.
-var ownershipCheckTimeout = 90 * time.Second
+// failed heartbeats that end a session otherwise.
+const ownershipCheckTimeout = 90 * time.Second
 
 // withOwnershipCheck gives a backstop the check that publishHead makes right
 // before the upload.
@@ -128,7 +133,7 @@ func confirmOwnership(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
-	checkCtx, cancel := context.WithTimeout(ctx, ownershipCheckTimeout)
+	checkCtx, cancel := withLimit(ctx, ownershipCheckTimeout)
 	defer cancel()
 	return check(checkCtx)
 }
@@ -139,36 +144,36 @@ func confirmOwnership(ctx context.Context) error {
 // something moves HEAD meanwhile. --no-follow-tags: with push.followTags set,
 // the upload would also send tags that the hook has not seen.
 func publishHead(ctx context.Context, worktreePath string, id gitIdentity, branch string) error {
-	shaCtx, cancel := context.WithTimeout(ctx, backstopStepTimeout)
+	shaCtx, cancel := withLimit(ctx, backstopStepTimeout)
 	defer cancel()
 	head, err := captureHeadSHA(shaCtx, worktreePath)
 	if err != nil {
 		return err
 	}
 	refspec := head + ":refs/heads/" + branch
-	if err := runPushStep(ctx, worktreePath, id, "the check before the push, which runs the repository's pre-push hook,",
+	if err := runGitStep(ctx, worktreePath, id, "the check before the push, which runs the repository's pre-push hook,",
 		backstopHookTimeout, "push", "--dry-run", "--no-follow-tags", "origin", refspec); err != nil {
 		return err
 	}
 	if err := confirmOwnership(ctx); err != nil {
 		return fmt.Errorf("the upload was not started: %w", err)
 	}
-	return runPushStep(ctx, worktreePath, id, "the upload (the pre-push hook had passed)",
+	return runGitStep(ctx, worktreePath, id, "the upload (the pre-push hook had passed)",
 		backstopUploadTimeout, "push", "--no-verify", "--no-follow-tags", "origin", refspec)
 }
 
-// runPushStep runs one push command under its own limit. When the remote
-// refuses the credentials, it runs the command once more, within the same
+// runGitStep runs one git command under its own limit. When the remote refuses
+// the credentials of a push, it runs the push once more, within the same
 // limit: the new git process asks the credential helper again.
-func runPushStep(ctx context.Context, worktreePath string, id gitIdentity, step string, limit time.Duration, args ...string) error {
-	stepCtx, cancel := context.WithTimeout(ctx, limit)
+func runGitStep(ctx context.Context, worktreePath string, id gitIdentity, step string, limit time.Duration, args ...string) error {
+	stepCtx, cancel := withLimit(ctx, limit)
 	defer cancel()
-	out, err := runPushCommand(stepCtx, worktreePath, id, args...)
-	if err != nil && stepCtx.Err() == nil && pushAuthRefusedRE.MatchString(out) {
+	out, err := runGitGroup(stepCtx, worktreePath, id, args...)
+	if err != nil && args[0] == "push" && stepCtx.Err() == nil && pushAuthRefusedRE.MatchString(out) {
 		select {
 		case <-stepCtx.Done():
 		case <-time.After(backstopAuthRetryDelay):
-			out, err = runPushCommand(stepCtx, worktreePath, id, args...)
+			out, err = runGitGroup(stepCtx, worktreePath, id, args...)
 		}
 	}
 	switch {
@@ -188,9 +193,9 @@ func runPushStep(ctx context.Context, worktreePath string, id gitIdentity, step 
 	return err
 }
 
-// runPushCommand runs git in its own process group, so that the end of ctx
+// runGitGroup runs git in its own process group, so that the end of ctx
 // also ends the hook and everything it started, not only git.
-func runPushCommand(ctx context.Context, worktreePath string, id gitIdentity, args ...string) (string, error) {
+func runGitGroup(ctx context.Context, worktreePath string, id gitIdentity, args ...string) (string, error) {
 	cmd := gitCommand(ctx, worktreePath, id, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
@@ -200,7 +205,7 @@ func runPushCommand(ctx context.Context, worktreePath string, id gitIdentity, ar
 		}
 		return err
 	}
-	cmd.WaitDelay = backstopPushWaitDelay
+	cmd.WaitDelay = backstopWaitDelay
 	out, err := cmd.CombinedOutput()
 	if errors.Is(err, exec.ErrWaitDelay) {
 		err = nil // git succeeded; a process the hook left behind held its output open

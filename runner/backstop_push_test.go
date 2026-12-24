@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/cgi" //nolint:gosec // G504: concerns Go before 1.6.3; a test-only server for git http-backend.
 	"net/http/httptest"
@@ -46,6 +47,15 @@ func useShell(path, content string) string {
 	return fmt.Sprintf("printf %%s %s > %q\n", content, path)
 }
 
+// ignoreHostGitConfig: no credential of the host may answer instead of the
+// helper of a pushRemote.
+func ignoreHostGitConfig(t *testing.T) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+// newPushRemote needs ignoreHostGitConfig in the test or its parent.
 func newPushRemote(t *testing.T, session string) *pushRemote {
 	t.Helper()
 	execPath, err := exec.Command("git", "--exec-path").Output()
@@ -56,10 +66,6 @@ func newPushRemote(t *testing.T, session string) *pushRemote {
 	if _, err := os.Stat(backend); err != nil {
 		t.Skipf("git http-backend is not installed: %v", err)
 	}
-	// No credential of the host may answer instead of the test's helper.
-	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-
 	state := t.TempDir()
 	p := &pushRemote{
 		accepted: filepath.Join(state, "accepted"),
@@ -108,14 +114,37 @@ func (p *pushRemote) script(t *testing.T, path, body string) {
 	}
 }
 
+// aWhile is the part of a hook during which a test lets time pass: the hook
+// says that it runs, and goes on when the test says so.
+func (p *pushRemote) aWhile() string {
+	return fmt.Sprintf("touch %q; until [ -e %q ]; do sleep 0.02; done\n", p.hookRuns+".waits", p.hookRuns+".goes-on")
+}
+
+// letPass moves clock by d as soon as a hook is in aWhile.
+func (p *pushRemote) letPass(ctx context.Context, clock *fakeClock, d time.Duration) {
+	for ctx.Err() == nil {
+		if _, err := os.Stat(p.hookRuns + ".waits"); err == nil {
+			clock.advance(d)
+			_ = os.WriteFile(p.hookRuns+".goes-on", nil, 0o600)
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // installHook installs a pre-push hook that counts its runs.
 func (p *pushRemote) installHook(t *testing.T, body string) {
+	t.Helper()
+	p.installHookNamed(t, "pre-push", fmt.Sprintf("cat > /dev/null\necho run >> %q\n%s", p.hookRuns, body))
+}
+
+func (p *pushRemote) installHookNamed(t *testing.T, name, body string) {
 	t.Helper()
 	dir := filepath.Join(p.repo, ".git", "hooks")
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	p.script(t, filepath.Join(dir, "pre-push"), fmt.Sprintf("cat > /dev/null\necho run >> %q\n%s", p.hookRuns, body))
+	p.script(t, filepath.Join(dir, name), body)
 }
 
 func countLines(t *testing.T, path string) int {
@@ -143,6 +172,7 @@ func setDuration(t *testing.T, target *time.Duration, value time.Duration) {
 // also when the helper has a newer token by then.
 func TestGitPush_TokenThatExpiresDuringThePrePushHookIsRefused(t *testing.T) {
 	const session = "agent/plain-push"
+	ignoreHostGitConfig(t)
 	p := newPushRemote(t, session)
 	p.installHook(t, useShell(p.accepted, newPushToken)+useShell(p.offered, newPushToken))
 
@@ -159,13 +189,18 @@ func TestGitPush_TokenThatExpiresDuringThePrePushHookIsRefused(t *testing.T) {
 }
 
 // TestRunBackstop_PushSurvivesSlowHooksAndExpiredTokens drives the backstop
-// against a real smart-HTTP remote and a real pre-push hook.
+// against a real smart-HTTP remote and a real pre-push hook. No case waits for
+// a limit: a fakeClock says how long a hook took.
+//
+//nolint:tparallel // the environment is set once for all cases, which a parallel test may not do.
 func TestRunBackstop_PushSurvivesSlowHooksAndExpiredTokens(t *testing.T) {
 	cases := []struct {
 		name string
 		// arrange installs hooks and moves tokens.
 		arrange    func(t *testing.T, p *pushRemote)
 		wantPushed bool
+		// hookTakes is the time that passes during the hook's aWhile.
+		hookTakes time.Duration
 		// wantDiagnostics must all appear when the push fails.
 		wantDiagnostics []string
 		wantHookRuns    int
@@ -223,10 +258,10 @@ echo "password=$(cat %[2]q)"
 		{
 			name: "head of the continued pull request moves, and the hook is slow",
 			arrange: func(t *testing.T, p *pushRemote) {
-				setDuration(t, &backstopStepTimeout, 8*time.Second)
-				p.installHook(t, "sleep 9\n")
+				p.installHook(t, p.aWhile())
 				gitRun(t, p.bare, "update-ref", "refs/heads/"+gitRun(t, p.repo, "branch", "--show-current"), "refs/heads/develop")
 			},
+			hookTakes:       20 * time.Minute,
 			continued:       true,
 			wantDiverged:    true,
 			wantDiagnostics: []string{"moved after dispatch"},
@@ -235,20 +270,19 @@ echo "password=$(cat %[2]q)"
 		{
 			name: "hook runs longer than the limits of the other steps",
 			arrange: func(t *testing.T, p *pushRemote) {
-				setDuration(t, &backstopStepTimeout, 8*time.Second)
-				setDuration(t, &backstopUploadTimeout, 8*time.Second)
-				p.installHook(t, "sleep 9\n")
+				p.installHook(t, p.aWhile())
 			},
+			hookTakes:    20 * time.Minute,
 			wantPushed:   true,
 			wantHookRuns: 1,
 		},
 		{
 			name: "hook never ends",
 			arrange: func(t *testing.T, p *pushRemote) {
-				setDuration(t, &backstopHookTimeout, 4*time.Second)
-				p.installHook(t, "sleep 300 &\necho $! > "+strconv.Quote(p.hookRuns+".pid")+"\nwait\n")
+				p.installHook(t, "sleep 300 &\necho $! > "+strconv.Quote(p.hookRuns+".pid")+"\n"+p.aWhile()+"wait\n")
 			},
-			wantDiagnostics: []string{"pre-push hook", "did not finish within its limit of 4s"},
+			hookTakes:       31 * time.Minute,
+			wantDiagnostics: []string{"pre-push hook", "did not finish within its limit of 30m0s"},
 			wantHookRuns:    1,
 		},
 		{
@@ -262,21 +296,52 @@ echo "password=$(cat %[2]q)"
 		{
 			name: "hook leaves a process behind that holds the output open",
 			arrange: func(t *testing.T, p *pushRemote) {
-				setDuration(t, &backstopPushWaitDelay, 200*time.Millisecond)
 				p.installHook(t, "sleep 20 &\n")
 			},
 			wantPushed:   true,
 			wantHookRuns: 1,
 		},
+		{
+			name: "commit hook runs longer than the limits of the other steps",
+			arrange: func(t *testing.T, p *pushRemote) {
+				p.installHook(t, "")
+				p.installHookNamed(t, "pre-commit", p.aWhile())
+			},
+			hookTakes:    20 * time.Minute,
+			wantPushed:   true,
+			wantHookRuns: 1,
+		},
+		{
+			name: "commit hook never ends",
+			arrange: func(t *testing.T, p *pushRemote) {
+				p.installHook(t, "")
+				p.installHookNamed(t, "pre-commit", "sleep 300 &\necho $! > "+strconv.Quote(p.hookRuns+".pid")+"\n"+p.aWhile()+"wait\n")
+			},
+			hookTakes:       31 * time.Minute,
+			wantDiagnostics: []string{"git commit", "commit hooks", "did not finish within its limit of 30m0s"},
+		},
+		{
+			name: "commit hook refuses the commit",
+			arrange: func(t *testing.T, p *pushRemote) {
+				p.installHook(t, "")
+				p.installHookNamed(t, "pre-commit", "echo 'lint failed in src/fix.go'\necho 'token=ghp_0123456789abcdefghijABCDEFGHIJ456789'\nexit 1\n")
+			},
+			wantDiagnostics: []string{"git commit", "commit hooks", "lint failed in src/fix.go"},
+		},
 	}
+	const pullRequest = "https://github.com/example/repo/pull/1"
+	ignoreHostGitConfig(t)
+	stubGhRecordingArgs(t, pullRequest)
+	setDuration(t, &backstopAuthRetryDelay, 10*time.Millisecond)
+	setDuration(t, &backstopWaitDelay, time.Second)
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			session := fmt.Sprintf("agent/push-%d", i)
 			p := newPushRemote(t, session)
-			setDuration(t, &backstopAuthRetryDelay, 10*time.Millisecond)
-			const pullRequest = "https://github.com/example/repo/pull/1"
-			stubGhRecordingArgs(t, pullRequest)
 			tc.arrange(t, p)
+			clock, ctx := newFakeClock()
+			go p.letPass(t.Context(), clock, tc.hookTakes)
 
 			res := &Result{}
 			res.WorktreePath = p.repo
@@ -285,7 +350,15 @@ echo "password=$(cat %[2]q)"
 				qw.ContinuePullRequest = &prompt.ContinuePullRequest{Number: 1, HeadRef: session}
 			}
 			before := remoteRefs(t, p.bare)["refs/heads/"+session]
-			report := minimalRunner(t).runBackstop(context.Background(), qw, session, res, nil)
+			r := minimalRunner(t)
+			var logged strings.Builder
+			r.logger = slog.New(slog.NewTextHandler(&logged, nil))
+			report := r.runBackstop(ctx, qw, session, res, nil)
+
+			// What an ended context would make of the checks before the push.
+			if strings.Contains(logged.String(), "detached HEAD") {
+				t.Errorf("the checkout is on the session branch, but the log says otherwise:\n%s", logged.String())
+			}
 
 			if report.Pushed != tc.wantPushed {
 				t.Fatalf("Pushed = %t; want %t (diagnostics: %s)", report.Pushed, tc.wantPushed, report.Diagnostics)
@@ -421,6 +494,7 @@ func TestBackstopContext(t *testing.T) {
 // its right to push ends a running hook and publishes nothing.
 func TestRunBackstop_StoppedSessionEndsTheHook(t *testing.T) {
 	const session = "agent/stopped"
+	ignoreHostGitConfig(t)
 	p := newPushRemote(t, session)
 	p.installHook(t, "sleep 300\n")
 	lost := make(chan struct{})
@@ -451,12 +525,14 @@ func TestRunBackstop_StoppedSessionEndsTheHook(t *testing.T) {
 // work is saved.
 func TestRun_FailedPushNamesTheLimitAndTheSavedPatch(t *testing.T) {
 	hooks := t.TempDir()
-	(&pushRemote{}).script(t, filepath.Join(hooks, "pre-push"), "sleep 300\n")
+	p := &pushRemote{hookRuns: filepath.Join(t.TempDir(), "hook")}
+	p.script(t, filepath.Join(hooks, "pre-push"), p.aWhile()+"sleep 300\n")
+	clock, caller := newFakeClock()
+	go p.letPass(t.Context(), clock, 31*time.Minute)
 	t.Setenv("GIT_CONFIG_COUNT", "1")
 	t.Setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
 	t.Setenv("GIT_CONFIG_VALUE_0", hooks)
 	stubGhRecordingArgs(t, "https://github.com/example/repo/pull/1")
-	setDuration(t, &backstopHookTimeout, 2*time.Second)
 
 	rescueDir := t.TempDir()
 	res, _ := runScriptedSession(t, scriptedSession{
@@ -465,6 +541,7 @@ func TestRun_FailedPushNamesTheLimitAndTheSavedPatch(t *testing.T) {
 		teardown:     true,
 		backstop:     true,
 		rescueDir:    rescueDir,
+		caller:       caller,
 		turns: []verdictScriptTurn{{
 			files: map[string]string{"work.txt": "finished\n"},
 			text:  "WORK_RESULT: passed",
@@ -474,7 +551,7 @@ func TestRun_FailedPushNamesTheLimitAndTheSavedPatch(t *testing.T) {
 		t.Fatalf("Status = %q (%s: %s); want failed (%s)", res.Status, res.FailureMode, res.Error, FailureBackstop)
 	}
 	patch := onlyRescuePatch(t, rescueDir)
-	for _, want := range []string{"pre-push hook", "did not finish within its limit of 2s", patch} {
+	for _, want := range []string{"pre-push hook", "did not finish within its limit of 30m0s", patch} {
 		if !strings.Contains(res.Error, want) {
 			t.Errorf("Error = %q; want it to name %q", res.Error, want)
 		}
@@ -527,11 +604,11 @@ func (f *finalPushPlatform) serve(t *testing.T, answer func() (int, string)) *re
 }
 
 // TestRun_SessionEndsDuringTheFinalPush drives whole sessions whose right to
-// push ends, or whose time runs out, while the pre-push hook runs.
+// push ends, or whose time runs out, while the pre-push hook runs. A fakeClock
+// ends the session's time.
 //
 //nolint:tparallel // the gh stub sets PATH, which a parallel test may not do; the cases share it.
 func TestRun_SessionEndsDuringTheFinalPush(t *testing.T) {
-	setDuration(t, &ownershipCheckTimeout, 5*time.Second)
 	stubGhRecordingArgs(t, "https://github.com/example/repo/pull/1")
 	const (
 		kept      = `{"refreshed":true,"ok":true}`
@@ -542,16 +619,16 @@ func TestRun_SessionEndsDuringTheFinalPush(t *testing.T) {
 	const hook = "i=0; while [ $i -lt 400 ] && [ ! -e \"$dir/finish\" ]; do sleep 0.1; i=$((i+1)); done\ntouch \"$dir/done\"\n"
 	for _, tc := range []struct {
 		name string
-		// limit is the session's own time limit (0 = far away).
-		limit time.Duration
-		// refuse is the platform's answer once afterHook, or after the limit
-		// when there is one; before that the claim is confirmed.
+		// timeEnds lets the session's time run out while the hook runs.
+		timeEnds bool
+		// refuse is the platform's answer once afterHook, or after the time is
+		// over when it ends; before that the claim is confirmed.
 		refuse       string
 		refuseStatus int
 		// afterHook lets the hook end first: only the question right before
 		// the upload can notice the refusal.
 		afterHook bool
-		// hostStops cancels the caller's context after the limit.
+		// hostStops cancels the caller's context after the time is over.
 		hostStops bool
 
 		wantPushed bool
@@ -560,38 +637,41 @@ func TestRun_SessionEndsDuringTheFinalPush(t *testing.T) {
 	}{
 		{name: "stopped by an operator", refuse: stop, wantMode: FailureOperatorCancelled, wantError: "operator cancelled"},
 		{name: "given to another worker", refuse: handedOff, wantMode: FailureLostOwnership, wantError: "ownership lost"},
-		{name: "given to another worker after the time is over", limit: 20 * time.Second, refuse: handedOff, wantMode: FailureLostOwnership, wantError: "ownership lost"},
+		{name: "given to another worker after the time is over", timeEnds: true, refuse: handedOff, wantMode: FailureLostOwnership, wantError: "ownership lost"},
 		{name: "given to another worker just before the upload", refuse: handedOff, afterHook: true, wantMode: FailureLostOwnership, wantError: "ownership lost"},
 		{name: "claim refused by status just before the upload", refuse: "{}", refuseStatus: http.StatusConflict, afterHook: true, wantMode: FailureLostOwnership, wantError: "409"},
-		{name: "host stops the session after the time is over", limit: 20 * time.Second, hostStops: true, wantMode: FailureTimeout, wantError: "stopped before its work was delivered"},
-		{name: "time is over but the claim is kept", limit: 20 * time.Second, wantPushed: true},
+		{name: "host stops the session after the time is over", timeEnds: true, hostStops: true, wantMode: FailureTimeout, wantError: "stopped before its work was delivered"},
+		{name: "time is over but the claim is kept", timeEnds: true, wantPushed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
 			touch := func(name string) { _ = os.WriteFile(filepath.Join(dir, name), nil, 0o600) }
 			exists := func(name string) bool { _, err := os.Stat(filepath.Join(dir, name)); return err == nil } //nolint:gosec // G703: fixed names in a test directory.
-			// The session's time began before the hook did, so it is over at the
-			// latest when the hook has run for as long.
-			timeIsOver := func() bool {
-				hook, err := os.Stat(filepath.Join(dir, "started"))
-				return tc.limit == 0 || err == nil && time.Since(hook.ModTime()) > tc.limit+time.Second
-			}
-
-			caller, stopCaller := context.WithCancel(context.Background())
+			// Shorter than every limit of the final push.
+			const limit = time.Minute
+			clock, caller := newFakeClock()
+			caller, stopCaller := context.WithCancel(caller)
 			defer stopCaller()
 			f := &finalPushPlatform{started: filepath.Join(dir, "started")}
-			beatsAfterLimit := 0
+			beats := 0 // since the time is over, or since the hook has started
 			platform := f.serve(t, func() (int, string) {
-				if !timeIsOver() || (tc.afterHook && !exists("done")) {
+				if tc.afterHook && !exists("done") {
 					return http.StatusOK, kept
 				}
 				f.mu.Lock()
-				if beatsAfterLimit == 0 {
+				beats++
+				if beats == 1 {
 					f.steps = 0
+					if tc.timeEnds {
+						clock.advance(limit)
+					}
 				}
-				beatsAfterLimit++
-				enough := beatsAfterLimit >= 3 && f.steps > 0
+				if beats == 2 && tc.refuseStatus != 0 {
+					clock.advance(ownershipCheckTimeout) // the refusal has lasted
+				}
+				// More than can have been on their way when the time ended.
+				enough := beats > 3 && f.steps > 3
 				f.mu.Unlock()
 				switch {
 				case tc.hostStops:
@@ -618,7 +698,7 @@ func TestRun_SessionEndsDuringTheFinalPush(t *testing.T) {
 			var bare string
 			res, _ := runScriptedSession(t, scriptedSession{
 				workType: "development", skipSteering: true, teardown: true, backstop: true,
-				rescueDir: t.TempDir(), platform: platform, caller: caller, maxDuration: tc.limit,
+				rescueDir: t.TempDir(), platform: platform, caller: caller, maxDuration: limit,
 				heartbeatInterval: interval, stepHeartbeatInterval: interval,
 				work: func(qw *QueuedWork) {
 					bare = qw.Repository

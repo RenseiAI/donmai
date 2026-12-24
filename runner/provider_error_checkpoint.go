@@ -13,14 +13,23 @@ import (
 	"github.com/RenseiAI/donmai/tempown"
 )
 
-// providerErrorCheckpointTimeout bounds the whole checkpoint. A variable so a
-// test can prove the bound without waiting for it.
-var providerErrorCheckpointTimeout = 20 * time.Second
+// Limits of a WIP checkpoint. Together with the local rescue after them they
+// stay well under ten minutes: the session's heartbeats have ended by then, so
+// the platform hears nothing of it until its result is posted. Variables so a
+// test can prove them without waiting for them.
+var (
+	// checkpointSaveTimeout bounds the local part: staging the working state
+	// and searching it for secrets.
+	checkpointSaveTimeout = 2 * time.Minute
+	// checkpointPushTimeout bounds the push, separately, so that a slow local
+	// part leaves the push its time.
+	checkpointPushTimeout = 2 * time.Minute
+)
 
-// providerErrorCheckpointWaitDelay bounds how long the push waits for its
-// output after the timeout killed git: a transport child (ssh, a remote
-// helper) that outlives git keeps the output open otherwise.
-const providerErrorCheckpointWaitDelay = 2 * time.Second
+// checkpointWaitDelay bounds how long a git command waits for its output after
+// the timeout killed git: a filter that outlives git keeps the output open
+// otherwise.
+const checkpointWaitDelay = 2 * time.Second
 
 // checkpointProviderError preserves a failed provider-error session on a WIP
 // branch the platform can retry from. Best-effort only: any failure is logged
@@ -44,9 +53,7 @@ func (r *Runner) checkpointProviderError(qw QueuedWork, res *Result) {
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), providerErrorCheckpointTimeout)
-	defer cancel()
-	checkpoint, warnings, err := createProviderErrorCheckpoint(ctx, qw, target)
+	checkpoint, warnings, err := createProviderErrorCheckpoint(context.Background(), qw, target)
 	res.PostSessionWarnings = append(res.PostSessionWarnings, warnings...)
 	if err != nil {
 		warning := fmt.Sprintf("provider-error WIP checkpoint failed: %v", err)
@@ -116,13 +123,38 @@ func createProviderErrorCheckpoint(ctx context.Context, qw QueuedWork, target re
 	return &agent.ResumeCheckpoint{Branch: branch, CommitSHA: checkpoint.CommitSHA}, warnings, nil
 }
 
+// createWIPCheckpoint saves the session's work as a commit and pushes it to
+// ref. It returns nil when there is nothing to push, or when a warning says
+// why the work must stay on this host.
 func createWIPCheckpoint(ctx context.Context, qw QueuedWork, target rescueTarget, ref string) (*agent.WIPRef, []string, error) {
+	saveCtx, cancel := context.WithTimeout(ctx, checkpointSaveTimeout)
+	defer cancel()
+	commitSHA, warnings, err := saveWIPCommit(saveCtx, qw, target, ref)
+	if err != nil {
+		if saveCtx.Err() != nil {
+			err = fmt.Errorf("saving the working state did not finish within its limit of %s: %w", checkpointSaveTimeout, err)
+		}
+		return nil, warnings, err
+	}
+	if commitSHA == "" {
+		return nil, warnings, nil
+	}
+	if err := runGitStep(ctx, target.path, gitIdentityFromSession(qw), "the upload of the WIP checkpoint",
+		checkpointPushTimeout, "push", "--no-verify", "--no-follow-tags", "origin", commitSHA+":"+ref); err != nil {
+		return nil, warnings, fmt.Errorf("push WIP ref %q: %w", ref, err)
+	}
+	return &agent.WIPRef{Ref: ref, CommitSHA: commitSHA}, warnings, nil
+}
+
+// saveWIPCommit returns the commit that holds the session's work and may be
+// pushed to ref, or "" when there is none.
+func saveWIPCommit(ctx context.Context, qw QueuedWork, target rescueTarget, ref string) (string, []string, error) {
 	if _, err := os.Stat(target.path); err != nil {
-		return nil, nil, fmt.Errorf("stat checkout: %w", err)
+		return "", nil, fmt.Errorf("stat checkout: %w", err)
 	}
 	head, err := captureHeadSHA(ctx, target.path)
 	if err != nil {
-		return nil, nil, err
+		return "", nil, err
 	}
 	checkpointHead := head
 	var warnings []string
@@ -130,17 +162,17 @@ func createWIPCheckpoint(ctx context.Context, qw QueuedWork, target rescueTarget
 	status, err := checkpointGitStdout(ctx, target.path, nil,
 		"-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all")
 	if err != nil {
-		return nil, warnings, fmt.Errorf("git status: %w", err)
+		return "", warnings, fmt.Errorf("git status: %w", err)
 	}
 	changed := target.meaningfulPaths(porcelainPaths(status))
 	if len(changed) > 0 {
 		commitSHA, dropped, skipped, commitErr := checkpointDirtyWorktree(ctx, target, head, qw)
 		warnings = append(warnings, dropped...)
 		if commitErr != nil {
-			return nil, warnings, commitErr
+			return "", warnings, commitErr
 		}
 		if skipped {
-			return nil, warnings, nil
+			return "", warnings, nil
 		}
 		if commitSHA != "" {
 			checkpointHead = commitSHA
@@ -154,10 +186,10 @@ func createWIPCheckpoint(ctx context.Context, qw QueuedWork, target rescueTarget
 			committed = len(commits) > 0
 		}
 		if err != nil {
-			return nil, warnings, err
+			return "", warnings, err
 		}
 		if !committed {
-			return nil, warnings, nil
+			return "", warnings, nil
 		}
 	}
 	// The push publishes the committed history as well as any dirty delta
@@ -168,19 +200,13 @@ func createWIPCheckpoint(ctx context.Context, qw QueuedWork, target rescueTarget
 	// patch still preserves everything.
 	denied, derr := checkpointHistoryDenied(ctx, target, checkpointHead, wipCheckpointSecretValues(qw))
 	if derr != nil {
-		return nil, warnings, derr
+		return "", warnings, derr
 	}
 	if len(denied) > 0 {
 		warnings = append(warnings, fmt.Sprintf("WIP checkpoint skipped: unpushed history holds secret-bearing path %s; work preserved locally", quoteWIPPaths(denied)))
-		return nil, warnings, nil
+		return "", warnings, nil
 	}
-	push := gitCommand(ctx, target.path, gitIdentityFromSession(qw),
-		"push", "--no-verify", "origin", checkpointHead+":"+ref)
-	push.WaitDelay = providerErrorCheckpointWaitDelay
-	if out, err := push.CombinedOutput(); err != nil {
-		return nil, warnings, fmt.Errorf("push WIP ref %q: %w (output: %s)", ref, err, strings.TrimSpace(string(out)))
-	}
-	return &agent.WIPRef{Ref: ref, CommitSHA: checkpointHead}, warnings, nil
+	return checkpointHead, warnings, nil
 }
 
 // sessionCommitted reports whether HEAD carries commits the session made: it
@@ -204,11 +230,14 @@ func checkpointDirtyWorktree(ctx context.Context, target rescueTarget, head stri
 		return "", nil, false, fmt.Errorf("create scratch index dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(indexDir) }()
+	index := filepath.Join(indexDir, "index")
 	env := append([]string{
-		"GIT_INDEX_FILE=" + filepath.Join(indexDir, "index"),
+		"GIT_INDEX_FILE=" + index,
 		"GIT_LITERAL_PATHSPECS=1",
 	}, gitIdentityEnv(qw)...)
-	if _, err := checkpointGitStdout(ctx, worktreePath, env, "read-tree", "HEAD"); err != nil {
+	if err := seedScratchIndex(index, func(args ...string) (string, error) {
+		return checkpointGitStdout(ctx, worktreePath, env, args...)
+	}); err != nil {
 		return "", nil, false, fmt.Errorf("seed scratch index: %w", err)
 	}
 	if _, err := checkpointGitStdout(ctx, worktreePath, env, "add", "-A", "--", "."); err != nil {
@@ -311,7 +340,7 @@ func gitIdentityEnv(qw QueuedWork) []string {
 func checkpointGitStdout(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	cmd := gitCommand(ctx, dir, gitIdentity{}, args...)
 	cmd.Env = append(cmd.Env, env...)
-	cmd.WaitDelay = providerErrorCheckpointWaitDelay
+	cmd.WaitDelay = checkpointWaitDelay
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {

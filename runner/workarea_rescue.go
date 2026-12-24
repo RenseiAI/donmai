@@ -499,8 +499,11 @@ func (r *Runner) rescueCheckout(sessionID string, dirFor func() (string, error),
 		return rescueArchive{}, fmt.Errorf("create scratch index dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(indexDir) }()
-	indexEnv := []string{"GIT_INDEX_FILE=" + filepath.Join(indexDir, "index"), "GIT_LITERAL_PATHSPECS=1"}
-	if _, err := gitStdout(ctx, target.path, indexEnv, "read-tree", "HEAD"); err != nil {
+	index := filepath.Join(indexDir, "index")
+	indexEnv := []string{"GIT_INDEX_FILE=" + index, "GIT_LITERAL_PATHSPECS=1"}
+	if err := seedScratchIndex(index, func(args ...string) (string, error) {
+		return gitStdout(ctx, target.path, indexEnv, args...)
+	}); err != nil {
 		return rescueArchive{}, fmt.Errorf("seed scratch index: %w", err)
 	}
 	if _, err := gitStdout(ctx, target.path, indexEnv, "add", "-A", "--", "."); err != nil {

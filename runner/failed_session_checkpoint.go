@@ -60,9 +60,7 @@ func (r *Runner) checkpointFailedSession(qw QueuedWork, res *Result) {
 		warn(fmt.Errorf("unsafe session id for WIP ref"))
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), providerErrorCheckpointTimeout)
-	defer cancel()
-	checkpoint, warnings, err := createWIPCheckpoint(ctx, qw, target, wipAttemptRef(qw.SessionID))
+	checkpoint, warnings, err := createWIPCheckpoint(context.Background(), qw, target, wipAttemptRef(qw.SessionID))
 	res.PostSessionWarnings = append(res.PostSessionWarnings, warnings...)
 	if err != nil {
 		warn(err)

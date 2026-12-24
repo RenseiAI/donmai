@@ -683,10 +683,11 @@ func (r *Runner) runBackstop(ctx context.Context, qw QueuedWork, branch string, 
 		return agent.BackstopReport{}
 	}
 	report := agent.BackstopReport{Triggered: true}
-	// The push has limits of its own (see publishHead); the local steps before
-	// it and the pull request calls after it each get backstopStepTimeout.
+	// The commit and the push run the repository's hooks and have limits of
+	// their own; the steps before, between and after them each get
+	// backstopStepTimeout.
 	backstopCtx := ctx
-	ctx, stepsCancel := context.WithTimeout(backstopCtx, backstopStepTimeout)
+	ctx, stepsCancel := withLimit(backstopCtx, backstopStepTimeout)
 	defer stepsCancel()
 	worktreePath := res.WorktreePath
 	if worktreePath == "" {
@@ -798,11 +799,14 @@ func (r *Runner) runBackstop(ctx context.Context, qw QueuedWork, branch string, 
 	if len(stagedAfter) > 0 {
 		commitMsg := backstopCommitMessage(qw, resolveVis())
 		args := backstopCommitArgs(qw, commitMsg)
-		if _, err := runGit(ctx, worktreePath, id, args...); err != nil {
-			report.Diagnostics = fmt.Sprintf("git commit failed: %v", err)
+		if err := runGitStep(backstopCtx, worktreePath, id, "the commit, which runs the repository's commit hooks,",
+			backstopHookTimeout, args...); err != nil {
+			report.Diagnostics = fmt.Sprintf("git commit of the session's work failed: %v", err)
 			return report
 		}
 	}
+	ctx, checksCancel := withLimit(backstopCtx, backstopStepTimeout)
+	defer checksCancel()
 
 	// 6. Publish the work to the SESSION branch, and only there. `branch` is
 	// the branch the runner owns for this session (the dispatched branch, or
@@ -870,7 +874,7 @@ func (r *Runner) runBackstop(ctx context.Context, qw QueuedWork, branch string, 
 		return report
 	}
 	report.Pushed = true
-	ctx, pullRequestCancel := context.WithTimeout(backstopCtx, backstopStepTimeout)
+	ctx, pullRequestCancel := withLimit(backstopCtx, backstopStepTimeout)
 	defer pullRequestCancel()
 
 	// 7. Open a PR via the gh CLI. Continue-mode never opens one: the
