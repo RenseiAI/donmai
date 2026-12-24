@@ -376,7 +376,8 @@ func (d *Daemon) readoptSessionShimWithinFixedAttempts(
 			}
 			backoff *= 2
 		}
-		disposition, done := d.readoptSessionShimAttempt(ctx, registry, cfg, id, lost, hello, attempt, policy.Attempts)
+		disposition, done := d.readoptSessionShimAttempt(ctx, registry, cfg, id, lost, hello, attempt, policy.Attempts,
+			sessionShimTurnWait{limit: cfg.fixedAttemptTurnLimit(policy)})
 		if done {
 			if disposition == readoptionComposingReleased {
 				// The composing layer let go inside the bounded run: the
@@ -455,6 +456,14 @@ func (d *Daemon) readoptSessionShimWithinLivenessWindow(
 		}
 		return d.sessionShimWindowExhausted(ctx, registry, cfg, id, hello, deadline), true
 	}
+	// releasedPastWindow ends a window that exists only because the composing
+	// layer held the lineage past the last one, once it no longer does.
+	releasedPastWindow := func() (sessionShimReadoptionDisposition, bool) {
+		if !pastWindow.Load() || d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id) {
+			return readoptionRefused, false
+		}
+		return d.sessionShimWindowExhausted(ctx, registry, cfg, id, hello, deadline), true
+	}
 	if paced && !d.awaitSessionShimReadoptionEnd(ctx, lost.readoption) {
 		return readoptionShutdown
 	}
@@ -485,13 +494,20 @@ func (d *Daemon) readoptSessionShimWithinLivenessWindow(
 				return disposition
 			}
 		}
-		if pastWindow.Load() && !d.sessionShimReadoptionHeldPastWindow(ctx, cfg, id) {
-			// The window this attempt would run in exists only because the
-			// composing layer held the lineage past the last one, and it no
-			// longer does. That is this window ending.
-			return d.sessionShimWindowExhausted(ctx, registry, cfg, id, hello, deadline)
+		if disposition, released := releasedPastWindow(); released {
+			return disposition
 		}
-		disposition, done := d.readoptSessionShimAttempt(ctx, registry, cfg, id, lost, hello, attempt, 0)
+		disposition, done := d.readoptSessionShimAttempt(ctx, registry, cfg, id, lost, hello, attempt, 0, sessionShimTurnWait{
+			// The window runs on while the session waits for others to reconnect,
+			// because it is what bounds the time without a controller. A session
+			// that is held past it keeps its place.
+			limit: max(0, deadline.Sub(d.shimNow())),
+			atLimit: func() (time.Duration, sessionShimReadoptionDisposition, bool) {
+				disposition, over := windowEnded()
+				return max(0, deadline.Sub(d.shimNow())), disposition, over
+			},
+			afterWait: releasedPastWindow,
+		})
 		if done {
 			if disposition == readoptionComposingReleased {
 				// The composing layer let go inside the window: the
@@ -506,7 +522,8 @@ func (d *Daemon) readoptSessionShimWithinLivenessWindow(
 
 // readoptSessionShimAttempt runs the liveness gate and ONE re-adoption attempt,
 // reporting whether the pass is over. Both modes share it so neither can come
-// to gate liveness differently from the other.
+// to gate liveness differently from the other. The attempt starts when the session
+// has its turn; wait bounds the time until then.
 func (d *Daemon) readoptSessionShimAttempt(
 	ctx context.Context,
 	registry *sessionshim.Registry,
@@ -516,6 +533,7 @@ func (d *Daemon) readoptSessionShimAttempt(
 	hello shimwire.Hello,
 	attempt int,
 	attempts int,
+	wait sessionShimTurnWait,
 ) (sessionShimReadoptionDisposition, bool) {
 	d.shims.mu.RLock()
 	hook := d.shims.transportRecoveryAttemptHook
@@ -529,6 +547,14 @@ func (d *Daemon) readoptSessionShimAttempt(
 		return readoptionShutdown, true
 	}
 	defer d.releaseSessionShimRecoveryClaim(id, claim)
+	// Before the checks below, because the wait can be long. The turn ends after
+	// everything the attempt does: the report of an abandoned preparation, or the
+	// heartbeat, without which the next session is refused its preparation.
+	turn, turnErr := d.awaitSessionShimTurn(ctx, registry, cfg, id, hello, wait)
+	defer turn.end()
+	if over := (*sessionShimTurnOver)(nil); errors.As(turnErr, &over) {
+		return over.disposition, true
+	}
 	// This is the admission fence shared with Stop. A child of the lifetime
 	// context is cancelled synchronously, including when Stop wins immediately
 	// after admission; no scheduled channel watcher grants permission to start.
@@ -568,7 +594,10 @@ func (d *Daemon) readoptSessionShimAttempt(
 	if waited {
 		d.returnSessionShimRebindTime(attemptCtx, registry, cfg, id, lost)
 	}
-	err := d.readoptSessionShimOnce(attemptCtx, registry, cfg, id, lost, hello, d.shimNow().UnixNano())
+	err := turnErr
+	if err == nil {
+		err = d.readoptSessionShimOnce(attemptCtx, registry, cfg, id, lost, hello, d.shimNow().UnixNano(), turn.asking)
+	}
 	if ctx.Err() != nil {
 		return readoptionShutdown, true
 	}
@@ -746,7 +775,7 @@ func (d *Daemon) holdFixedAttemptsPastBudget(ctx context.Context, registry *sess
 			// session nobody holds.
 			return d.sessionShimHoldReleased(ctx, registry, id, hello)
 		}
-		disposition, done := d.readoptSessionShimAttempt(ctx, registry, cfg, id, lost, hello, attempt, 0)
+		disposition, done := d.readoptSessionShimAttempt(ctx, registry, cfg, id, lost, hello, attempt, 0, sessionShimTurnUnlimited)
 		if done {
 			if disposition == readoptionComposingReleased {
 				// The attempt carries its own reason: the composing layer
@@ -1044,6 +1073,7 @@ func (d *Daemon) readoptSessionShimOnce(
 	lost adoptedShim,
 	lostHello shimwire.Hello,
 	readoptedAtUnixNano int64,
+	asking time.Duration,
 ) error {
 	// Registered first of all so it runs last: the run has ended only once
 	// nothing below can still publish or call the embedder.
@@ -1052,7 +1082,7 @@ func (d *Daemon) readoptSessionShimOnce(
 	}
 	defer run.finish()
 	attemptCtx := ctx
-	attemptEnds := time.Now().Add(cfg.readoptionAttemptTimeout())
+	attemptEnds := time.Now().Add(cfg.readoptionAttemptTimeout() - asking)
 	reserve := cfg.abandonedPreparationReserve()
 	ctx, cancel := context.WithDeadline(attemptCtx, attemptEnds.Add(-reserve))
 	defer cancel()

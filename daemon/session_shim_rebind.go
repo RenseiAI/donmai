@@ -119,9 +119,10 @@ func (r SessionShimRebindResult) String() string {
 // the bind check are one critical section under d.shims.mu, and that lock is
 // released before any network work begins.
 //
-// An automatic re-adoption attempt counts as one in flight; one that is only
-// waiting out its backoff does not. A rebind that commits cancels it, and one
-// that fails leaves the session's recovery with it.
+// An automatic re-adoption attempt counts as one in flight, also while it waits
+// for its turn behind other sessions (session_shim_turn.go): a rebind would only
+// queue behind it. One that is only waiting out its backoff does not. A rebind that
+// commits cancels it, and one that fails leaves the session's recovery with it.
 func (d *Daemon) RebindAdoptedSessionShim(ctx context.Context, orgID, sessionID string) (SessionShimRebindResult, error) {
 	id := sessionshim.Identity{OrgID: orgID, SessionID: sessionID}
 	if err := id.Validate(); err != nil {
@@ -195,8 +196,13 @@ func (d *Daemon) readoptSessionShimForRebind(
 	// and the shim would reap a healthy harness. The guard exists to stop a
 	// flapping carrier from spending adoption revisions in a retry loop, which
 	// is not what a rebind is.
+	turn, err := d.awaitSessionShimTurn(ctx, registry, cfg, id, entry.controller.Hello(), sessionShimTurnUnlimited)
+	defer turn.end()
+	if err != nil {
+		return err
+	}
 	return d.readoptSessionShimOnce(
-		ctx, registry, cfg, id, entry, entry.controller.Hello(), entry.readoptedAtUnixNano,
+		ctx, registry, cfg, id, entry, entry.controller.Hello(), entry.readoptedAtUnixNano, turn.asking,
 	)
 }
 

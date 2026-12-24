@@ -7,6 +7,7 @@ import (
 	"net"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -305,7 +306,7 @@ func (f *readoptFixture) loseFirstAdoptedReply(t *testing.T) func() int {
 		lost int
 		wg   sync.WaitGroup
 	)
-	loseReply := func(client, shim net.Conn) error {
+	loseReply := func(client, shim net.Conn, atLoss func()) error {
 		fromShim, fromClient := shimwire.NewReader(shim), shimwire.NewReader(client)
 		hello, err := fromShim.Read()
 		if err != nil {
@@ -315,9 +316,13 @@ func (f *readoptFixture) loseFirstAdoptedReply(t *testing.T) func() int {
 			return err
 		}
 		welcome, err := fromClient.Read()
+		if errors.Is(err, io.EOF) {
+			return nil // It only asked whether the shim answers.
+		}
 		if err != nil {
 			return err
 		}
+		atLoss()
 		if err := shimwire.NewWriter(shim).WriteMessage(welcome); err != nil {
 			return err
 		}
@@ -333,7 +338,7 @@ func (f *readoptFixture) loseFirstAdoptedReply(t *testing.T) func() int {
 		mu.Unlock()
 		return nil
 	}
-	serve := func(client net.Conn, first bool) {
+	serve := func(client net.Conn, lose *atomic.Bool) {
 		defer client.Close() //nolint:errcheck
 		shim, err := net.Dial("unix", target)
 		if err != nil {
@@ -341,8 +346,8 @@ func (f *readoptFixture) loseFirstAdoptedReply(t *testing.T) func() int {
 			return
 		}
 		defer shim.Close() //nolint:errcheck
-		if first {
-			if err := loseReply(client, shim); err != nil {
+		if lose.Load() {
+			if err := loseReply(client, shim, func() { lose.Store(false) }); err != nil {
 				t.Errorf("lose the first reply: %v", err)
 			}
 			return
@@ -359,12 +364,14 @@ func (f *readoptFixture) loseFirstAdoptedReply(t *testing.T) func() int {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for first := true; ; first = false {
+		var lose atomic.Bool
+		lose.Store(true)
+		for {
 			client, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			go serve(client, first)
+			go serve(client, &lose)
 		}
 	}()
 	t.Cleanup(func() {

@@ -264,7 +264,9 @@ func (d *Daemon) repairStartupActivation(
 			backoff = min(2*backoff, limit)
 		}
 		wait = true
-		disposition, done := d.readoptSessionShimAttempt(ctx, registry, cfg, id, lost, hello, attempt, 0)
+		// Nothing extends the orphan deadline here either.
+		disposition, done := d.readoptSessionShimAttempt(ctx, registry, cfg, id, lost, hello, attempt, 0,
+			sessionShimTurnWait{limit: max(0, last.Sub(d.shimNow()))})
 		if done {
 			if disposition == readoptionComposingReleased {
 				return readoptionLineageGone
