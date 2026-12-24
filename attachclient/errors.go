@@ -41,7 +41,7 @@ func isRelayStop(err error) bool {
 	return errors.As(err, &e)
 }
 
-// RelayRingMissError is the RESET-AND-RETRY signal used internally by the
+// RelayRingMissError is the ring-recovery signal used internally by the
 // reconnect loop (never returned from RunHost itself — see the ring-miss case
 // in host.run) when the relay has lost its ring/room history for this session.
 // The dominant cause is a relay restart: § 13 states plainly that "the ring and
@@ -62,22 +62,32 @@ func isRelayStop(err error) bool {
 //
 // Unlike RelayStopError and ErrEpochStale, a ring miss is NEVER a reason to
 // give up: the host still owns the authoritative PTY, so the only correct
-// response is to drop the local resume position and re-attach fresh (a new
-// carrier attempt with fromSeq 0, i.e. no resume_from), letting the relay
-// rebuild the room from a requested Snapshot (§ 12, § 13).
+// response is a bounded ring recovery (see recovery.go): a fresh subscription
+// at the current stream head that declares the missing seq range, followed by
+// a fresh Snapshot, acknowledged by the relay within RingRecoveryWindow.
 type RelayRingMissError struct {
 	Code    attachwire.ErrorCode
 	Message string
+	// GapFrom is the lowest host seq the relay is known to lack (the degraded
+	// lane's ack + 1). Zero means unknown: the relay lost its whole ring, so
+	// the declared gap starts at seq 1.
+	GapFrom uint64
 }
 
 func (e *RelayRingMissError) Error() string {
-	return fmt.Sprintf("attachclient: relay lost ring state (code=%s): %s — resetting for a fresh re-attach (§13)", e.Code, e.Message)
+	return fmt.Sprintf("attachclient: relay lost ring state (code=%s): %s — recovering with a declared gap and a fresh snapshot (§13)", e.Code, e.Message)
 }
 
 func isRelayRingMiss(err error) bool {
 	var e *RelayRingMissError
 	return errors.As(err, &e)
 }
+
+// errRecoveryUnacked is an internal control-flow signal (never returned from
+// RunHost): a ring-recovery attempt declared its gap and sent its snapshot, but
+// the relay did not acknowledge within RingRecoveryWindow. The reconnect loop
+// reports the degraded status, backs off, and retries the recovery.
+var errRecoveryUnacked = errors.New("attachclient: relay did not acknowledge ring recovery within the recovery window")
 
 // errUpgraded is an internal control-flow signal (never returned from RunHost):
 // the degraded carrier detected WSS is reachable again and drained, so RunHost
