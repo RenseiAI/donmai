@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1200,12 +1201,19 @@ func TestPosterPost_StatusTurnContinuationsSerialized(t *testing.T) {
 			p := newPoster(t, srv.URL, 0)
 			r := goodResult()
 			r.TurnContinuations = tc.in
+			if tc.in != nil {
+				r.MessageTurns = tc.in.Continued + 1
+			}
 			if err := p.Post(context.Background(), "sess-tc", r); err != nil {
 				t.Fatalf("Post: %v", err)
 			}
 			var body map[string]json.RawMessage
 			if err := json.Unmarshal(statusBody, &body); err != nil {
 				t.Fatalf("status body not JSON: %v (raw %q)", err, statusBody)
+			}
+			// Turns that messages started are a count of their own.
+			if turns, sent := body["messageTurns"]; sent != (tc.in != nil) || sent && string(turns) != strconv.Itoa(tc.in.Continued+1) {
+				t.Errorf("messageTurns = %s (present: %v)", turns, sent)
 			}
 			got, present := body["turnContinuations"]
 			if present != (tc.want != "") {

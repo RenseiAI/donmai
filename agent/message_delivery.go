@@ -10,8 +10,7 @@ import "fmt"
 // message's text.
 const MessageDeliveryNoticeCode = "message_delivery"
 
-// MessageDeliveryOutcome names what became of an accepted message that was
-// not confirmed as delivered.
+// MessageDeliveryOutcome names what became of an accepted message.
 type MessageDeliveryOutcome string
 
 const (
@@ -23,6 +22,11 @@ const (
 	// confirmed (see ErrDeliveryUnknown). The agent may have run it; it is
 	// not delivered again.
 	MessageDeliveryUnknown MessageDeliveryOutcome = "delivery_unknown"
+
+	// MessageDelivered means a turn with the message runs. Only the record of
+	// that turn carries it (UserTurnNoticeCode); a delivered message gets no
+	// message-delivery notice.
+	MessageDelivered MessageDeliveryOutcome = "delivered"
 )
 
 // The fixed phrases a message-delivery notice's text begins with, one per

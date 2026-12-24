@@ -201,6 +201,24 @@ func (r *Runner) resumeWithDirective(
 	steerText string,
 	res *Result,
 ) (agent.Handle, bool, error) {
+	// The resumed turn's directive is the same steering prompt Inject
+	// would have delivered — only the transport changes. It takes the place of
+	// the session's task in the prompt plan too, because an adapter delivers
+	// the plan's prompt.
+	return r.resumeSession(ctx, provider, handle, agent.WithUserPrompt(spec, steerText), qw, res)
+}
+
+// resumeSession is resumeWithDirective for a spec that already carries its next
+// turn. Every other field stays as the session was spawned with (Cwd, Env,
+// MCPServers, tool permissions, AdditionalExtensions, …).
+func (r *Runner) resumeSession(
+	ctx context.Context,
+	provider agent.Provider,
+	handle agent.Handle,
+	resumeSpec agent.Spec,
+	qw QueuedWork,
+	res *Result,
+) (agent.Handle, bool, error) {
 	// Resuming starts a turn in a session that is not running one, from a
 	// prompt the runner chose: a wake. Every route that restarts a turn this
 	// way (steering, follow-ups, the stall retry) passes here. A refusal
@@ -235,12 +253,6 @@ func (r *Runner) resumeWithDirective(
 		return handle, false, fmt.Errorf("steering: resume fallback: stop failed: %w", stopErr)
 	}
 
-	// The resumed turn's directive is the same steering prompt Inject
-	// would have delivered — only the transport changes. It takes the place of
-	// the session's task in the prompt plan too, because an adapter delivers
-	// the plan's prompt. Every other field stays as the session was spawned
-	// with (Cwd, Env, MCPServers, tool permissions, AdditionalExtensions, …).
-	resumeSpec := agent.WithUserPrompt(spec, steerText)
 	// The session's own conversation is resumed here, not the one it was
 	// started from: bringing that one in again would replace what this session
 	// has added to it.

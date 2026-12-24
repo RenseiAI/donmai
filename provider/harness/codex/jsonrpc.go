@@ -320,6 +320,22 @@ func (c *Client) Request(ctx context.Context, method string, params map[string]a
 // (Parse / Invalid request — those are programmer errors, not worth
 // retrying). Permanent errors return immediately.
 func (c *Client) RequestWithRetry(ctx context.Context, method string, params map[string]any, perAttempt time.Duration) (json.RawMessage, error) {
+	return c.requestRetrying(ctx, method, params, perAttempt, isTransient)
+}
+
+// requestRetryingAnswers is RequestWithRetry for a request that must not run
+// twice: it retries only after an error the server answered with. A request
+// without an answer may have been carried out.
+func (c *Client) requestRetryingAnswers(ctx context.Context, method string, params map[string]any, perAttempt time.Duration) (json.RawMessage, error) {
+	return c.requestRetrying(ctx, method, params, perAttempt, func(err error) bool { return isAnswer(err) && isTransient(err) })
+}
+
+func isAnswer(err error) bool {
+	var rpc *RPCError
+	return errors.As(err, &rpc)
+}
+
+func (c *Client) requestRetrying(ctx context.Context, method string, params map[string]any, perAttempt time.Duration, retry func(error) bool) (json.RawMessage, error) {
 	const maxAttempts = 3
 	var last error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -328,7 +344,7 @@ func (c *Client) RequestWithRetry(ctx context.Context, method string, params map
 			return res, nil
 		}
 		last = err
-		if !isTransient(err) {
+		if !retry(err) {
 			return nil, err
 		}
 		if attempt == maxAttempts {
