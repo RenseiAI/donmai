@@ -879,7 +879,8 @@ func (s *WorkerSpawner) SweepSessionTmpDirs(liveIDs map[string]struct{}) Session
 // alive by design, so its worker's live scratch must survive the sweep.
 // It never fails startup.
 func (d *Daemon) sweepSessionTmpDirs() {
-	if d.spawner == nil {
+	spawner := d.Spawner()
+	if spawner == nil {
 		return
 	}
 	live := map[string]struct{}{}
@@ -889,7 +890,7 @@ func (d *Daemon) sweepSessionTmpDirs() {
 	for _, q := range d.QuarantinedSessions() {
 		live[q.SessionID] = struct{}{}
 	}
-	report := d.spawner.SweepSessionTmpDirs(live)
+	report := spawner.SweepSessionTmpDirs(live)
 	if report.Examined == 0 {
 		return
 	}

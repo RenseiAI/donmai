@@ -70,7 +70,7 @@ func (s *Server) handleSessionUsage(w http.ResponseWriter, r *http.Request, id s
 			return
 		}
 		if _, ok := s.daemon.SessionDetail(id); !ok {
-			if !sessionOwnedBySpawner(s.daemon.spawner, id) {
+			if !sessionOwnedBySpawner(s.daemon.Spawner(), id) {
 				writeJSON(w, http.StatusNotFound, map[string]string{
 					"error":     "session not found",
 					"sessionId": id,

@@ -871,7 +871,7 @@ func (s *Server) handleSetCapacity(w http.ResponseWriter, r *http.Request) {
 		if s.daemon.config != nil {
 			s.daemon.config.Capacity.MaxConcurrentSessions = n
 		}
-		spawner := s.daemon.spawner
+		spawner := s.daemon.Spawner()
 		s.daemon.mu.Unlock()
 		if spawner != nil {
 			if err := spawner.SetMaxConcurrentSessions(n); err != nil {
@@ -1274,11 +1274,12 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHeartbeat(w http.ResponseWriter, _ *http.Request) {
-	if s.daemon.heartbeat == nil {
+	heartbeat := s.daemon.heartbeatService()
+	if heartbeat == nil {
 		writeJSON(w, http.StatusOK, &HeartbeatPayload{})
 		return
 	}
-	last := s.daemon.heartbeat.LastPayload()
+	last := heartbeat.LastPayload()
 	// The allowlist projects operator-configured repository URLs, which
 	// may carry embedded credentials. The serving copy is userinfo-
 	// redacted; the heartbeat's stored payload (also POSTed upstream)
@@ -1296,6 +1297,7 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleDoctor(w http.ResponseWriter, _ *http.Request) {
 	cfg := s.daemon.Config()
+	heartbeat := s.daemon.heartbeatService()
 	report := map[string]any{
 		"state":           string(s.daemon.State()),
 		"version":         Version,
@@ -1304,7 +1306,7 @@ func (s *Server) handleDoctor(w http.ResponseWriter, _ *http.Request) {
 		"workerId":        s.daemon.WorkerID(),
 		"projectCount":    safeProjectsLen(cfg),
 		"orchestratorUrl": safeOrchestratorURL(cfg),
-		"heartbeat":       s.daemon.heartbeat != nil && s.daemon.heartbeat.IsRunning(),
+		"heartbeat":       heartbeat != nil && heartbeat.IsRunning(),
 		"sessionShim":     s.daemon.SessionShimDiagnostics(),
 		"timestamp":       time.Now().UTC().Format(time.RFC3339),
 	}
@@ -1372,7 +1374,7 @@ func daemonStatus(d *Daemon) afclient.DaemonStatus {
 	if state != afclient.DaemonReady {
 		return state
 	}
-	if d != nil && d.spawner != nil && !d.spawner.IsAccepting() {
+	if spawner := d.Spawner(); spawner != nil && !spawner.IsAccepting() {
 		// Spawner won't take work — the closest honest state is "paused".
 		// Don't synthesise a new status code; reuse the existing one
 		// callers already know how to render.
@@ -1447,8 +1449,10 @@ func safeEnabledProjectIDs(c *Config) []string {
 }
 
 func appliedProjectIDs(d *Daemon, c *Config) []string {
-	if d != nil && d.spawner != nil {
-		return d.spawner.AllEnabledProjectIDs()
+	if d != nil {
+		if spawner := d.Spawner(); spawner != nil {
+			return spawner.AllEnabledProjectIDs()
+		}
 	}
 	if c == nil {
 		return nil
@@ -1514,9 +1518,9 @@ func buildRegistrationStats(d *Daemon) *afclient.DaemonRegistrationStats {
 	if d == nil {
 		return stats
 	}
-	if d.heartbeat != nil {
-		stats.HeartbeatRunning = d.heartbeat.IsRunning()
-		last := d.heartbeat.LastPayload()
+	if heartbeat := d.heartbeatService(); heartbeat != nil {
+		stats.HeartbeatRunning = heartbeat.IsRunning()
+		last := heartbeat.LastPayload()
 		stats.LastHeartbeatAt = last.SentAt
 		if last.Status != "" {
 			stats.Status = string(last.Status)
@@ -1549,7 +1553,7 @@ func buildRegistrationStats(d *Daemon) *afclient.DaemonRegistrationStats {
 	// directly without going through Daemon.Pause(), and a forgotten
 	// Resume after restore-to-Running used to leave operators staring at
 	// `idle` while every claim NACKed.
-	if d.spawner != nil && !d.spawner.IsAccepting() {
+	if spawner := d.Spawner(); spawner != nil && !spawner.IsAccepting() {
 		switch stats.Status {
 		case "idle", "busy", "running", string(RegistrationDraining):
 			// keep "draining" — it's a more specific true statement.
