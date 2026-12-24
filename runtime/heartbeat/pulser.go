@@ -768,6 +768,78 @@ func (p *Pulser) tripped() bool {
 	return true
 }
 
+// ConfirmOwnership asks the platform now, outside the regular cadence, whether
+// this session still holds its claim. A caller uses it right before a step it
+// cannot take back. It returns ErrLostOwnership when the platform asks the
+// session to stop or says that the claim is gone, and closes LostOwnership as
+// a regular tick would.
+//
+// A refusal by status (401, 403, 404, 409, 410) can pass, for instance while
+// the worker registers again or its credential rotates. So it asks again until
+// the answer changes, the regular ticks give up, or the deadline of ctx is
+// over; only then the refusal counts. The deadline should leave the platform
+// as much time as the strikes of the regular ticks do.
+//
+// No answer is no refusal: it returns nil, and the strike counter of the
+// regular ticks decides whether an outage has lasted too long.
+//
+// The request carries no acknowledgement, and an inject in its answer is left
+// alone, so that the platform sends it again.
+func (p *Pulser) ConfirmOwnership(ctx context.Context) error {
+	refusal, misses := 0, 0
+	for wait := time.Second; ; wait = min(2*wait, 10*time.Second) {
+		if p.ownershipLost() {
+			return ErrLostOwnership
+		}
+		out, err := p.postRefresh(ctx, "", nil)
+		if err == nil {
+			switch {
+			case out != nil && out.Stop:
+				p.stopRequested.Store(true)
+			case out == nil || out.Refreshed || p.cfg.interactiveClass():
+				return nil
+			}
+			p.lastFailureStatus.Store(0)
+			p.loseOwnershipNow()
+			return ErrLostOwnership
+		}
+		var statusErr *lockRefreshStatusError
+		switch {
+		case ctx.Err() != nil: // this request had no chance; the answer before it counts
+		case !p.cfg.interactiveClass() && errors.As(err, &statusErr) && refusesClaim(statusErr.status):
+			refusal, misses = statusErr.status, 0
+		default:
+			refusal = 0
+			misses++
+		}
+		if misses < p.cfg.maxAttempts() && ctx.Err() == nil {
+			if p.cfg.Sleep != nil {
+				p.cfg.Sleep(wait)
+				continue
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(wait):
+			}
+			continue
+		}
+		if refusal != 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			p.lastFailureStatus.Store(int64(refusal))
+			p.loseOwnershipNow()
+			return ErrLostOwnership
+		}
+		p.cfg.logger().Warn("heartbeat: the platform did not answer whether the session still holds its claim; going on",
+			"sessionId", p.cfg.SessionID, "err", err)
+		return nil
+	}
+}
+
+// refusesClaim reports whether a lock-refresh status is an answer about this
+// session's claim rather than a failure of the platform.
+func refusesClaim(status int) bool {
+	return isCredentialRejection(status) || status == http.StatusConflict || status == http.StatusGone
+}
+
 // loseOwnershipNow closes the LostOwnership channel immediately, bypassing
 // the 3-strike fuse. It is the fast in-band leg of the deterministic cancel
 // wire (Guard 3): called from doRefresh the instant the platform answers a

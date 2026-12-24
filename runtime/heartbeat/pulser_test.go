@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -2092,6 +2093,74 @@ func TestRepeatedCredentialRejectionIsLoggedOnceAtError(t *testing.T) {
 			_ = p.Stop()
 			if n := strings.Count(logs.String(), "level=ERROR"); n != tc.wantErrors {
 				t.Fatalf("ERROR lines = %d, want %d; logs:\n%s", n, tc.wantErrors, logs.String())
+			}
+		})
+	}
+}
+
+// TestConfirmOwnership pins what the platform's answer means right before a
+// step that cannot be taken back.
+func TestConfirmOwnership(t *testing.T) {
+	t.Parallel()
+	type answer struct {
+		status int
+		body   string
+	}
+	kept := answer{200, `{"refreshed":true}`}
+	for _, tc := range []struct {
+		name     string
+		class    string
+		answers  []answer // the last one repeats; the zero answer never comes
+		wantLost bool
+		wantStop bool
+	}{
+		{name: "claim kept", answers: []answer{kept}},
+		{name: "empty answer", answers: []answer{{204, ""}}},
+		{name: "claim refused", answers: []answer{{200, `{"refreshed":false}`}}, wantLost: true},
+		{name: "operator stop", answers: []answer{{200, `{"refreshed":false,"stop":true}`}}, wantLost: true, wantStop: true},
+		{name: "refused by status", answers: []answer{{409, ""}}, wantLost: true},
+		{name: "credential refused every time", answers: []answer{{401, ""}}, wantLost: true},
+		{name: "credential rotated between attempts", answers: []answer{{401, ""}, kept}},
+		{name: "refused while the worker registers again", answers: []answer{{403, ""}, {403, ""}, {403, ""}, {404, ""}, {403, ""}, kept}},
+		{name: "refused, and the deadline ends the next request", answers: []answer{{409, ""}, {}}, wantLost: true},
+		{name: "no answer until the deadline", answers: []answer{{}}},
+		{name: "refused, then the platform is down", answers: []answer{{403, ""}, {503, ""}}},
+		{name: "platform down", answers: []answer{{503, ""}}},
+		{name: "interactive session refused", class: heartbeat.SessionClassInteractive, answers: []answer{{200, `{"refreshed":false}`}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var asked atomic.Int64
+			srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+				a := tc.answers[min(int(asked.Add(1)), len(tc.answers))-1]
+				if a.status == 0 { // never answered
+					_, _ = io.Copy(io.Discard, r.Body)
+					<-r.Context().Done()
+					return
+				}
+				w.WriteHeader(a.status)
+				_, _ = io.WriteString(w, a.body)
+			})
+			p, err := heartbeat.New(heartbeat.Config{
+				SessionID: "s-confirm", BaseURL: srv.URL, HTTPClient: srv.Client(),
+				SessionClass: tc.class, Sleep: func(time.Duration) { time.Sleep(5 * time.Millisecond) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := p.ConfirmOwnership(ctx); errors.Is(err, heartbeat.ErrLostOwnership) != tc.wantLost {
+				t.Errorf("ConfirmOwnership = %v; want lost %t", err, tc.wantLost)
+			}
+			lost := false
+			select {
+			case <-p.LostOwnership():
+				lost = true
+			default:
+			}
+			if lost != tc.wantLost || p.StopRequested() != tc.wantStop {
+				t.Errorf("lost = %t, stop = %t; want %t, %t", lost, p.StopRequested(), tc.wantLost, tc.wantStop)
 			}
 		})
 	}
