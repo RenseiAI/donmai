@@ -1206,6 +1206,10 @@ type TurnContinuations struct {
 	// narration-only assistant message with no new commit or pull request.
 	// Additive — old platforms ignore it.
 	NarrationNudges int `json:"narrationNudges,omitempty"`
+	// NotDelivered says why the last follow-up prompt did not reach the agent,
+	// or is empty. No turn followed it, so the turn before it stayed as it
+	// ended. Additive — old platforms ignore it.
+	NotDelivered string `json:"notDelivered,omitempty"`
 }
 
 // TurnManifest is the deterministic turn-outcome the agent writes to

@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/provider/harness/clijsonl"
 )
 
 // A harness whose handle runs one turn (the protocol harnesses that end a
@@ -34,6 +35,8 @@ const (
 	wakeNoSessionID      = "no_session_id"
 	wakeResumeNotStarted = "resume_not_supported"
 	wakeResumeFailed     = "resume_failed"
+	sessionNotReady      = "session_not_ready"
+	injectInFlight       = "inject_in_flight"
 	deliveryUnconfirmed  = "sent_not_confirmed"
 )
 
@@ -66,6 +69,9 @@ func (r *Runner) newIdleWaker(provider agent.Provider, handle *agent.Handle, spe
 		if (*handle).SessionID() == "" {
 			return *handle, &notWokenError{reason: wakeNoSessionID}
 		}
+		if !provider.Capabilities().SupportsSessionResume {
+			return *handle, &notWokenError{reason: wakeResumeNotStarted}
+		}
 		next, resumed, err := r.resumeWithDirective(ctx, provider, *handle, spec, qw, text, nil)
 		*handle = next
 		switch {
@@ -79,21 +85,29 @@ func (r *Runner) newIdleWaker(provider agent.Provider, handle *agent.Handle, spe
 	}
 }
 
-// injectOrWake delivers one platform-originated message: into the session
-// through injectDirective, and, only when the handle reports the message
-// was never sent (agent.ErrNoTurnRunning), by waking the session with wake.
-// It returns the handle to keep draining. The error wraps errNotWoken when
-// the session could not be woken, and agent.ErrDeliveryUnknown, untouched,
-// when the message reached the agent unconfirmed.
+// injectOrWake delivers one platform-originated message: into the session, and,
+// only when the handle reports that it never sent it (agent.ErrNoTurnRunning, or
+// agent.ErrUnsupported from a handle that takes none now), by waking the session
+// with wake. It returns the handle to keep draining. Whatever keeps the message
+// from being delivered is an error, because the sender holds an acknowledgement:
+// one that wraps errNotWoken when nothing was delivered, or, untouched,
+// agent.ErrDeliveryUnknown when the message reached the agent unconfirmed.
 func (r *Runner) injectOrWake(ctx context.Context, qw QueuedWork, handle agent.Handle, text string, wake idleWaker) (agent.Handle, error) {
-	err := r.injectDirective(ctx, qw, handle, text, injectFromPlatform)
-	if errors.Is(err, agent.ErrDeliveryUnknown) || !errors.Is(err, agent.ErrNoTurnRunning) {
+	err := r.sendDirective(ctx, qw, handle, text, injectFromPlatform)
+	switch {
+	case err == nil, errors.Is(err, agent.ErrDeliveryUnknown):
 		return handle, err
-	}
-	if wake == nil {
+	case errors.Is(err, clijsonl.ErrSessionNotReady):
+		return handle, &notWokenError{reason: sessionNotReady, err: err}
+	case errors.Is(err, clijsonl.ErrInjectInFlight):
+		return handle, &notWokenError{reason: injectInFlight, err: err}
+	case !errors.Is(err, agent.ErrNoTurnRunning) && !errors.Is(err, agent.ErrUnsupported):
+		return handle, err
+	case wake == nil:
 		return handle, &notWokenError{reason: wakeNoPath, err: err}
+	default:
+		return wake(ctx, text)
 	}
-	return wake(ctx, text)
 }
 
 // undeliveredNotice is the sender's notice for an injectOrWake error that
