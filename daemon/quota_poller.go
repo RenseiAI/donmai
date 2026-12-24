@@ -383,9 +383,9 @@ func claudeQuotaProbe(read claudeLoginRead, extraHomes []string, run loginCheckR
 			q.runLoginCheck(ctx, key, run, func(ctx context.Context) loginCheckResult {
 				got := read(ctx, slot.dir)
 				limits := got.Limits
-				// A declared home whose account name could not be read got
-				// no answer. A login check that refused is an answer.
-				if !slot.isDefault && !got.LoginRefused {
+				// A login whose account name could not be read got no answer.
+				// A login check that refused is an answer.
+				if !got.LoginRefused {
 					limits = claudeSlotLimits(got.AccountID, limits, time.Now())
 				}
 				_, err := os.Stat(slot.dir)

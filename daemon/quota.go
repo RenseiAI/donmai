@@ -286,24 +286,6 @@ func (q *quotaState) codexPublishedLimits() agent.UsageLimits {
 	return out
 }
 
-// noteClaudeProbe records one claude usage-read outcome under the same
-// rules, login check included.
-func (q *quotaState) noteClaudeProbe(accountID string, probed agent.UsageLimits, at time.Time) {
-	if q == nil {
-		return
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.claude = agent.ResolveUsageLimitsAfterProbe(q.claude, &probed)
-	q.noteLoginCheck(loginKey{harness: agent.UsageHarnessClaude}, &probed, at)
-	if check := agent.UsageAuthCheckAfterProbe(agent.UsageHarnessClaude, &probed, at); check != nil {
-		q.claudeAuth = check
-	}
-	if q.claude != nil && q.claude.Unavailable == nil {
-		q.claudeID = accountID
-	}
-}
-
 // claudeSlotLimits is what a read says about one login slot. A usage read
 // without an attributable login is an unanswered one: its windows cannot be
 // attributed to any account, so it carries no windows and no verdict.
@@ -318,6 +300,10 @@ func claudeSlotLimits(accountID string, probed agent.UsageLimits, at time.Time) 
 	return agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, "Claude did not answer the identity request.")
 }
 
+// recordClaudeSlotAttempt records what a check found for one login. The default
+// login's published usage always belongs to the published account id: a check
+// that names no account changes neither, because the login may be another one
+// now.
 func (q *quotaState) recordClaudeSlotAttempt(home, accountID string, probed agent.UsageLimits, at time.Time, isDefault bool) {
 	if q == nil {
 		return
@@ -338,13 +324,16 @@ func (q *quotaState) recordClaudeSlotAttempt(home, accountID string, probed agen
 		q.noteLoginCheck(loginKey{agent.UsageHarnessClaude, home}, &slotLimits, at)
 		return
 	}
-	q.claude = agent.ResolveUsageLimitsAfterProbe(q.claude, &probed)
-	q.noteLoginCheck(loginKey{harness: agent.UsageHarnessClaude}, &probed, at)
-	if check := agent.UsageAuthCheckAfterProbe(agent.UsageHarnessClaude, &probed, at); check != nil {
+	q.claude = agent.ResolveUsageLimitsAfterProbe(q.claude, &slotLimits)
+	q.noteLoginCheck(loginKey{harness: agent.UsageHarnessClaude}, &slotLimits, at)
+	if check := q.claudeAttempts[home].auth; check != nil {
 		q.claudeAuth = check
 	}
-	if q.claude != nil && q.claude.Unavailable == nil {
+	switch {
+	case slotLimits.Unavailable == nil:
 		q.claudeID = accountID
+	case q.claude.Unavailable != nil: // Nothing is published any more.
+		q.claudeID = ""
 	}
 }
 

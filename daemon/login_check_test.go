@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -528,10 +529,11 @@ func TestLoginCheck_MissedPeriodicChecksKeepAFreshVerdict(t *testing.T) {
 	}
 }
 
-// TestLoginCheck_UnnamedAccountKeepsAFreshVerdict: a declared home whose
-// usage was read but whose account name was not keeps its fresh result under
-// the time it was given, is tried again soon and is logged with the cause. An
-// old result is replaced, and so is a fresh one when the login check refused.
+// TestLoginCheck_UnnamedAccountKeepsAFreshVerdict: a login whose usage was read
+// but whose account name was not keeps its fresh result under the time it was
+// given, is tried again soon and is logged with the cause. A declared home's old
+// result is replaced, and so is a fresh one when the login check refused. The
+// default login's usage stays published with the account it was read for.
 func TestLoginCheck_UnnamedAccountKeepsAFreshVerdict(t *testing.T) {
 	isolateLoginHomes(t)
 	lines := captureLoginLog(t)
@@ -546,29 +548,46 @@ func TestLoginCheck_UnnamedAccountKeepsAFreshVerdict(t *testing.T) {
 				poller.Start()
 				defer poller.Stop()
 				time.Sleep(time.Minute)
-				answered, _ := q.claudeSlotAttempt(home)
-				if answered.auth == nil || !answered.auth.OK || answered.accountID == "" {
-					t.Fatalf("first check = %+v, want a verified login", answered)
+				defaultHome := buildClaudeScanPlan(nil)[0].key
+				answered := map[string]claudeSlotAttempt{}
+				for _, key := range []string{defaultHome, home} {
+					first, _ := q.claudeSlotAttempt(key)
+					if first.auth == nil || !first.auth.OK || first.accountID == "" {
+						t.Fatalf("first check of %q = %+v, want a verified login", key, first)
+					}
+					answered[key] = first
+				}
+				published := q.snapshot()
+				if len(published) != 1 || published[0].ID != "acct-claude" {
+					t.Fatalf("published %+v, want the default login's account", published)
 				}
 				login.set(func() { login.unnamed, login.unnamedRefused = cause, refused })
 				time.Sleep(5*time.Minute - 30*time.Second)
-				got, _ := q.claudeSlotAttempt(home)
-				if kept := got.auth != nil && got.at.Equal(answered.at) && got.accountID == answered.accountID; kept == refused {
-					t.Errorf("after an unnamed read = %+v, want the result of %v kept: %v", got, answered.at, !refused)
+				for key, first := range answered {
+					got, _ := q.claudeSlotAttempt(key)
+					if kept := got.auth != nil && got.at.Equal(first.at) && got.accountID == first.accountID; kept == refused {
+						t.Errorf("%q after an unnamed read = %+v, want the result of %v kept: %v", key, got, first.at, !refused)
+					}
 				}
-				q.mu.Lock()
-				clock := q.logins[loginKey{agent.UsageHarnessClaude, home}]
-				q.mu.Unlock()
-				if clock.misses != 1 || clock.next().Sub(clock.at) != loginRetryInterval {
-					t.Errorf("clock = %+v, want one miss and a retry after %v", clock, loginRetryInterval)
+				for _, key := range []string{"", home} {
+					q.mu.Lock()
+					clock := q.logins[loginKey{agent.UsageHarnessClaude, key}]
+					q.mu.Unlock()
+					if clock.misses != 1 || clock.next().Sub(clock.at) != loginRetryInterval {
+						t.Errorf("clock of %q = %+v, want one miss and a retry after %v", key, clock, loginRetryInterval)
+					}
 				}
 				logged := lines()[before:]
-				if len(logged) != 1 || !strings.Contains(logged[0], "cause=\""+cause+"\"") || !strings.Contains(logged[0], home) {
-					t.Errorf("log = %q, want one line with the cause for the declared home", logged)
+				if len(logged) != 2 || strings.Contains(logged[0], home) || !strings.Contains(logged[1], home) ||
+					!strings.Contains(logged[0], "cause=\""+cause+"\"") || !strings.Contains(logged[1], "cause=\""+cause+"\"") {
+					t.Errorf("log = %q, want one line with the cause for each login", logged)
 				}
 				time.Sleep(6 * time.Minute)
 				if got, _ := q.claudeSlotAttempt(home); got.auth != nil || got.limits.Unavailable == nil {
 					t.Errorf("unnamed reads kept an old result: %+v", got)
+				}
+				if got := q.snapshot(); !reflect.DeepEqual(got, published) {
+					t.Errorf("published %+v, want %+v", got, published)
 				}
 			})
 		})
