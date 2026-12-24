@@ -20,9 +20,7 @@ func TestRun_FailedSessionWIPRef(t *testing.T) {
 	for _, scenario := range []string{"dirty", "role", "committed", "clean", "published", "completed", "review", "provider", "reject", "hang", "unsafe"} {
 		t.Run(scenario, func(t *testing.T) {
 			if scenario == "hang" {
-				old := providerErrorCheckpointTimeout
-				providerErrorCheckpointTimeout = time.Second
-				t.Cleanup(func() { providerErrorCheckpointTimeout = old })
+				setDuration(t, &checkpointPushTimeout, time.Second)
 			}
 
 			base, err := stub.New()

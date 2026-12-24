@@ -998,7 +998,7 @@ func (r *Runner) run(ctx context.Context, qw QueuedWork, admission *HarnessAdmis
 	runCtx := ctx
 	var runCancel context.CancelFunc
 	if r.maxDuration > 0 {
-		runCtx, runCancel = context.WithTimeout(withCallerContext(ctx), r.maxDuration)
+		runCtx, runCancel = withLimit(withCallerContext(ctx), r.maxDuration)
 		defer runCancel()
 	}
 
