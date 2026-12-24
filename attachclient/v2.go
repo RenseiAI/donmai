@@ -14,6 +14,7 @@ import (
 
 	"github.com/RenseiAI/donmai/attachwire"
 	attachwirev2 "github.com/RenseiAI/donmai/attachwire/v2"
+	spanruntime "github.com/RenseiAI/donmai/runtime/span"
 	"github.com/coder/websocket"
 )
 
@@ -28,6 +29,16 @@ type V2HostConfig struct {
 	DialTimeout time.Duration
 	ReadLimit   int64
 	Now         func() time.Time
+
+	// Traceparent and Tracestate carry the dispatch W3C trace context as
+	// correlation-only telemetry for the v2 upgrade handshake. The composing
+	// daemon supplies both explicitly on every dial; they are never derived
+	// from claims and never persist in authority records. Each field is
+	// validated independently at handshake construction and omitted when
+	// absent or malformed, so an empty config emits neither header. Trace
+	// inputs confer no carrier authority.
+	Traceparent string
+	Tracestate  string
 
 	// DurableHighWater is the caller's LOCAL durable acknowledgement floor,
 	// loaded before this leg is admitted. On a fresh candidate it is a floor for
@@ -346,9 +357,16 @@ func DialV2HostCandidate(ctx context.Context, cfg V2HostConfig) (*V2HostCandidat
 		return nil, errors.New("attachclient: v2 resume disposition does not match the authenticated carrier")
 	}
 	dialCtx, cancelDial := context.WithTimeout(ctx, cfg.DialTimeout)
+	header := http.Header{"Authorization": {"Bearer " + token}}
+	if spanruntime.ValidTraceparent(cfg.Traceparent) {
+		header.Set("traceparent", cfg.Traceparent)
+	}
+	if spanruntime.ValidTracestate(cfg.Tracestate) {
+		header.Set("tracestate", cfg.Tracestate)
+	}
 	conn, resp, err := websocket.Dial(dialCtx, cfg.AttachURL, &websocket.DialOptions{
 		HTTPClient:   cfg.HTTPClient,
-		HTTPHeader:   http.Header{"Authorization": {"Bearer " + token}},
+		HTTPHeader:   header,
 		Subprotocols: []string{attachwirev2.SubprotocolVersion},
 	})
 	cancelDial()
