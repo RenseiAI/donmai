@@ -197,6 +197,8 @@ type Options struct {
 	// Nil leaves production unchanged.
 	beforeChildStart func()
 	afterChildStart  func()
+	// slowNotice replaces handshakeSlowNotice when it is set.
+	slowNotice time.Duration
 	// handshakeToken pins the per-session token in skipProcess tests so a
 	// scripted handshake fixture can echo it. Empty ⇒ a random token per Spawn.
 	handshakeToken string
@@ -224,8 +226,14 @@ const (
 )
 
 // DefaultHandshakeTimeout is the per-attempt cap on the policy-extension
-// handshake when Options.HandshakeTimeout is unset.
-const DefaultHandshakeTimeout = 10 * time.Second
+// handshake when Options.HandshakeTimeout is unset. It is long because a busy
+// host can take far more than ten seconds to start a healthy child, and a
+// child that has failed does not wait for it: an exit, an error of an
+// extension and a bad handshake end the attempt at once.
+const DefaultHandshakeTimeout = 60 * time.Second
+
+// handshakeSlowNotice is how long an attempt waits before the log says so.
+const handshakeSlowNotice = 10 * time.Second
 
 // MinHandshakeTimeout floors Options.HandshakeTimeout. Anything positive
 // below it is rejected at construction: under load a healthy extension
@@ -683,9 +691,18 @@ func (p *Provider) launch(ctx context.Context, spec agent.Spec, mode launchMode,
 		// extension as broken and never retries. Every wait also
 		// watches the parent spawn deadline, so a cancelled parent
 		// aborts the gate instead of waiting out the timeout.
+		slowNotice := handshakeSlowNotice
+		if p.opts.slowNotice > 0 {
+			slowNotice = p.opts.slowNotice
+		}
+		notice := time.AfterFunc(slowNotice, func() {
+			slog.Warn("pi: the policy extension has not reported yet; still waiting while the child runs",
+				"waited", slowNotice, "limit", p.opts.HandshakeTimeout, "attempt", attempt+1, "attempts", attempts)
+		})
 		verified := false
 		select {
 		case herr := <-h.handshakeResult:
+			notice.Stop()
 			if herr != nil {
 				_ = h.Stop(context.Background())
 				releasePlan()
@@ -694,6 +711,7 @@ func (p *Provider) launch(ctx context.Context, spec agent.Spec, mode launchMode,
 			}
 			verified = true
 		case <-time.After(p.opts.HandshakeTimeout):
+			notice.Stop()
 			_ = h.Stop(context.Background())
 			releasePlan()
 			// The cleanup above runs on a detached context so a timed-out
@@ -712,6 +730,7 @@ func (p *Provider) launch(ctx context.Context, spec agent.Spec, mode launchMode,
 			removeCredentials()
 			return nil, fmt.Errorf("%w: policy extension failed to load (no handshake within %s): %w", agent.ErrSpawnFailed, p.opts.HandshakeTimeout, agent.ErrPolicyExtensionSlowStart)
 		case <-ctx.Done():
+			notice.Stop()
 			_ = h.Stop(context.Background())
 			releasePlan()
 			removeCredentials()
