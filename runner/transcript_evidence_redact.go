@@ -30,7 +30,7 @@ import (
 //     secret material), and by each line of a multi-line secret;
 //   - a value the shared output rail (diagnostic.Redact) would mask, such as
 //     an unknown password, bearer, or token-shaped string, or a value the
-//     WIP checkpoint content gate (wipSecretContentRE) would refuse, such as
+//     WIP checkpoint content gate (hasSecretShape) would refuse, such as
 //     a PEM block, an access-key ID, a PAT, a JWT, a docker auth entry, a
 //     netrc password, or a SECRET_KEY assignment;
 //   - a value of any type under a credential-named key (the key is judged in
@@ -368,7 +368,7 @@ func unknownSecrets(s string) ([]string, bool) {
 // clean is the guarantee: no decoding view of s carries a known secret, a
 // numeric secret, one of the unknown secrets found in the input, an
 // unmasked shared-rail value, or a common token shape the WIP checkpoint
-// gate would refuse (see wipSecretContentRE). Exceeding a budget is treated
+// gate would refuse (see hasSecretShape). Exceeding a budget is treated
 // as unclean.
 func (r *transcriptRedactor) clean(s string, unknown *strings.Replacer) bool {
 	views, complete := transcriptDecodingViews(s)
@@ -376,7 +376,7 @@ func (r *transcriptRedactor) clean(s string, unknown *strings.Replacer) bool {
 		return false
 	}
 	for _, v := range views {
-		if r.containsSecret(v) || r.containsNumericSecret(v) || diagnostic.Unredacted(v) || wipSecretContentRE.MatchString(v) {
+		if r.containsSecret(v) || r.containsNumericSecret(v) || diagnostic.Unredacted(v) || hasSecretShape(v) {
 			return false
 		}
 		if unknown != nil {

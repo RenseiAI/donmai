@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/RenseiAI/donmai/internal/diagnostic"
 	jsoncanonicalizer "github.com/cyberphone/json-canonicalization/go/src/webpki.org/jsoncanonicalizer"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -410,8 +411,6 @@ var (
 	forbiddenValues = []*regexp.Regexp{
 		regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),
 		regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]+=*`),
-		regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`),
-		regexp.MustCompile(`\b(sk|rk|ghp|gho|github_pat|xox[baprs])-[_A-Za-z0-9-]{8,}\b`),
 		regexp.MustCompile(`\b[A-Z][A-Z0-9_]{2,}=[^\s]+`),
 		regexp.MustCompile(`://`),
 	}
@@ -420,10 +419,12 @@ var (
 func assertSecretFree(value any, path []string) *ContractError {
 	switch typed := value.(type) {
 	case string:
+		forbidden := diagnostic.HasToken(typed)
 		for _, pattern := range forbiddenValues {
-			if pattern.MatchString(typed) {
-				return contractError(ErrorSecretMaterialForbidden, path, "receipt contains secret-bearing or endpoint-delivery material")
-			}
+			forbidden = forbidden || pattern.MatchString(typed)
+		}
+		if forbidden {
+			return contractError(ErrorSecretMaterialForbidden, path, "receipt contains secret-bearing or endpoint-delivery material")
 		}
 	case []any:
 		for index, child := range typed {

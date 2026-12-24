@@ -180,6 +180,7 @@ func TestStopSessionReceiptRejectsUnsafeFields(t *testing.T) {
 		forbidden string
 	}{
 		{"secret storage id", strings.Replace(valid, "storage-uuid", "rsk_do_not_echo", 1), "rsk_do_not_echo"},
+		{"token inside a value", strings.Replace(valid, "storage-uuid", "from:gh"+"p_Fake0Fake1Fake2Fake3Fake4Fake5Fake6F", 1), "Fake0Fake1"},
 		{"secret mutation id", strings.Replace(valid, "linear-stop:reconcile:7:storage-uuid", "Bearer do_not_echo", 1), "do_not_echo"},
 		{"secret revision", strings.Replace(valid, `"intentRevision":"7"`, `"intentRevision":"sk-do_not_echo"`, 1), "sk-do_not_echo"},
 		{"secret unknown key", strings.TrimSuffix(valid, "}") + `,"privateKey":"do_not_echo"}`, "do_not_echo"},

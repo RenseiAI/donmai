@@ -24,6 +24,7 @@ import (
 	"github.com/RenseiAI/donmai/attachclient"
 	"github.com/RenseiAI/donmai/attachwire"
 	"github.com/RenseiAI/donmai/daemon/seatbudget"
+	"github.com/RenseiAI/donmai/internal/diagnostic"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -1716,20 +1717,14 @@ type shimChildLogSecretPattern struct {
 	group int
 }
 
-// shimChildLogSecretPatterns are the fixed credential shapes redacted before
-// the guard leaves the file on disk: an authorization header ("Bearer
-// <token>"), JWT-shaped runs, the well-known prefixed API-key/machine-token
-// shapes (OpenAI-style sk-, and the dmk_/rsk_/rsp_ prefixes the credential
-// resolution already recognizes), and KEY=VALUE / "key": "value" pairs whose
-// key looks secret-like (only the value is masked). Any other long opaque run
-// is left to shimChildLogOpaqueRun, the generic catch-all.
+// shimChildLogSecretPatterns are the credential shapes redacted before the
+// guard leaves the file on disk, next to the tokens of known issuers
+// (diagnostic.TokenSpans): an authorization header ("Bearer <token>") and
+// KEY=VALUE / "key": "value" pairs whose key looks secret-like (only the value
+// is masked). Any other long opaque run is left to shimChildLogOpaqueRun, the
+// generic catch-all.
 var shimChildLogSecretPatterns = []shimChildLogSecretPattern{
 	{re: regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`)},
-	{re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,})?`)},
-	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`)},
-	{re: regexp.MustCompile(`\brsk_[A-Za-z0-9_-]{16,}`)},
-	{re: regexp.MustCompile(`\brsp_[A-Za-z0-9_-]{16,}`)},
-	{re: regexp.MustCompile(`\bdmk_[A-Za-z0-9]{16,}`)},
 	{
 		re:    regexp.MustCompile(`(?i)(?:^|[\s"'](?:export\s+)?)[A-Za-z0-9_.-]*(?:api[_-]?key|auth[_-]?token|secret|password|passwd|private[_-]?key|access[_-]?token|client[_-]?secret|bearer[_-]?token)[A-Za-z0-9_.-]*["']?\s*[=:]\s*["']?([A-Za-z0-9._~+/=-]{8,})`),
 		group: 1,
@@ -1921,7 +1916,7 @@ func redactShimChildLog(f *os.File, size int64) error {
 }
 
 // redactShimChildLogBytes masks every shimChildLogSecretPatterns match (or
-// its masked capture group) and every shimChildLogOpaqueRun hit that
+// its masked capture group), every token of a known issuer and every shimChildLogOpaqueRun hit that
 // shimChildLogOpaqueRunIsSecret calls a suspected credential, with the ASCII
 // byte 'x', in place and span-for-span, and reports whether it changed
 // anything. A masked opaque run is masked whole, padding included.
@@ -1946,6 +1941,9 @@ func redactShimChildLogBytes(buf []byte) bool {
 				mask(start, end)
 			}
 		}
+	}
+	for _, loc := range diagnostic.TokenSpans(buf) {
+		mask(loc[0], loc[1])
 	}
 	for _, loc := range shimChildLogOpaqueRun.FindAllIndex(buf, -1) {
 		if shimChildLogOpaqueRunIsSecret(buf[loc[0]:loc[1]]) {
