@@ -309,6 +309,15 @@ func TestReportConversationWaitsForALateConversation(t *testing.T) {
 	}
 }
 
+// withLaunchPrompts gives spec the messages Run launches qw with; spec's own
+// prompt stands for the rendered one.
+func withLaunchPrompts(spec agent.Spec, qw QueuedWork, provider agent.Provider) agent.Spec {
+	prompts := launchPromptsFor(qw, spec.Prompt, provider)
+	spec = agent.WithUserPrompt(spec, prompts.first)
+	spec.ResumeFallbackPrompt = prompts.fallback
+	return spec
+}
+
 // TestNativeResumePromptIsTheFirstNewTurn pins the directive's prompt: a
 // native resume hands it to the harness as the resumed conversation's first
 // new user turn, in place of the session's ordinary prompt; without one the
@@ -329,7 +338,7 @@ func TestNativeResumePromptIsTheFirstNewTurn(t *testing.T) {
 			r := &Runner{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 			qw := QueuedWork{NativeResume: &agent.NativeResume{PredecessorSessionID: "pred", Harness: "codex", ConversationID: "thread-1", StagedPath: "/staged", Prompt: tc.prompt}}
 			qw.SessionID = "succ"
-			handle, err := r.spawnWithRetry(context.Background(), provider, agent.Spec{Prompt: "the ordinary briefing"}, qw)
+			handle, err := r.spawnWithRetry(context.Background(), provider, withLaunchPrompts(agent.Spec{Prompt: "the ordinary briefing"}, qw, provider), qw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -573,7 +582,7 @@ func TestAutoFallbackStartsFromTheBriefing(t *testing.T) {
 			}}
 			qw.SessionID = fmt.Sprintf("succ-brief-%v", resumeFails)
 			spec := agent.Spec{Prompt: "ordinary", PromptPlan: &agent.PromptPlan{UserPrompt: agent.PromptContent{ID: "runner-user-task", Text: "ordinary"}}}
-			handle, err := r.spawnWithRetry(context.Background(), provider, spec, qw)
+			handle, err := r.spawnWithRetry(context.Background(), provider, withLaunchPrompts(spec, qw, provider), qw)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -102,6 +102,7 @@ func buildPreparedSourceSpecWithBridge(qw QueuedWork, selection harnessSelection
 	builder := prompt.NewBuilder()
 	inlineAppend, _, _ := foldInlineSkills("", skills.residue)
 	builder.SkillAppend = inlineAppend
+	working = withBriefedStagePrompt(working)
 	composition, err := builder.BuildComposition(working.QueuedWork)
 	if err != nil {
 		return agent.Spec{}, nil, err
@@ -109,10 +110,8 @@ func buildPreparedSourceSpecWithBridge(qw QueuedWork, selection harnessSelection
 	composition.HarnessProtocol = injectCodeIntelPartialForDelivery(composition.HarnessProtocol, provider.Capabilities(), working.CodeIntel, codeIntelDelivery)
 	composition.HarnessProtocol = injectWorkareaProtocolPartial(composition.HarnessProtocol, working.RepositoryDeclaration != nil)
 	composition.HarnessProtocol = injectSignalGuardProtocolPartial(composition.HarnessProtocol)
-	userPrompt := composition.UserPrompt
-	if working.isInteractive() {
-		userPrompt = working.InitialPrompt
-	}
+	prompts := launchPromptsFor(working, composition.UserPrompt, provider)
+	userPrompt := prompts.first
 	promptPlan := &agent.PromptPlan{
 		ContractVersion:  agent.PromptContractVersion,
 		BaseInstructions: agent.BaseInstructionPlan{Strategy: agent.BaseInstructionsPreserve},
@@ -149,6 +148,7 @@ func buildPreparedSourceSpecWithBridge(qw QueuedWork, selection harnessSelection
 	if err != nil {
 		return agent.Spec{}, nil, err
 	}
+	spec.ResumeFallbackPrompt = prompts.fallback
 	spec.PromptMode = mode
 	spec.Skills = skills.delivery
 	if working.toolLifecycleProfileID != "" {
@@ -300,6 +300,7 @@ func applyPreparedSourceAuthority(target, source agent.Spec, plan *agent.Prepare
 	target.SessionID = source.SessionID
 	target.SessionName = source.SessionName
 	target.Prompt = source.Prompt
+	target.ResumeFallbackPrompt = source.ResumeFallbackPrompt
 	target.Autonomous = source.Autonomous
 	target.StartInBypass = source.StartInBypass
 	target.SandboxEnabled, target.SandboxLevel = source.SandboxEnabled, source.SandboxLevel

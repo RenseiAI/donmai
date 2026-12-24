@@ -452,6 +452,21 @@ type Spec struct {
 	// session's harness conversation from a staged copy of its retained
 	// state. Nil on every ordinary spawn.
 	NativeResume *NativeResume `json:"nativeResume,omitempty"`
+
+	// ResumeFallbackPrompt is the first user turn of the fresh conversation
+	// a session starts from when its automatic native resume does not start.
+	// It is known before launch, so a prepared plan covers its exact text
+	// (harnessAuthorityProjection): the fallback runs under the plan the
+	// host approved, never under a prompt chosen after it. Empty when there
+	// is no fallback or it keeps the session's prompt. Never serialized.
+	ResumeFallbackPrompt string `json:"-"`
+
+	// ResumeFallback starts the fallback conversation instead of resuming:
+	// ApplyPreparedHarness delivers ResumeFallbackPrompt as the user prompt
+	// once spec has passed the check of its plan. Whether a resume starts is
+	// known only at launch, so the switch itself is not covered by the plan;
+	// the only text it can select is. Never serialized.
+	ResumeFallback bool `json:"-"`
 	// Prompt is the task-specific directive.
 	Prompt string `json:"prompt"`
 

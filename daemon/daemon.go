@@ -4324,6 +4324,10 @@ func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, per
 				ModelProfile            json.RawMessage `json:"modelProfile,omitempty"`
 				ResolvedProfile         json.RawMessage `json:"resolvedProfile,omitempty"`
 				StageBudget             json.RawMessage `json:"stageBudget,omitempty"`
+				// What the session continues decides its first message, so the
+				// plan has to be compiled with it.
+				NativeResume   *agent.NativeResume `json:"nativeResume,omitempty"`
+				ResumeBriefing string              `json:"resumeBriefing,omitempty"`
 			}{
 				SessionID: detail.SessionID, WorkerID: detail.WorkerID,
 				PlatformURL: detail.PlatformURL, MCPAuthToken: detail.McpAuthToken,
@@ -4331,7 +4335,8 @@ func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, per
 				EffectiveCell: detail.EffectiveCell, ExecutionRuntimeBinding: detail.ExecutionRuntimeBinding,
 				OperationalPayload: detail.OperationalPayload,
 				ModelProfile:       modelProfileJSON, ResolvedProfile: resolvedProfileJSON,
-				StageBudget: stageBudgetJSON,
+				StageBudget:  stageBudgetJSON,
+				NativeResume: detail.NativeResume, ResumeBriefing: detail.ResumeBriefing,
 			}
 			detailJSON, err := json.Marshal(preflightInput)
 			if err != nil {

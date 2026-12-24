@@ -298,6 +298,26 @@ func (m HarnessManifest) PromptProfile(mode PromptSessionMode) (PromptDeliveryPr
 	return PromptDeliveryProfile{}, false
 }
 
+// WithUserPrompt returns spec with text as its user prompt, in both the plain
+// prompt and the typed plan an adapter compiles. Blank text keeps spec's own
+// prompt. A spec with a prepared plan is refused at launch when the plan was
+// not compiled with the same text.
+func WithUserPrompt(spec Spec, text string) Spec {
+	if strings.TrimSpace(text) == "" {
+		return spec
+	}
+	spec.Prompt = text
+	if spec.PromptPlan != nil {
+		plan := *spec.PromptPlan
+		plan.UserPrompt = PromptContent{ID: plan.UserPrompt.ID, Text: text, Required: true}
+		if plan.UserPrompt.ID == "" {
+			plan.UserPrompt.ID = "runner-user-task"
+		}
+		spec.PromptPlan = &plan
+	}
+	return spec
+}
+
 // EnsurePromptPlan projects legacy Spec fields losslessly into the typed plan.
 // It is also used by harnesses that add their own user amendment before
 // compilation. The legacy projection never invents downgrade authority.

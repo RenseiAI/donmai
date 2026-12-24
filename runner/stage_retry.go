@@ -53,15 +53,20 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 		// conversation; the caller's briefing in the prompt carries the work.
 		r.logger.Warn("native resume did not start; starting a fresh conversation instead (lossy)",
 			"sessionId", qw.SessionID, "predecessorSessionId", qw.NativeResume.PredecessorSessionID, "err", err)
-		// The fresh conversation starts from the directive's briefing, so
-		// the fallback carries the predecessor's context forward.
-		briefing := qw.NativeResume.Briefing
-		if spec.Interactive != nil {
-			// The launch arguments carry an interactive seed; a briefing
-			// larger than they allow is read from a file instead.
-			briefing = briefingSeed(spec.Cwd, briefing, interactiveInitialPromptLimitForProvider(provider))
+		// The fresh conversation starts from its own message, decided before
+		// launch (launchPromptsFor). A prepared plan covers that text too, so
+		// the plan's own check puts it in place; changing the prompt here
+		// would be refused.
+		if spec.ResumeFallbackPrompt != "" {
+			if spec.Interactive != nil {
+				r.deliverBriefing(qw.SessionID, spec.Cwd, qw.NativeResume.Briefing, provider)
+			}
+			if spec.PreparedHarness != nil {
+				spec.ResumeFallback = true
+			} else {
+				spec = agent.WithUserPrompt(spec, spec.ResumeFallbackPrompt)
+			}
 		}
-		spec = withUserPrompt(spec, briefing)
 	}
 	handle, err := provider.Spawn(ctx, spec)
 	for attempt := 1; spawnRetryAllowed(qw, attempt, err); attempt++ {

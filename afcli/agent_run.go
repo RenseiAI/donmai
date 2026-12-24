@@ -2165,9 +2165,10 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 			return runner.QueuedWork{}, errors.New("operational payload provider policy differs from the session detail's provider policy")
 		}
 		qw = admitted
-		// The native resume block is the host's own launch input (the
-		// staged copy it prepared), never part of the admitted payload.
+		// The native resume block and the briefing are the host's own launch
+		// input, never part of the admitted payload.
 		qw.NativeResume = cloneNativeResume(d.NativeResume)
+		qw.ResumeBriefing = d.ResumeBriefing
 		qw.Resume = cloneResumeOutcome(d.Resume)
 		qw.AdmissionReceipt = bytes.Clone(d.AdmissionReceipt)
 		qw.ClaimReceipt = bytes.Clone(d.ClaimReceipt)

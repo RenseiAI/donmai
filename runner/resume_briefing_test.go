@@ -29,30 +29,42 @@ func largeBriefing() string {
 }
 
 // TestBriefingSeed pins delivery of a briefing that does not fit the
-// harness's launch input: it is written whole to the session's runner state
-// directory and the seed points to it within the limit; a briefing that
-// fits is the seed itself; and when the file cannot be written the seed is
-// the briefing cut to fit, on a rune boundary, with a marker.
+// harness's launch input: the seed points to its file within the limit and
+// carries its opening, and the file holds it whole; a briefing that fits is
+// the seed itself and writes nothing. A file that cannot be written is an
+// error the launch survives, so the seed says what to do without it.
 func TestBriefingSeed(t *testing.T) {
 	t.Parallel()
 	briefing := largeBriefing()
-	const limit = maxInitialPromptBytes
+	pointer := filepath.ToSlash(filepath.Join(state.AgentDirName, resumeBriefingFile))
 
-	if got := briefingSeed(t.TempDir(), "short", limit); got != "short" {
+	if got := briefingSeed("short", maxInitialPromptBytes); got != "short" {
 		t.Fatalf("a fitting briefing seed = %q", got)
 	}
+	empty := t.TempDir()
+	if err := writeBriefing(empty, "short", maxInitialPromptBytes); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := os.ReadDir(empty); err != nil || len(left) != 0 {
+		t.Fatalf("a fitting briefing wrote %v (err %v)", left, err)
+	}
 
+	for _, limit := range []int{maxInitialPromptBytes, maxArgvSeedPromptBytes} {
+		seed := briefingSeed(briefing, limit)
+		if len(seed) > limit || !utf8.ValidString(seed) {
+			t.Fatalf("seed is %d bytes (limit %d), valid %v", len(seed), limit, utf8.ValidString(seed))
+		}
+		for _, want := range []string{pointer, "Carry-over", "If the file is missing"} {
+			if !strings.Contains(seed, want) {
+				t.Errorf("the %d-byte seed omits %q", limit, want)
+			}
+		}
+	}
 	cwd := t.TempDir()
-	seed := briefingSeed(cwd, briefing, limit)
-	path := filepath.Join(cwd, state.AgentDirName, resumeBriefingFile)
-	if len(seed) > limit || !strings.Contains(seed, path) || !utf8.ValidString(seed) {
-		t.Fatalf("seed is %d bytes (limit %d), names %q: %v", len(seed), limit, path, strings.Contains(seed, path))
+	if err := writeBriefing(cwd, briefing, maxInitialPromptBytes); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(seed, "Carry-over") {
-		t.Error("the seed carries none of the briefing's opening")
-	}
-	written, err := os.ReadFile(path)
-	if err != nil || string(written) != briefing {
+	if written, err := os.ReadFile(filepath.Join(cwd, pointer)); err != nil || string(written) != briefing {
 		t.Fatalf("briefing file holds %d bytes (err %v), want the whole %d-byte briefing", len(written), err, len(briefing))
 	}
 
@@ -60,9 +72,8 @@ func TestBriefingSeed(t *testing.T) {
 	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cut := briefingSeed(blocked, briefing, limit) // cwd is a file: nothing can be written
-	if len(cut) > limit || !strings.HasSuffix(cut, briefingTruncatedMarker) || !utf8.ValidString(cut) {
-		t.Fatalf("unwritable seed is %d bytes, marker %v, valid %v", len(cut), strings.HasSuffix(cut, briefingTruncatedMarker), utf8.ValidString(cut))
+	if err := writeBriefing(blocked, briefing, maxInitialPromptBytes); err == nil { // cwd is a file
+		t.Fatal("an unwritable briefing file reported no error")
 	}
 }
 
@@ -114,8 +125,8 @@ func TestRun_LargeLossyBriefingRunsOnAnInteractiveHarness(t *testing.T) {
 		t.Fatalf("spawn seed is %d bytes; want a non-empty seed within the launch limit", len(seed))
 	}
 	path := filepath.Join(provider.raw.Cwd, state.AgentDirName, resumeBriefingFile)
-	if !strings.Contains(seed, path) {
-		t.Fatalf("seed %q does not point to %s", seed[:min(len(seed), 200)], path)
+	if pointer := filepath.ToSlash(filepath.Join(state.AgentDirName, resumeBriefingFile)); !strings.Contains(seed, pointer) {
+		t.Fatalf("seed %q does not point to %s", seed[:min(len(seed), 200)], pointer)
 	}
 	if written, err := os.ReadFile(path); err != nil || string(written) != briefing {
 		t.Fatalf("briefing file: %d bytes, err %v; want the whole briefing", len(written), err)
@@ -139,7 +150,8 @@ func TestInteractiveFallbackDeliversALargeBriefingByFile(t *testing.T) {
 	}}
 	qw.SessionID = "succ-large-brief"
 	cwd := t.TempDir()
-	spec := agent.Spec{Cwd: cwd, Interactive: &agent.InteractiveSpec{}}
+	qw.Mode = prompt.InteractiveRunMode
+	spec := withLaunchPrompts(agent.Spec{Cwd: cwd, Interactive: &agent.InteractiveSpec{}}, qw, provider)
 	handle, err := r.spawnWithRetry(context.Background(), provider, spec, qw)
 	if err != nil {
 		t.Fatal(err)
@@ -150,8 +162,9 @@ func TestInteractiveFallbackDeliversALargeBriefingByFile(t *testing.T) {
 	provider.mu.Unlock()
 	limit := interactiveInitialPromptLimitForProvider(provider)
 	path := filepath.Join(cwd, state.AgentDirName, resumeBriefingFile)
-	if len(got.Prompt) > limit || !strings.Contains(got.Prompt, path) {
-		t.Fatalf("fallback seed is %d bytes (limit %d), points to the file %v", len(got.Prompt), limit, strings.Contains(got.Prompt, path))
+	pointer := filepath.ToSlash(filepath.Join(state.AgentDirName, resumeBriefingFile))
+	if len(got.Prompt) > limit || !strings.Contains(got.Prompt, pointer) {
+		t.Fatalf("fallback seed is %d bytes (limit %d), points to the file %v", len(got.Prompt), limit, strings.Contains(got.Prompt, pointer))
 	}
 	if written, err := os.ReadFile(path); err != nil || string(written) != briefing {
 		t.Fatalf("briefing file: %d bytes, err %v; want the whole briefing", len(written), err)
