@@ -1174,6 +1174,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// Render source-addressed prompt authorities. The exact harness profile,
 	// not a coarse provider capability, decides whether memory/context rides a
 	// native system surface or the first turn.
+	qw = withBriefedStagePrompt(qw)
 	composition, err := promptBuilder.BuildComposition(qw.QueuedWork)
 	if err != nil {
 		res.Status = "failed"
@@ -1213,7 +1214,8 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		composition.HarnessProtocol = injectSignalGuardProtocolPartial(composition.HarnessProtocol)
 	}
 	systemPrompt := composition.SystemPrompt()
-	userPrompt := composition.UserPrompt
+	prompts := launchPromptsFor(qw, composition.UserPrompt, provider)
+	userPrompt := prompts.first
 	if qw.isInteractive() {
 		// Interactive rendering deliberately suppresses batch task scaffolding,
 		// but InitialPrompt is still the caller's required first user task. Put
@@ -1221,11 +1223,10 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		// must deliver or deny it and the receipt covers the real input. The
 		// provider owns native delivery; dispatchInteractive must never replay
 		// these bytes after spawn.
-		userPrompt = qw.InitialPrompt
-		if limit := interactiveInitialPromptLimitForProvider(provider); len(userPrompt) > limit {
+		if limit := interactiveInitialPromptLimitForProvider(provider); len(qw.InitialPrompt) > limit {
 			err = fmt.Errorf(
 				"interactive initial prompt is %d UTF-8 bytes; limit is %d bytes",
-				len(userPrompt),
+				len(qw.InitialPrompt),
 				limit,
 			)
 			res.Status = "failed"
@@ -1233,10 +1234,10 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 			res.Error = err.Error()
 			return res, err
 		}
-		if userPrompt == "" && qw.ResumeBriefing != "" {
+		if qw.InitialPrompt == "" {
 			// A lossy successor's briefing: never limited by the launch
 			// arguments, a large one is read from a file instead.
-			userPrompt = briefingSeed(wpath, qw.ResumeBriefing, interactiveInitialPromptLimitForProvider(provider))
+			r.deliverBriefing(qw.SessionID, wpath, qw.ResumeBriefing, provider)
 		}
 	}
 	promptPlan := &agent.PromptPlan{
@@ -1282,6 +1283,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		return res, err
 	}
 	spec.Skills = skills.delivery
+	spec.ResumeFallbackPrompt = prompts.fallback
 
 	// Interactive mode: request spawn-under-PTY with a live interactive
 	// session surface (interactive-attach-v1). Spec.Interactive is

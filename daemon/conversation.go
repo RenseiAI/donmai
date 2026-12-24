@@ -883,23 +883,19 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 	}, nil
 }
 
-// briefLossySuccessor makes the directive's briefing the initial prompt
-// of a successor this host runs lossy: the first user turn of an
-// interactive session (ResumeBriefing, which the runner delivers without
-// the launch-argument size limit), or the user prompt of a headless one.
-// A prompt the claim already carries is kept.
+// briefLossySuccessor hands the directive's briefing to a successor this host
+// runs lossy. The runner starts the session from it, as the first user turn of
+// an interactive session or the user prompt of a headless one, and the host
+// compiles the session's plan from the same field, so it must not be folded
+// into the claim's own prompts: an admitted payload replaces those. A prompt
+// the claim already carries is kept.
 func briefLossySuccessor(detail *SessionDetail, briefing string) {
-	if strings.TrimSpace(briefing) == "" {
-		return
-	}
+	own := detail.StagePrompt
 	if detail.Mode == "interactive" {
-		if detail.InitialPrompt == "" {
-			detail.ResumeBriefing = briefing
-		}
-		return
+		own = detail.InitialPrompt
 	}
-	if detail.StagePrompt == "" {
-		detail.StagePrompt = briefing
+	if own == "" && strings.TrimSpace(briefing) != "" {
+		detail.ResumeBriefing = briefing
 	}
 }
 

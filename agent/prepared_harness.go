@@ -146,6 +146,13 @@ func CompilePreparedHarness(spec Spec, manifest HarnessManifest, operationalDige
 	if promptErr != nil {
 		return plan, promptErr
 	}
+	if spec.ResumeFallbackPrompt != "" {
+		// Refuse here a fallback this harness cannot deliver, rather than
+		// after the resume has already failed.
+		if _, _, err := AdaptPrompt(WithUserPrompt(spec, spec.ResumeFallbackPrompt), promptProfile); err != nil {
+			return plan, err
+		}
+	}
 	toolProfile, ok := SelectedToolLifecycleProfile(spec, manifest)
 	if !ok {
 		return plan, &ToolAdaptationError{Code: ToolDenialDeliveryUnsupported, Detail: "manifest has no tool/lifecycle profile for admitted session mode"}
@@ -231,9 +238,22 @@ func ApplyPreparedHarness(spec Spec, manifest HarnessManifest) (Spec, error) {
 	if err := applyPreparedExecutionSecurity(spec, manifest, plan); err != nil {
 		return spec, err
 	}
+	deliveredPrompt := &plan.PromptReceipt
+	if spec.ResumeFallback {
+		// Every check above ran on the approved spec, which includes the
+		// fallback's text. Only now is that text put in the prompt's place.
+		if spec.ResumeFallbackPrompt == "" || spec.NativeResume != nil {
+			return spec, errors.New("agent: a resume fallback needs an approved prompt and a fresh conversation")
+		}
+		fallback, receipt, err := AdaptPrompt(WithUserPrompt(spec, spec.ResumeFallbackPrompt), promptProfile)
+		if err != nil {
+			return spec, fmt.Errorf("agent: resume fallback prompt: %w", err)
+		}
+		adapted, deliveredPrompt = fallback, &receipt
+	}
 	adapted = dropDeniedAdvisoryExtensions(adapted, plan.ToolLifecycleReceipt.Entries)
 	adapted = WithToolLifecycleProfile(adapted, toolProfile.ID)
-	adapted.PromptReceipt = copyPromptReceipt(&plan.PromptReceipt)
+	adapted.PromptReceipt = copyPromptReceipt(deliveredPrompt)
 	adapted.ToolLifecycleReceipt = copyToolReceipt(&plan.ToolLifecycleReceipt)
 	// Runtime dependency-preparation recovery. The install runs after
 	// admission compiles the host authority, so the runner cannot fold the
@@ -329,6 +349,10 @@ type harnessAuthorityProjection struct {
 	// projection.
 	Speed      SpeedLevel     `json:"speed,omitempty"`
 	SpeedParam map[string]any `json:"speedParam,omitempty"`
+	// ResumeFallbackPrompt binds the text an automatic native resume falls
+	// back to. omitempty keeps every plan compiled without a fallback
+	// byte-identical to the pre-field projection.
+	ResumeFallbackPrompt string `json:"resumeFallbackPrompt,omitempty"`
 }
 
 func newHarnessAuthorityProjection(spec Spec, plan *PreparedHarness) harnessAuthorityProjection {
@@ -363,6 +387,8 @@ func newHarnessAuthorityProjection(spec Spec, plan *PreparedHarness) harnessAuth
 		StartInBypass:      normalized.StartInBypass,
 		Speed:              normalized.Speed,
 		SpeedParam:         normalized.SpeedParam,
+
+		ResumeFallbackPrompt: normalized.ResumeFallbackPrompt,
 	}
 }
 
@@ -432,6 +458,9 @@ func authorityFieldDigests(p harnessAuthorityProjection) map[string]string {
 	}
 	if len(p.SpeedParam) > 0 {
 		digests["speedParam"] = digestValue(p.SpeedParam)
+	}
+	if p.ResumeFallbackPrompt != "" {
+		digests["resumeFallbackPrompt"] = digestValue(p.ResumeFallbackPrompt)
 	}
 	return digests
 }

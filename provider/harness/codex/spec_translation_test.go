@@ -182,6 +182,11 @@ func TestSpecFieldCoverage(t *testing.T) {
 		// retained rollout into the private CODEX_HOME before thread/resume
 		// (native_resume.go); no JSON-RPC param carries it.
 		"NativeResume",
+		// ResumeFallbackPrompt and ResumeFallback are consumed by
+		// agent.PrepareHarness, which puts the approved text in the prompt's
+		// place before NewSpawnPlan runs.
+		"ResumeFallbackPrompt",
+		"ResumeFallback",
 	}
 	all := append([]string{}, translatedFields...)
 	all = append(all, ignoredFields...)

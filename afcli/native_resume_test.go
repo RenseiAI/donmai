@@ -76,3 +76,33 @@ func TestDetailToQueuedWorkCarriesTheResumeBriefing(t *testing.T) {
 		t.Fatalf("resume briefing = %q, want carry-over", queued.ResumeBriefing)
 	}
 }
+
+// TestDetailToQueuedWorkResumesAdmittedWork pins the same two fields for a
+// session with an admitted payload, which replaces the detail's own fields:
+// both come from the host's detail, and never from the payload.
+func TestDetailToQueuedWorkResumesAdmittedWork(t *testing.T) {
+	t.Parallel()
+	payload := []byte(`{"sessionId":"succ","mode":"interactive","resumeBriefing":"from the payload","nativeResume":{"prompt":"from the payload"}}`)
+	for _, tc := range []struct {
+		name     string
+		briefing string
+		native   *agent.NativeResume
+	}{
+		{name: "fresh conversation with a briefing", briefing: "carry-over"},
+		{name: "native resume with a message", native: &agent.NativeResume{ConversationID: "thread-1", Prompt: "go on"}},
+		{name: "ordinary session"},
+	} {
+		queued, err := detailToQueuedWork(&daemon.SessionDetail{
+			SessionID: "succ", Mode: "interactive", OperationalPayload: payload, ResumeBriefing: tc.briefing, NativeResume: tc.native,
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if queued.ResumeBriefing != tc.briefing {
+			t.Errorf("%s: resume briefing = %q, want %q", tc.name, queued.ResumeBriefing, tc.briefing)
+		}
+		if (queued.NativeResume == nil) != (tc.native == nil) || (tc.native != nil && *queued.NativeResume != *tc.native) {
+			t.Errorf("%s: native resume = %+v, want %+v", tc.name, queued.NativeResume, tc.native)
+		}
+	}
+}
