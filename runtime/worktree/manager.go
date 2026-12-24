@@ -724,10 +724,17 @@ type ProvisionSpec struct {
 	// StrategyClone fetches that pull request's head into the clone and proves
 	// the fetched tip is the exact commit the dispatch recorded, before the
 	// agent starts. Nil keeps every clone byte-identical to a manager that
-	// never knew about pull requests. Only the singular in-box clone path
-	// carries it: the multi-repository declaration path builds its own
-	// per-repository specs, which deliberately name no pull request.
+	// never knew about pull requests. A multi-repository declaration takes
+	// it only with CheckoutPullRequest; without that its per-repository
+	// specs deliberately name no pull request.
 	PullRequest *workarea.PullRequestV1
+	// CheckoutPullRequest also checks out the fetched head, detached, so the
+	// workarea starts at the dispatched commit instead of on its branch. With
+	// a declaration, the head goes into the declared repository the record
+	// names, and none of the others moves. A re-entered generation, a shared
+	// joiner and a resumed branch keep the checkout they have. Not a wire
+	// field: the caller decides it from the kind of work.
+	CheckoutPullRequest bool `json:"-"`
 	// ResumeWorkspace configures isolated worktree provisioning for a resumed
 	// session: verifying the predecessor's pushed branch on the remote,
 	// checking it out at its verified tip, or requiring an explicit clean-base
@@ -973,6 +980,17 @@ func (m *Manager) Provision(ctx context.Context, spec ProvisionSpec) (string, er
 					return "", resolveErr
 				}
 				res.BaseSHA = strings.TrimSpace(string(out))
+			}
+			// After BaseSHA is read: that is the tip of the base branch, not
+			// of the pull request.
+			if declaration == nil && spec.Strategy == StrategyClone && spec.CheckoutPullRequest && spec.PullRequest != nil &&
+				(resumePrep == nil || resumePrep.checkoutBranch == "") {
+				if checkoutErr := m.checkoutPullRequestHead(ctx, res.Path, spec.PullRequest); checkoutErr != nil {
+					if cleanupErr := m.teardownResult(ctx, *res); cleanupErr != nil {
+						return "", fmt.Errorf("%w; cleanup worktree: %w", checkoutErr, cleanupErr)
+					}
+					return "", checkoutErr
+				}
 			}
 			m.mu.Lock()
 			m.sessions[spec.SessionID] = res
@@ -1980,6 +1998,9 @@ func (m *Manager) provisionLayoutOnce(
 			SparsePaths: append([]string(nil), repository.Source.Paths...),
 			OnProgress:  spec.OnProgress,
 		}
+		if spec.CheckoutPullRequest && spec.PullRequest != nil && spec.PullRequest.BindsToRepository(repository.Source.Repository) == nil {
+			repositorySpec.PullRequest = spec.PullRequest
+		}
 		var repoResumePrep *preparedResumeWorkspace
 		if resumePrep != nil && repository.Name == declaration.Selected.Name {
 			repoResumePrep = resumePrep
@@ -1991,7 +2012,7 @@ func (m *Manager) provisionLayoutOnce(
 			}
 		}
 		if err := m.provisionOnceWithReference(ctx, repositoryPath.String(), repositorySpec, seedPaths[repository.Name], "", repoResumePrep); err != nil {
-			if !skippableDeclaredRepository(repository, declaration) {
+			if repositorySpec.PullRequest != nil || !skippableDeclaredRepository(repository, declaration) {
 				return nil, nil, workarea.AcquisitionRecord{}, fmt.Errorf("runtime/worktree: provision declared repository %q: %w", repository.Name, err)
 			}
 			// A read-only context repository is reference material, not
@@ -2003,6 +2024,13 @@ func (m *Manager) provisionLayoutOnce(
 			_ = os.RemoveAll(repositoryPath.String())
 			skipped = append(skipped, repository.Name)
 			continue
+		}
+		// Before the ref is resolved, so the declaration records the commit
+		// the checkout really starts at.
+		if repositorySpec.PullRequest != nil && (repoResumePrep == nil || repoResumePrep.checkoutBranch == "") {
+			if err := m.checkoutPullRequestHead(ctx, repositoryPath.String(), repositorySpec.PullRequest); err != nil {
+				return nil, nil, workarea.AcquisitionRecord{}, fmt.Errorf("runtime/worktree: provision declared repository %q: %w", repository.Name, err)
+			}
 		}
 		paths[repository.Name] = filepath.Join(layout.Root.String(), repository.Leaf)
 		out, err := m.runGit(ctx, "", "-C", repositoryPath.String(), "rev-parse", "HEAD")

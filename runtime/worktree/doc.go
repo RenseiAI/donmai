@@ -53,6 +53,10 @@
 // failures are deterministic, so isRetriable refuses them: the session fails
 // once, with a stated reason, instead of burning three spawn attempts.
 //
+// The checkout stays on its branch unless ProvisionSpec.CheckoutPullRequest is
+// set. The runner sets it for review work, so that a reviewer starts at headSha
+// also without a shell, or in a sandbox that cannot write .git.
+//
 // The agent receives no token and no forge API access from any of this. The
 // record is inert data; the single credentialed operation is the git fetch,
 // performed by the provisioning process, and what the agent gets is commits.

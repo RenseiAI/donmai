@@ -329,6 +329,95 @@ func TestProvisionFetchesDispatchedPullRequestHead(t *testing.T) {
 	}
 }
 
+// TestCheckoutPullRequestStartsAtHead pins what CheckoutPullRequest adds to the
+// fetch: the workarea starts at the dispatched head, while the recorded base
+// commit stays the tip of the base branch.
+func TestCheckoutPullRequestStartsAtHead(t *testing.T) {
+	t.Parallel()
+	fixture := newPullRequestFixture(t)
+	for _, tt := range []struct {
+		name     string
+		checkout bool
+		baseRef  string
+		wantHead string
+		wantBase string
+	}{
+		{name: "checked out", checkout: true, wantHead: fixture.prHeadSHA},
+		{name: "checked out over an explicit base", checkout: true, baseRef: "release", wantHead: fixture.prHeadSHA, wantBase: fixture.baseSHA},
+		{name: "only fetched", wantHead: fixture.mainSHA},
+		{name: "only fetched over an explicit base", baseRef: "release", wantHead: fixture.baseSHA, wantBase: fixture.baseSHA},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			m, err := worktree.NewManager(worktree.Options{ParentDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path, err := m.Provision(context.Background(), worktree.ProvisionSpec{
+				SessionID: "checkout", RepoURL: fixture.origin, Strategy: worktree.StrategyClone,
+				Branch: tt.baseRef, BaseRef: tt.baseRef,
+				PullRequest:         fixture.bind(&workarea.PullRequestV1{Number: 7, HeadSHA: fixture.prHeadSHA}),
+				CheckoutPullRequest: tt.checkout,
+			})
+			if err != nil {
+				t.Fatalf("Provision: %v", err)
+			}
+			if head, err := gitQuery(t, path, "rev-parse", "HEAD"); err != nil || head != tt.wantHead {
+				t.Errorf("HEAD = %q (%v), want %s", head, err, tt.wantHead)
+			}
+			res, err := m.Result("checkout")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.BaseSHA != tt.wantBase {
+				t.Errorf("BaseSHA = %q, want %q", res.BaseSHA, tt.wantBase)
+			}
+		})
+	}
+}
+
+// TestCheckoutPullRequestFailureLeavesNoWorkarea pins that a head that is
+// fetched but cannot be checked out fails the provision, names the pull request
+// and the commit, and leaves nothing for a session to start in.
+func TestCheckoutPullRequestFailureLeavesNoWorkarea(t *testing.T) {
+	t.Parallel()
+	fixture := newPullRequestFixture(t)
+	git := &recordingRunner{}
+	var checkout string
+	m, err := worktree.NewManager(worktree.Options{
+		ParentDir: t.TempDir(),
+		CommandRunner: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if strings.Contains(strings.Join(args, " "), "checkout --detach") {
+				checkout = args[1]
+				return []byte("fatal: no space left on device"), errors.New("exit status 128")
+			}
+			return git.run(ctx, name, args...)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.Provision(context.Background(), worktree.ProvisionSpec{
+		SessionID: "no-checkout", RepoURL: fixture.origin, Strategy: worktree.StrategyClone,
+		PullRequest:         fixture.bind(&workarea.PullRequestV1{Number: 7, HeadSHA: fixture.prHeadSHA}),
+		CheckoutPullRequest: true,
+	})
+	if !errors.Is(err, worktree.ErrPullRequestCheckout) {
+		t.Fatalf("Provision error = %v, want ErrPullRequestCheckout", err)
+	}
+	for _, want := range []string{"pull request #7", fixture.prHeadSHA, "no space left on device"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+	if _, err := m.Result("no-checkout"); err == nil {
+		t.Error("the failed provision left a session result behind")
+	}
+	if _, err := os.Stat(checkout); checkout == "" || !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the failed provision left its checkout %q behind: %v", checkout, err)
+	}
+}
+
 // TestPullRequestBaseCommitMustBeReachable covers the base-commit half, which a
 // Provision-level test cannot reach: `git clone` fetches every head, so a
 // provisioned workarea always already holds the base. These cases clone

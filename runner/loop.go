@@ -589,6 +589,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		RepositoryFilter:      qw.RepositoryFilter,
 		CacheSeedID:           qw.CacheSeedID,
 		PullRequest:           qw.PullRequest,
+		CheckoutPullRequest:   reviewsPullRequestHead(qw),
 		ResumeWorkspace:       resumeWorkspaceSpec,
 		OnProgress:            wtProgress,
 	})
@@ -799,6 +800,17 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		// gate's behaviour: only a proven pre-existing draft counts.
 		draft, known := readContinueDraftAtStart(ctx, r.pullRequestDraftLookup, qw, repositoryDeclaration, wpath)
 		continueDraftAtStart.draft, continueDraftAtStart.known = draft, known
+	}
+	// A review runs only on the commit it was dispatched to review:
+	// provisioning checked it out, and anything else ends the session here,
+	// before an agent starts.
+	if reviewsPullRequestHead(qw) && !resumedVerifiedBranch {
+		if err := r.requireReviewedHead(ctx, qw, wpath, repositoryDeclaration, declaredRepositoryPaths); err != nil {
+			res.Status = "failed"
+			res.FailureMode = FailureWorktreeProvision
+			res.Error = err.Error()
+			return res, err
+		}
 	}
 	// Create the per-session work branch in the worktree (skipped when
 	// provisioning at an existing ref — that ref IS the working branch).
