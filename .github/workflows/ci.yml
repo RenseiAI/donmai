@@ -79,6 +79,14 @@ jobs:
     # and carrier-heartbeat tests fail. Unpin once the suite passes on 26.04.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # `go test` allows one package 10 minutes. These packages take so long
+      # that they are tested in two parts: the tests that match SPLIT_TESTS, and
+      # the tests that do not. So every test is in exactly one part, also a new
+      # one. internal/mergegroup checks the three steps that use these values.
+      # If a part gets long, choose a pattern that divides the time better.
+      SPLIT_PACKAGES: ./daemon ./runner
+      SPLIT_TESTS: ^Test[A-O]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -186,11 +194,27 @@ jobs:
       - name: Test
         run: |
           set -o pipefail
-          go test -race -coverprofile=coverage.out -json ./... \
-            | python3 scripts/test-summary.py
+          packages="$(go list ./... | grep -vxF "$(go list ${SPLIT_PACKAGES})")"
+          go test -race -coverprofile=coverage.out -json ${packages} \
+            | python3 scripts/test-summary.py "all packages but ${SPLIT_PACKAGES}"
 
+      - name: Test the split packages, part 1
+        run: |
+          set -o pipefail
+          go test -race -run "${SPLIT_TESTS}" -coverprofile=coverage-1.out -json ${SPLIT_PACKAGES} \
+            | python3 scripts/test-summary.py "${SPLIT_PACKAGES}, part 1"
+
+      - name: Test the split packages, part 2
+        run: |
+          set -o pipefail
+          go test -race -skip "${SPLIT_TESTS}" -coverprofile=coverage-2.out -json ${SPLIT_PACKAGES} \
+            | python3 scripts/test-summary.py "${SPLIT_PACKAGES}, part 2"
+
+      # `go tool cover` adds up blocks that both parts of a package report.
       - name: Coverage summary
-        run: go tool cover -func=coverage.out
+        run: |
+          tail -q -n +2 coverage-1.out coverage-2.out >> coverage.out
+          go tool cover -func=coverage.out
 
       - name: Lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9

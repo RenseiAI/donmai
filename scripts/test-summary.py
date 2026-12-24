@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Render `go test -json` as a readable stream plus a CI step summary.
 
+Usage: go test -json ... | test-summary.py [title of the step summary]
+
 Reads a `go test -json` event stream on stdin and writes:
 
   * to stdout, a per-package result line in roughly the shape `go test`
@@ -150,7 +152,7 @@ def write_summary(passed, failed, skipped, pkg_result, skipped_tests, failed_tes
     if not path:
         return
     lines = [
-        "## Test results",
+        ": ".join(["## Test results", *sys.argv[1:2]]),
         "",
         "| Passed | Failed | Skipped | Packages |",
         "| ---: | ---: | ---: | ---: |",
