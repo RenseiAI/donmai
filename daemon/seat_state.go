@@ -34,8 +34,8 @@ import (
 func (d *Daemon) seatStates() []seatstate.SeatReport {
 	now := d.shimNow()
 	var out []seatstate.SeatReport
-	if d.spawner != nil {
-		for _, seat := range d.spawner.ActiveSeats() {
+	if spawner := d.Spawner(); spawner != nil {
+		for _, seat := range spawner.ActiveSeats() {
 			out = append(out, seatstate.Report(seat.Handle.SessionID, seatstate.ProbeInput{
 				ProcessAlive:     seatstate.BoolPtr(true),
 				SupervisorBound:  seatstate.BoolPtr(true),

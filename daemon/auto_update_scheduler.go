@@ -379,8 +379,8 @@ func (s *autoUpdateScheduler) attemptOnce() {
 		// Enter direct_owned drain (when the daemon is running) so new
 		// direct-owned sessions cannot starve this release, and retry as soon
 		// as the residual set empties.
-		if drainCtx, entered := d.enterSchedulerDirectOwnedDrain(s.ctx); entered && drainCtx != nil && s.retryNow != nil && d.spawner != nil {
-			spawner := d.spawner
+		spawner := d.Spawner()
+		if drainCtx, entered := d.enterSchedulerDirectOwnedDrain(s.ctx); entered && drainCtx != nil && s.retryNow != nil && spawner != nil {
 			go func() {
 				if waitErr := spawner.waitForDirectOwnedEmpty(drainCtx); waitErr == nil {
 					select {

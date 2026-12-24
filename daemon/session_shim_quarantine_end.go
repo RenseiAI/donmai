@@ -53,8 +53,10 @@ func (d *Daemon) endQuarantinedSession(key shimIncarnation, reapedAt time.Time) 
 			return
 		}
 		d.finalizeConversationAt(id, conversation.EndStatusFailed, provenGoneEndReasons[EvidenceShimReaped], reapedAt)
-		if d.spawner != nil {
-			d.spawner.CleanupSessionTmpDir(id)
+		// Before Start has made the spawner, its sweep removes the directory: the
+		// session is no longer in the quarantine set that the sweep protects.
+		if spawner := d.Spawner(); spawner != nil {
+			spawner.CleanupSessionTmpDir(id)
 		}
 		d.forgetSessionDetail(id)
 	}()

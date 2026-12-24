@@ -1207,8 +1207,8 @@ func (d *Daemon) beginSessionShimRecoveryHeartbeatBarrier() {
 		return
 	}
 	d.lifecycleMu.Lock()
-	if d.spawner != nil {
-		d.spawner.Pause()
+	if spawner := d.Spawner(); spawner != nil {
+		spawner.Pause()
 	}
 	if d.stopGen == nil {
 		switch d.State() {
@@ -1234,8 +1234,8 @@ func (d *Daemon) withdrawSessionShimProofV2Readiness() {
 		return
 	}
 	d.lifecycleMu.Lock()
-	if d.spawner != nil {
-		d.spawner.Pause()
+	if spawner := d.Spawner(); spawner != nil {
+		spawner.Pause()
 	}
 	if d.stopGen == nil && d.State() == StateRunning {
 		d.setState(StateRecovering)
@@ -1280,8 +1280,8 @@ func (d *Daemon) checkpointSessionShimPublication(scope string) sessionShimPubli
 		lifecycleState:     d.State(),
 		readinessWithdrawn: d.sessionShimReadinessWithdrawn.Load(),
 	}
-	if d.spawner != nil {
-		cp.spawnerAccepting = d.spawner.IsAccepting()
+	if spawner := d.Spawner(); spawner != nil {
+		cp.spawnerAccepting = spawner.IsAccepting()
 	}
 	d.shims.mu.RLock()
 	cp.adoptionComplete = d.shims.adoptionComplete
@@ -1334,8 +1334,8 @@ func (d *Daemon) rollbackSessionShimPublication(cp sessionShimPublicationCheckpo
 	if d.stopGen == nil && d.State() == StateRecovering && cp.lifecycleState != StateRecovering {
 		d.setState(cp.lifecycleState)
 	}
-	if d.spawner != nil && cp.spawnerAccepting {
-		d.spawner.Resume()
+	if spawner := d.Spawner(); spawner != nil && cp.spawnerAccepting {
+		spawner.Resume()
 	}
 	d.lifecycleMu.Unlock()
 	slog.Warn("session shim: dynamic publication failed; rolled back to the last-committed projection so the heartbeat lane stays live",
@@ -1514,8 +1514,8 @@ func (d *Daemon) AcknowledgeSessionShimRecoveryHeartbeat(
 	}
 	switch d.State() {
 	case StateRecovering:
-		if d.spawner != nil {
-			d.spawner.Resume()
+		if spawner := d.Spawner(); spawner != nil {
+			spawner.Resume()
 		}
 		d.setState(StateRunning)
 		d.lowerSessionShimReadinessFence()

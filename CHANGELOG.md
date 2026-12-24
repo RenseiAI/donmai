@@ -12,6 +12,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 - Keep the first reason for ending a held session when a later attempt to end it gets no answer, as happens once the session's shim is gone. The diagnostics showed the later reason
 - Wait up to 60 seconds instead of 10 for the policy extension of a Pi session while its process runs and has reported no error, and log a warning after 10 seconds. On a busy machine a healthy session could fail to start. An extension that fails still ends the start at once, and `pi.handshakeTimeoutSeconds` still sets another limit
+- Fix data races between the start of the daemon and the end of a session that it has just adopted: the spawner and the heartbeat were read while the start set them
 
 ## v0.73.41 — 2026-12-24
 

@@ -656,6 +656,11 @@ type Daemon struct {
 	// (ADR-2026-05-12-capacity-pools-and-substrate-resolution.md §H.)
 	capabilitySet *internaldaemon.CapabilitySet
 
+	// lanesMu guards spawner and heartbeat. Start sets them while adopted
+	// sessions already run, and one that ends then reads them on its own
+	// goroutine. Read them with Spawner and heartbeatService. Nothing is called
+	// under this lock, so it may be taken under any other.
+	lanesMu   sync.RWMutex
 	heartbeat *HeartbeatService
 	poller    *PollService
 	spawner   *WorkerSpawner
@@ -1499,14 +1504,14 @@ func (d *Daemon) pollSafeDuringDirectOwnedDrain() bool {
 	if identity.pendingComposition || !identity.config.EnableOwnership {
 		return false
 	}
-	if d.spawner != nil {
-		if d.spawner.opts.ShimOwnershipDecision != nil {
-			headlessOK, _ := d.spawner.opts.ShimOwnershipDecision(SessionSpec{})
-			interactiveOK, _ := d.spawner.opts.ShimOwnershipDecision(SessionSpec{Mode: interactiveRunMode})
+	if spawner := d.Spawner(); spawner != nil {
+		if spawner.opts.ShimOwnershipDecision != nil {
+			headlessOK, _ := spawner.opts.ShimOwnershipDecision(SessionSpec{})
+			interactiveOK, _ := spawner.opts.ShimOwnershipDecision(SessionSpec{Mode: interactiveRunMode})
 			return headlessOK && interactiveOK
 		}
-		if d.spawner.opts.ShimOwns != nil {
-			return d.spawner.opts.ShimOwns(SessionSpec{}) && d.spawner.opts.ShimOwns(SessionSpec{Mode: interactiveRunMode})
+		if spawner.opts.ShimOwns != nil {
+			return spawner.opts.ShimOwns(SessionSpec{}) && spawner.opts.ShimOwns(SessionSpec{Mode: interactiveRunMode})
 		}
 	}
 	return d.shimOwnsSession(SessionSpec{}) && d.shimOwnsSession(SessionSpec{Mode: interactiveRunMode})
@@ -1621,8 +1626,8 @@ func (d *Daemon) sessionShimHeartbeatFencePending() bool {
 // never set, which reads as not full.
 func (d *Daemon) hostAtCapacity() (bool, string) {
 	ceiling := -1
-	if d.spawner != nil {
-		ceiling = d.spawner.MaxConcurrentSessions()
+	if spawner := d.Spawner(); spawner != nil {
+		ceiling = spawner.MaxConcurrentSessions()
 	} else if cfg := d.Config(); cfg != nil {
 		ceiling = cfg.Capacity.MaxConcurrentSessions
 	}
@@ -1644,8 +1649,8 @@ func (d *Daemon) claimGateOccupancy() int {
 	if d.localRuntime.Load() != nil {
 		return len(d.ActiveSessions())
 	}
-	if d.spawner != nil {
-		active, _ = d.spawner.ActiveSessionCounts()
+	if spawner := d.Spawner(); spawner != nil {
+		active, _ = spawner.ActiveSessionCounts()
 	}
 	if d.shims != nil {
 		d.shims.mu.RLock()
@@ -1712,8 +1717,8 @@ func (d *Daemon) ActiveSessions() []SessionHandle {
 			out = append(out, handle)
 		}
 	}
-	if d.spawner != nil {
-		appendDeduped(d.spawner.ActiveSessions())
+	if spawner := d.Spawner(); spawner != nil {
+		appendDeduped(spawner.ActiveSessions())
 	}
 	appendDeduped(d.sessionShimHandles())
 	if local := d.localRuntime.Load(); local != nil {
@@ -1727,7 +1732,16 @@ func (d *Daemon) ActiveSessions() []SessionHandle {
 // to be re-exposed through a higher-level hook. Returns nil before Start is
 // called.
 func (d *Daemon) Spawner() *WorkerSpawner {
+	d.lanesMu.RLock()
+	defer d.lanesMu.RUnlock()
 	return d.spawner
+}
+
+// heartbeatService returns the heartbeat, or nil before Start has made it.
+func (d *Daemon) heartbeatService() *HeartbeatService {
+	d.lanesMu.RLock()
+	defer d.lanesMu.RUnlock()
+	return d.heartbeat
 }
 
 // StopSession requests cooperative termination for one session id. A true
@@ -1760,10 +1774,11 @@ func (d *Daemon) StopSession(id string) bool {
 		}
 		return true
 	}
-	if d.spawner == nil {
+	spawner := d.Spawner()
+	if spawner == nil {
 		return false
 	}
-	return d.spawner.StopSession(id)
+	return spawner.StopSession(id)
 }
 
 // maxConcurrentSessions returns the current per-host capacity envelope under
@@ -2287,28 +2302,30 @@ func (d *Daemon) Start(ctx context.Context) error {
 	if err := spawner.SetMaxConcurrentSessions(d.config.Capacity.MaxConcurrentSessions); err != nil {
 		return fmt.Errorf("set configured session limit: %w", err)
 	}
+	d.lanesMu.Lock()
 	d.spawner = spawner
+	d.lanesMu.Unlock()
 	if d.sessionShimEnabled() {
 		// D12: construction is not admission. Keep the spawner closed until the
 		// first exact heartbeat response accepts the published recovery state.
-		d.spawner.Pause()
+		spawner.Pause()
 	}
 	// Cleanup the executor-owned per-session scratch directory when
 	// sessions end. The spawner's own reaper covers direct-child sessions;
 	// this covers shim-owned sessions the spawner keeps no process
 	// bookkeeping for (their Ended arrives via finishAdoptedShim). Both
 	// cleanups are idempotent.
-	d.spawner.On(func(ev SessionEvent) {
+	spawner.On(func(ev SessionEvent) {
 		if ev.Kind == SessionEventEnded {
-			d.spawner.CleanupSessionTmpDir(ev.Spec.SessionID)
+			spawner.CleanupSessionTmpDir(ev.Spec.SessionID)
 		}
 	})
 	// Retain the session's harness conversation and delete its declared
 	// credentials when it ends (conversation.go).
-	d.spawner.On(d.onSessionEndedConversation)
+	spawner.On(d.onSessionEndedConversation)
 	// Cleanup the per-session detail store when sessions end so
 	// stale auth tokens do not linger.
-	d.spawner.On(func(ev SessionEvent) {
+	spawner.On(func(ev SessionEvent) {
 		if ev.Kind == SessionEventEnded {
 			d.forgetSessionDetail(ev.Spec.SessionID)
 		}
@@ -2321,8 +2338,8 @@ func (d *Daemon) Start(ctx context.Context) error {
 	// the operator surface is honest end-to-end. (Wave 11 / S6a;
 	// ADR-2026-05-07-daemon-http-control-api.md §D4.)
 	// Read the Antigravity login when an Antigravity session starts.
-	d.spawner.On(d.readAntigravityAtSessionStart)
-	d.spawner.On(func(ev SessionEvent) {
+	spawner.On(d.readAntigravityAtSessionStart)
+	spawner.On(func(ev SessionEvent) {
 		if ev.Kind != SessionEventStarted || d.routingTraces == nil {
 			return
 		}
@@ -2410,11 +2427,11 @@ func (d *Daemon) Start(ctx context.Context) error {
 				// identities registered via AddProjects/AddEnabledProjectIDs.
 				// Reporting the LIVE set is what lets an admission edit reach
 				// the platform on the next beat instead of the next restart.
-				// d.spawner is set before the heartbeat is constructed.
+				// The spawner is set before the heartbeat is constructed.
 				return ProjectAdmissionReport{
-					Mode:              d.spawner.ProjectAdmissionMode(),
-					EnabledProjectIDs: d.spawner.AllEnabledProjectIDs(),
-					Entries:           AllowlistEntriesFromConfig(d.spawner.AllProjects()),
+					Mode:              spawner.ProjectAdmissionMode(),
+					EnabledProjectIDs: spawner.AllEnabledProjectIDs(),
+					Entries:           AllowlistEntriesFromConfig(spawner.AllProjects()),
 				}
 			},
 			// Quota snapshot: subscription windows for this host's
@@ -2461,10 +2478,13 @@ func (d *Daemon) Start(ctx context.Context) error {
 		heartbeatOpts.OnSessionShimRevisionStale = func() {
 			d.scheduleSessionShimReconciliation(d.sessionShimConfig().orgID(), sessionShimReconcileCauseHeartbeatRefused)
 		}
-		d.heartbeat = NewHeartbeatService(heartbeatOpts)
-		credentials.Attach(d.heartbeat)
+		heartbeat := NewHeartbeatService(heartbeatOpts)
+		d.lanesMu.Lock()
+		d.heartbeat = heartbeat
+		d.lanesMu.Unlock()
+		credentials.Attach(heartbeat)
 		if d.sessionShimEnabled() {
-			if err := d.heartbeat.StartSynchronized(ctx); err != nil {
+			if err := heartbeat.StartSynchronized(ctx); err != nil {
 				// The same contract as a refused startup registration: the first
 				// beat presenting the composition was heard and answered, so a
 				// definite platform refusal stands the composition down in
@@ -2484,7 +2504,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 					// with the attestation stood down there is nothing to
 					// project — so the beats below attest a host that does not
 					// do durable sessions.
-					d.heartbeat.SetSessionShimProjection(nil, nil)
+					heartbeat.SetSessionShimProjection(nil, nil)
 					d.standDownSessionShimAfterRefusedStartupFounding()
 					// Unlike a refused founding registration, this founder's
 					// registration was ACCEPTED: the control plane records the
@@ -2497,13 +2517,13 @@ func (d *Daemon) Start(ctx context.Context) error {
 					// are silence from a host the control plane believes is
 					// composed.
 					d.redeclareSessionShimStandDown(ctx, d.SessionShimHostAttestation())
-					d.heartbeat.Start()
+					heartbeat.Start()
 				} else {
 					return fmt.Errorf("session shim: first recovery heartbeat: %w", err)
 				}
 			}
 			if !d.sessionShimReadinessWithdrawn.Load() {
-				d.spawner.Resume()
+				spawner.Resume()
 			}
 			d.lifecycleMu.Lock()
 			if d.ownsLifecycleLocked(lease) && d.stopGen == nil && !d.sessionShimReadinessWithdrawn.Load() {
@@ -2511,7 +2531,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 			}
 			d.lifecycleMu.Unlock()
 		} else {
-			d.heartbeat.Start()
+			heartbeat.Start()
 		}
 
 		// Live quota probes — the reads that fill the quota cache
@@ -2792,8 +2812,8 @@ func (d *Daemon) onYamlChanged(cfg *Config) {
 		return
 	}
 	if capacityChanged {
-		if d.spawner != nil {
-			if err := d.spawner.SetMaxConcurrentSessions(cfg.Capacity.MaxConcurrentSessions); err != nil {
+		if spawner := d.Spawner(); spawner != nil {
+			if err := spawner.SetMaxConcurrentSessions(cfg.Capacity.MaxConcurrentSessions); err != nil {
 				d.mu.Unlock()
 				releasePolicy()
 				slog.Warn("[yaml-watcher] rejected session limit", "error", err)
@@ -2813,8 +2833,8 @@ func (d *Daemon) onYamlChanged(cfg *Config) {
 		// shares track the live capacity. Seats already running keep the
 		// budget they started with; only new spawns see the new share.
 		resolved := resolveSeatBudget(cfg.Capacity.SeatBudget, cfg.Capacity.MaxConcurrentSessions, 0, 0)
-		if d.spawner != nil {
-			d.spawner.SetSeatBudget(SeatBudget{
+		if spawner := d.Spawner(); spawner != nil {
+			spawner.SetSeatBudget(SeatBudget{
 				CPUs:     resolved.CPUs,
 				MemoryMB: resolved.MemoryMB,
 				IOWeight: resolved.IOWeight,
@@ -2832,8 +2852,8 @@ func (d *Daemon) onYamlChanged(cfg *Config) {
 		}
 		// Seats already running keep the class they started with;
 		// only new spawns see the new class.
-		if d.spawner != nil {
-			if err := d.spawner.SetSeatQoS(cfg.Capacity.SeatQoS); err != nil {
+		if spawner := d.Spawner(); spawner != nil {
+			if err := spawner.SetSeatQoS(cfg.Capacity.SeatQoS); err != nil {
 				d.mu.Unlock()
 				releasePolicy()
 				slog.Warn("[yaml-watcher] rejected seat scheduling class", "error", err)
@@ -2884,9 +2904,9 @@ func (d *Daemon) onYamlChanged(cfg *Config) {
 		d.config.ProjectAdmissionMode = cfg.ProjectAdmissionMode
 		d.config.Repositories = cfg.Repositories
 		d.config.Projects = cfg.Projects
-		if d.spawner != nil {
-			d.spawner.SetProjectConfiguration(cfg.EffectiveProjectConfigs(), cfg.EffectiveEnabledProjectIDs())
-			d.spawner.SetProjectAdmissionMode(cfg.EffectiveProjectAdmissionMode())
+		if spawner := d.Spawner(); spawner != nil {
+			spawner.SetProjectConfiguration(cfg.EffectiveProjectConfigs(), cfg.EffectiveEnabledProjectIDs())
+			spawner.SetProjectAdmissionMode(cfg.EffectiveProjectAdmissionMode())
 		}
 		if registrationTokenChanged {
 			if next, _, ok := d.registrationRotationCandidateLocked(cfg); ok {
@@ -3162,8 +3182,8 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	// rather than leaving an admitted network prepare to outlive the daemon.
 	d.shims.stopRecovery()
 	poller := d.poller
-	spawner := d.spawner
-	heartbeat := d.heartbeat
+	spawner := d.Spawner()
+	heartbeat := d.heartbeatService()
 	refresher := d.tokenRefresher
 	d.lifecycleMu.Unlock()
 	// The observations.scan queue observes Stop only once Stop owns the
@@ -3523,7 +3543,7 @@ func (d *Daemon) beginManualDrainWithMode(ctx context.Context, mode afclient.Dra
 	genCtx, cancel := context.WithCancelCause(context.Background())
 	gen := &manualDrainGeneration{ctx: genCtx, cancel: cancel}
 	d.manualDrain = gen
-	spawner := d.spawner
+	spawner := d.Spawner()
 	d.setDrainMode(mode)
 	d.setState(StateDraining)
 	d.lifecycleMu.Unlock()
@@ -3602,7 +3622,7 @@ func (d *Daemon) enterSchedulerDirectOwnedDrain(parentCtx context.Context) (cont
 		d.lifecycleMu.Unlock()
 		return nil, false
 	}
-	spawner := d.spawner
+	spawner := d.Spawner()
 	if spawner != nil && !spawner.IsAccepting() {
 		d.lifecycleMu.Unlock()
 		return nil, false
@@ -3643,7 +3663,7 @@ func (d *Daemon) leaveSchedulerDirectOwnedDrain() {
 		return
 	}
 	d.cancelSchedulerDrainLocked(false)
-	spawner := d.spawner
+	spawner := d.Spawner()
 	d.lifecycleMu.Unlock()
 	if spawner != nil {
 		spawner.Resume()
@@ -3709,7 +3729,7 @@ func (d *Daemon) handlePollWorkItem(item PollWorkItem, orchestratorURL string) e
 	// resolution performed by PollItemToSessionSpec / PollItemToSessionDetail.
 	// cfg.Projects is the startup snapshot and would miss any extraProjects
 	// appended later.
-	projects := d.spawner.AllProjects()
+	projects := d.Spawner().AllProjects()
 	spec := PollItemToSessionSpec(item, projects)
 
 	// Subscription-window exhaustion race fallback: the poll claim gate is
@@ -3948,7 +3968,7 @@ func (d *Daemon) Pause() bool {
 	fromDrain := d.State() == StateDraining
 	d.cancelManualDrainLocked(errDrainCanceledByPause)
 	d.cancelSchedulerDrainLocked(true)
-	spawner := d.spawner
+	spawner := d.Spawner()
 	d.lifecycleMu.Unlock()
 	if spawner != nil {
 		spawner.Pause()
@@ -4018,7 +4038,7 @@ func (d *Daemon) ResumeContext(ctx context.Context) error {
 	// failed Resume leaves the daemon draining with every session running.
 	d.cancelManualDrainLocked(errDrainCanceledByResume)
 	d.cancelSchedulerDrainLocked(true)
-	spawner := d.spawner
+	spawner := d.Spawner()
 	d.lifecycleMu.Unlock()
 	if err := d.abandonRestartPreparation(ctx); err != nil {
 		return fmt.Errorf("abandon restart preparation: %w", err)
@@ -4160,7 +4180,8 @@ func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, per
 	if state := d.State(); state != StateRunning && !(state == StateDraining && d.isDirectOwnedDrain()) {
 		return nil, fmt.Errorf("daemon is not running (state %q)", state)
 	}
-	if d.spawner == nil {
+	spawner := d.Spawner()
+	if spawner == nil {
 		return nil, errors.New("spawner not initialised")
 	}
 	if detail != nil {
@@ -4598,7 +4619,7 @@ func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, per
 			return nil, fmt.Errorf("session %q already has an active detail", spec.SessionID)
 		}
 	}
-	handle, err := d.spawner.AcceptWork(spec)
+	handle, err := spawner.AcceptWork(spec)
 	if err != nil {
 		if localPreflight != nil {
 			if retireErr := localPreflight.retireExecutionPreflight(context.Background(), spec.SessionID); retireErr != nil {
@@ -5160,8 +5181,8 @@ func (d *Daemon) spawnerActiveSessionCounts() (active, activeInteractive int) {
 	if d.localRuntime.Load() != nil {
 		return len(d.ActiveSessions()), 0
 	}
-	if d.spawner != nil {
-		active, activeInteractive = d.spawner.ActiveSessionCounts()
+	if spawner := d.Spawner(); spawner != nil {
+		active, activeInteractive = spawner.ActiveSessionCounts()
 	}
 	adopted, quarantined := d.sessionShimCounts()
 	return active + adopted + quarantined, activeInteractive + adopted

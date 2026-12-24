@@ -382,7 +382,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 		return nil, fmt.Errorf("session shim: %w", err)
 	}
 
-	layout, err := sessionWorkareaLayout(d.spawner.opts.WorktreeParentDir, spec)
+	layout, err := sessionWorkareaLayout(d.Spawner().opts.WorktreeParentDir, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -1498,7 +1498,7 @@ func (d *Daemon) recordAmbiguousLaunchBatchQuarantine(
 // barrier on its next tick regardless — this only shortens the wait.
 func (d *Daemon) ringSessionShimPostActivationHeartbeat(ctx context.Context) {
 	d.lifecycleMu.Lock()
-	heartbeat := d.heartbeat
+	heartbeat := d.heartbeatService()
 	d.lifecycleMu.Unlock()
 	if heartbeat == nil {
 		return
@@ -2168,10 +2168,11 @@ func removeShimChildLog(registryDir string, id sessionshim.Identity) {
 // environment to own its PTY instead of being owned (§D1 — "the shim process
 // contains the runner-side interactive driver and ptyhost.Session").
 func (d *Daemon) shimCommand() []string {
-	if d.spawner == nil {
+	spawner := d.Spawner()
+	if spawner == nil {
 		return nil
 	}
-	return d.spawner.opts.WorkerCommand
+	return spawner.opts.WorkerCommand
 }
 
 // awaitShimRecord polls the registry until the launched shim publishes a valid
@@ -2538,10 +2539,11 @@ func shimDiscoveryRecordMatchesLaunch(rec sessionshim.Record, id sessionshim.Ide
 // reservation is still held), so the live claim is this launch's own. The
 // zero claim means the session carries no scratch directory.
 func (d *Daemon) launchedSessionTmpClaim(sessionID string) sessionTmpClaim {
-	if d.spawner == nil {
+	spawner := d.Spawner()
+	if spawner == nil {
 		return sessionTmpClaim{}
 	}
-	claim, ok := d.spawner.sessionTmpClaimFor(sessionID)
+	claim, ok := spawner.sessionTmpClaimFor(sessionID)
 	if !ok {
 		return sessionTmpClaim{}
 	}
@@ -2620,8 +2622,8 @@ func (d *Daemon) trackLaunchedShim(
 	// still one accepted WorkerSpawner lifecycle. Emit Started only after the
 	// controller and handle are published, and before starting the consumer, so
 	// an immediately available immutable Exit can never overtake it.
-	if d.spawner != nil {
-		d.spawner.emit(SessionEvent{Kind: SessionEventStarted, Handle: handle, Spec: spec})
+	if spawner := d.Spawner(); spawner != nil {
+		spawner.emit(SessionEvent{Kind: SessionEventStarted, Handle: handle, Spec: spec})
 	}
 	if startConsumer {
 		d.consumeShimEvents(ctrl)
@@ -3504,7 +3506,7 @@ func (d *Daemon) finishAdoptedShim(id sessionshim.Identity, exit shimwire.ExitMs
 	// shim. Deliver the same ordinary lifecycle listeners as a direct child, but
 	// only for the immutable Exit frame. A controller disconnect never reaches
 	// this function and therefore never fabricates a terminal outcome.
-	if entry.launched && d.spawner != nil {
+	if spawner := d.Spawner(); entry.launched && spawner != nil {
 		handle := entry.handle
 		var exitErr error
 		switch {
@@ -3517,7 +3519,7 @@ func (d *Daemon) finishAdoptedShim(id sessionshim.Identity, exit shimwire.ExitMs
 		default:
 			handle.State = SessionCompleted
 		}
-		d.spawner.emit(SessionEvent{
+		spawner.emit(SessionEvent{
 			Kind:    SessionEventEnded,
 			Handle:  handle,
 			Spec:    entry.spec,
@@ -3529,7 +3531,7 @@ func (d *Daemon) finishAdoptedShim(id sessionshim.Identity, exit shimwire.ExitMs
 		// exact generation this entry launched with. (The daemon's
 		// session-end listener also attempts a live-claim cleanup; both
 		// are idempotent.)
-		d.spawner.cleanupSessionTmpClaim(entry.spec.SessionID, entry.sessionTmp)
+		spawner.cleanupSessionTmpClaim(entry.spec.SessionID, entry.sessionTmp)
 	}
 
 	// Retain the exact generation through synchronous listener delivery. A

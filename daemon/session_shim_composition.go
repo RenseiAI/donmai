@@ -622,8 +622,8 @@ func (d *Daemon) restoreSessionShimAdmissionAfterFailedInstall() {
 	}
 	d.sessionShimProofWithdrawn.Store(false)
 	if d.State() == StateRecovering {
-		if d.spawner != nil {
-			d.spawner.Resume()
+		if spawner := d.Spawner(); spawner != nil {
+			spawner.Resume()
 		}
 		d.setState(StateRunning)
 	}
@@ -731,7 +731,7 @@ func (d *Daemon) standDownSessionShimAfterRefusedStartupFounding() {
 // rollback withdraws the projection along with everything else, which is the
 // only honest response to authority refusing the state we just published.
 func (d *Daemon) publishSessionShimHeartbeatProjection(ctx context.Context) error {
-	heartbeat := d.heartbeat
+	heartbeat := d.heartbeatService()
 	if heartbeat == nil {
 		return errors.New("session shim: composition install requires a running heartbeat")
 	}

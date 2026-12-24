@@ -100,7 +100,7 @@ func (d *Daemon) prepareRestartWithLease(ctx context.Context, lease *lifecycleLe
 	// Restart preparation now owns the draining state; an operator drain wait
 	// ends here and can no longer terminate sessions or be paused away.
 	d.cancelManualDrainLocked(errDrainSuperseded)
-	spawner := d.spawner
+	spawner := d.Spawner()
 	var priorAdmission spawnerAdmissionMode
 	hasPriorAdmission := spawner != nil
 	if hasPriorAdmission {
@@ -490,8 +490,8 @@ func (d *Daemon) restoreAdmissionAfterDirectOwnedRefusal(
 		if !d.ownsLifecycleLocked(lease) || d.stopGen != nil || d.State() != StateDraining {
 			return
 		}
-		if hasPriorAdmission && d.spawner != nil {
-			d.spawner.setAdmissionMode(priorAdmission)
+		if spawner := d.Spawner(); hasPriorAdmission && spawner != nil {
+			spawner.setAdmissionMode(priorAdmission)
 		}
 		d.setState(StatePaused)
 	case StateRunning:
@@ -506,8 +506,8 @@ func (d *Daemon) restoreAdmissionAfterDirectOwnedRefusal(
 			d.sessionShimReadinessWithdrawn.Load() || d.updateSwapApplied.Load() {
 			return
 		}
-		if hasPriorAdmission && d.spawner != nil {
-			d.spawner.setAdmissionMode(priorAdmission)
+		if spawner := d.Spawner(); hasPriorAdmission && spawner != nil {
+			spawner.setAdmissionMode(priorAdmission)
 		}
 		d.setState(StateRunning)
 	case StateDraining:
@@ -525,8 +525,8 @@ func (d *Daemon) restoreAdmissionAfterDirectOwnedRefusal(
 			return
 		}
 		d.setDrainMode(afclient.DrainModeDirectOwned)
-		if d.spawner != nil {
-			d.spawner.DrainDirectOwned()
+		if spawner := d.Spawner(); spawner != nil {
+			spawner.DrainDirectOwned()
 		}
 	}
 }

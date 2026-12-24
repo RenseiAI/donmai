@@ -240,10 +240,11 @@ func (d *Daemon) applySessionKill(m PendingMutation) error {
 	if params.SessionID == "" {
 		return fmt.Errorf("session.kill requires sessionId")
 	}
-	if d.spawner == nil {
+	spawner := d.Spawner()
+	if spawner == nil {
 		return fmt.Errorf("session.kill: worker spawner is not initialized")
 	}
-	if err := d.spawner.ForceKillSession(params.SessionID); err != nil {
+	if err := spawner.ForceKillSession(params.SessionID); err != nil {
 		return fmt.Errorf("session.kill: %w", err)
 	}
 	return nil
@@ -644,9 +645,9 @@ func (d *Daemon) persistAndRefreshLocked() error {
 	if err := WriteConfig(d.opts.ConfigPath, d.config); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
-	if d.spawner != nil {
-		d.spawner.SetProjectConfiguration(d.config.EffectiveProjectConfigs(), d.config.EffectiveEnabledProjectIDs())
-		d.spawner.SetProjectAdmissionMode(d.config.EffectiveProjectAdmissionMode())
+	if spawner := d.Spawner(); spawner != nil {
+		spawner.SetProjectConfiguration(d.config.EffectiveProjectConfigs(), d.config.EffectiveEnabledProjectIDs())
+		spawner.SetProjectAdmissionMode(d.config.EffectiveProjectAdmissionMode())
 	}
 	return nil
 }

@@ -1116,8 +1116,8 @@ func (d *Daemon) recordLaunchReceipt(spec SessionSpec, detail *SessionDetail, ha
 	if handle != nil {
 		cwd = strings.TrimSpace(handle.WorktreePath)
 	}
-	if cwd == "" && d.spawner != nil && d.spawner.opts.WorktreeParentDir != "" {
-		if layout, err := sessionWorkareaLayout(d.spawner.opts.WorktreeParentDir, spec); err == nil {
+	if spawner := d.Spawner(); cwd == "" && spawner != nil && spawner.opts.WorktreeParentDir != "" {
+		if layout, err := sessionWorkareaLayout(spawner.opts.WorktreeParentDir, spec); err == nil {
 			cwd = strings.TrimSpace(layout.Repository.String())
 		}
 	}
