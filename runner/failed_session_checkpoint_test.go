@@ -311,6 +311,7 @@ func TestCheckpointFailedSession_SkipsPushWhenDirtyHoldsSecrets(t *testing.T) {
 		procEnvVal string
 	}{
 		{name: "ghs-token", path: "notes2.md", body: "token ghs_ABCDEFGHIJKLMNOPQRSTuvwx0123\n"},
+		{name: "temporary-aws-key-id", path: "aws.txt", body: "id " + "AS" + "IAFAKEFAKEFAKE2345\n"},
 		{name: "sk-proj-key", path: "openai.txt", body: "key sk-proj-AbCdEfGhIjKlMnOpQrStUvWx0123456789\n"},
 		{name: "session-env-value", path: "db.txt", body: "dump: custom-session-sentinel-98765\n", qwEnvKey: "MY_CUSTOM_VAR", qwEnvVal: "custom-session-sentinel-98765"},
 		{name: "process-env-value", path: "env-dump.txt", body: "dump: sentinel-test-value-42\n", procEnvKey: "WIP_CHECKPOINT_TEST_TOKEN", procEnvVal: "sentinel-test-value-42"},
