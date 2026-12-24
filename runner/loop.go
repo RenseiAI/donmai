@@ -392,6 +392,8 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// messages holds what arrives for a headless session whose harness takes
 	// nothing while it runs (session_messages.go). Nil for every other session.
 	var messages *sessionMessages
+	// policed stands before a buffer that acknowledges what it takes.
+	var policed *policedInjects
 	if !runtimeInjectEnabled && !qw.isInterview() {
 		messages = r.newSessionMessages(qw.SessionID, caps.SupportsSessionResume)
 		onInject = messages.offer
@@ -399,6 +401,10 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		onInject = newInjectAcceptor(
 			injectCh, seenInject, r.logger, qw.SessionID, !qw.isInteractive(),
 		)
+		if !qw.isInteractive() { // Its consumer checks the policy and reports itself.
+			policed = &policedInjects{qw: qw, accept: onInject}
+			onInject = policed.offer
+		}
 	}
 	// The heartbeats and the ownership watch live until this function returns,
 	// not until the session's time is over: the final push can still run then,
@@ -463,6 +469,9 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	} else {
 		if messages != nil {
 			messages.reportTo(pulser)
+		}
+		if policed != nil {
+			policed.report = pulser // Before Start: offers come from its goroutine.
 		}
 		if startErr := pulser.Start(livenessCtx); startErr != nil {
 			r.logger.Warn("heartbeat start failed", "err", startErr)
@@ -3250,7 +3259,8 @@ func (r *Runner) drainMemoryInjects(
 			if err != nil {
 				if errors.Is(err, errPolicyRefused) {
 					// Refused by policy: this block is not delivered and
-					// no turn follows; keep draining the rest.
+					// no turn follows; keep draining the rest. policedInjects
+					// has kept such a block out of the buffer already.
 					continue
 				}
 				if notice, ok := undeliveredNotice(err, p.DeliveryID); ok {
