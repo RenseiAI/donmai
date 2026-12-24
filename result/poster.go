@@ -439,6 +439,11 @@ type statusRequest struct {
 	// it.
 	FailureDecidedBy string `json:"failureDecidedBy,omitempty"`
 
+	// FailureCode is a short stable code for the cause within failureMode
+	// (for example "policy-extension-slow-start"). Additive; omitted when
+	// empty — old platforms ignore it.
+	FailureCode string `json:"failureCode,omitempty"`
+
 	// SeatState is the seat's final three-axis report: session presence,
 	// activity with its decided-by rung, resumability, plus the
 	// orthogonal needs-input count and reason. Additive; omitted when
@@ -852,7 +857,7 @@ func buildStatusRequest(creds RuntimeCredentials, r agent.Result, opts PostOptio
 		SeatState: summarizeSeatState(r), SeatSummary: summarizeSeatSummary(r),
 		GenerationIDs: r.GenerationIDs,
 		ExitCode:      r.ExitCode, OutputTail: r.OutputTail,
-		FailurePhase: r.FailurePhase, FailureDecidedBy: r.FailureDecidedBy,
+		FailurePhase: r.FailurePhase, FailureDecidedBy: r.FailureDecidedBy, FailureCode: r.FailureCode,
 	}
 	if r.Cost != nil {
 		body.TotalCostUsd = r.Cost.TotalCostUsd
