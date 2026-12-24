@@ -1488,10 +1488,14 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	if r.prepObserver != nil {
 		_ = r.prepObserver.Complete()
 	}
-	handle, err := r.spawnWithRetry(ctx, provider, spec, qw)
+	handle, err := r.spawnWhileOwned(ctx, provider, spec, qw, pulser)
 	liveBearer := harnessKeptLiveMCPGatewayBearer(provider, effectiveMCPBearerFile.Path)
 	if err == nil && staticBearerAdvisory && !liveBearer {
 		logMCPGatewayBearerExpiry(r.logger, qw, mcpDefaults, time.Now())
+	}
+	if errors.Is(err, heartbeat.ErrLostOwnership) {
+		stampLostOwnership(res, pulser)
+		return res, heartbeat.ErrLostOwnership
 	}
 	if err != nil {
 		res.Status = "failed"
@@ -2772,6 +2776,28 @@ func stallProviderErrorText(timeout time.Duration) string {
 	return fmt.Sprintf("model request stalled: no provider response within %s and no tool call in flight", timeout)
 }
 
+// stampLostOwnership records why the session is no longer this run's.
+//
+// It distinguishes a deterministic operator cancel ({"stop": true} on the
+// lock-refresh, surfaced via Pulser.StopRequested) from the 3-strike heartbeat
+// fuse / hand-off. Operator cancel is an intentional terminal outcome the
+// platform MUST NOT blind-re-dispatch, so it gets its own FailureMode (mirroring
+// FailureAgentBlocked routing); the fuse stays FailureLostOwnership.
+func stampLostOwnership(res *Result, pulser *heartbeat.Pulser) {
+	res.Status = "failed"
+	if pulser != nil && pulser.StopRequested() {
+		res.FailureMode = FailureOperatorCancelled
+		if res.Error == "" {
+			res.Error = "operator cancelled session (lock-refresh stop=true)"
+		}
+		return
+	}
+	res.FailureMode = FailureLostOwnership
+	if res.Error == "" {
+		res.Error = heartbeat.LostOwnershipError(pulser)
+	}
+}
+
 // classifyStreamStop stamps the terminal failure of a turn whose stream
 // stopped on lost ownership (or an operator cancel), the idle watchdog or a
 // cancelled context, stops the provider where tokens could keep running, and
@@ -2796,24 +2822,7 @@ func (r *Runner) classifyStreamStop(
 	// classifying the failure mode.
 	select {
 	case <-lostOwnership:
-		res.Status = "failed"
-		// Distinguish a deterministic operator cancel ({"stop": true} on
-		// the lock-refresh, surfaced via Pulser.StopRequested) from the
-		// 3-strike heartbeat fuse / hand-off. Operator cancel is an
-		// intentional terminal outcome the platform MUST NOT
-		// blind-re-dispatch, so it gets its own FailureMode (mirroring
-		// FailureAgentBlocked routing); the fuse stays FailureLostOwnership.
-		if pulser != nil && pulser.StopRequested() {
-			res.FailureMode = FailureOperatorCancelled
-			if res.Error == "" {
-				res.Error = "operator cancelled session (lock-refresh stop=true)"
-			}
-		} else {
-			res.FailureMode = FailureLostOwnership
-			if res.Error == "" {
-				res.Error = heartbeat.LostOwnershipError(pulser)
-			}
-		}
+		stampLostOwnership(res, pulser)
 		// Best-effort stop the provider so it doesn't keep tokens
 		// running.
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)

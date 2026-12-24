@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/RenseiAI/donmai/runtime/conversation"
+	"github.com/RenseiAI/donmai/runtime/heartbeat"
 
 	"github.com/RenseiAI/donmai/agent"
 )
@@ -22,6 +23,44 @@ import (
 // Without a policy each keeps today's behaviour: the configured
 // continuation limit and growing backoff for provider errors, the configured
 // stall bound, and a single spawn attempt.
+
+// spawnWhileOwned is spawnWithRetry for as long as the session is this run's. A
+// harness can take a minute or more to start, and an operator's stop or a takeover
+// by another worker must not wait for that: it ends the start, and the error is
+// heartbeat.ErrLostOwnership.
+//
+// A session lost at the very end of its start can still get its harness. The run
+// then ends like any other that loses its session.
+func (r *Runner) spawnWhileOwned(ctx context.Context, provider agent.Provider, spec agent.Spec, qw QueuedWork, pulser *heartbeat.Pulser) (agent.Handle, error) {
+	if pulser == nil {
+		return r.spawnWithRetry(ctx, provider, spec, qw)
+	}
+	lost := pulser.LostOwnership()
+	// The harness may live as long as this context, so a start that succeeds must
+	// not end it.
+	startCtx, end := context.WithCancel(ctx)
+	started, watched := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(watched)
+		select {
+		case <-lost:
+			end()
+		case <-started:
+		}
+	}()
+	handle, err := r.spawnWithRetry(startCtx, provider, spec, qw)
+	close(started)
+	<-watched
+	if err == nil {
+		return handle, nil
+	}
+	defer end()
+	if startCtx.Err() != nil && ctx.Err() == nil {
+		r.logger.Info("the session was stopped or taken over while its harness started", "sessionId", qw.SessionID, "err", err)
+		return nil, heartbeat.ErrLostOwnership
+	}
+	return nil, err
+}
 
 // spawnWithRetry spawns the provider, retrying a failed spawn up to the
 // stage retry policy's retries with its backoff between attempts. With no
@@ -40,6 +79,9 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 		if err == nil {
 			r.reportConversation(ctx, provider, spec, qw, handle, int(harnessPID.Load()), nil)
 			return handle, nil
+		}
+		if ctx.Err() != nil {
+			return nil, err // The start was ended. That says nothing about the resume.
 		}
 		resumeErr = err
 		conversation.DowngradeStatusOutcome(qw.SessionID, conversation.Reason{

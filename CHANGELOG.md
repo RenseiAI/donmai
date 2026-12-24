@@ -11,6 +11,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 ### Fixes
 
 - Watch the config file without the library that, on macOS, could close a file descriptor twice when the daemon stopped while the config directory changed. The second close could hit an unrelated file or socket. An edit still takes effect within half a second, and now also when the config file is a symbolic link and its target is edited
+- End the start of a harness when the session is stopped or taken over meanwhile. The stop was noticed only after the start, which can take a minute or more, and a harness that did not come up made the session a failed start instead of a cancelled one
 - Keep the first reason for ending a held session when a later attempt to end it gets no answer, as happens once the session's shim is gone. The diagnostics showed the later reason
 - Do not ask the embedder to open a session's carrier a second time during startup when the first one is open and only the session's shim is slow to confirm it (`OnAdoptionPublished`)
 - Wait up to 60 seconds instead of 10 for the policy extension of a Pi session while its process runs and has reported no error, and log a warning after 10 seconds. On a busy machine a healthy session could fail to start. An extension that fails still ends the start at once, and `pi.handshakeTimeoutSeconds` still sets another limit
