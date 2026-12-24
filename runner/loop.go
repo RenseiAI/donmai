@@ -394,6 +394,18 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 			injectCh, seenInject, r.logger, qw.SessionID, !qw.isInteractive(),
 		)
 	}
+	// The heartbeats and the ownership watch live until this function returns,
+	// not until the session's time is over: the final push can still run then,
+	// and a session that says nothing may be given to another worker, which
+	// this one would never learn.
+	livenessCtx, livenessCancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer livenessCancel()
+	endLiveness := func(stop func() error) {
+		if ctx.Err() != nil {
+			livenessCancel() // the session is over: do not wait for a request in flight
+		}
+		_ = stop()
+	}
 	var pulser *heartbeat.Pulser
 	pulser, err = heartbeat.NewWithAckObserver(heartbeat.Config{
 		SessionID: qw.SessionID,
@@ -436,12 +448,12 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		// PlatformURL is missing; that's caught by validateQueuedWork.
 		r.logger.Warn("heartbeat construct failed", "err", err)
 		pulser = nil
-	} else if startErr := pulser.Start(ctx); startErr != nil {
+	} else if startErr := pulser.Start(livenessCtx); startErr != nil {
 		r.logger.Warn("heartbeat start failed", "err", startErr)
 		_ = pulser.Stop()
 		pulser = nil
 	} else {
-		defer func() { _ = pulser.Stop() }()
+		defer func() { endLiveness(pulser.Stop) }()
 	}
 
 	// 2. Provision worktree. We clone at the remote default branch
@@ -1730,10 +1742,10 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	})
 	if stepErr != nil {
 		r.logger.Warn("step-heartbeat construct failed", "err", stepErr)
-	} else if startErr := stepEmitter.Start(ctx); startErr != nil {
+	} else if startErr := stepEmitter.Start(livenessCtx); startErr != nil {
 		r.logger.Warn("step-heartbeat start failed", "err", startErr)
 	} else {
-		defer func() { _ = stepEmitter.Stop() }()
+		defer func() { endLiveness(stepEmitter.Stop) }()
 	}
 
 	// 9e. Record the reasoning effort requested from the harness — once, on
@@ -1801,7 +1813,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	if pulser != nil {
 		go func() {
 			select {
-			case <-ctx.Done():
+			case <-livenessCtx.Done():
 				return
 			case <-pulser.LostOwnership():
 				close(lostOwnership)
@@ -2235,26 +2247,39 @@ tailRecovery:
 		probe.PullRequestURL = ""
 		backstopEligible = !repositoryFree && shouldBackstopFor(&probe, qw.requiresPR())
 	}
+	backstopStopped := false
 	if !r.skipBackstop && !publicationComplete && backstopEligible && budgetStop == nil {
 		beacons.Report(ctx, StatusBeaconBackstop)
+		bsCtx, bsCancel := backstopContext(ctx, lostOwnership)
+		if pulser != nil {
+			bsCtx = withOwnershipCheck(bsCtx, pulser.ConfirmOwnership)
+		}
 		switch {
 		// Continue+ref runs take the push lane below: the ref names the
 		// continued head branch, which IS the push target.
 		case trimRef(qw.Ref) != "" && qw.ContinuePullRequest == nil:
 			r.logger.Info("skipping backstop gh pr create on ref-bearing run", "branch", branch, "ref", qw.Ref)
 		case repositoryDeclaration != nil:
-			bsCtx, bsCancel := context.WithTimeout(context.Background(), 90*time.Second)
 			bsReport := r.runDeclaredBackstops(bsCtx, qw, branch, res, *repositoryDeclaration, declaredRepositoryPaths)
-			bsCancel()
 			res.BackstopReport = &bsReport
 		default:
-			bsCtx, bsCancel := context.WithTimeout(context.Background(), 90*time.Second)
 			bsReport := r.runBackstop(bsCtx, qw, branch, res, nil)
-			bsCancel()
 			res.BackstopReport = &bsReport
 			if bsReport.PRURL != "" && res.PullRequestURL == "" {
 				res.PullRequestURL = bsReport.PRURL
 			}
+		}
+		backstopStopped = errors.Is(context.Cause(bsCtx), errBackstopStopped)
+		bsCancel()
+	}
+
+	// The final push can take long enough for the session to be stopped or
+	// given to another worker meanwhile. Then it ends here with that reason,
+	// as in classifyStreamStop: everything below judges the delivery and moves
+	// the work item, which may no longer be this session's.
+	if res.BackstopReport != nil {
+		if stopErr := classifyBackstopStop(res, pulser, lostOwnership, backstopStopped); stopErr != nil {
+			return res, stopErr
 		}
 	}
 
@@ -2413,7 +2438,7 @@ tailRecovery:
 					// so the run stays failed whatever the verdict.
 					res.Status = "failed"
 					res.FailureMode = FailureBackstop
-					res.Error = fmt.Sprintf("continued pull request #%d has no new commit since dispatch", qw.ContinuePullRequest.Number)
+					res.Error = fmt.Sprintf("continued pull request #%d has no new commit since dispatch", qw.ContinuePullRequest.Number) + backstopReason(res)
 				case !inspection.deliversUnder(qw.Delivery):
 					if passed {
 						completeContinueNoOp(fmt.Sprintf("continued pull request #%d has no code change since dispatch (only merges or scratch files)", qw.ContinuePullRequest.Number))
@@ -2473,7 +2498,7 @@ tailRecovery:
 		} else {
 			res.Status = "failed"
 			res.FailureMode = FailureBackstop
-			res.Error = "completion contract missing pull requests for mutable repositories: " + strings.Join(missingPRs, ", ")
+			res.Error = "completion contract missing pull requests for mutable repositories: " + strings.Join(missingPRs, ", ") + backstopReason(res)
 		}
 	} else if res.BackstopReport != nil && res.PullRequestURL == "" && qw.requiresPR() {
 		res.Status = "failed"
@@ -2888,6 +2913,43 @@ func (r *Runner) classifyStreamStop(
 		return true, nil, streamErr
 	}
 	return false, nil, nil
+}
+
+// classifyBackstopStop records on res that the session was stopped while the
+// backstop ran, and returns the error that ends the run, or nil. A session
+// that has lost its ownership ends here even when the push got through before:
+// the work item may belong to another worker now. A session whose host stops
+// it ends as interrupted only when its work was not delivered.
+func classifyBackstopStop(res *Result, pulser *heartbeat.Pulser, lostOwnership <-chan struct{}, stopped bool) error {
+	lost := false
+	select {
+	case <-lostOwnership:
+		lost = true
+	default:
+		// The channel follows the pulser's own one a moment later.
+		if pulser != nil {
+			select {
+			case <-pulser.LostOwnership():
+				lost = true
+			default:
+			}
+		}
+	}
+	if lost {
+		stampLostOwnership(res, pulser)
+		return heartbeat.ErrLostOwnership
+	}
+	if report := res.BackstopReport; stopped && report.Diagnostics != "" && !report.NoChanges {
+		res.Status = "failed"
+		if res.FailureMode == "" {
+			res.FailureMode = FailureTimeout // the mode of every session its host stops
+		}
+		if res.Error == "" {
+			res.Error = "the session was stopped before its work was delivered"
+		}
+		return context.Canceled
+	}
+	return nil
 }
 
 // stopAtBudget reports the budget cap that ended the latest turn, if one

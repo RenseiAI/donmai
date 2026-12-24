@@ -544,9 +544,10 @@ const (
 //     [backstopMaxFiles].
 //  5. `git commit -m "Backstop: <session-id>"` (skipped when nothing
 //     remains staged).
-//  6. `git push origin HEAD:refs/heads/<session branch>` — the work,
+//  6. Push HEAD to refs/heads/<session branch> on origin — the work,
 //     whatever is checked out, to the branch the session owns; never any
-//     other remote branch, and never forced.
+//     other remote branch, and never forced. The repository's pre-push hook
+//     runs first, with its own time limit (see publishHead).
 //  7. `gh pr create --head <session branch>` — return the URL.
 //
 // Errors at any step short-circuit and are recorded on
@@ -682,6 +683,11 @@ func (r *Runner) runBackstop(ctx context.Context, qw QueuedWork, branch string, 
 		return agent.BackstopReport{}
 	}
 	report := agent.BackstopReport{Triggered: true}
+	// The push has limits of its own (see publishHead); the local steps before
+	// it and the pull request calls after it each get backstopStepTimeout.
+	backstopCtx := ctx
+	ctx, stepsCancel := context.WithTimeout(backstopCtx, backstopStepTimeout)
+	defer stepsCancel()
 	worktreePath := res.WorktreePath
 	if worktreePath == "" {
 		report.Diagnostics = "backstop skipped — no worktree path on result"
@@ -847,7 +853,7 @@ func (r *Runner) runBackstop(ctx context.Context, qw QueuedWork, branch string, 
 		r.logger.Info("backstop publishing the checked-out work to the session branch",
 			"sessionId", qw.SessionID, "sessionBranch", branch, "checkedOut", checkedOut)
 	}
-	if out, err := runGit(ctx, worktreePath, id, "push", "origin", "HEAD:refs/heads/"+branch); err != nil {
+	if err := publishHead(backstopCtx, worktreePath, id, branch); err != nil {
 		// Continue-mode divergence is typed: the pull request's head moved
 		// after dispatch, so the push is refused rather than forced. The
 		// typed flag tells the platform the run needs a fresh dispatch,
@@ -855,15 +861,17 @@ func (r *Runner) runBackstop(ctx context.Context, qw QueuedWork, branch string, 
 		// output) decides: a remote head that is not an ancestor of the
 		// session's HEAD is divergence, while a policy rejection of an
 		// otherwise fast-forward push is not.
-		if qw.ContinuePullRequest != nil && continueHeadDiverged(ctx, worktreePath, branch) {
+		if qw.ContinuePullRequest != nil && continueHeadDiverged(backstopCtx, worktreePath, branch) {
 			report.ContinueDiverged = true
-			report.Diagnostics = fmt.Sprintf("%s: continued pull request #%d branch %q moved after dispatch; refusing to push: %v\noutput: %s", ErrContinuePullRequestDiverged, qw.ContinuePullRequest.Number, branch, err, out)
+			report.Diagnostics = fmt.Sprintf("%s: continued pull request #%d branch %q moved after dispatch; refusing to push: %v", ErrContinuePullRequestDiverged, qw.ContinuePullRequest.Number, branch, err)
 			return report
 		}
-		report.Diagnostics = fmt.Sprintf("git push of the work to session branch %q failed: %v\noutput: %s", branch, err, out)
+		report.Diagnostics = fmt.Sprintf("git push of the work to session branch %q failed: %v", branch, err)
 		return report
 	}
 	report.Pushed = true
+	ctx, pullRequestCancel := context.WithTimeout(backstopCtx, backstopStepTimeout)
+	defer pullRequestCancel()
 
 	// 7. Open a PR via the gh CLI. Continue-mode never opens one: the
 	// run's pull request is the continued one, already seeded on the

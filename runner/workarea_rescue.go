@@ -283,6 +283,7 @@ func (r *Runner) preservePatches(qw QueuedWork, res *Result, pres *teardownPrese
 				"path", target.path,
 				"err", err,
 			)
+			noteSavedWork(res, fmt.Sprintf("the unpublished work of %s could not be saved as a patch; it stays in the workarea on the host: %s", rescueLabel(target.name), target.path))
 		case archive.patch != "":
 			r.logger.Warn("unpublished work preserved before teardown",
 				"sessionId", qw.SessionID,
@@ -292,6 +293,7 @@ func (r *Runner) preservePatches(qw QueuedWork, res *Result, pres *teardownPrese
 				"changedPaths", archive.changedPaths,
 				"unpushedCommits", archive.unpushedCommits,
 			)
+			noteSavedWork(res, fmt.Sprintf("the unpublished work of %s is saved as a patch on the host: %s", rescueLabel(target.name), archive.patch))
 		}
 	}
 	return preserved

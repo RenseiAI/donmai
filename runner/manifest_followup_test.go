@@ -436,6 +436,11 @@ type scriptedSession struct {
 	// stub harness and plays the session instead of turns.
 	provider func(base agent.HarnessProvider) agent.Provider
 	turns    []verdictScriptTurn
+	// maxDuration, when positive, is the session's own time limit.
+	maxDuration time.Duration
+	// caller, when set, is the context Run gets, instead of one that ends
+	// after 30 seconds.
+	caller context.Context //nolint:containedctx // a test's argument, not state.
 	// work, when set, adjusts the dispatched work item last, just before
 	// Run (a stage retry policy, a session MCP bearer).
 	work func(*QueuedWork)
@@ -591,6 +596,12 @@ func runScriptedSession(t *testing.T, cfg scriptedSession) (*Result, *verdictScr
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	if cfg.caller != nil {
+		ctx = cfg.caller
+	}
+	if cfg.maxDuration > 0 {
+		r.maxDuration = cfg.maxDuration
+	}
 	res, err := r.Run(ctx, qw)
 	if err != nil && res == nil {
 		t.Fatalf("Run: %v", err)
