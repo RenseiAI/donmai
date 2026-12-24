@@ -110,6 +110,13 @@ type HeartbeatOptions struct {
 	// beat byte-identical.
 	GetLoadAverage func() (one, five, fifteen float64, ok bool)
 
+	// GetPowerState returns the host's current power posture for this beat.
+	// Optional and fail-open: nil omits the key, and any malformed return or
+	// panic is sanitized/recovered so power sampling never fails a heartbeat.
+	// Wire it to PowerWatcher.CachedState so heartbeats read only cached
+	// samples without probing inline.
+	GetPowerState func() *HostPowerState
+
 	// GetQuota returns the subscription quota snapshot for this host's
 	// signed-in accounts (one entry per account). Called once per beat.
 	// Optional — leave nil to omit the quota key entirely, matching the
@@ -640,6 +647,7 @@ func (h *HeartbeatService) sendOneSerialized(ctx context.Context) error {
 			payload.LoadAverage = &heartbeatLoadAverageFields{One: one, Five: five, Fifteen: fifteen}
 		}
 	}
+	payload.PowerState = h.samplePowerState()
 
 	// Phase 2c: pull any ACKs we owe the platform from the buffer. Cleared
 	// only on a SUCCESSFUL POST below; a network failure leaves them
@@ -773,6 +781,19 @@ func isSessionShimProjectionRejected(err error) bool {
 		strings.Contains(strings.ToLower(hErr.body), "sessionshim")
 }
 
+func (h *HeartbeatService) samplePowerState() (ps *HostPowerState) {
+	if h.opts.GetPowerState == nil {
+		return nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			h.opts.LogWarn("heartbeat: power state sampler panicked: %v", r)
+			ps = nil
+		}
+	}()
+	return NormalizePowerState(h.opts.GetPowerState())
+}
+
 // workerIDLocked returns the current worker id under the lock.
 func (h *HeartbeatService) workerIDLocked() string {
 	h.mu.Lock()
@@ -848,6 +869,7 @@ type heartbeatRequestBody struct {
 	MaxSessions   int                         `json:"maxSessions"`
 	Load          *heartbeatLoadFields        `json:"load,omitempty"`
 	LoadAverage   *heartbeatLoadAverageFields `json:"loadAverage,omitempty"`
+	PowerState    *HostPowerState             `json:"powerState,omitempty"`
 	AllowlistHash string                      `json:"allowlistHash,omitempty"`
 	Allowlist     []ProjectAllowlistEntry     `json:"allowlist,omitempty"`
 	// A non-nil pointer carries the complete admission report's explicit empty
@@ -1005,6 +1027,7 @@ func (h *HeartbeatService) callEndpoint(
 		MaxSessions:            payload.MaxSessions,
 		Load:                   payload.Load,
 		LoadAverage:            payload.LoadAverage,
+		PowerState:             payload.PowerState,
 		AllowlistHash:          payload.AllowlistHash,
 		Allowlist:              payload.Allowlist,
 		EnabledProjectIDs:      enabledProjectIDs,
