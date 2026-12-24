@@ -119,6 +119,8 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 		}
 	}
 	proc := harnessProcessIdentity(pid)
+	launchGetenv, launchHome := r.loginSource()
+	launchHostCred := conversation.CredentialFor(harnessNameOf(provider), spec.Env, launchGetenv, launchHome)
 	capture := func(id string, where agent.ConversationState) conversation.Capture {
 		harness := harnessNameOf(provider)
 		c := conversation.Capture{
@@ -135,9 +137,14 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 		}
 		c.HarnessStartedAt, c.HarnessStartTicks, c.HarnessBootID = proc.StartedAt, proc.StartTicks, proc.BootID
 		// The account the session itself ran with: its own state login
-		// file (a private codex home's auth.json), else the host login.
+		// file (a private codex home's auth.json), else the host login
+		// captured at launch (falling back to the current host login if
+		// launch-time resolution was unavailable).
 		getenv, home := r.loginSource()
 		c.Credential = conversation.SessionCredential(c, spec.Env, getenv, home)
+		if !c.Credential.Known() && launchHostCred.Known() {
+			c.Credential = launchHostCred
+		}
 		if nr := qw.NativeResume; nr != nil {
 			c.ResumedFrom, c.ResumeReasons = resumeOutcome(*nr, id, resumeErr)
 			if resumeErr == nil && len(c.ResumeReasons) > 0 {
