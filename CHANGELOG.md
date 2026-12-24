@@ -8,6 +8,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
+No unreleased changes.
+
+## v0.73.41 — 2026-12-24
+
 ### Fixes
 
 - On Linux, the service starts again after a self-update. The daemon asks for that with exit code 3, but the systemd unit counted it as a clean exit and left the service stopped. An installed service keeps its unit file: run `host install` again, with the same options as before, to get the change
