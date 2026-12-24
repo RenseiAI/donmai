@@ -35,6 +35,12 @@ func (s *syncBuffer) Write(p []byte) (int, error) {
 	return s.buf.Write(p)
 }
 
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
 // commands returns every JSONL command line decoded into maps.
 func (s *syncBuffer) commands() []map[string]any {
 	s.mu.Lock()

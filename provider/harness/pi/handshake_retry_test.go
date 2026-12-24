@@ -9,6 +9,7 @@ package pi
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -120,6 +121,49 @@ func TestHandshakeRetry_SlowStartSucceedsOnSecondAttempt(t *testing.T) {
 	}
 }
 
+// TestHandshake_SlowChildIsWaitedFor: a child that is alive and has reported no
+// error keeps its one attempt until the deadline, and the log names the wait.
+func TestHandshake_SlowChildIsWaitedFor(t *testing.T) {
+	requireUnixForHandshakeRetry(t)
+	if DefaultHandshakeTimeout < time.Minute || handshakeSlowNotice >= DefaultHandshakeTimeout {
+		t.Fatalf("default wait %s with a notice at %s, want a minute with an earlier notice", DefaultHandshakeTimeout, handshakeSlowNotice)
+	}
+	bin := buildRetryFakePi(t)
+	for _, tc := range []struct {
+		name, delay string
+		notices     int
+	}{
+		{name: "slow", delay: "1500", notices: 1},
+		{name: "in time", delay: "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FAKEPI_HANDSHAKE_DELAY_MS", tc.delay)
+			var log syncBuffer
+			before := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+			t.Cleanup(func() { slog.SetDefault(before) })
+			p := retryTestProvider(t, bin, DefaultHandshakeTimeout)
+			p.opts.slowNotice = time.Second
+			if tc.notices == 0 {
+				p.opts.slowNotice = DefaultHandshakeTimeout
+			}
+			var spawns atomic.Int32
+			p.opts.afterChildStart = func() { spawns.Add(1) }
+			h, err := p.Spawn(context.Background(), agent.Spec{Cwd: t.TempDir(), Prompt: "hi"})
+			if err != nil {
+				t.Fatalf("Spawn: %v", err)
+			}
+			t.Cleanup(func() { _ = h.Stop(context.Background()) })
+			if n := spawns.Load(); n != 1 {
+				t.Errorf("children started = %d, want 1: the slow one is still good", n)
+			}
+			if got := strings.Count(log.String(), "has not reported yet"); got != tc.notices {
+				t.Errorf("%d notice(s) logged, want %d:\n%s", got, tc.notices, log.String())
+			}
+		})
+	}
+}
+
 // TestHandshakeRetry_TwoTimeoutsAreSlowStart (AC-2): two bounded timeouts
 func TestHandshakeRetry_TwoTimeoutsAreSlowStart(t *testing.T) {
 	requireUnixForHandshakeRetry(t)
@@ -181,13 +225,15 @@ func TestHandshakeRetry_BrokenExtensionNeverRetries(t *testing.T) {
 		"rejected": handshakeFrame(`{"donmai":"handshake","token":"not-the-session-token","sha":"` + strings.Repeat("0", 64) + `"}`),
 		// Right channel, unparsable kind: malformed protocol data.
 		"malformed": handshakeFrame(`{"donmai":"bogus-kind"}`),
+		// The extension threw before it reported.
+		"extension error": `{"type":"extension_error","error":"donmai policy extension threw"}` + "\n",
 	}
 	// Plus the exited child: gone, not slow.
 	runBroken := func(t *testing.T, fake string) {
 		t.Helper()
 		p, err := New(Options{
 			PiBin:            fake,
-			HandshakeTimeout: time.Second,
+			HandshakeTimeout: DefaultHandshakeTimeout,
 			handshakeToken:   testHandshakeToken,
 			VersionProbe:     func(context.Context, string) (string, error) { return PinnedVersion, nil },
 		})
@@ -198,6 +244,12 @@ func TestHandshakeRetry_BrokenExtensionNeverRetries(t *testing.T) {
 		var spawns atomic.Int32
 		p.opts.afterChildStart = func() { spawns.Add(1) }
 
+		began := time.Now()
+		defer func() {
+			if waited := time.Since(began); waited > DefaultHandshakeTimeout/2 {
+				t.Errorf("a broken extension failed after %s, want at once", waited)
+			}
+		}()
 		h, err := p.Spawn(context.Background(), agent.Spec{Cwd: t.TempDir(), Prompt: "hi"})
 		if !errors.Is(err, agent.ErrSpawnFailed) {
 			t.Fatalf("err = %v, want ErrSpawnFailed", err)
