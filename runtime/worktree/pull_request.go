@@ -16,7 +16,7 @@ import (
 // seam performs (see provisionOnceWithReference).
 const originRemote = "origin"
 
-// Sentinel errors for dispatched-pull-request provisioning. All three are
+// Sentinel errors for dispatched-pull-request provisioning. All of them are
 // deterministic — isRetriable refuses them, so a session fails once with a
 // stated reason instead of burning three spawn attempts on an outcome that
 // cannot change.
@@ -45,6 +45,10 @@ var (
 	// review, approval or follow-up commit is attributed to a head nobody
 	// chose.
 	ErrPullRequestHeadMismatch = errors.New("runtime/worktree: pull request head moved after dispatch")
+
+	// ErrPullRequestCheckout is returned when the verified head is in the
+	// clone but could not be checked out.
+	ErrPullRequestCheckout = errors.New("runtime/worktree: check out pull request head")
 )
 
 // fetchPullRequestHead materializes spec.PullRequest into a freshly cloned
@@ -123,6 +127,17 @@ func (m *Manager) fetchPullRequestHead(ctx context.Context, dst string, spec Pro
 	}
 	m.logger.Debug("dispatched pull request head fetched and verified",
 		"sessionId", spec.SessionID, "pullRequest", pr.Number, "localRef", localRef, "headSha", pr.HeadSHA)
+	return nil
+}
+
+// checkoutPullRequestHead checks out the head fetchPullRequestHead verified. It
+// names the commit and not the fetched ref, so nothing that moves the ref can
+// change what the session starts on.
+func (m *Manager) checkoutPullRequestHead(ctx context.Context, dst string, pr *workarea.PullRequestV1) error {
+	out, err := m.runGit(ctx, "", "-C", dst, "checkout", "--detach", pr.HeadSHA, "--")
+	if err != nil {
+		return fmt.Errorf("%w: pull request #%d at %s: %w (%s)", ErrPullRequestCheckout, pr.Number, pr.HeadSHA, err, gitDetail(out))
+	}
 	return nil
 }
 
