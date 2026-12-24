@@ -335,8 +335,8 @@ func loginRefused(ctx context.Context, binary string, baseEnv []string) (refused
 	return refused && checkCtx.Err() == nil, statusCause(err)
 }
 
-// loginAccountID names the probed account opaquely: a stable hash of the
-// one owned login response. Only the hash leaves this function. A refused
+// loginAccountID names the probed account opaquely: see statusAccountID. Only
+// the hash leaves this function. A refused
 // status names no account, so logged-out hosts never merge into one entry.
 // Without a name it returns the fixed cause, and whether the login check
 // answered with a refusal.
@@ -353,6 +353,31 @@ func loginAccountID(ctx context.Context, binary string, baseEnv []string) (accou
 	case err != nil:
 		return "", false, statusCause(err)
 	}
-	sum := sha256.Sum256(raw)
-	return "claude-" + hex.EncodeToString(sum[:]), false, ""
+	if accountID = statusAccountID(raw); accountID == "" {
+		return "", false, causeStatusNoAccount
+	}
+	return accountID, false, ""
+}
+
+// statusAccountID hashes the organization and the address of a login status.
+// Its other fields change without a change of the account: the expiry with each
+// login, the paths with the host, the rest with the plan or the CLI version.
+// It is empty when one of the two is missing: members of an organization have
+// usage of their own, and one address can belong to several organizations.
+//
+// The version belongs to this rule. Raise it with every change of the rule.
+func statusAccountID(raw []byte) string {
+	var status struct {
+		OrgID string `json:"orgId"`
+		Email string `json:"email"`
+	}
+	if json.Unmarshal(raw, &status) != nil {
+		return ""
+	}
+	org, email := strings.ToLower(strings.TrimSpace(status.OrgID)), strings.ToLower(strings.TrimSpace(status.Email))
+	if org == "" || email == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.Join([]string{"claude-account-v2", org, email}, "\x00")))
+	return "claude-v2-" + hex.EncodeToString(sum[:])
 }

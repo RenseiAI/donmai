@@ -2,8 +2,6 @@ package claude
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -59,7 +57,7 @@ func writeFakeUsageCLI(t *testing.T, variant string) string {
 	// so $1 is empty and the subcommand rides in $*.
 	authBranch := "case \" $* \" in *\" auth status --json \"*)\n" +
 		"  case \"$USER\" in \"\") echo 'status child has no USER' >&2; exit 27;; esac\n" +
-		`  printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}\n'` + "\n" +
+		`  printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","orgId":"org","email":"one@example.test"}\n'` + "\n" +
 		"  exit 0;;\n" +
 		"esac\n"
 	var script string
@@ -342,10 +340,9 @@ func scopedHome(t *testing.T, parent, name string) string {
 	return home
 }
 
-// scopedDigest is the opaque identity the probe must report for status bytes.
+// scopedDigest is the opaque identity the probe must report for a login status.
 func scopedDigest(status string) string {
-	sum := sha256.Sum256([]byte(status))
-	return "claude-" + hex.EncodeToString(sum[:])
+	return statusAccountID([]byte(status))
 }
 
 // TestProbeUsageForConfigDir_SelectsOneLoginAcrossCalls drives the selected
@@ -357,9 +354,9 @@ func TestProbeUsageForConfigDir_SelectsOneLoginAcrossCalls(t *testing.T) {
 		t.Skip("fake CLI uses /bin/sh; skip on windows")
 	}
 	status := map[string]string{
-		"home-a": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"home\":\"a\"}\n",
-		"home-b": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"home\":\"b\"}\n",
-		"home-c": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"home\":\"c\"}\n",
+		"home-a": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org\",\"email\":\"a@example.test\"}\n",
+		"home-b": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org\",\"email\":\"b@example.test\"}\n",
+		"home-c": "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org\",\"email\":\"c@example.test\"}\n",
 	}
 	dir := t.TempDir()
 	writeScopedFiles(t, dir, map[string]string{
@@ -432,7 +429,7 @@ func TestProbeUsageForConfigDir_SelectedVerdictNeedsSelectedLogin(t *testing.T) 
 	files := map[string]string{
 		"loggedout.status": "{\"loggedIn\":false,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\"}\n",
 		"garbage.status":   "not json\n",
-		"home-c.status":    "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"home\":\"c\"}\n",
+		"home-c.status":    "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org\",\"email\":\"c@example.test\"}\n",
 	}
 	for _, home := range []string{"loggedout", "garbage", "missing", "home-c"} {
 		files[home+".usage"] = silent
@@ -858,7 +855,7 @@ func TestReadUsage_NamesTheCause(t *testing.T) {
 	const (
 		usage    = `printf '{"type":"control_response","response":{"subtype":"success","response":{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":54}}}}}\n'`
 		noise    = `echo "someone@example.test /private/place" >&2; exit 3`
-		loggedIn = `printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}\n'`
+		loggedIn = `printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","orgId":"org","email":"one@example.test"}\n'`
 		signedIn = "claude-"
 	)
 	for name, tc := range map[string]struct {
@@ -870,6 +867,7 @@ func TestReadUsage_NamesTheCause(t *testing.T) {
 		"status failed":        {usage: usage, status: noise, cause: causeStatusFailed, read: true},
 		"status unreadable":    {usage: usage, status: "echo '{}'", cause: causeStatusUnread, read: true},
 		"status refused":       {usage: usage, status: `echo "Not logged in" >&2; exit 1`, cause: causeStatusRefused, read: true, refuse: true},
+		"no account named":     {usage: usage, status: `printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","orgId":"org"}\n'`, cause: causeStatusNoAccount, read: true},
 		"no usage reply":       {usage: noise, status: loggedIn, cause: causeUsageNoReply},
 		"neither was read":     {usage: noise, status: noise, cause: causeUsageNoReply + "; " + causeStatusFailed},
 		"could not be started": {cause: causeUsageStart + "; " + causeStatusFailed},
@@ -888,5 +886,38 @@ func TestReadUsage_NamesTheCause(t *testing.T) {
 	}
 	if got := ReadUsageForConfigDir(t.Context(), "/bin/sh", filepath.Join(t.TempDir(), "gone")); got.Cause != causeUsageHome {
 		t.Errorf("cause for a missing home = %q, want %q", got.Cause, causeUsageHome)
+	}
+}
+
+// TestStatusAccountID: the id names the account, whatever else the login status
+// says.
+func TestStatusAccountID(t *testing.T) {
+	const status = `{"loggedIn":true,"loginExpiresAt":"2027-01-01T00:00:00.000Z","configDirectory":"/home/one/.claude","email":"one@example.test","orgId":"0a1b","planTier":"pro"}`
+	id := statusAccountID([]byte(status))
+	if want := "claude-v2-21a0366cea60dc37b81f06b82f04f2281db9761bc704591ed2ff5e18c1a583b0"; id != want {
+		t.Fatalf("id = %q, want %q; raise the version when the rule changes", id, want)
+	}
+	for name, tc := range map[string]struct {
+		old, now string
+		want     bool // The same account.
+	}{
+		"renewed login":          {"2027-01-01", "2027-02-01", true},
+		"another host":           {"/home/one", "/home/two", true},
+		"another plan":           {`"pro"`, `"max"`, true},
+		"a new field":            {`"planTier"`, `"accountUuid":"77","planTier"`, true},
+		"address respelled":      {`"one@example.test"`, `" One@Example.test "`, true},
+		"organization respelled": {`"0a1b"`, `" 0A1B "`, true},
+		"another address":        {"one@", "two@", false},
+		"another organization":   {"0a1b", "0a1c", false},
+	} {
+		got := statusAccountID([]byte(strings.Replace(status, tc.old, tc.now, 1)))
+		if got == "" || (got == id) != tc.want {
+			t.Errorf("%s: id = %q, first %q; want the same: %v", name, got, id, tc.want)
+		}
+	}
+	for _, missing := range []string{`"email"`, `"orgId"`} {
+		if got := statusAccountID([]byte(strings.Replace(status, missing, `"other"`, 1))); got != "" {
+			t.Errorf("without %s: id = %q, want none", missing, got)
+		}
 	}
 }

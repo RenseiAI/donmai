@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -70,8 +71,8 @@ func TestSubscriptionLoginItems(t *testing.T) {
 			wantReadiness: "ready", wantBilling: "allowance", wantAllowances: 1,
 		},
 		{
-			name: "claude without an account id", account: quotaAccount("claude", "", &no, 100),
-			wantIdentity: "host-scoped", wantKey: observation.HostScopedItemKey("subscription-login", "claude", "default"),
+			name: "claude with an account id", account: quotaAccount("claude", "acct-raw-1", &no, 100),
+			wantIdentity: "account", wantKey: "v2:" + observation.SubscriptionLoginItemKey("anthropic-claude", "acct-raw-1", ""),
 			wantReadiness: "unavailable", wantReasons: 1, wantBilling: "unknown", wantAllowances: 1,
 		},
 		{
@@ -215,5 +216,33 @@ func TestHeartbeatRequestBody_CarriesObservationsBesideQuota(t *testing.T) {
 				t.Errorf("observations = %s, want one item without the raw account id", raw)
 			}
 		})
+	}
+}
+
+// TestAnUnknownClaudeAccountHasNoLoginItem: usage can arrive from a session
+// before a check has named the account.
+func TestAnUnknownClaudeAccountHasNoLoginItem(t *testing.T) {
+	q := &quotaState{}
+	d := &Daemon{quota: q}
+	now := time.Now()
+	usage := agent.UsageLimitsUpdate{CheckedAt: agent.ISOTime(now), Windows: quotaTestWindows()}
+	q.noteClaudeUpdate(usage, now)
+	q.noteCodexUpdate(usage, now)
+	keys := func() (out []string) {
+		items, _ := observedItems(t, d.observationSlots())
+		for _, item := range items {
+			out = append(out, item["itemKey"].(string))
+		}
+		return out
+	}
+	codex := observation.HostScopedItemKey(observation.KindSubscriptionLogin, agent.UsageHarnessCodex, observation.DefaultSlot)
+	if got := keys(); !slices.Equal(got, []string{codex}) {
+		t.Fatalf("items = %q, want Codex only", got)
+	}
+	claude := observation.StableSubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "acct-1", "")
+	q.recordClaudeSlotAttempt("", "acct-1", agent.MakeUsageLimits(agent.ISOTime(now), quotaTestWindows()), now, true)
+	q.recordClaudeSlotAttempt("", "", agent.MakeUsageLimits(agent.ISOTime(now), quotaTestWindows()), now.Add(time.Hour), true)
+	if got := keys(); !slices.Equal(got, []string{codex, claude}) {
+		t.Fatalf("items = %q, want Codex and the account %q", got, claude)
 	}
 }
