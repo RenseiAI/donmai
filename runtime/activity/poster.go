@@ -182,6 +182,10 @@ type Config struct {
 	MaxBackoff time.Duration
 	// StopDrainTimeout overrides DefaultStopDrainTimeout.
 	StopDrainTimeout time.Duration
+
+	// OnDelivery is an optional callback invoked after each activity event
+	// is delivered or dropped. Implementations must be cheap and non-blocking.
+	OnDelivery func(DeliveryEvent)
 }
 
 func (c Config) queueSize() int {
@@ -267,17 +271,22 @@ func (c Config) sleep(d time.Duration) {
 // errors. Mirrors the heartbeat package's contract so callers can
 // share one provider implementation.
 func (c Config) credentials(ctx context.Context) RuntimeCredentials {
+	creds, _ := c.credentialsWithErr(ctx)
+	return creds
+}
+
+func (c Config) credentialsWithErr(ctx context.Context) (RuntimeCredentials, error) {
 	creds := RuntimeCredentials{
 		WorkerID:  c.WorkerID,
 		AuthToken: c.AuthToken,
 	}
 	if c.CredentialProvider == nil {
-		return creds
+		return creds, nil
 	}
 	fresh, err := c.CredentialProvider(ctx)
 	if err != nil {
 		c.logger().Warn("activity credential refresh failed; using cached credentials", "err", err)
-		return creds
+		return creds, err
 	}
 	if fresh.WorkerID != "" {
 		creds.WorkerID = fresh.WorkerID
@@ -285,7 +294,26 @@ func (c Config) credentials(ctx context.Context) RuntimeCredentials {
 	if fresh.AuthToken != "" {
 		creds.AuthToken = fresh.AuthToken
 	}
-	return creds
+	return creds, nil
+}
+
+// DeliveryStats is a read-only snapshot of Poster delivery health.
+type DeliveryStats struct {
+	LastDeliveredAt     time.Time
+	ConsecutiveFailures int
+	DroppedSince        time.Time
+	DroppedCount        int
+	LastFailureStatus   int
+}
+
+// DeliveryEvent describes one completed delivery or drop outcome from Poster.
+type DeliveryEvent struct {
+	Delivered          bool
+	ObservedAt         time.Time
+	At                 time.Time
+	StatusCode         int
+	CredentialsRefused bool
+	Stats              DeliveryStats
 }
 
 // job is one queued activity emission.
@@ -330,6 +358,16 @@ type Poster struct {
 	// in-flight tool-call count; orphan entries (no matching result event)
 	// are tolerated — they leak only for the lifetime of the Poster.
 	toolUseStartTimes sync.Map
+
+	// statsMu guards delivery counters, gap bounds, and the optional
+	// OnDelivery callback.
+	statsMu             sync.Mutex
+	lastDeliveredAt     time.Time
+	consecutiveFailures int
+	droppedSince        time.Time
+	droppedCount        int
+	lastFailureStatus   int
+	onDelivery          func(DeliveryEvent)
 }
 
 // toolCallStart is one in-flight call: when it started and its tool name.
@@ -348,11 +386,43 @@ func New(cfg Config) (*Poster, error) {
 		return nil, errors.New("runtime/activity: BaseURL required")
 	}
 	p := &Poster{
-		cfg:   cfg,
-		queue: make(chan job, cfg.queueSize()),
-		done:  make(chan struct{}),
+		cfg:        cfg,
+		queue:      make(chan job, cfg.queueSize()),
+		done:       make(chan struct{}),
+		onDelivery: cfg.OnDelivery,
 	}
 	return p, nil
+}
+
+// Stats returns a read-only snapshot of delivery counters and timestamps.
+func (p *Poster) Stats() DeliveryStats {
+	if p == nil {
+		return DeliveryStats{}
+	}
+	p.statsMu.Lock()
+	defer p.statsMu.Unlock()
+	return p.statsLocked()
+}
+
+func (p *Poster) statsLocked() DeliveryStats {
+	return DeliveryStats{
+		LastDeliveredAt:     p.lastDeliveredAt,
+		ConsecutiveFailures: p.consecutiveFailures,
+		DroppedSince:        p.droppedSince,
+		DroppedCount:        p.droppedCount,
+		LastFailureStatus:   p.lastFailureStatus,
+	}
+}
+
+// SetOnDelivery replaces the delivery outcome callback. Safe for concurrent
+// use; nil disables the callback.
+func (p *Poster) SetOnDelivery(fn func(DeliveryEvent)) {
+	if p == nil {
+		return
+	}
+	p.statsMu.Lock()
+	p.onDelivery = fn
+	p.statsMu.Unlock()
 }
 
 // Start launches the background worker goroutine. Idempotent: subsequent
@@ -444,6 +514,7 @@ func (p *Poster) Send(_ context.Context, ev agent.Event) {
 		p.cfg.logger().Warn("activity queue full; dropping event",
 			"sessionId", p.cfg.SessionID,
 			"kind", ev.Kind())
+		p.recordDrop(now, 0, false, isActivityCaptureStaleEvent(ev))
 	}
 }
 
@@ -463,6 +534,9 @@ func (p *Poster) run(ctx context.Context) {
 
 // deliver runs the retry loop for one event. After the first
 // successful POST it best-effort fires the running-status nudge.
+// When one or more earlier events were dropped, delivery of the next
+// real activity is preceded by a single activityCapture=resumed context
+// marker carrying the dropped count and gap bounds.
 func (p *Poster) deliver(ctx context.Context, j job) {
 	body, ok := mapEvent(j.event, j.enqueuedAt, p.cfg.ProviderName, j.durationMs, p.cfg.maxToolOutputChars())
 	if !ok {
@@ -470,26 +544,65 @@ func (p *Poster) deliver(ctx context.Context, j job) {
 		// only if the mapping table changes mid-run.
 		return
 	}
+	isMetaStale := isActivityCaptureStaleEvent(j.event)
 
+	if !isMetaStale {
+		if dropped, gapStart := p.pendingGap(); dropped > 0 {
+			outcome := p.deliverResumedMarker(ctx, dropped, gapStart)
+			if outcome.cancelled {
+				return
+			}
+			if !outcome.ok {
+				p.recordDrop(j.enqueuedAt, outcome.status, outcome.credRefused, false)
+				return
+			}
+		}
+	}
+
+	outcome := p.deliverPayload(ctx, body)
+	if outcome.cancelled {
+		return
+	}
+	if outcome.ok {
+		p.recordDeliverySuccess(j.enqueuedAt, p.cfg.now(), isMetaStale)
+		p.maybePostRunning(ctx)
+		return
+	}
+	p.recordDrop(j.enqueuedAt, outcome.status, outcome.credRefused, isMetaStale)
+}
+
+type postAttemptOutcome struct {
+	ok          bool
+	cancelled   bool
+	status      int
+	credRefused bool
+}
+
+func (p *Poster) deliverPayload(ctx context.Context, body payload) postAttemptOutcome {
 	maxAttempts := p.cfg.maxRetries() + 1 // n retries → n+1 attempts
 	backoff := p.cfg.initialBackoff()
 	maxBackoff := p.cfg.maxBackoff()
 
-	var lastErr error
+	var (
+		lastErr     error
+		lastStatus  int
+		credRefused bool
+	)
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
-			return
+			return postAttemptOutcome{cancelled: true}
 		}
-		err := p.postActivity(ctx, body)
+		status, cRefused, err := p.postActivityDetailed(ctx, body)
 		if err == nil {
 			p.cfg.logger().Debug("activity posted",
 				"sessionId", p.cfg.SessionID,
 				"type", body.Type,
 				"attempt", attempt)
-			p.maybePostRunning(ctx)
-			return
+			return postAttemptOutcome{ok: true}
 		}
 		lastErr = err
+		lastStatus = status
+		credRefused = cRefused
 
 		var sErr stopErr
 		if errors.As(err, &sErr) {
@@ -497,7 +610,7 @@ func (p *Poster) deliver(ctx context.Context, j job) {
 				"sessionId", p.cfg.SessionID,
 				"type", body.Type,
 				"status", sErr.status)
-			return
+			return postAttemptOutcome{status: sErr.status, credRefused: credRefused}
 		}
 
 		if attempt < maxAttempts {
@@ -513,6 +626,152 @@ func (p *Poster) deliver(ctx context.Context, j job) {
 		"type", body.Type,
 		"attempts", maxAttempts,
 		"err", lastErr)
+	return postAttemptOutcome{status: lastStatus, credRefused: credRefused}
+}
+
+func (p *Poster) deliverResumedMarker(ctx context.Context, dropped int, gapStart time.Time) postAttemptOutcome {
+	maxAttempts := p.cfg.maxRetries() + 1
+	backoff := p.cfg.initialBackoff()
+	maxBackoff := p.cfg.maxBackoff()
+
+	var (
+		lastErr     error
+		lastStatus  int
+		credRefused bool
+	)
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return postAttemptOutcome{cancelled: true}
+		}
+		curDropped, curStart := p.pendingGap()
+		if curDropped == 0 {
+			return postAttemptOutcome{ok: true}
+		}
+		if curStart.IsZero() {
+			curStart = gapStart
+		}
+		now := p.cfg.now()
+		gapEnd := now
+		if gapEnd.Before(curStart) {
+			gapEnd = curStart
+		}
+		body := payload{
+			Type:         "context",
+			Content:      CaptureResumedContent(curDropped, curStart, gapEnd),
+			ProviderName: p.cfg.ProviderName,
+			Timestamp:    now.UTC().Format(time.RFC3339Nano),
+			ContextKey:   ActivityCaptureContextKey,
+			ContextValue: ActivityCaptureResumedValue,
+			ContextData: map[string]string{
+				"dropped":  strconv.Itoa(curDropped),
+				"gapStart": curStart.UTC().Format(time.RFC3339),
+				"gapEnd":   gapEnd.UTC().Format(time.RFC3339),
+			},
+		}
+		status, cRefused, err := p.postActivityDetailed(ctx, body)
+		if err == nil {
+			p.clearPendingGap(curDropped)
+			p.cfg.logger().Debug("activity capture resumed marker posted",
+				"sessionId", p.cfg.SessionID,
+				"dropped", curDropped,
+				"attempt", attempt)
+			return postAttemptOutcome{ok: true}
+		}
+		lastErr = err
+		lastStatus = status
+		credRefused = cRefused
+
+		var sErr stopErr
+		if errors.As(err, &sErr) {
+			p.cfg.logger().Warn("activity capture resumed marker non-retryable",
+				"sessionId", p.cfg.SessionID,
+				"status", sErr.status)
+			return postAttemptOutcome{status: sErr.status, credRefused: credRefused}
+		}
+		if attempt < maxAttempts {
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			p.cfg.sleep(backoff)
+			backoff *= 2
+		}
+	}
+	p.cfg.logger().Warn("activity capture resumed marker failed after retries",
+		"sessionId", p.cfg.SessionID,
+		"dropped", dropped,
+		"attempts", maxAttempts,
+		"err", lastErr)
+	return postAttemptOutcome{status: lastStatus, credRefused: credRefused}
+}
+
+func (p *Poster) pendingGap() (int, time.Time) {
+	p.statsMu.Lock()
+	defer p.statsMu.Unlock()
+	return p.droppedCount, p.droppedSince
+}
+
+func (p *Poster) clearPendingGap(sent int) {
+	p.statsMu.Lock()
+	defer p.statsMu.Unlock()
+	if sent >= p.droppedCount {
+		p.droppedCount = 0
+		p.droppedSince = time.Time{}
+	} else {
+		p.droppedCount -= sent
+	}
+}
+
+func (p *Poster) recordDrop(observedAt time.Time, status int, credRefused, isMetaStale bool) {
+	now := p.cfg.now()
+	p.statsMu.Lock()
+	if !isMetaStale {
+		if p.droppedCount == 0 {
+			if !observedAt.IsZero() {
+				p.droppedSince = observedAt
+			} else {
+				p.droppedSince = now
+			}
+		}
+		p.droppedCount++
+		p.consecutiveFailures++
+		p.lastFailureStatus = status
+	}
+	stats := p.statsLocked()
+	cb := p.onDelivery
+	p.statsMu.Unlock()
+	if cb != nil && !isMetaStale {
+		cb(DeliveryEvent{
+			Delivered:          false,
+			ObservedAt:         observedAt,
+			At:                 now,
+			StatusCode:         status,
+			CredentialsRefused: credRefused,
+			Stats:              stats,
+		})
+	}
+}
+
+func (p *Poster) recordDeliverySuccess(observedAt, at time.Time, isMetaStale bool) {
+	p.statsMu.Lock()
+	p.lastDeliveredAt = at
+	p.consecutiveFailures = 0
+	p.lastFailureStatus = 0
+	stats := p.statsLocked()
+	cb := p.onDelivery
+	p.statsMu.Unlock()
+	if cb != nil && !isMetaStale {
+		cb(DeliveryEvent{
+			Delivered:  true,
+			ObservedAt: observedAt,
+			At:         at,
+			Stats:      stats,
+		})
+	}
+}
+
+func isActivityCaptureStaleEvent(ev agent.Event) bool {
+	sys, ok := ev.(agent.SystemEvent)
+	return ok && sys.Subtype == ActivityCaptureStaleSubtype
 }
 
 // stopErr signals a non-retryable HTTP status (4xx other than 401).
@@ -567,8 +826,9 @@ type payload struct {
 	// "context" activity, next to its human-readable Content. Set only for
 	// markers that report one (the reasoning-effort record); omitted
 	// otherwise.
-	ContextKey   string `json:"contextKey,omitempty"`
-	ContextValue string `json:"contextValue,omitempty"`
+	ContextKey   string            `json:"contextKey,omitempty"`
+	ContextValue string            `json:"contextValue,omitempty"`
+	ContextData  map[string]string `json:"contextData,omitempty"`
 	// NoticeCode / NoticeData carry a notice's code and its allowed raw
 	// data, next to its text in Content. Set only for a notice whose code
 	// is on agent.WireNoticeKeys, with only the keys listed for it;
@@ -586,20 +846,20 @@ type payload struct {
 // 401 is treated as retryable specifically because the credential
 // provider may have a fresher token than our cached one — the next
 // attempt re-resolves credentials before sending.
-func (p *Poster) postActivity(ctx context.Context, body payload) error {
-	creds := p.cfg.credentials(ctx)
+func (p *Poster) postActivityDetailed(ctx context.Context, body payload) (status int, credRefused bool, err error) {
+	creds, credErr := p.cfg.credentialsWithErr(ctx)
 	wireBody := activityPayload{
 		WorkerID: creds.WorkerID,
 		Activity: body,
 	}
 	data, err := json.Marshal(wireBody)
 	if err != nil {
-		return fmt.Errorf("marshal: %w", err)
+		return 0, false, fmt.Errorf("marshal: %w", err)
 	}
 	url := p.cfg.BaseURL + "/api/sessions/" + p.cfg.SessionID + "/activity"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
 	if err != nil {
-		return fmt.Errorf("new request: %w", err)
+		return 0, false, fmt.Errorf("new request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if p.cfg.Traceparent != "" {
@@ -613,23 +873,23 @@ func (p *Poster) postActivity(ctx context.Context, body payload) error {
 	}
 	resp, err := p.cfg.client().Do(req)
 	if err != nil {
-		return fmt.Errorf("post: %w", err)
+		return 0, false, fmt.Errorf("post: %w", err)
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return nil
+		return resp.StatusCode, false, nil
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		// Retryable — the credential provider may have a fresher token.
-		return fmt.Errorf("activity post: 401 unauthorized")
+		return resp.StatusCode, credErr != nil, fmt.Errorf("activity post: 401 unauthorized")
 	}
 	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-		return stopErr{
+		return resp.StatusCode, credErr != nil && resp.StatusCode == http.StatusForbidden, stopErr{
 			status: resp.StatusCode,
 			err:    fmt.Errorf("activity post: status %d", resp.StatusCode),
 		}
 	}
-	return fmt.Errorf("activity post: status %d", resp.StatusCode)
+	return resp.StatusCode, false, fmt.Errorf("activity post: status %d", resp.StatusCode)
 }
 
 // maybePostRunning fires a one-shot POST /api/sessions/<id>/status with
@@ -886,6 +1146,14 @@ func mapEvent(ev agent.Event, ts time.Time, providerName string, durationMs int6
 			out.Content = NarrationNudgeContent
 			out.ContextKey = NarrationNudgeContextKey
 			out.ContextValue = NarrationNudgeContextValue
+			return out, true
+		case ActivityCaptureStaleSubtype:
+			reason := CanonicalCaptureReason(e.Message)
+			out.Type = "context"
+			out.Content = CaptureStaleContent(reason)
+			out.ContextKey = ActivityCaptureContextKey
+			out.ContextValue = ActivityCaptureStaleValue
+			out.ContextData = map[string]string{"reason": reason}
 			return out, true
 		}
 		// Every other subtype (including interactive start/end, turn_started,

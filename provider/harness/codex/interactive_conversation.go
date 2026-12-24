@@ -94,6 +94,13 @@ const (
 	// orphaned start (a harness that restarts mid-call, completions that
 	// lag) holds its entry for the session's life.
 	interactiveConversationMaxPendingAgeSweeps = 300
+
+	// interactiveConversationDegradeThreshold is the number of consecutive
+	// sweeps with IO failures on a previously-existing resolved rollout
+	// path before the tailer reports transcript_unreadable. Requiring two
+	// consecutive failures avoids false positives on transient atomic
+	// replace races while still surfacing real outages within seconds.
+	interactiveConversationDegradeThreshold = 2
 )
 
 // interactiveConversationTailer tracks the per-file read offsets, the
@@ -109,6 +116,15 @@ type interactiveConversationTailer struct {
 	// quiet: unknown identity reads as absent, never scanned.
 	resolve func() string
 	files   map[string]*interactiveConversationFile
+	// knownPaths records rollout paths that have previously existed and
+	// been opened successfully, so repeated IO errors (or disappearance) on
+	// an established rollout surface as transcript_unreadable while a
+	// fresh session whose rollout has not appeared yet stays quiet.
+	knownPaths map[string]struct{}
+	// consecutiveIOErrors counts back-to-back sweeps where an established
+	// rollout could not be read; degraded latches once the threshold trips.
+	consecutiveIOErrors int
+	degraded            bool
 	// seen holds every delivered record identity (assistant text key,
 	// exec/mcp/file-change result id, turn id, or usage key), so a
 	// re-read never double-emits.
@@ -152,10 +168,17 @@ func newInteractiveConversationTailer(home string, resolve func() string) *inter
 		home:                 home,
 		resolve:              resolve,
 		files:                make(map[string]*interactiveConversationFile),
+		knownPaths:           make(map[string]struct{}),
 		seen:                 make(map[string]struct{}),
 		pending:              make(map[string]pendingConversationCall),
 		pendingExecByCommand: make(map[string][]string),
 	}
+}
+
+// Degraded reports whether the conversation tailer is currently observing
+// repeated IO errors on a previously-existing rollout path.
+func (t *interactiveConversationTailer) Degraded() bool {
+	return t != nil && t.degraded
 }
 
 // run polls until sessionDone closes, emitting newly mapped conversation
@@ -212,28 +235,79 @@ func (t *interactiveConversationTailer) sweepCapped() (events []agentEvent, more
 	t.evictStalePending()
 	paths := t.sessionRollouts()
 	if len(paths) == 0 {
+		if len(t.knownPaths) > 0 {
+			if ev, ok := t.recordIOFailure(); ok {
+				return []agentEvent{ev}, false
+			}
+		}
 		return nil, false
 	}
 	lines := 0
+	hadSuccess := false
+	hadKnownFailure := false
+	var collected []agentEvent
 	for i, path := range newestRolloutsFirst(paths) {
 		if i >= interactiveConversationMaxFilesPerSweep {
-			return events, true
+			more = true
+			break
 		}
 		st := t.files[path]
 		if st == nil {
 			st = &interactiveConversationFile{}
 			t.files[path] = st
 		}
-		fileEvents, pending := t.tail(path, st, &lines, len(events))
-		events = append(events, fileEvents...)
-		if pending {
-			return events, true
+		fileEvents, pending, ioErr := t.tail(path, st, &lines, len(collected))
+		if ioErr != nil {
+			if _, known := t.knownPaths[path]; known {
+				hadKnownFailure = true
+			}
+			continue
 		}
-		if len(events) >= interactiveConversationMaxEventsPerSweep {
-			return events, true
+		if t.knownPaths != nil {
+			t.knownPaths[path] = struct{}{}
+		}
+		hadSuccess = true
+		collected = append(collected, fileEvents...)
+		if pending {
+			more = true
+			break
+		}
+		if len(collected) >= interactiveConversationMaxEventsPerSweep {
+			more = true
+			break
 		}
 	}
-	return events, false
+	if hadSuccess {
+		if ev, ok := t.recordIOSuccess(); ok {
+			events = append(events, ev)
+		}
+		events = append(events, collected...)
+		return events, more
+	}
+	if hadKnownFailure {
+		if ev, ok := t.recordIOFailure(); ok {
+			events = append(events, ev)
+		}
+	}
+	return events, more
+}
+
+func (t *interactiveConversationTailer) recordIOFailure() (agentEvent, bool) {
+	t.consecutiveIOErrors++
+	if t.consecutiveIOErrors >= interactiveConversationDegradeThreshold && !t.degraded {
+		t.degraded = true
+		return agent.CaptureHealthEvent(agent.CaptureHealthTranscriptUnreadable), true
+	}
+	return nil, false
+}
+
+func (t *interactiveConversationTailer) recordIOSuccess() (agentEvent, bool) {
+	t.consecutiveIOErrors = 0
+	if t.degraded {
+		t.degraded = false
+		return agent.CaptureHealthEvent(agent.CaptureHealthOK), true
+	}
+	return nil, false
 }
 
 // evictStalePending drops staged tool starts older than
@@ -334,15 +408,15 @@ func newestRolloutsFirst(paths []string) []string {
 // restarts from zero against the same dedupe set. Malformed lines are
 // skipped without moving the pairing state. Best-effort: any IO failure
 // consumes nothing.
-func (t *interactiveConversationTailer) tail(path string, st *interactiveConversationFile, lines *int, taken int) ([]agentEvent, bool) {
+func (t *interactiveConversationTailer) tail(path string, st *interactiveConversationFile, lines *int, taken int) ([]agentEvent, bool, error) {
 	f, err := openRolloutFile(path)
 	if err != nil {
-		return nil, false
+		return nil, false, err
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, false
+		return nil, false, err
 	}
 	if info.Size() < st.offset {
 		// The file shrank (rotation/rewrite): restart from zero. The
@@ -351,10 +425,10 @@ func (t *interactiveConversationTailer) tail(path string, st *interactiveConvers
 		st.offset = 0
 	}
 	if info.Size() == st.offset {
-		return nil, false
+		return nil, false, nil
 	}
 	if _, err := f.Seek(st.offset, io.SeekStart); err != nil {
-		return nil, false
+		return nil, false, err
 	}
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
@@ -367,7 +441,7 @@ func (t *interactiveConversationTailer) tail(path string, st *interactiveConvers
 		}
 		if *lines >= interactiveConversationMaxLinesPerSweep ||
 			taken+len(events) >= interactiveConversationMaxEventsPerSweep {
-			return events, true
+			return events, true, nil
 		}
 		*lines++
 		events = append(events, t.mapLine(raw)...)
@@ -390,11 +464,13 @@ func (t *interactiveConversationTailer) tail(path string, st *interactiveConvers
 			// Follower lines past the skipped record are still unread:
 			// report pending so the flush loop sweeps again.
 			if end, statErr := f.Stat(); statErr == nil && end.Size() > st.offset {
-				return events, true
+				return events, true, nil
 			}
+		} else {
+			return events, false, err
 		}
 	}
-	return events, false
+	return events, false, nil
 }
 
 // bytesTrimSpace reports whether raw holds only whitespace, without

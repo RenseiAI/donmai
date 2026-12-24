@@ -36,16 +36,27 @@ type StatsResponse struct {
 	Timestamp         string  `json:"timestamp"`
 }
 
+// SessionActivityCapture describes the session's activity-capture health
+// reported by interactive runners.
+type SessionActivityCapture struct {
+	State  string `json:"state"`
+	Since  string `json:"since,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
 // SessionResponse matches a single session in GET /api/public/sessions.
 type SessionResponse struct {
-	ID         string        `json:"id"`
-	Identifier string        `json:"identifier"`
-	Status     SessionStatus `json:"status"`
-	WorkType   string        `json:"workType"`
-	StartedAt  string        `json:"startedAt"`
-	Duration   int           `json:"duration"`
-	CostUsd    *float64      `json:"costUsd,omitempty"`
-	Provider   *string       `json:"provider,omitempty"`
+	ID              string                  `json:"id"`
+	Identifier      string                  `json:"identifier"`
+	Status          SessionStatus           `json:"status"`
+	WorkType        string                  `json:"workType"`
+	StartedAt       string                  `json:"startedAt"`
+	Duration        int                     `json:"duration"`
+	CostUsd         *float64                `json:"costUsd,omitempty"`
+	Provider        *string                 `json:"provider,omitempty"`
+	LastActivityAt  string                  `json:"lastActivityAt,omitempty"`
+	ActivityCapture *SessionActivityCapture `json:"activityCapture,omitempty"`
+	InputState      string                  `json:"inputState,omitempty"`
 }
 
 // SessionsListResponse matches GET /api/public/sessions.
@@ -65,25 +76,28 @@ type SessionTimeline struct {
 
 // SessionDetail is the inner session object in the detail response.
 type SessionDetail struct {
-	ID             string               `json:"id"`
-	Identifier     string               `json:"identifier"`
-	Status         SessionStatus        `json:"status"`
-	WorkType       string               `json:"workType"`
-	StartedAt      string               `json:"startedAt"`
-	Duration       int                  `json:"duration"`
-	Timeline       SessionTimeline      `json:"timeline"`
-	Provider       *string              `json:"provider,omitempty"`
-	Branch         *string              `json:"branch,omitempty"`
-	IssueTitle     *string              `json:"issueTitle,omitempty"`
-	ParkReason     *string              `json:"parkReason,omitempty"`
-	CostUsd        *float64             `json:"costUsd,omitempty"`
-	InputTokens    *int                 `json:"inputTokens,omitempty"`
-	OutputTokens   *int                 `json:"outputTokens,omitempty"`
-	TerminalReason *TerminalReason      `json:"terminalReason,omitempty"`
-	BudgetBreach   *SessionBudgetBreach `json:"budgetBreach,omitempty"`
-	PullRequestURL *string              `json:"pullRequestUrl,omitempty"`
-	PullRequest    *SessionPullRequest  `json:"pullRequest,omitempty"`
-	Summary        *string              `json:"summary,omitempty"`
+	ID              string                  `json:"id"`
+	Identifier      string                  `json:"identifier"`
+	Status          SessionStatus           `json:"status"`
+	WorkType        string                  `json:"workType"`
+	StartedAt       string                  `json:"startedAt"`
+	Duration        int                     `json:"duration"`
+	Timeline        SessionTimeline         `json:"timeline"`
+	Provider        *string                 `json:"provider,omitempty"`
+	Branch          *string                 `json:"branch,omitempty"`
+	IssueTitle      *string                 `json:"issueTitle,omitempty"`
+	ParkReason      *string                 `json:"parkReason,omitempty"`
+	CostUsd         *float64                `json:"costUsd,omitempty"`
+	InputTokens     *int                    `json:"inputTokens,omitempty"`
+	OutputTokens    *int                    `json:"outputTokens,omitempty"`
+	TerminalReason  *TerminalReason         `json:"terminalReason,omitempty"`
+	BudgetBreach    *SessionBudgetBreach    `json:"budgetBreach,omitempty"`
+	PullRequestURL  *string                 `json:"pullRequestUrl,omitempty"`
+	PullRequest     *SessionPullRequest     `json:"pullRequest,omitempty"`
+	Summary         *string                 `json:"summary,omitempty"`
+	LastActivityAt  string                  `json:"lastActivityAt,omitempty"`
+	ActivityCapture *SessionActivityCapture `json:"activityCapture,omitempty"`
+	InputState      string                  `json:"inputState,omitempty"`
 }
 
 // TerminalReason is the structured terminal failure reason carried on a

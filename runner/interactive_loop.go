@@ -18,9 +18,63 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachclient"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/runtime/activity"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 	"github.com/RenseiAI/donmai/runtime/state"
 )
+
+// interactiveLivenessPulser is the optional slice of *heartbeat.Pulser that
+// carries interactive capture-health and input-state liveness on lock-refresh
+// heartbeats. Optional so existing test fakes implementing interactivePulser
+// stay untouched.
+type interactiveLivenessPulser interface {
+	SetLivenessProvider(func() heartbeat.LivenessSnapshot)
+}
+
+// deliveryObservableSink is the optional slice of *activity.Poster that
+// reports per-event delivery outcomes to the capture-health tracker.
+type deliveryObservableSink interface {
+	SetOnDelivery(func(activity.DeliveryEvent))
+	Stats() activity.DeliveryStats
+}
+
+// ptyOutputSeqSource is the optional slice of *ptyhost.Session that exposes
+// the latest PTY output frame sequence for liveness observation.
+type ptyOutputSeqSource interface {
+	LastOutputSeq() attachwire.HostSeq
+}
+
+func unwrapDeliveryObservable(sink activitySink) deliveryObservableSink {
+	for sink != nil {
+		if obs, ok := sink.(deliveryObservableSink); ok {
+			return obs
+		}
+		if es, ok := sink.(*executionEventSink); ok {
+			sink = es.primary
+			continue
+		}
+		return nil
+	}
+	return nil
+}
+
+func toHeartbeatLiveness(s activity.CaptureSnapshot) heartbeat.LivenessSnapshot {
+	out := heartbeat.LivenessSnapshot{
+		InputState: s.InputState,
+	}
+	if !s.LastObservedAt.IsZero() {
+		out.LastActivityAt = s.LastObservedAt.UTC().Format(time.RFC3339)
+	}
+	cs := &heartbeat.CaptureState{
+		State:  s.State,
+		Reason: s.Reason,
+	}
+	if !s.Since.IsZero() {
+		cs.Since = s.Since.UTC().Format(time.RFC3339)
+	}
+	out.ActivityCapture = cs
+	return out
+}
 
 // Relay-attach env var names. Deliberately generic + brand-neutral so any
 // relay provisioner (the local daemon, an e2b sandbox metadata endpoint, …)
@@ -467,6 +521,40 @@ func (r *Runner) dispatchInteractive(
 	if chatNow == nil {
 		chatNow = time.Now
 	}
+
+	// Per-session capture-health and input-state tracker: fed by harness
+	// observations (relay lifecycle moments, rollout/transcript events, PTY
+	// output), harness capture-health events, and poster delivery outcomes.
+	// Published on interactive lock-refresh heartbeats independently of the
+	// activity poster so delivery outages remain visible.
+	deliveryObs := unwrapDeliveryObservable(sink)
+	captureTracker := activity.NewCaptureTracker(activity.CaptureTrackerConfig{
+		Now:             chatNow,
+		RequireDelivery: deliveryObs != nil,
+	})
+	staleMarkerCh := make(chan string, 4)
+	if deliveryObs != nil {
+		deliveryObs.SetOnDelivery(func(ev activity.DeliveryEvent) {
+			if tr := captureTracker.ObserveDelivery(ev); tr.EnteredStale {
+				select {
+				case staleMarkerCh <- tr.Reason:
+				default:
+				}
+			}
+		})
+		defer deliveryObs.SetOnDelivery(nil)
+	}
+	if lp, ok := pulser.(interactiveLivenessPulser); ok && lp != nil {
+		lp.SetLivenessProvider(func() heartbeat.LivenessSnapshot {
+			return toHeartbeatLiveness(captureTracker.Snapshot())
+		})
+		defer lp.SetLivenessProvider(nil)
+	}
+	ptyOutputSeq, _ := isess.(ptyOutputSeqSource)
+	var lastPTYSeq attachwire.HostSeq
+	if ptyOutputSeq != nil {
+		lastPTYSeq = ptyOutputSeq.LastOutputSeq()
+	}
 	chatReporter := newChatReadinessReporter(func(ctx context.Context, wire *afclient.SessionChatReadiness) error {
 		if r.poster == nil {
 			return nil
@@ -578,7 +666,17 @@ func (r *Runner) dispatchInteractive(
 			continue
 
 		case <-chatSampleTicker.C:
+			if ptyOutputSeq != nil {
+				if seq := ptyOutputSeq.LastOutputSeq(); seq > lastPTYSeq {
+					lastPTYSeq = seq
+					captureTracker.ObservePTYOutput(chatNow())
+				}
+			}
 			chatReporter.maybeReport(chatCtx, notices.readiness(isess, noticeChannel))
+			continue
+
+		case staleReason := <-staleMarkerCh:
+			r.postInteractiveEvent(interactiveCtx, worktreePath, sink, activity.CaptureStaleEvent(staleReason))
 			continue
 
 		case <-isess.Done():
@@ -643,6 +741,15 @@ func (r *Runner) dispatchInteractive(
 			// may consume it before the exit drain runs.
 			if result, terminal := event.(agent.ResultEvent); terminal && result.Cost != nil {
 				res.Cost = result.Cost
+			}
+			if sys, isSys := event.(agent.SystemEvent); isSys && sys.Subtype == agent.SystemSubtypeCaptureHealth {
+				if tr := captureTracker.ObserveCaptureHealth(sys.Message, chatNow()); tr.EnteredStale {
+					r.postInteractiveEvent(interactiveCtx, worktreePath, sink, activity.CaptureStaleEvent(tr.Reason))
+				}
+				continue
+			}
+			if activity.IsCaptureObservation(event) {
+				captureTracker.ObserveEvent(event, chatNow())
 			}
 			r.forwardInteractiveHandleEvent(interactiveCtx, worktreePath, sink, event, usage)
 

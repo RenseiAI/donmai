@@ -156,23 +156,114 @@ func filterSessionsBySandbox(sessions []afclient.SessionResponse, providerID str
 }
 
 // writeSessionTable renders a tab-aligned session table to w with the
-// columns: SESSION ID, IDENTIFIER, STATUS, DURATION, WORK TYPE.
+// columns: SESSION ID, IDENTIFIER, STATUS, DURATION, WORK TYPE. When any
+// session carries interactive activity-liveness fields (inputState,
+// activityCapture, or lastActivityAt), an ACTIVITY column is appended;
+// when all sessions omit them, the output stays byte-identical.
 func writeSessionTable(w io.Writer, sessions []afclient.SessionResponse) error {
+	return writeSessionTableAt(w, sessions, time.Now())
+}
+
+func writeSessionTableAt(w io.Writer, sessions []afclient.SessionResponse, now time.Time) error {
+	showActivity := hasActivityLiveness(sessions)
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "SESSION ID\tIDENTIFIER\tSTATUS\tDURATION\tWORK TYPE"); err != nil {
-		return fmt.Errorf("write header: %w", err)
-	}
-	for _, s := range sessions {
-		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
-			s.ID, s.Identifier, string(s.Status), formatDuration(s.Duration), s.WorkType,
-		); err != nil {
-			return fmt.Errorf("write row: %w", err)
+	if showActivity {
+		if _, err := fmt.Fprintln(tw, "SESSION ID\tIDENTIFIER\tSTATUS\tDURATION\tWORK TYPE\tACTIVITY"); err != nil {
+			return fmt.Errorf("write header: %w", err)
+		}
+		for _, s := range sessions {
+			if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+				s.ID, s.Identifier, string(s.Status), formatDuration(s.Duration), s.WorkType, formatSessionActivity(s, now),
+			); err != nil {
+				return fmt.Errorf("write row: %w", err)
+			}
+		}
+	} else {
+		if _, err := fmt.Fprintln(tw, "SESSION ID\tIDENTIFIER\tSTATUS\tDURATION\tWORK TYPE"); err != nil {
+			return fmt.Errorf("write header: %w", err)
+		}
+		for _, s := range sessions {
+			if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+				s.ID, s.Identifier, string(s.Status), formatDuration(s.Duration), s.WorkType,
+			); err != nil {
+				return fmt.Errorf("write row: %w", err)
+			}
 		}
 	}
 	if err := tw.Flush(); err != nil {
 		return fmt.Errorf("flush table: %w", err)
 	}
 	return nil
+}
+
+func hasActivityLiveness(sessions []afclient.SessionResponse) bool {
+	for _, s := range sessions {
+		if s.InputState != "" || s.ActivityCapture != nil || s.LastActivityAt != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func formatSessionActivity(s afclient.SessionResponse, now time.Time) string {
+	if s.ActivityCapture != nil && s.ActivityCapture.State == "stale" {
+		ageStr := ""
+		if s.ActivityCapture.Since != "" {
+			if since, err := time.Parse(time.RFC3339Nano, s.ActivityCapture.Since); err == nil {
+				age := now.Sub(since)
+				if age < 0 {
+					age = 0
+				}
+				ageStr = formatCompactAge(age)
+			}
+		}
+		reason := s.ActivityCapture.Reason
+		switch {
+		case ageStr != "" && reason != "":
+			return fmt.Sprintf("stale %s (%s)", ageStr, reason)
+		case ageStr != "":
+			return fmt.Sprintf("stale %s", ageStr)
+		case reason != "":
+			return fmt.Sprintf("stale (%s)", reason)
+		default:
+			return "stale"
+		}
+	}
+	switch s.InputState {
+	case "working":
+		return "working"
+	case "awaiting_input":
+		return "waiting for input"
+	case "awaiting_approval":
+		return "waiting for approval"
+	case "unknown":
+		return "unknown"
+	case "":
+		if s.ActivityCapture != nil && s.ActivityCapture.State != "" {
+			return s.ActivityCapture.State
+		}
+		return "-"
+	default:
+		return s.InputState
+	}
+}
+
+func formatCompactAge(d time.Duration) string {
+	if d <= 0 {
+		return "0s"
+	}
+	if d >= time.Hour {
+		h := int(d / time.Hour)
+		m := int((d % time.Hour) / time.Minute)
+		if m > 0 {
+			return fmt.Sprintf("%dh%dm", h, m)
+		}
+		return fmt.Sprintf("%dh", h)
+	}
+	if d >= time.Minute {
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	}
+	return fmt.Sprintf("%ds", int(d/time.Second))
 }
 
 // formatDuration renders a duration in seconds as a compact h/m/s string.

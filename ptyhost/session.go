@@ -85,6 +85,11 @@ type Session struct {
 	// Written only from onOutput, immediately after the VT is fed.
 	altActive atomic.Bool
 
+	// lastOutputSeq records the host sequence of the most recent PTY output
+	// frame published by onOutput. Lock-free so liveness observers can poll
+	// for live terminal output without acquiring s.mu.
+	lastOutputSeq atomic.Uint64
+
 	// sequenceBarrier is the selected-v3 adoption output barrier. Every path
 	// that allocates a positive host sequence takes the read side. A replacement
 	// controller takes the write side before sampling Hello.LastSeq and either
@@ -241,6 +246,7 @@ func (s *Session) onOutput(data []byte) {
 		}
 		f := s.allocFrameLocked(attachwire.TypeOutput, attachwire.EncodeOutput(chunk))
 		s.publishLocked(f)
+		s.lastOutputSeq.Store(uint64(f.Seq))
 		s.rec.output(f.RelTime, chunk)
 		data = data[len(chunk):]
 	}
@@ -844,6 +850,12 @@ func (s *Session) FirstBufferedSeq() attachwire.HostSeq {
 // because nothing is draining it" as a FACT rather than inferring it from a
 // silence that looks identical to an idle terminal.
 func (s *Session) OutputFlowState() OutputFlowState { return s.flow.state() }
+
+// LastOutputSeq returns the host sequence of the most recent PTY output frame
+// emitted by the child, or 0 before any output has been observed.
+func (s *Session) LastOutputSeq() attachwire.HostSeq {
+	return attachwire.HostSeq(s.lastOutputSeq.Load())
+}
 
 // Done is closed after the child has exited AND the master has been drained to
 // EOF with every pending Output emitted (§12.2).

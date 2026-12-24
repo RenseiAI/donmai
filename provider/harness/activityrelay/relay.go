@@ -79,12 +79,40 @@ const (
 	relayScriptTimeoutSeconds = 10
 )
 
+// Health describes the outcome of verifying and (if needed) healing a Relay.
+type Health string
+
+const (
+	// HealthOK means the relay directory and script are present and match
+	// expected content with no recreation needed.
+	HealthOK Health = "ok"
+	// HealthHealed means the relay directory or script was missing or
+	// altered and was recreated or rewritten on this tick.
+	HealthHealed Health = "healed"
+	// HealthMissing means the relay directory or script could not be
+	// recreated on this tick due to a transient or filesystem error.
+	HealthMissing Health = "missing"
+	// HealthUnrecoverable means the relay path is occupied by a symlink, a
+	// non-directory, or an entry not owned by the current user, so the relay
+	// refuses to follow or overwrite it.
+	HealthUnrecoverable Health = "unrecoverable"
+)
+
+// HealResult summarizes one Relay.Heal attempt.
+type HealResult struct {
+	Health Health
+	Err    error
+}
+
 // Relay owns one session's hook-telemetry drop: the relay script plus the
 // JSONL file the hooks append to. The directory is private to the session
 // (a temp dir, never the worktree) so the agent can neither read its own
 // telemetry nor commit the hook definition by accident.
 type Relay struct {
 	dir string
+	// ownerCheck overrides ownedByCurrentUserOS in unit tests so foreign
+	// ownership can be exercised without elevated privileges.
+	ownerCheck func(os.FileInfo) bool
 }
 
 // New creates the relay directory and writes the relay script into it.
@@ -117,8 +145,165 @@ func TimeoutSeconds() int { return relayScriptTimeoutSeconds }
 
 func (r *Relay) path(name string) string { return filepath.Join(r.dir, name) }
 
-// Close removes the relay directory. Idempotent.
+func (r *Relay) isOwnedByCurrentUser(info os.FileInfo) bool {
+	if r != nil && r.ownerCheck != nil {
+		return r.ownerCheck(info)
+	}
+	return ownedByCurrentUserOS(info)
+}
+
+// Heal verifies that the relay directory and script exist at the exact
+// original paths and that the script content matches scriptSource(EventsPath()).
+// If either is missing or differs, it performs at most one recreate/rewrite
+// attempt. It never follows a symlink planted at the relay or script path and
+// refuses if the path exists but is not a directory owned by the current user.
+func (r *Relay) Heal() HealResult {
+	if r == nil || r.dir == "" {
+		return HealResult{Health: HealthUnrecoverable, Err: errors.New("activity relay: relay directory is empty")}
+	}
+	healed := false
+	dirInfo, err := os.Lstat(r.dir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if mkErr := os.Mkdir(r.dir, 0o700); mkErr != nil {
+			if errors.Is(mkErr, os.ErrExist) {
+				if existing, lstatErr := os.Lstat(r.dir); lstatErr == nil {
+					if res, ok := r.validateDirInfo(existing); !ok {
+						return res
+					}
+				}
+			}
+			return HealResult{Health: HealthMissing, Err: fmt.Errorf("activity relay: recreate dir: %w", mkErr)}
+		}
+		dirInfo, err = os.Lstat(r.dir)
+		if err != nil {
+			return HealResult{Health: HealthMissing, Err: fmt.Errorf("activity relay: verify recreated dir: %w", err)}
+		}
+		if res, ok := r.validateDirInfo(dirInfo); !ok {
+			return res
+		}
+		healed = true
+	case err != nil:
+		return HealResult{Health: HealthUnrecoverable, Err: fmt.Errorf("activity relay: stat dir: %w", err)}
+	default:
+		if res, ok := r.validateDirInfo(dirInfo); !ok {
+			return res
+		}
+		if dirInfo.Mode().Perm() != 0o700 {
+			if chErr := os.Chmod(r.dir, 0o700); chErr != nil { //nolint:gosec // relay directory requires owner-only 0700 permissions for traversal
+				return HealResult{Health: HealthMissing, Err: fmt.Errorf("activity relay: chmod dir: %w", chErr)}
+			}
+			healed = true
+		}
+	}
+
+	wantScript := scriptSource(r.EventsPath())
+	scriptPath := r.ScriptPath()
+	needWrite := false
+	scriptInfo, err := os.Lstat(scriptPath)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		needWrite = true
+	case err != nil:
+		return HealResult{Health: HealthUnrecoverable, Err: fmt.Errorf("activity relay: stat script: %w", err)}
+	default:
+		if scriptInfo.Mode()&os.ModeSymlink != 0 {
+			return HealResult{Health: HealthUnrecoverable, Err: errors.New("activity relay: script path is a symlink")}
+		}
+		if !scriptInfo.Mode().IsRegular() {
+			return HealResult{Health: HealthUnrecoverable, Err: errors.New("activity relay: script path is not a regular file")}
+		}
+		if !r.isOwnedByCurrentUser(scriptInfo) {
+			return HealResult{Health: HealthUnrecoverable, Err: errors.New("activity relay: script is not owned by current user")}
+		}
+		got, readErr := os.ReadFile(scriptPath) //nolint:gosec // scriptPath is inside the verified session-owned relay dir
+		if readErr != nil || string(got) != wantScript || scriptInfo.Mode().Perm() != 0o700 {
+			needWrite = true
+		}
+	}
+
+	if needWrite {
+		if writeErr := r.writeScriptAtomically(wantScript); writeErr != nil {
+			return HealResult{Health: HealthMissing, Err: fmt.Errorf("activity relay: write script: %w", writeErr)}
+		}
+		healed = true
+	}
+
+	if healed {
+		return HealResult{Health: HealthHealed}
+	}
+	return HealResult{Health: HealthOK}
+}
+
+func (r *Relay) validateDirInfo(info os.FileInfo) (HealResult, bool) {
+	if info.Mode()&os.ModeSymlink != 0 {
+		return HealResult{Health: HealthUnrecoverable, Err: errors.New("activity relay: dir path is a symlink")}, false
+	}
+	if !info.IsDir() {
+		return HealResult{Health: HealthUnrecoverable, Err: errors.New("activity relay: dir path is not a directory")}, false
+	}
+	if !r.isOwnedByCurrentUser(info) {
+		return HealResult{Health: HealthUnrecoverable, Err: errors.New("activity relay: dir is not owned by current user")}, false
+	}
+	return HealResult{}, true
+}
+
+func (r *Relay) writeScriptAtomically(content string) error {
+	// Re-check dir immediately before writing so a concurrent swap to a
+	// symlink is not followed.
+	dirInfo, err := os.Lstat(r.dir)
+	if err != nil {
+		return fmt.Errorf("stat dir before write: %w", err)
+	}
+	if res, ok := r.validateDirInfo(dirInfo); !ok {
+		return res.Err
+	}
+	tmp, err := os.CreateTemp(r.dir, ".activity-relay-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp script: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o700); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp script: %w", err)
+	}
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp script: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp script: %w", err)
+	}
+	if err := os.Rename(tmpPath, r.ScriptPath()); err != nil {
+		return fmt.Errorf("rename script: %w", err)
+	}
+	cleanupTmp = false
+	return nil
+}
+
+// Close removes the relay directory. Idempotent. Refuses to remove a path
+// that is no longer a directory owned by the current user (for example, a
+// planted symlink or foreign-owned entry).
 func (r *Relay) Close() error {
+	if r == nil || r.dir == "" {
+		return nil
+	}
+	info, err := os.Lstat(r.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("activity relay: stat dir for close: %w", err)
+	}
+	if res, ok := r.validateDirInfo(info); !ok {
+		return fmt.Errorf("activity relay: refuse close: %w", res.Err)
+	}
 	if err := os.RemoveAll(r.dir); err != nil {
 		return fmt.Errorf("activity relay: remove dir: %w", err)
 	}
@@ -217,15 +402,50 @@ type Tailer struct {
 // NewTailer returns a tailer for path, typically Relay.EventsPath().
 func NewTailer(path string) *Tailer { return &Tailer{path: path} }
 
+// Offset returns the tailer's current byte offset in the events file.
+func (t *Tailer) Offset() int64 { return t.offset }
+
+// ResetOffset resets the tailer's read offset to 0.
+func (t *Tailer) ResetOffset() { t.offset = 0 }
+
+// HealAndSweep verifies and heals relay (at most one recreate/rewrite attempt)
+// before sweeping events. A missing events.jsonl resets the tailer offset to 0.
+// When the relay is missing or unrecoverable, no sweep is attempted against the
+// compromised path.
+func (t *Tailer) HealAndSweep(relay *Relay, maxLines, maxEvents int) ([]agent.Event, HealResult) {
+	if relay == nil {
+		return t.Sweep(maxLines, maxEvents), HealResult{Health: HealthOK}
+	}
+	res := relay.Heal()
+	if res.Health == HealthUnrecoverable || res.Health == HealthMissing {
+		return nil, res
+	}
+	if _, err := os.Lstat(t.path); errors.Is(err, os.ErrNotExist) {
+		t.offset = 0
+	}
+	return t.Sweep(maxLines, maxEvents), res
+}
+
 // Sweep reads newly appended complete lines and maps each to the runner
 // event for its moment. A torn trailing line stays unread until the
 // writer completes it; the offset never advances past it. Caps bound one
 // sweep so a burst defers to later ticks rather than flooding the
 // consumer.
 func (t *Tailer) Sweep(maxLines, maxEvents int) []agent.Event {
+	linfo, lerr := os.Lstat(t.path)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			t.offset = 0
+		}
+		return nil
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return nil
+	}
 	f, err := os.Open(t.path) //nolint:gosec // path is the harness's own relay dir
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			t.offset = 0
 			return nil
 		}
 		return nil

@@ -1,13 +1,20 @@
 package claude
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/provider/harness/activityrelay"
+	"github.com/RenseiAI/donmai/provider/harness/ptycli"
 )
 
 // decodeSettingsHooks decodes the hooks map out of a --settings string,
@@ -269,6 +276,164 @@ func appendRelayLines(t *testing.T, path string, lines ...string) {
 	for _, line := range lines {
 		if _, err := f.WriteString(line + "\n"); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestWrapInteractiveHandle_HealsDeletedRelayMidSession(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("pty spawn tests are unix-only")
+	}
+	t.Parallel()
+	workdir := t.TempDir()
+	gate := filepath.Join(workdir, "gate")
+	spec := agent.Spec{
+		Cwd:         workdir,
+		Interactive: &agent.InteractiveSpec{Cols: 80, Rows: 24},
+	}
+	base, err := ptycli.SpawnWithOptions(
+		context.Background(),
+		"/bin/sh",
+		[]string{"-c", "while [ ! -e " + gate + " ]; do sleep 0.05; done"},
+		spec,
+		(&Provider{}).Manifest(),
+		ptycli.SpawnOptions{},
+	)
+	if err != nil {
+		t.Fatalf("ptycli.SpawnWithOptions: %v", err)
+	}
+	relay, err := activityrelay.New()
+	if err != nil {
+		_ = base.Stop(context.Background())
+		t.Fatalf("activityrelay.New: %v", err)
+	}
+	wrapped := wrapInteractiveHandle(base, nil, relay)
+	t.Cleanup(func() {
+		_ = os.WriteFile(gate, []byte("go"), 0o600)
+		_ = wrapped.Stop(context.Background())
+		for ev := range wrapped.Events() {
+			_ = ev
+		}
+		_ = relay.Close()
+	})
+
+	// Atomically move the relay directory out of the way so we never race
+	// with the background healer writing a script mid-RemoveAll.
+	movedDir := relay.Dir() + ".removed"
+	if err := os.Rename(relay.Dir(), movedDir); err != nil {
+		t.Fatalf("rename relay dir away: %v", err)
+	}
+	_ = os.RemoveAll(movedDir)
+
+	deadline := time.Now().Add(2*activityrelay.RelayPollInterval + 500*time.Millisecond)
+	healed := false
+	for time.Now().Before(deadline) {
+		if info, err := os.Lstat(relay.ScriptPath()); err == nil && info.Mode().IsRegular() {
+			healed = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !healed {
+		t.Fatalf("claude relay script %s was not recreated within 2*RelayPollInterval", relay.ScriptPath())
+	}
+
+	cmd := exec.Command("/bin/sh", relay.ScriptPath(), "user_prompt_submit") //nolint:gosec // test executes its own temp relay script
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("healed relay script failed: %v (out=%q)", err, out)
+	}
+
+	waitTimer := time.NewTimer(2*activityrelay.RelayPollInterval + 500*time.Millisecond)
+	defer waitTimer.Stop()
+	for {
+		select {
+		case ev, ok := <-wrapped.Events():
+			if !ok {
+				t.Fatal("events channel closed before lifecycle event arrived")
+			}
+			if sys, ok := ev.(agent.SystemEvent); ok && sys.Subtype == agent.SystemSubtypeHarnessLifecycle && sys.Message == agent.HarnessLifecycleUserPromptSubmit {
+				if wrapped.Handle != base {
+					t.Fatal("base PTY handle changed; expected no relaunch")
+				}
+				return
+			}
+		case <-waitTimer.C:
+			t.Fatal("timed out waiting for harness_lifecycle/user_prompt_submit after relay healing")
+		}
+	}
+}
+
+func TestWrapInteractiveHandle_SymlinkEmitsUnrecoverableHealth(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("pty spawn tests are unix-only")
+	}
+	t.Parallel()
+	workdir := t.TempDir()
+	gate := filepath.Join(workdir, "gate")
+	spec := agent.Spec{
+		Cwd:         workdir,
+		Interactive: &agent.InteractiveSpec{Cols: 80, Rows: 24},
+	}
+	base, err := ptycli.SpawnWithOptions(
+		context.Background(),
+		"/bin/sh",
+		[]string{"-c", "while [ ! -e " + gate + " ]; do sleep 0.05; done"},
+		spec,
+		(&Provider{}).Manifest(),
+		ptycli.SpawnOptions{},
+	)
+	if err != nil {
+		t.Fatalf("ptycli.SpawnWithOptions: %v", err)
+	}
+	relay, err := activityrelay.New()
+	if err != nil {
+		_ = base.Stop(context.Background())
+		t.Fatalf("activityrelay.New: %v", err)
+	}
+	target := t.TempDir()
+	wrapped := wrapInteractiveHandle(base, nil, relay)
+	t.Cleanup(func() {
+		_ = os.WriteFile(gate, []byte("go"), 0o600)
+		_ = wrapped.Stop(context.Background())
+		for ev := range wrapped.Events() {
+			_ = ev
+		}
+		_ = os.Remove(relay.Dir())
+	})
+
+	// Atomically swap the relay directory with a symlink (retrying once if
+	// a tick recreated the dir between Rename and Symlink).
+	for attempt := range 5 {
+		movedDir := fmt.Sprintf("%s.moved-%d", relay.Dir(), attempt)
+		if err := os.Rename(relay.Dir(), movedDir); err != nil && !os.IsNotExist(err) {
+			t.Fatalf("rename relay dir away: %v", err)
+		}
+		_ = os.RemoveAll(movedDir)
+		err := os.Symlink(target, relay.Dir())
+		if err == nil {
+			break
+		}
+		if !os.IsExist(err) || attempt == 4 {
+			t.Fatalf("symlink relay dir: %v", err)
+		}
+	}
+
+	waitTimer := time.NewTimer(2*activityrelay.RelayPollInterval + 500*time.Millisecond)
+	defer waitTimer.Stop()
+	for {
+		select {
+		case ev, ok := <-wrapped.Events():
+			if !ok {
+				t.Fatal("events channel closed before capture_health event arrived")
+			}
+			if sys, ok := ev.(agent.SystemEvent); ok && sys.Subtype == agent.SystemSubtypeCaptureHealth && sys.Message == agent.CaptureHealthRelayUnrecoverable {
+				if _, err := os.Stat(filepath.Join(target, "activity-relay.sh")); !os.IsNotExist(err) {
+					t.Fatalf("heal followed symlink into target: err=%v", err)
+				}
+				return
+			}
+		case <-waitTimer.C:
+			t.Fatal("timed out waiting for capture_health/relay_unrecoverable event")
 		}
 	}
 }
