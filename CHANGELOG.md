@@ -35,6 +35,9 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
   - A recalled memory block goes along with the next message and starts no turn of its own
   - `wake_inject` and the session's budget apply to such turns. The result counts them as `messageTurns`; the runner sets no limit for them
 - Do not end a session as lost when the server refuses a delivery report (HTTP 409), for example because the message has expired. The report is dropped, and the others are sent
+- Name the reason and the time when a Codex session ends because the account's quota is used up. The result's `upstreamError` now has HTTP status 429, the code `usageLimitExceeded`, and as `resetAt` the time at which the account can be used again. Before, there was only an error text
+- Give `upstreamError.resetAt` always as an RFC 3339 time in UTC. Some harnesses reported a unix timestamp in seconds or milliseconds; it is converted. A wait counts from the time of the error if its field says that it is in seconds. A value that cannot be read is left out
+- Start no turn for a waiting message after the model provider refused a request because of a quota, also when the refusal names no reset time. The session then ends as failed, and the sender hears that the message was not delivered
 
 ## v0.73.41 — 2026-12-24
 

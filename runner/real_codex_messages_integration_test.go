@@ -34,6 +34,16 @@ func TestIntegration_RealCodexMessagesChild(t *testing.T) {
 	if platform == "" {
 		t.Skip("runs only as a child of TestIntegration_RealCodexMessages")
 	}
+	res, err := runRealCodex(t, platform, os.Getenv(realCodexModel), os.Getenv(realCodexLedger))
+	if err != nil || res.Status != "completed" {
+		t.Fatalf("status = %q, failure = %q, error = %q, err = %v", res.Status, res.FailureMode, res.Error, err)
+	}
+	fmt.Printf("message turns: %d\n", res.MessageTurns)
+}
+
+// runRealCodex runs a session with an approved plan and the real Codex app-server.
+func runRealCodex(t *testing.T, platform, model, ledger string) (*Result, error) {
+	t.Helper()
 	l := newPreparedLaunch(t, agent.HarnessCodex, false)
 	provider, err := codex.New(codex.Options{CodexBin: os.Getenv("CODEX_BIN"), Cwd: t.TempDir()})
 	if err != nil {
@@ -45,19 +55,15 @@ func TestIntegration_RealCodexMessagesChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.h.runner.registry = registry
-	l.h.runner.messageLedgerDir = os.Getenv(realCodexLedger)
+	l.h.runner.messageLedgerDir = ledger
 	l.h.runner.hbInterval = 100 * time.Millisecond
 	l.work.PlatformURL = platform
 	endpoint := *l.work.ResolvedProfile.Endpoint
-	endpoint.BaseURL = os.Getenv(realCodexModel)
+	endpoint.BaseURL = model
 	endpoint.Env = map[string]string{"AI_GATEWAY_API_KEY": "test-key"}
 	l.work.ResolvedProfile.Endpoint = &endpoint
 	l.approve(t)
-	res, err := l.run(t)
-	if err != nil || res.Status != "completed" {
-		t.Fatalf("status = %q, failure = %q, error = %q, err = %v", res.Status, res.FailureMode, res.Error, err)
-	}
-	fmt.Printf("message turns: %d\n", res.MessageTurns)
+	return l.run(t)
 }
 
 // scriptedModel answers Codex's model requests. Only the model is scripted;
@@ -283,5 +289,46 @@ func TestIntegration_RealCodexMessages(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "message turns: 1") {
 		t.Errorf("the second run reported:\n%s", out)
+	}
+}
+
+// TestIntegration_RealCodexQuota: the model provider refuses the real Codex
+// because the account's quota is used up. The session's result names the time
+// from which the account can be used again.
+func TestIntegration_RealCodexQuota(t *testing.T) {
+	if os.Getenv("CODEX_BIN") == "" {
+		t.Skip("CODEX_BIN is not set")
+	}
+	scratch := t.TempDir()
+	t.Setenv("HOME", scratch)
+	t.Setenv("CODEX_HOME", "")
+	soon, later := time.Now().Add(time.Hour).Unix(), time.Now().Add(72*time.Hour).Unix()
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/responses") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		for name, value := range map[string]any{
+			"primary-used-percent": 100, "primary-window-minutes": 300, "primary-reset-at": soon,
+			"secondary-used-percent": 100, "secondary-window-minutes": 10080, "secondary-reset-at": later,
+		} {
+			w.Header().Set("X-Codex-"+name, fmt.Sprint(value))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+			"type": "usage_limit_reached", "message": "The usage limit has been reached", "plan_type": "pro", "resets_at": later,
+		}})
+	}))
+	t.Cleanup(model.Close)
+	platform := httptest.NewServer(withMCP(http.HandlerFunc(newMessageServer(t).serve)))
+	t.Cleanup(platform.Close)
+
+	res, _ := runRealCodex(t, platform.URL, model.URL+"/v1", t.TempDir())
+	if res.Status != "failed" || res.FailureMode != FailureProviderError || res.Upstream == nil {
+		t.Fatalf("status = %q, failure = %q, error = %q, upstream = %+v; want a refused session", res.Status, res.FailureMode, res.Error, res.Upstream)
+	}
+	if want := time.Unix(later, 0).UTC().Format(time.RFC3339); res.Upstream.HTTPStatus != 429 || res.Upstream.ResetAt != want {
+		t.Fatalf("upstream = %+v, want a 429 with the reset time %s", res.Upstream, want)
 	}
 }

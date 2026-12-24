@@ -336,6 +336,29 @@ func MergeRateLimits(previous, update *RateLimitSnapshot) *RateLimitSnapshot {
 	return &out
 }
 
+// usageLimitExceeded is the cause Codex gives when the account's quota is used up.
+const usageLimitExceeded = "usageLimitExceeded"
+
+// quotaResetAt returns when the account can be used again: the time at which the
+// last of its used-up windows resets. It is empty when no window is used up, or
+// when one of them names no time after now.
+func quotaResetAt(snapshot *RateLimitSnapshot, now time.Time) string {
+	if snapshot == nil {
+		return ""
+	}
+	var latest float64
+	for _, w := range []*RateLimitWindow{snapshot.Primary, snapshot.Secondary} {
+		if w == nil || w.UsedPercent < 100 {
+			continue
+		}
+		if w.ResetsAt == nil || *w.ResetsAt <= float64(now.Unix()) {
+			return ""
+		}
+		latest = max(latest, *w.ResetsAt)
+	}
+	return agent.ISOFromEpochSeconds(latest)
+}
+
 // RateLimitsFailureMessage renders a bounded, client-safe reason for a
 // failed quota read. The raw error is for the log; only the category
 // reaches the limits view.
