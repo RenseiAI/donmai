@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -97,6 +98,10 @@ func (h *setupHost) release() {
 	waitFor(h.t, readoptionGuard, "the shims to notice the release", func() bool {
 		return !slices.ContainsFunc(h.ids, func(id sessionshim.Identity) bool {
 			rec, err := registry.Get(id)
+			if errors.Is(err, fs.ErrNotExist) {
+				// With a short deadline it may have ended before this looks.
+				return false
+			}
 			return err != nil || rec.OrphanDeadlineUnixNano == 0
 		})
 	})

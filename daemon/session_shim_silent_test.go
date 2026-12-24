@@ -94,6 +94,13 @@ func TestASilentShimIsWaitedForBeforeAnythingIsPrepared(t *testing.T) {
 	const (
 		sessions = 3
 		commit   = 300 * time.Millisecond
+		// The silent shim starts its orphan deadline at its last answer, before the
+		// wait begins, and has to outlive the wait and the commits after it, also on
+		// a machine that stands still for a few seconds. The other sessions are asked
+		// again after a third of the deadline and get three seconds to answer, which
+		// has to fit into the wait.
+		neverAnswers     = 20 * time.Second
+		neverAnswersWait = 12 * time.Second
 	)
 	for _, test := range []struct {
 		name string
@@ -107,7 +114,7 @@ func TestASilentShimIsWaitedForBeforeAnythingIsPrepared(t *testing.T) {
 	}{
 		{name: "one that answers late", silent: 1, answers: true, limit: readoptionGuard, deadline: readoptionGuard},
 		{name: "several that answer late", silent: 2, answers: true, limit: readoptionGuard, deadline: readoptionGuard},
-		{name: "one that never answers", silent: 1, limit: setupDeadline * 3 / 4, deadline: setupDeadline},
+		{name: "one that never answers", silent: 1, limit: neverAnswersWait, deadline: neverAnswers},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -172,16 +179,25 @@ func TestASilentShimIsWaitedForBeforeAnythingIsPrepared(t *testing.T) {
 			}
 			if !test.answers {
 				atStart := s.heldWhenWaiting()
-				waitFor(t, readoptionGuard, "the other sessions to be renewed", func() bool {
-					held := s.heldUntil()
-					return !slices.ContainsFunc(h.ids[test.silent:], func(id sessionshim.Identity) bool {
-						return !held[id].After(atStart[id])
+				// A shim on a busy machine can take longer to answer than the daemon
+				// listens. It has started its deadline anew all the same, so a failed
+				// renewal counts as well.
+				renewed := func() bool {
+					s.daemon.shims.mu.RLock()
+					defer s.daemon.shims.mu.RUnlock()
+					return time.Now().Before(s.daemon.shims.silentWaitEnds) && !slices.ContainsFunc(h.ids[test.silent:], func(id sessionshim.Identity) bool {
+						hold := s.daemon.shims.pendingHolds[id]
+						return hold.failures == 0 && !hold.deadline.After(atStart[id])
 					})
+				}
+				seen := false
+				waitFor(t, readoptionGuard, "the end of the wait", func() bool {
+					seen = seen || renewed()
+					mu.Lock()
+					defer mu.Unlock()
+					return seen || !first.IsZero()
 				})
-				s.daemon.shims.mu.RLock()
-				ends := s.daemon.shims.silentWaitEnds
-				s.daemon.shims.mu.RUnlock()
-				if !time.Now().Before(ends) {
+				if !seen {
 					t.Error("the other sessions were not renewed while the daemon waited")
 				}
 			}
