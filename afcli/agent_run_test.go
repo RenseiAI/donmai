@@ -2005,7 +2005,7 @@ func TestRunAgentRun_HappyPath_StubProvider(t *testing.T) {
 	platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		platformHits++
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{}`))
+		_, _ = w.Write([]byte(`{"refreshed":true}`))
 	}))
 	defer platform.Close()
 

@@ -86,7 +86,7 @@ func TestRunAgentRunProtectedRuntimeMCPSelectorReachesChildValidation(t *testing
 	t.Cleanup(func() { buildRegistryForAgentRun = originalRegistryBuilder })
 	platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{}`))
+		_, _ = w.Write([]byte(`{"refreshed":true}`))
 	}))
 	t.Cleanup(platform.Close)
 
