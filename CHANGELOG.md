@@ -16,6 +16,7 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 - Wait up to 60 seconds instead of 10 for the policy extension of a Pi session while its process runs and has reported no error, and log a warning after 10 seconds. On a busy machine a healthy session could fail to start. An extension that fails still ends the start at once, and `pi.handshakeTimeoutSeconds` still sets another limit
 - Fix data races between the start of the daemon and the end of a session that it has just adopted: the spawner and the heartbeat were read while the start set them
 - Keep the account of the default Claude login when a check reads the usage but not the account, or fails altogether. The daemon published such usage without an account, so that a signed-in host looked as if it had no login, and logged nothing. Such a check now counts as unanswered: the last usage stays published with its account, the check is tried again after a minute, and the cause is logged
+- Give a Claude login one lasting account id. The id was a hash of the whole login status, which holds the expiry of the login and paths of the host, so that every new login and every other host looked like another account. It is now a hash of the organization and the address (`claude-v2-…`), and the `itemKey` of a Claude login starts with `v2:`. A login status without an organization or an address names no account, and a Claude login whose account is not known is not reported in the observations
 
 ## v0.73.41 — 2026-12-24
 

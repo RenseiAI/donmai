@@ -59,6 +59,7 @@ const (
 	causeStatusUnobserved = "the processes of the login status read could not be observed"
 	causeStatusFailed     = "the login status command failed"
 	causeStatusUnread     = "the login status could not be understood"
+	causeStatusNoAccount  = "the login status named no organization or no address"
 	causeStatusRefused    = "the login status names no usable login"
 )
 
