@@ -35,6 +35,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	spanruntime "github.com/RenseiAI/donmai/runtime/span"
 )
 
 // Batching contract constants (CONTRACT-FREEZE §4). The poster flushes
@@ -119,7 +121,11 @@ type Config struct {
 	CredentialProvider CredentialProvider
 
 	// Traceparent and Tracestate carry the optional dispatch W3C trace context.
-	// Empty values omit the corresponding request headers.
+	// Each field is emitted only when it passes validation
+	// (spanruntime.ValidTraceparent / spanruntime.ValidTracestate); a
+	// malformed or absent field is omitted while the batch still sends.
+	// Runner sanitizing covers the consumer boundary; poster validation
+	// covers direct embedders.
 	Traceparent string
 	Tracestate  string
 
@@ -457,6 +463,12 @@ func (p *Poster) SetTurn(turnID string) {
 //   - a stopErr on non-retryable 4xx (400/403/404/422)
 //   - a plain error on retryable conditions (network, 401-no-fresh-creds, 5xx)
 func (p *Poster) post(ctx context.Context, body requestBody) error {
+	client := p.cfg.client()
+	if client.Timeout <= 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultHTTPTimeout)
+		defer cancel()
+	}
 	raw, err := json.Marshal(body)
 	if err != nil {
 		// Marshal failure is non-retryable.
@@ -469,16 +481,16 @@ func (p *Poster) post(ctx context.Context, body requestBody) error {
 		return fmt.Errorf("build token-delta request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if p.cfg.Traceparent != "" {
+	if spanruntime.ValidTraceparent(p.cfg.Traceparent) {
 		req.Header.Set("traceparent", p.cfg.Traceparent)
 	}
-	if p.cfg.Tracestate != "" {
+	if spanruntime.ValidTracestate(p.cfg.Tracestate) {
 		req.Header.Set("tracestate", p.cfg.Tracestate)
 	}
 	if creds.AuthToken != "" {
 		req.Header.Set("Authorization", "Bearer "+creds.AuthToken)
 	}
-	res, err := p.cfg.client().Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("token-delta post: %w", err)
 	}

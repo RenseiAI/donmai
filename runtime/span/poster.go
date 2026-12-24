@@ -56,9 +56,11 @@ type PosterConfig struct {
 	AuthToken    string
 
 	// Traceparent and Tracestate carry the dispatch W3C trace context.
-	// They correlate the additive ingest request with the dispatch trace;
-	// the runner sanitizes both at the consumer boundary, so a poster only
-	// ever emits values that passed validation (absent stays absent).
+	// They correlate the additive ingest request with the dispatch trace.
+	// Post emits each field only when it passes validation
+	// (ValidTraceparent / ValidTracestate); a malformed or absent field is
+	// omitted while the batch still sends. Runner sanitizing covers the
+	// consumer boundary; poster validation covers direct embedders.
 	Traceparent string
 	Tracestate  string
 
@@ -369,23 +371,29 @@ func (p *Poster) deliver(ctx context.Context, spans []agent.Span) {
 }
 
 func (p *Poster) post(ctx context.Context, body []byte) error {
+	client := p.cfg.client()
+	if client.Timeout <= 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultHTTPTimeout)
+		defer cancel()
+	}
 	url := strings.TrimRight(p.cfg.BaseURL, "/") + p.cfg.endpointPath()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return permanentHTTPError{status: 0, err: fmt.Errorf("build span request: %w", err)}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if p.cfg.Traceparent != "" {
+	if ValidTraceparent(p.cfg.Traceparent) {
 		req.Header.Set("traceparent", p.cfg.Traceparent)
 	}
-	if p.cfg.Tracestate != "" {
+	if ValidTracestate(p.cfg.Tracestate) {
 		req.Header.Set("tracestate", p.cfg.Tracestate)
 	}
 	creds := p.cfg.credentials(ctx)
 	if creds.AuthToken != "" {
 		req.Header.Set("Authorization", "Bearer "+creds.AuthToken)
 	}
-	res, err := p.cfg.client().Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("span post: %w", err)
 	}
