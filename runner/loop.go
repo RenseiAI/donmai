@@ -795,10 +795,13 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// remote, so this fetches it and checks it out at the pinned commit;
 	// anything else fails the session rather than running on a moved head.
 	if continueMode && !repositoryFree {
-		if err := checkoutContinuePullRequest(ctx, wpath, qw.ContinuePullRequest); err != nil {
+		if err := r.checkoutContinuePullRequest(ctx, wpath, qw); err != nil {
 			res.Status = "failed"
-			res.FailureMode = FailureWorktreeProvision
-			res.Error = err.Error()
+			stampHeadlessFailure(res, FailureWorktreeProvision, err.Error(), nil)
+			res.Error = res.OutputTail
+			if res.Error == "" {
+				res.Error = err.Error()
+			}
 			return res, err
 		}
 		r.logger.Info("checked out continued pull request head", "branch", branch, "sessionId", qw.SessionID)

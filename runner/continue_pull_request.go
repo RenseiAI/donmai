@@ -2,9 +2,13 @@ package runner
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -12,9 +16,13 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/diagnostic"
+	"github.com/RenseiAI/donmai/internal/gitexec"
 	"github.com/RenseiAI/donmai/prompt"
+	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 	"github.com/RenseiAI/donmai/runtime/harnessstate"
 	"github.com/RenseiAI/donmai/runtime/workarea"
+	"github.com/RenseiAI/donmai/runtime/worktree"
 )
 
 // ErrContinuePullRequestDiverged marks a continue-mode push the remote
@@ -83,14 +91,30 @@ func continuePullRequestBranch(cpr *prompt.ContinuePullRequest) string {
 	return strings.TrimSpace(cpr.HeadRef)
 }
 
+// continueBranchName strips any leading refs/heads/ prefix from headRef.
+func continueBranchName(headRef string) string {
+	return strings.TrimPrefix(strings.TrimSpace(headRef), "refs/heads/")
+}
+
 // continueBranchRef returns the fully-qualified branch ref for a
 // continued head branch name, so a fetch names the branch explicitly.
 // A short name would let a same-named remote tag win, because git
 // matches tags before branches when resolving a bare refspec.
 func continueBranchRef(headRef string) string {
-	ref := strings.TrimSpace(headRef)
-	ref = strings.TrimPrefix(ref, "refs/heads/")
-	return "refs/heads/" + ref
+	return "refs/heads/" + continueBranchName(headRef)
+}
+
+// continueBranchTrackingRef returns the remote-tracking ref populated when
+// fetching a continued pull request's head branch from origin.
+func continueBranchTrackingRef(headRef string) string {
+	return "refs/remotes/origin/" + continueBranchName(headRef)
+}
+
+// continueBranchFetchRefspec returns an explicit forced refspec that brings
+// a remote branch into refs/remotes/origin/<branch> even when the local clone
+// was created single-branch or never previously saw the PR head branch.
+func continueBranchFetchRefspec(headRef string) string {
+	return "+" + continueBranchRef(headRef) + ":" + continueBranchTrackingRef(headRef)
 }
 
 // continuePullRequestURL builds the run's pull request URL from the session
@@ -132,6 +156,212 @@ const ContinuationOutcomeNoOp = "no_op"
 // that was already a draft before the run started.
 const ContinuationOutcomeFixedInPlace = "fixed_in_place"
 
+type continueFetchOptions struct {
+	wt        *worktree.Manager
+	repoURL   string
+	sessionID string
+}
+
+var githubFineGrainedPATRE = regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]+\b`)
+
+// stripGitCredentials removes credentials from git output before it becomes
+// part of a session's terminal reason: explicit runtime tokens/headers,
+// fine-grained GitHub PATs, and everything diagnostic.Redact masks (URL
+// userinfo, Authorization/Bearer headers, standard provider token prefixes).
+func stripGitCredentials(raw string, extraSecrets ...string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for _, secret := range extraSecrets {
+		if secret = strings.TrimSpace(secret); len(secret) >= 4 {
+			s = strings.ReplaceAll(s, secret, "[REDACTED]")
+		}
+	}
+	s = githubFineGrainedPATRE.ReplaceAllString(s, "[REDACTED]")
+	s = diagnostic.Redact(s)
+	return strings.TrimSpace(s)
+}
+
+// formatGitFailureDetail returns a bounded, credential-stripped suffix
+// (": <detail>") suitable for appending to a wrapped git error, or "" when
+// git produced no output.
+func formatGitFailureDetail(out string, extraSecrets ...string) string {
+	detail := stripGitCredentials(out, extraSecrets...)
+	if detail == "" {
+		return ""
+	}
+	const maxDetail = 512
+	if len(detail) > maxDetail {
+		detail = detail[:maxDetail] + "…"
+	}
+	return ": " + detail
+}
+
+func basicAuthHeader(user, password string) (header, encoded string) {
+	encoded = base64.StdEncoding.EncodeToString([]byte(user + ":" + password))
+	return "Authorization: Basic " + encoded, encoded
+}
+
+func inheritedGitAuthHeader(originURL string, env []string) string {
+	scopedKey, scoped := gitexec.ExtraHeaderConfigKey(originURL)
+	if !scoped {
+		return ""
+	}
+	kv := make(map[string]string, len(env))
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			kv[k] = v
+		}
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(kv["GIT_CONFIG_COUNT"]))
+	if err != nil || count <= 0 || count > 128 {
+		return ""
+	}
+	var scopedVal, unscopedVal string
+	for i := range count {
+		key := kv[fmt.Sprintf("GIT_CONFIG_KEY_%d", i)]
+		val := kv[fmt.Sprintf("GIT_CONFIG_VALUE_%d", i)]
+		switch {
+		case key == scopedKey:
+			scopedVal = val
+		case strings.EqualFold(key, "http.extraHeader"):
+			unscopedVal = val
+		}
+	}
+	valid := func(h string) bool {
+		const prefix = "Authorization:"
+		return len(h) > len(prefix) && strings.EqualFold(h[:len(prefix)], prefix) &&
+			strings.TrimSpace(h[len(prefix):]) != "" && !strings.ContainsAny(h, "\x00\r\n")
+	}
+	if valid(scopedVal) {
+		return scopedVal
+	}
+	if valid(unscopedVal) {
+		return unscopedVal
+	}
+	return ""
+}
+
+func isGitHubHost(host string, env []string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return false
+	}
+	if idx := strings.LastIndex(h, ":"); idx > 0 {
+		h = h[:idx]
+	}
+	if h == "github.com" {
+		return true
+	}
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok && k == "GH_HOST" {
+			ghHost := strings.ToLower(strings.TrimSpace(v))
+			if ghHost != "" && h == ghHost {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func envLookup(env []string, key string) string {
+	prefix := key + "="
+	val := ""
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			val = strings.TrimPrefix(entry, prefix)
+		}
+	}
+	return strings.TrimSpace(val)
+}
+
+// resolveContinueFetchAuth derives a URL-scoped HTTP authorization header for
+// fetching a continued pull request branch when worktree.Manager.GitAuth is
+// not engaged (for example in remote sandbox containers where auth arrives via
+// repo URL userinfo, inherited GIT_CONFIG_* http.extraHeader, or GH_TOKEN /
+// GITHUB_TOKEN). Local SSH/file remotes or remotes with no applicable sandbox
+// credential return a zero gitexec.Auth so local credential helpers stay intact.
+func resolveContinueFetchAuth(originURL, repoURL string, env []string) (gitexec.Auth, []string) {
+	originURL = strings.TrimSpace(originURL)
+	if originURL == "" {
+		originURL = strings.TrimSpace(repoURL)
+	}
+	if _, scoped := gitexec.ExtraHeaderConfigKey(originURL); !scoped {
+		return gitexec.Auth{}, nil
+	}
+	originParsed, err := url.Parse(originURL)
+	if err != nil {
+		return gitexec.Auth{}, nil
+	}
+	cleanOrigin, _ := gitexec.CleanURL(originURL)
+
+	// 1. Dispatched repoURL carries embedded userinfo while origin's URL on
+	// disk was cleaned during clone.
+	if originParsed.User == nil && strings.TrimSpace(repoURL) != "" {
+		if repoParsed, parseErr := url.Parse(strings.TrimSpace(repoURL)); parseErr == nil && repoParsed.User != nil {
+			if cleanRepo, _ := gitexec.CleanURL(repoURL); strings.EqualFold(cleanRepo, cleanOrigin) {
+				user := repoParsed.User.Username()
+				pass, hasPass := repoParsed.User.Password()
+				if user != "" || hasPass {
+					header, encoded := basicAuthHeader(user, pass)
+					return gitexec.Auth{Header: header, RemoteURL: cleanOrigin}, []string{pass, encoded, header}
+				}
+			}
+		}
+	}
+
+	// 2. Inherited GIT_CONFIG_* Authorization header (scoped or unscoped,
+	// re-scoped to cleanOrigin because gitexec.HardenedEnv clears unscoped
+	// http.extraHeader).
+	if header := inheritedGitAuthHeader(cleanOrigin, env); header != "" {
+		return gitexec.Auth{Header: header, RemoteURL: cleanOrigin}, []string{header}
+	}
+
+	// 3. Sandbox GitHub token (GH_TOKEN or GITHUB_TOKEN) for GitHub HTTPS
+	// remotes that carry no embedded userinfo.
+	if originParsed.User == nil && isGitHubHost(originParsed.Host, env) {
+		token := envLookup(env, "GH_TOKEN")
+		if token == "" {
+			token = envLookup(env, "GITHUB_TOKEN")
+		}
+		if token != "" {
+			header, encoded := basicAuthHeader("x-access-token", token)
+			return gitexec.Auth{Header: header, RemoteURL: cleanOrigin}, []string{token, encoded, header}
+		}
+	}
+
+	return gitexec.Auth{}, nil
+}
+
+func fetchContinueBranch(ctx context.Context, worktreePath, headRef string, opts continueFetchOptions) (string, []string, error) {
+	branch := continueBranchName(headRef)
+	if opts.wt != nil && opts.wt.HasGitAuth() {
+		out, err := opts.wt.FetchBranch(ctx, worktreePath, opts.repoURL, opts.sessionID, branch)
+		return strings.TrimRight(string(out), " \n\t"), nil, err
+	}
+	originURL := ""
+	if rawOrigin, err := gitStdout(ctx, worktreePath, nil, "remote", "get-url", "origin"); err == nil {
+		originURL = strings.TrimSpace(rawOrigin)
+	}
+	baseEnv := runtimeenv.FilterRunnerOnly(os.Environ())
+	auth, secrets := resolveContinueFetchAuth(originURL, opts.repoURL, baseEnv)
+	//nolint:gosec // G204: arguments are validated runner-controlled git fetch args.
+	cmd := exec.CommandContext(ctx, "git", "fetch", "--no-tags", "origin", "--", continueBranchFetchRefspec(branch))
+	cmd.Dir = worktreePath
+	cmd.Env = gitexec.HardenedEnv(baseEnv, auth.Header != "", auth)
+	out, err := cmd.CombinedOutput()
+	return strings.TrimRight(string(out), " \n\t"), secrets, err
+}
+
+func (r *Runner) checkoutContinuePullRequest(ctx context.Context, worktreePath string, qw QueuedWork) error {
+	return checkoutContinuePullRequestWithOptions(ctx, worktreePath, qw.ContinuePullRequest, continueFetchOptions{
+		wt:        r.wt,
+		repoURL:   qw.Repository,
+		sessionID: qw.SessionID,
+	})
+}
+
 // checkoutContinuePullRequest checks out the pull request's head branch at
 // exactly the dispatched head commit. The worktree is cloned at the remote
 // default branch, so the branch may exist only on the remote: fetch it
@@ -139,23 +369,27 @@ const ContinuationOutcomeFixedInPlace = "fixed_in_place"
 // not the pinned commit fails the session rather than running against a
 // head nobody chose.
 func checkoutContinuePullRequest(ctx context.Context, worktreePath string, cpr *prompt.ContinuePullRequest) error {
-	headRef := strings.TrimSpace(cpr.HeadRef)
+	return checkoutContinuePullRequestWithOptions(ctx, worktreePath, cpr, continueFetchOptions{})
+}
+
+func checkoutContinuePullRequestWithOptions(ctx context.Context, worktreePath string, cpr *prompt.ContinuePullRequest, opts continueFetchOptions) error {
+	headRef := continueBranchName(cpr.HeadRef)
 	headSha := strings.TrimSpace(cpr.HeadSha)
-	if _, err := runGit(ctx, worktreePath, gitIdentity{}, "fetch", "origin", continueBranchRef(headRef)); err != nil {
-		return fmt.Errorf("runner: fetch continued pull request branch %q: %w", headRef, err)
+	if out, secrets, err := fetchContinueBranch(ctx, worktreePath, headRef, opts); err != nil {
+		return fmt.Errorf("runner: fetch continued pull request branch %q: %w%s", headRef, err, formatGitFailureDetail(out, secrets...))
 	}
 	// Prove the fetched head IS the dispatched head before checking it
 	// out: a stale HeadSha would otherwise check out a commit the remote
 	// no longer serves as the branch head while looking like success.
-	remoteHead, err := runGit(ctx, worktreePath, gitIdentity{}, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+	remoteHead, err := runGit(ctx, worktreePath, gitIdentity{}, "rev-parse", "--verify", "--end-of-options", continueBranchTrackingRef(headRef)+"^{commit}")
 	if err != nil {
-		return fmt.Errorf("runner: resolve continued pull request branch %q: %w", headRef, err)
+		return fmt.Errorf("runner: resolve continued pull request branch %q: %w%s", headRef, err, formatGitFailureDetail(remoteHead))
 	}
 	if !strings.EqualFold(strings.TrimSpace(remoteHead), headSha) {
 		return fmt.Errorf("runner: continued pull request branch %q is %s, want dispatched head %s; refusing to run against a moved head", headRef, strings.TrimSpace(remoteHead), headSha)
 	}
-	if _, err := runGit(ctx, worktreePath, gitIdentity{}, "checkout", "-B", headRef, headSha); err != nil {
-		return fmt.Errorf("runner: checkout continued pull request branch %q at %s: %w", headRef, headSha, err)
+	if out, err := runGit(ctx, worktreePath, gitIdentity{}, "checkout", "-B", headRef, headSha); err != nil {
+		return fmt.Errorf("runner: checkout continued pull request branch %q at %s: %w%s", headRef, headSha, err, formatGitFailureDetail(out))
 	}
 	head, err := captureHeadSHA(ctx, worktreePath)
 	if err != nil {
@@ -397,10 +631,10 @@ func continueHeadDiverged(ctx context.Context, worktreePath, headRef string) boo
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if _, err := runGit(probeCtx, worktreePath, gitIdentity{}, "fetch", "origin", continueBranchRef(headRef)); err != nil {
+	if _, _, err := fetchContinueBranch(probeCtx, worktreePath, headRef, continueFetchOptions{}); err != nil {
 		return false
 	}
-	_, err := runGit(probeCtx, worktreePath, gitIdentity{}, "merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD")
+	_, err := runGit(probeCtx, worktreePath, gitIdentity{}, "merge-base", "--is-ancestor", continueBranchTrackingRef(headRef), "HEAD")
 	if err == nil {
 		return false
 	}
