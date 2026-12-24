@@ -3,9 +3,11 @@ package claude
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -170,6 +172,76 @@ func (t *interactiveConversationTailer) flush(emit func(agent.Event)) {
 func (t *interactiveConversationTailer) sweep() []agent.Event {
 	events, _ := t.sweepCapped()
 	return events
+}
+
+// readFull reads every owned transcript file from byte 0 to EOF and returns
+// the normalized events together with completeness and any gaps observed
+// (unreadable file or torn/malformed trailing line). Used by
+// interactiveHandle.ReadTranscript at a cooperative session-move stop.
+func (t *interactiveConversationTailer) readFull(ctx context.Context) (agent.TranscriptReadResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return agent.TranscriptReadResult{}, err
+	}
+	if t.hook == nil {
+		return agent.TranscriptReadResult{Completeness: agent.TranscriptCompletenessNone}, nil
+	}
+	paths := oldestFirst(t.sessionTranscripts())
+	if len(paths) == 0 {
+		return agent.TranscriptReadResult{Completeness: agent.TranscriptCompletenessNone}, nil
+	}
+	seen := make(map[string]struct{})
+	var (
+		events []agent.Event
+		gaps   []string
+	)
+	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return agent.TranscriptReadResult{}, err
+		}
+		f, err := openTranscript(path)
+		if err != nil {
+			gaps = append(gaps, fmt.Sprintf("open transcript %s: %v", filepath.Base(path), err))
+			continue
+		}
+		reader := bufio.NewReader(f)
+		for {
+			if err := ctx.Err(); err != nil {
+				_ = f.Close()
+				return agent.TranscriptReadResult{}, err
+			}
+			line, readErr := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				if line[len(line)-1] != '\n' {
+					// A trailing partial line without newline may indicate an
+					// incomplete flush; try mapping if valid JSON, else record a gap.
+					trimmed := bytes.TrimSpace(line)
+					if len(trimmed) > 0 && !json.Valid(trimmed) {
+						gaps = append(gaps, fmt.Sprintf("incomplete trailing record in %s", filepath.Base(path)))
+					} else if len(trimmed) > 0 {
+						events = append(events, mapConversationLine(trimmed, seen, t.since)...)
+					}
+				} else {
+					events = append(events, mapConversationLine(line, seen, t.since)...)
+				}
+			}
+			if readErr != nil {
+				if readErr != io.EOF {
+					gaps = append(gaps, fmt.Sprintf("read transcript %s: %v", filepath.Base(path), readErr))
+				}
+				break
+			}
+		}
+		_ = f.Close()
+	}
+	completeness, outGaps := agent.ComputeTranscriptCompleteness(true, nil, events, gaps, false)
+	return agent.TranscriptReadResult{
+		Events:       events,
+		Completeness: completeness,
+		Gaps:         outGaps,
+	}, nil
 }
 
 // sweepCapped is sweep with a more flag reporting that a cap left input

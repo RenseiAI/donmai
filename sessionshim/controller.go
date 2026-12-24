@@ -358,6 +358,9 @@ type Controller struct {
 	heartbeatCallMu sync.Mutex
 	heartbeatMu     sync.Mutex
 	heartbeatCall   *heartbeatCall
+	moveMu          sync.Mutex
+	nextMoveID      uint64
+	moveCalls       map[uint64]*moveControlCall
 	// pendingReceipts records, oldest first, the heartbeats whose persistence
 	// receipt has not arrived within the wait bound. The connection is NOT
 	// dropped for one — see ErrHeartbeatReceiptPending — so a receipt that lands
@@ -1619,6 +1622,7 @@ func (c *Controller) reportBacklogFlow(state BacklogFlowState) {
 // durable heartbeat all come back with "use of closed network connection" and
 // nothing anywhere names the decision that caused it.
 func (c *Controller) closeStream(reason string, cause error) {
+	c.failMoveControlCalls(cause)
 	c.noteStreamEndCause(cause)
 	c.log().Warn("sessionshim: controller dropped its shim connection",
 		"session", c.id.String(), "reason", reason,
@@ -1719,18 +1723,32 @@ func (c *Controller) readLoop() {
 			}
 			continue
 		}
-		if c.selected >= shimwire.V3 && msg.Type == shimwire.TypeHeartbeat {
+		if msg.Type == shimwire.TypeHeartbeat {
 			receipt, decodeErr := shimwire.DecodeHeartbeat(msg.Body)
 			if decodeErr != nil {
-				c.failHeartbeatCall(decodeErr)
-				c.closeStream("heartbeat receipt did not decode", decodeErr)
-				return
+				if c.selected >= shimwire.V3 {
+					c.failHeartbeatCall(decodeErr)
+					c.closeStream("heartbeat receipt did not decode", decodeErr)
+					return
+				}
+				continue
 			}
-			if receiptErr := c.acceptHeartbeatReceipt(receipt); receiptErr != nil {
-				c.closeStream("heartbeat receipt was refused", receiptErr)
-				return
+			if receipt.MoveControl != nil {
+				c.acceptMoveControlReply(*receipt.MoveControl)
+				continue
 			}
-			continue
+			if c.selected >= shimwire.V3 {
+				if receiptErr := c.acceptHeartbeatReceipt(receipt); receiptErr != nil {
+					c.closeStream("heartbeat receipt was refused", receiptErr)
+					return
+				}
+				continue
+			}
+		}
+		if msg.Type == shimwire.TypeError {
+			if c.failMoveControlFromError(msg.Body) {
+				continue
+			}
 		}
 		if c.selected >= shimwire.V3 && msg.Type == shimwire.TypeError {
 			if refused, terminal := c.failHeartbeatFromError(msg.Body); refused {

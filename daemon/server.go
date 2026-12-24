@@ -1040,6 +1040,10 @@ func (s *Server) handleSessionSubroute(w http.ResponseWriter, r *http.Request) {
 		s.handleSessionStop(w, r, id)
 		return
 	}
+	if id, ok := strings.CutSuffix(tail, "/move-stop"); ok {
+		s.handleSessionMoveStop(w, r, id)
+		return
+	}
 	if id, ok := strings.CutSuffix(tail, "/usage"); ok {
 		s.handleSessionUsage(w, r, id)
 		return

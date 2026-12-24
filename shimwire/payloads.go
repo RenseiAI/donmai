@@ -403,6 +403,51 @@ type HeartbeatMsg struct {
 	// OrphanHold. A shim that predates holds decodes this strictly, answers
 	// malformed, and the successor falls back to a plain keepalive.
 	Hold *OrphanHold `json:"hold,omitempty"`
+	// MoveControl is set only on a generation-fenced cooperative session-move
+	// stop request (controller -> shim) and its correlated response (shim ->
+	// controller). Absent on every ordinary heartbeat. A shim that predates
+	// cooperative move control decodes this strictly and answers malformed,
+	// which the controller surfaces as unsupported without touching the session.
+	MoveControl *MoveControl `json:"moveControl,omitempty"`
+}
+
+// MoveControlAction names one phase of the 2-phase cooperative session-move
+// stop handshake carried on generation-fenced Heartbeat frames.
+type MoveControlAction string
+
+// Closed set of MoveControlAction values.
+const (
+	MoveControlPrepare MoveControlAction = "prepare"
+	MoveControlCommit  MoveControlAction = "commit"
+	MoveControlAbort   MoveControlAction = "abort"
+)
+
+// MoveControlLostWork describes one interrupted unit of work recorded during a
+// cooperative session-move stop.
+type MoveControlLostWork struct {
+	Kind      string `json:"kind"`
+	ToolUseID string `json:"toolUseId,omitempty"`
+	ToolName  string `json:"toolName,omitempty"`
+	Reason    string `json:"reason"`
+}
+
+// MoveControl carries one generation-fenced cooperative session-move stop
+// request (controller -> shim) or correlated response (shim -> controller).
+type MoveControl struct {
+	RequestID              uint64                `json:"requestId"`
+	Action                 MoveControlAction     `json:"action"`
+	StopBoundNanos         int64                 `json:"stopBound,omitempty"`
+	QuietIntervalNanos     int64                 `json:"quietInterval,omitempty"`
+	Status                 string                `json:"status,omitempty"`
+	RefusalCode            string                `json:"refusalCode,omitempty"`
+	RefusalMessage         string                `json:"refusalMessage,omitempty"`
+	SafePointSource        string                `json:"safePointSource,omitempty"`
+	CleanExitUsed          bool                  `json:"cleanExitUsed,omitempty"`
+	EscalatedToSignal      bool                  `json:"escalatedToSignal,omitempty"`
+	Interrupted            bool                  `json:"interrupted,omitempty"`
+	LostWork               []MoveControlLostWork `json:"lostWork,omitempty"`
+	TranscriptCompleteness string                `json:"transcriptCompleteness,omitempty"`
+	TranscriptGaps         []string              `json:"transcriptGaps,omitempty"`
 }
 
 // OrphanHold asks an orphaned shim to keep its harness alive while a local

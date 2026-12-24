@@ -101,6 +101,12 @@ const (
 	// the runner can keep large, volatile context (e.g. recalled agent
 	// memory) out of the re-sent system-prompt prefix.
 	CapTurnInputContext Capability = "turn_input_context"
+	// CapInterrupt gates cooperative mid-turn interrupt during a session move
+	// (Handle implementing Interruptible).
+	CapInterrupt Capability = "interrupt"
+	// CapTranscriptRead gates post-stop transcript reading and normalization
+	// on PTY harness adapters (Handle implementing TranscriptReader).
+	CapTranscriptRead Capability = "transcript_read"
 )
 
 // Capabilities is the typed capability matrix every provider declares.
@@ -207,6 +213,16 @@ type Capabilities struct {
 	// false; the runner then folds InitialContext into the system prompt
 	// as before.
 	SupportsTurnInputContext bool `json:"supportsTurnInputContext,omitempty"`
+
+	// SupportsInterrupt reports whether a running handle can be interrupted
+	// cooperatively at a safe point without waiting for the current turn to
+	// finish (Handle implementing Interruptible).
+	SupportsInterrupt bool `json:"supportsInterrupt,omitempty"`
+
+	// SupportsTranscriptRead reports whether a PTY harness adapter can read
+	// the harness's own transcript at stop and normalize it into agent.Event
+	// records with explicit completeness (Handle implementing TranscriptReader).
+	SupportsTranscriptRead bool `json:"supportsTranscriptRead,omitempty"`
 }
 
 // IsSupported reports whether a Capabilities matrix has the named
@@ -241,6 +257,10 @@ func IsSupported(caps Capabilities, c Capability) bool {
 		return caps.AcceptsMcpServerSpec
 	case CapTurnInputContext:
 		return caps.SupportsTurnInputContext
+	case CapInterrupt:
+		return caps.SupportsInterrupt
+	case CapTranscriptRead:
+		return caps.SupportsTranscriptRead
 	default:
 		return false
 	}

@@ -268,6 +268,14 @@ func TestStopDecodeRejectsUnknownReason(t *testing.T) {
 	if err != nil || s.Reason != StopPolicy {
 		t.Fatalf("DecodeStop = %+v, %v", s, err)
 	}
+	moveRaw, err := EncodeStop(StopMsg{Generation: 2, Reason: StopReasonSessionMove})
+	if err != nil {
+		t.Fatalf("EncodeStop(session_move): %v", err)
+	}
+	moveStop, err := DecodeStop(moveRaw)
+	if err != nil || moveStop.Reason != StopReasonSessionMove || moveStop.Generation != 2 {
+		t.Fatalf("DecodeStop(session_move) = %+v, %v", moveStop, err)
+	}
 }
 
 func TestOutputCarriesRawBytesVerbatim(t *testing.T) {

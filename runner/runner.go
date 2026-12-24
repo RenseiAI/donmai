@@ -583,6 +583,12 @@ type Options struct {
 	// the runner started for bounded Stop teardown and reap verification.
 	OnHarnessProcessGroup func(pgid int)
 
+	// OnMoveControllerReady, when non-nil, is invoked once a headless session
+	// spawns its live harness handle and attaches a HeadlessMoveController to
+	// it. Headless shim ownership wires this into InProcessRunner.SetMoveHooks
+	// so cooperative session_move stops reach the active runner loop.
+	OnMoveControllerReady func(ctrl *HeadlessMoveController)
+
 	// WorkspacePrepObserver receives real workspace-preparation progress
 	// updates (clone, fetch, worktree add, kit toolchain, dependency install)
 	// and a completion transition immediately before harness spawn. Nil
@@ -769,6 +775,11 @@ type Runner struct {
 	// onHarnessProcessGroup is Options.OnHarnessProcessGroup.
 	onHarnessProcessGroup func(pgid int)
 
+	// onMoveControllerReady is Options.OnMoveControllerReady.
+	onMoveControllerReady func(ctrl *HeadlessMoveController)
+	moveCtrlMu            sync.Mutex
+	moveCtrls             map[string]*HeadlessMoveController
+
 	// prepObserver is Options.WorkspacePrepObserver.
 	prepObserver WorkspacePrepObserver
 
@@ -876,6 +887,8 @@ func New(opts Options) (*Runner, error) {
 		interactiveUsage:                  map[string]*interactiveUsageTotals{},
 		shimSeat:                          opts.ShimSeat,
 		onHarnessProcessGroup:             opts.OnHarnessProcessGroup,
+		onMoveControllerReady:             opts.OnMoveControllerReady,
+		moveCtrls:                         map[string]*HeadlessMoveController{},
 		prepObserver:                      opts.WorkspacePrepObserver,
 		platformMCPBridge:                 opts.PlatformMCPBridge,
 	}

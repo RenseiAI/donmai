@@ -4679,6 +4679,10 @@ const (
 // through to the direct-child path for everything else rather than having to
 // know which ownership model a session uses.
 func (d *Daemon) stopSessionShimByID(sessionID string) sessionShimStopResult {
+	return d.stopSessionShimByIDWithReason(sessionID, shimwire.StopOperator)
+}
+
+func (d *Daemon) stopSessionShimByIDWithReason(sessionID string, reason shimwire.StopReason) sessionShimStopResult {
 	if d.shims == nil {
 		return sessionShimStopNotFound
 	}
@@ -4701,7 +4705,7 @@ func (d *Daemon) stopSessionShimByID(sessionID string) sessionShimStopResult {
 		return sessionShimStopRefused
 	}
 	id := matches[0]
-	if err := d.StopAdoptedSessionShim(id.OrgID, id.SessionID, shimwire.StopOperator); err != nil {
+	if err := d.StopAdoptedSessionShim(id.OrgID, id.SessionID, reason); err != nil {
 		slog.Error("session shim: stop", "session", id.String(), "error", err)
 		return sessionShimStopRefused
 	}

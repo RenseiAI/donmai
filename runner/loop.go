@@ -1584,6 +1584,13 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		}
 	}()
 
+	moveCtrl := NewHeadlessMoveController(handle, caps)
+	r.setActiveMoveController(qw.SessionID, moveCtrl)
+	defer r.clearActiveMoveController(qw.SessionID)
+	if r.onMoveControllerReady != nil {
+		r.onMoveControllerReady(moveCtrl)
+	}
+
 	// Current-step status beacons ride the session progress endpoint from
 	// Spawn materialization to the run's end: Report on every step change,
 	// Close with the terminal step when the run ends. The reporter starts
@@ -2136,6 +2143,9 @@ tailRecovery:
 			)
 			break tailRecovery
 		case tailSteer:
+			if !moveCtrl.CanStartNewTurn() {
+				break tailRecovery
+			}
 			followUps.steered = true
 			res.SteeringTriggered = true
 			beacons.Report(ctx, StatusBeaconSteering)
@@ -2151,6 +2161,7 @@ tailRecovery:
 			// above closes over this variable, so reassigning it here also
 			// makes teardown target whichever handle is now live.
 			handle = newHandle
+			moveCtrl.SetHandle(handle)
 			// Re-consume any events the steering inject/resume produced.
 			// The stall detector stays disarmed here for the same reason
 			// as the inject drain above: tail recovery owns follow-up
@@ -2231,8 +2242,12 @@ tailRecovery:
 				"limit", narration.limit,
 			)
 		}
+		if !moveCtrl.CanStartNewTurn() {
+			break tailRecovery
+		}
 		newHandle, delivered, err := r.deliverFollowUp(ctx, provider, handle, spec, caps, qw, prompt)
 		handle = newHandle
+		moveCtrl.SetHandle(handle)
 		if err != nil || !delivered {
 			r.logger.Warn("follow-up prompt not delivered; ending tail recovery",
 				"sessionId", qw.SessionID, "err", err)
@@ -3968,6 +3983,7 @@ func (r *Runner) consumeEventsWithin(
 					res.GenerationIDs = collectGenerationID(res.GenerationIDs, correlatedEvent)
 				}
 				trackToolEvent(correlatedEvent)
+				r.observeMoveEvent(qw.SessionID, correlatedEvent)
 				appendJSONL(correlatedEvent)
 				r.observeEvent(correlatedEvent, &obs, worktreePath, qw, beacons)
 				// Forward sparse quota updates to the admitting daemon:

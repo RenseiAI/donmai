@@ -50,6 +50,7 @@ import (
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
 	"github.com/RenseiAI/donmai/sessionshim"
+	"github.com/RenseiAI/donmai/shimwire"
 	"github.com/RenseiAI/donmai/stagewire"
 )
 
@@ -793,6 +794,39 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 				return nil
 			}
 			return inProcRunner.RegisterHarnessPGID
+		}(),
+		OnMoveControllerReady: func() func(*runner.HeadlessMoveController) {
+			if inProcRunner == nil {
+				return nil
+			}
+			return func(ctrl *runner.HeadlessMoveController) {
+				inProcRunner.SetMoveHooks(sessionshim.InProcessMoveHooks{
+					Prepare: func(prepCtx context.Context, stopBound time.Duration) (sessionshim.HeadlessMovePrepareResult, error) {
+						res, err := ctrl.Prepare(prepCtx, stopBound)
+						if err != nil {
+							return sessionshim.HeadlessMovePrepareResult{}, err
+						}
+						lost := make([]shimwire.MoveControlLostWork, 0, len(res.LostWork))
+						for _, lw := range res.LostWork {
+							lost = append(lost, shimwire.MoveControlLostWork{
+								Kind:      lw.Kind,
+								ToolUseID: lw.ToolUseID,
+								ToolName:  lw.ToolName,
+								Reason:    lw.Reason,
+							})
+						}
+						return sessionshim.HeadlessMovePrepareResult{
+							Interrupted: res.Interrupted,
+							LostWork:    lost,
+						}, nil
+					},
+					Abort: ctrl.Abort,
+					Commit: func(commitCtx context.Context) error {
+						_, err := ctrl.Commit(commitCtx, runner.DefaultMoveStopBound)
+						return err
+					},
+				})
+			}
 		}(),
 		WorkspacePrepObserver: func() runner.WorkspacePrepObserver {
 			if prepReporter == nil {
