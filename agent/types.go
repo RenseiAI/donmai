@@ -1134,6 +1134,11 @@ type Result struct {
 	// FailureDecidedBy names who decided a failure (for example
 	// "runner"). Empty on success. Additive — old platforms ignore it.
 	FailureDecidedBy string `json:"failureDecidedBy,omitempty"`
+
+	// FailureCode is a short stable code for the cause within FailureMode, for a
+	// platform that treats this cause in its own way. Empty when there is none.
+	// Additive — old platforms ignore it.
+	FailureCode string `json:"failureCode,omitempty"`
 }
 
 // WIPRef identifies a reserved remote ref preserving a failed session.

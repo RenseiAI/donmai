@@ -1503,6 +1503,9 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		// and no agent verdict is invented: phase/decider carry the
 		// spawn evidence instead.
 		stampHeadlessFailure(res, FailureSpawn, err.Error(), nil)
+		if errors.Is(err, agent.ErrPolicyExtensionSlowStart) {
+			res.FailureCode = FailureCodePolicyExtensionSlowStart
+		}
 		res.Error = res.OutputTail
 		if res.Error == "" {
 			res.Error = "provider spawn failed"

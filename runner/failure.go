@@ -33,6 +33,12 @@ const (
 	// unreachable). Wraps agent.ErrSpawnFailed.
 	FailureSpawn = "spawn-failed"
 
+	// FailureCodePolicyExtensionSlowStart is the failure code of a FailureSpawn
+	// whose policy extension did not report in time in any attempt. No agent ran
+	// and no prompt was sent, so the work can be started again, best on another
+	// host.
+	FailureCodePolicyExtensionSlowStart = "policy-extension-slow-start"
+
 	// FailureProviderError indicates the provider emitted an
 	// ErrorEvent before any terminal ResultEvent. The error message
 	// surfaces via Result.Error.

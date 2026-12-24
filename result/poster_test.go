@@ -1802,9 +1802,9 @@ func TestPosterPost_StatusBaseSHASerialized(t *testing.T) {
 	}
 }
 
-// TestPosterPost_StatusHeadlessFailureEvidenceSerialized pins the four
+// TestPosterPost_StatusHeadlessFailureEvidenceSerialized pins the five
 // headless failure keys on the terminal status body: a failed run with an
-// exit code, a bounded tail and a phase/decider posts all four keys, and a
+// exit code, a bounded tail and a phase/decider/code posts all five keys, and a
 // run without them omits every one. Dropping any buildStatusRequest
 // forwarding line fails the populated row.
 func TestPosterPost_StatusHeadlessFailureEvidenceSerialized(t *testing.T) {
@@ -1818,23 +1818,25 @@ func TestPosterPost_StatusHeadlessFailureEvidenceSerialized(t *testing.T) {
 	populated.OutputTail = "redacted tail"
 	populated.FailurePhase = "stream"
 	populated.FailureDecidedBy = "runner"
+	populated.FailureCode = "a-code"
 	cases := []struct {
 		name   string
 		result agent.Result
 		want   map[string]string
 	}{
 		{
-			name:   "failed run posts all four keys",
+			name:   "failed run posts all five keys",
 			result: populated,
 			want: map[string]string{
 				"exitCode":         `3`,
 				"outputTail":       `"redacted tail"`,
 				"failurePhase":     `"stream"`,
 				"failureDecidedBy": `"runner"`,
+				"failureCode":      `"a-code"`,
 			},
 		},
 		{
-			name:   "run without evidence omits all four keys",
+			name:   "run without evidence omits all five keys",
 			result: goodResult(),
 			want:   map[string]string{},
 		},
@@ -1859,7 +1861,7 @@ func TestPosterPost_StatusHeadlessFailureEvidenceSerialized(t *testing.T) {
 			if err := json.Unmarshal(statusBody, &body); err != nil {
 				t.Fatalf("status body not JSON: %v (raw %q)", err, statusBody)
 			}
-			for _, key := range []string{"exitCode", "outputTail", "failurePhase", "failureDecidedBy"} {
+			for _, key := range []string{"exitCode", "outputTail", "failurePhase", "failureDecidedBy", "failureCode"} {
 				got, present := body[key]
 				want, wantPresent := tc.want[key]
 				if present != wantPresent {
