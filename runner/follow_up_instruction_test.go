@@ -23,6 +23,8 @@ type followUpProvider struct {
 	resumeErrs []error
 	// firstCost and nextCost are what the first and every resumed turn report.
 	firstCost, nextCost *agent.CostData
+	// beforeEnd, when set, runs before the first turn ends.
+	beforeEnd func()
 	// endless, when set, runs once the first turn does. That turn never ends.
 	endless func()
 	// onResume, when set, sees every resume. When it returns true the turn
@@ -39,6 +41,9 @@ func (p *followUpProvider) Spawn(ctx context.Context, spec agent.Spec) (agent.Ha
 		return nil, err
 	}
 	p.asked = spec
+	if p.beforeEnd != nil {
+		p.beforeEnd()
+	}
 	if p.endless != nil {
 		p.endless()
 		return endlessTurn(), nil

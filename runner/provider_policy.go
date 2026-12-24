@@ -11,6 +11,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/runtime/activity"
+	"github.com/RenseiAI/donmai/runtime/heartbeat"
 )
 
 // policyGate is the per-session enforcement point for the provider policy
@@ -52,7 +53,7 @@ func (g *policyGate) digest() string {
 	return g.policy.Digest
 }
 
-// refuse records one refusal.
+// refuse logs and reports one refusal.
 func (g *policyGate) refuse(ctx context.Context, sessionID string, refusal *agent.PolicyRefusal) {
 	if g == nil || refusal == nil {
 		return
@@ -61,7 +62,14 @@ func (g *policyGate) refuse(ctx context.Context, sessionID string, refusal *agen
 		g.logger.Warn("provider policy refused an action",
 			"sessionId", sessionID, "switch", string(refusal.Switch), "policyDigest", refusal.Digest)
 	}
-	notice := refusal.Notice()
+	g.notify(ctx, refusal.Notice())
+}
+
+// notify sends notice to the event sink, or keeps it until there is one.
+func (g *policyGate) notify(ctx context.Context, notice agent.NoticeEvent) {
+	if g == nil {
+		return
+	}
 	g.mu.Lock()
 	sink := g.sink
 	if sink == nil {
@@ -171,6 +179,37 @@ const (
 	// interview turn). The person started that turn, so it is not a wake.
 	injectFromPerson
 )
+
+// policedInjects keeps a message that wake_inject refuses out of a buffer that
+// acknowledges what it takes. The message is reported as not delivered instead,
+// so its sender learns of the refusal. Used on the heartbeat goroutine only.
+type policedInjects struct {
+	qw     QueuedWork
+	accept func(heartbeat.InjectPayload) bool
+	report interface {
+		DeadLetterInject(deliveryID, reason string)
+	}
+	refused map[string]bool
+}
+
+func (p *policedInjects) offer(msg heartbeat.InjectPayload) bool {
+	// In an interview a person types the user turns: they are no wake.
+	typed := p.qw.isInterview() && msg.Kind == injectKindUser
+	if typed || p.qw.providerPolicy.Allows(agent.SwitchWakeInject) {
+		return p.accept(msg)
+	}
+	if !p.refused[msg.DeliveryID] { // The server repeats it until it has the report.
+		if p.refused == nil {
+			p.refused = map[string]bool{}
+		}
+		p.refused[msg.DeliveryID] = true
+		ctx := context.Background()
+		p.qw.allow(ctx, agent.SwitchWakeInject)
+		p.qw.policyGate.notify(ctx, agent.MessageDeliveryNotice(agent.MessageNotDelivered, noticeDeadPolicyRefused, msg.DeliveryID))
+	}
+	p.report.DeadLetterInject(msg.DeliveryID, noticeDeadPolicyRefused)
+	return false
+}
 
 // providerCellMismatch compares the block's cell with the session being
 // launched and returns a typed error when they differ.
