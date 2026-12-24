@@ -900,6 +900,10 @@ func TestAReasonSurvivesALaterHold(t *testing.T) {
 		t.Fatalf("%d ended session(s) are held", held)
 	}
 	shown("after another hold")
+	if err := hold.cancelHeld(record, 0, "This is not the reason either."); err == nil {
+		t.Fatal("a session that has ended was ended again")
+	}
+	shown("after another attempt to end it")
 }
 
 // TestAnUnansweredStopLeavesNoReason stops a held session whose shim cannot be

@@ -8,7 +8,9 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
-No unreleased changes.
+### Fixes
+
+- Keep the first reason for ending a held session when a later attempt to end it gets no answer, as happens once the session's shim is gone. The diagnostics showed the later reason
 
 ## v0.73.41 — 2026-12-24
 

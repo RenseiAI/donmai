@@ -71,14 +71,16 @@ func (h *sessionShimSuccessorHold) cancelHeld(rec sessionshim.Record, generation
 	opts := h.options(rec)
 	opts.HolderGeneration, opts.Reason = generation, reason
 	if _, err := sessionshim.CancelHeldOrphan(ctx, rec, opts); err != nil {
-		if errors.Is(err, sessionshim.ErrHoldSuperseded) || errors.Is(err, sessionshim.ErrKeepAliveRefused) {
-			// This attempt did not end it. An earlier one may have: its shim
-			// refuses everything while it is ending.
-			if len(earlier) == 0 {
-				_ = os.Remove(path)
-			} else if err := os.WriteFile(path, earlier, 0o600); err != nil { //nolint:gosec // G703: the same path as above
+		// This attempt may not have ended it, but an earlier one with a reason of
+		// its own may have: that shim refuses everything while it ends, and does
+		// not answer once it is gone.
+		refused := errors.Is(err, sessionshim.ErrHoldSuperseded) || errors.Is(err, sessionshim.ErrKeepAliveRefused)
+		if len(earlier) > 0 {
+			if err := os.WriteFile(path, earlier, 0o600); err != nil { //nolint:gosec // G703: the same path as above
 				slog.Warn("session shim: restore why a held session ended", "session", rec.Identity().String(), "error", err)
 			}
+		} else if refused {
+			_ = os.Remove(path)
 		}
 		return err
 	}
