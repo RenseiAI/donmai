@@ -4905,6 +4905,21 @@ func (d *Daemon) UpdateSessionRuntimeCredentials(prevWorkerID, workerID, authTok
 	return d.sessionDetails.UpdateRuntimeCredentials(prevWorkerID, workerID, authToken)
 }
 
+// UpdateOptions configures an explicit manual daemon update or rollback.
+type UpdateOptions struct {
+	// TargetVersion optionally pins the target release version to install.
+	TargetVersion string
+	// AllowRollback permits installing a release older than the running daemon
+	// version (subject to the headless session adoption guard).
+	AllowRollback bool
+	// RollbackOverride carries the explicit override flag and named session IDs
+	// required to permit installing a release older than
+	// MinHeadlessSessionAdoptionVersion while live headless sessions exist.
+	RollbackOverride HeadlessRollbackOverride
+	// Logger receives structured override warnings. Defaults to slog.Default().
+	Logger *slog.Logger
+}
+
 // Update triggers a manual auto-update check.
 //
 // Behavior: restart preflight (which refuses uncovered direct-owned work) →
@@ -4912,6 +4927,13 @@ func (d *Daemon) UpdateSessionRuntimeCredentials(prevWorkerID, workerID, authTok
 // no new version, the daemon remains draining until explicit ResumeContext
 // durably abandons the controller-local stop authorization.
 func (d *Daemon) Update(ctx context.Context) (*UpdateResult, error) {
+	return d.UpdateWithOptions(ctx, UpdateOptions{})
+}
+
+// UpdateWithOptions triggers a manual daemon update or rollback with explicit
+// options (target version, rollback flag, and headless-adoption rollback guard
+// override).
+func (d *Daemon) UpdateWithOptions(ctx context.Context, opts UpdateOptions) (*UpdateResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -4923,7 +4945,7 @@ func (d *Daemon) Update(ctx context.Context) (*UpdateResult, error) {
 	// owns a restart handoff (exit code 3) that gives a fenced swap a
 	// completion owner. A fenced manual swap would leave the old process
 	// draining with no restart and an explicit resume refused.
-	return d.updateWithConfig(ctx, d.effectiveAutoUpdateConfig(cfg), false)
+	return d.updateWithConfigAndOptions(ctx, d.effectiveAutoUpdateConfig(cfg), false, opts)
 }
 
 // updateWithConfig runs one update attempt against a resolved effective
@@ -4938,14 +4960,18 @@ func (d *Daemon) Update(ctx context.Context) (*UpdateResult, error) {
 // manual-update contract (swap on disk, daemon draining, explicit resume
 // reopens admission) still holds.
 func (d *Daemon) updateWithConfig(ctx context.Context, autoCfg AutoUpdateConfig, scheduled bool) (*UpdateResult, error) {
+	return d.updateWithConfigAndOptions(ctx, autoCfg, scheduled, UpdateOptions{})
+}
+
+func (d *Daemon) updateWithConfigAndOptions(ctx context.Context, autoCfg AutoUpdateConfig, scheduled bool, opts UpdateOptions) (*UpdateResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	attempt, err := d.beginUpdate(ctx, scheduled)
+	attempt, err := d.beginUpdateWithOptions(ctx, scheduled, opts)
 	if err != nil {
 		return nil, err
 	}
-	return attempt.runWithConfig(ctx, autoCfg, scheduled)
+	return attempt.runWithConfigAndOptions(ctx, autoCfg, scheduled, opts)
 }
 
 // updateAttempt transfers the one lifecycle lease from synchronous restart
@@ -4957,7 +4983,19 @@ type updateAttempt struct {
 	lease  *lifecycleLease
 }
 
-func (d *Daemon) beginUpdate(ctx context.Context, _ bool) (*updateAttempt, error) {
+func (d *Daemon) beginUpdateWithOptions(ctx context.Context, scheduled bool, opts UpdateOptions) (*updateAttempt, error) {
+	// Refuse rollbacks or updates below MinHeadlessSessionAdoptionVersion
+	// synchronously before draining the daemon or fencing shims whenever the
+	// target version is known (explicit TargetVersion or manifest pre-check
+	// when live headless sessions exist). Scheduled ticks already pre-checked
+	// the manifest and rollback guard in checkAutoUpdateRelease, so skip the
+	// duplicate manifest fetch there; RunUpdate enforces the same guard again
+	// before download and before swap on every path.
+	if !scheduled {
+		if err := d.preflightHeadlessRollbackGuard(ctx, opts); err != nil {
+			return nil, err
+		}
+	}
 	lease, err := d.claimLifecycle(ctx, lifecycleUpdate)
 	if err != nil {
 		return nil, restartPreflightClaimError(err)
@@ -4978,6 +5016,36 @@ func (d *Daemon) beginUpdate(ctx context.Context, _ bool) (*updateAttempt, error
 	return &updateAttempt{daemon: d, lease: lease}, nil
 }
 
+func (d *Daemon) preflightHeadlessRollbackGuard(ctx context.Context, opts UpdateOptions) error {
+	live := d.LiveHeadlessSessions()
+	if len(live) == 0 {
+		return nil
+	}
+	if target := strings.TrimSpace(opts.TargetVersion); target != "" {
+		return checkHeadlessRollbackGuard(target, live, opts.RollbackOverride, opts.Logger, false)
+	}
+	if d.runPreparedUpdate != nil {
+		return nil
+	}
+	cfg := d.Config()
+	if cfg == nil {
+		return nil
+	}
+	autoCfg := d.effectiveAutoUpdateConfig(cfg)
+	if strings.TrimSpace(effectiveUpdateCDNBase(autoCfg)) == "" {
+		return nil
+	}
+	updater, err := d.newUpdaterWithOptions(ctx, autoCfg, opts)
+	if err != nil {
+		return nil
+	}
+	manifest, err := updater.CheckForUpdate(ctx)
+	if err != nil || manifest == nil {
+		return nil
+	}
+	return checkHeadlessRollbackGuard(manifest.Version, live, opts.RollbackOverride, opts.Logger, false)
+}
+
 func (a *updateAttempt) finish() {
 	if a == nil || a.daemon == nil {
 		return
@@ -4992,7 +5060,7 @@ func (a *updateAttempt) finish() {
 	d.releaseLifecycle(a.lease)
 }
 
-func (a *updateAttempt) run(ctx context.Context) (*UpdateResult, error) {
+func (a *updateAttempt) runWithOptions(ctx context.Context, opts UpdateOptions) (*UpdateResult, error) {
 	if a == nil || a.daemon == nil {
 		return nil, errors.New("update attempt is not initialized")
 	}
@@ -5002,7 +5070,7 @@ func (a *updateAttempt) run(ctx context.Context) (*UpdateResult, error) {
 		return nil, errors.New("no config loaded")
 	}
 	// The manual HTTP door never fences: see updateWithConfig.
-	return a.runWithConfig(ctx, d.effectiveAutoUpdateConfig(cfg), false)
+	return a.runWithConfigAndOptions(ctx, d.effectiveAutoUpdateConfig(cfg), false, opts)
 }
 
 // runWithConfig executes the leased update against an effective auto-update
@@ -5017,7 +5085,7 @@ func (a *updateAttempt) run(ctx context.Context) (*UpdateResult, error) {
 // non-blocking (loadUpdateTrustRoot refuses non-regular files without
 // opening them), so no waiter goroutine or attempt-deadline select is
 // needed here.
-func (a *updateAttempt) runWithConfig(ctx context.Context, autoCfg AutoUpdateConfig, fenceSwap bool) (*UpdateResult, error) {
+func (a *updateAttempt) runWithConfigAndOptions(ctx context.Context, autoCfg AutoUpdateConfig, fenceSwap bool, opts UpdateOptions) (*UpdateResult, error) {
 	if a == nil || a.daemon == nil {
 		return nil, errors.New("update attempt is not initialized")
 	}
@@ -5035,7 +5103,7 @@ func (a *updateAttempt) runWithConfig(ctx context.Context, autoCfg AutoUpdateCon
 		res, err = d.runPreparedUpdate(ctx, autoCfg, d.EffectiveVersion())
 	} else {
 		var updater *Updater
-		updater, err = d.newUpdaterWithContext(ctx, autoCfg)
+		updater, err = d.newUpdaterWithOptions(ctx, autoCfg, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -5071,7 +5139,7 @@ func (a *updateAttempt) runWithConfig(ctx context.Context, autoCfg AutoUpdateCon
 // autoCfg is the caller's resolved effective snapshot (heartbeat-supplied
 // defaults below host-local config); it is never re-read here, so the
 // updater, its verifier and its origin all come from the one snapshot.
-func (d *Daemon) newUpdaterWithContext(_ context.Context, autoCfg AutoUpdateConfig) (*Updater, error) {
+func (d *Daemon) newUpdaterWithOptions(_ context.Context, autoCfg AutoUpdateConfig, updateOpts UpdateOptions) (*Updater, error) {
 	currentVersion := d.EffectiveVersion()
 	// Managed trust (when opted in) or local config selects the verifier;
 	// a test-injected verifier overrides both.
@@ -5087,8 +5155,13 @@ func (d *Daemon) newUpdaterWithContext(_ context.Context, autoCfg AutoUpdateConf
 		// updater here (operator cdnBase, else the link-time default);
 		// empty keeps the updater inert (up-to-date without a request)
 		// on both the manual and scheduled paths.
-		CDNBase:  effectiveUpdateCDNBase(autoCfg),
-		SkipExit: true, // HTTP-driven update: caller decides to exit.
+		CDNBase:              effectiveUpdateCDNBase(autoCfg),
+		SkipExit:             true, // HTTP-driven update: caller decides to exit.
+		TargetVersion:        updateOpts.TargetVersion,
+		AllowRollback:        updateOpts.AllowRollback,
+		LiveHeadlessSessions: d.LiveHeadlessSessions,
+		RollbackOverride:     updateOpts.RollbackOverride,
+		Logger:               updateOpts.Logger,
 	}
 	if verifier != nil {
 		opts.Verifier = verifier

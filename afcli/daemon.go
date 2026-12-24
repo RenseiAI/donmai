@@ -992,11 +992,19 @@ func newDaemonResumeCmd(factory daemonClientFactory) *cobra.Command {
 
 // ── update ────────────────────────────────────────────────────────────────────
 
+type daemonUpdateWithOptionsDoer interface {
+	UpdateWithOptions(req afclient.DaemonUpdateRequest) (*afclient.DaemonActionResponse, error)
+}
+
 func newDaemonUpdateCmd(factory daemonClientFactory) *cobra.Command {
 	var (
-		port       int
-		host       string
-		configPath string
+		port                int
+		host                string
+		configPath          string
+		targetVersion       string
+		allowRollback       bool
+		allowStrandHeadless bool
+		strandSessions      []string
 	)
 
 	cmd := &cobra.Command{
@@ -1004,6 +1012,11 @@ func newDaemonUpdateCmd(factory daemonClientFactory) *cobra.Command {
 		Short: "Trigger a manual daemon update check",
 		Long: "Prompt the daemon to check for a new binary version immediately.\n" +
 			"The daemon drains in-flight work before restarting if an update is available.\n\n" +
+			"While any live headless session exists, installing a release older than " +
+			daemonRuntime.MinHeadlessSessionAdoptionVersion + " is\n" +
+			"refused so rollback cannot strand or kill sessions. To override, pass\n" +
+			"--allow-strand-headless and explicitly name every live headless session with\n" +
+			"--strand-session.\n\n" +
 			"The upgrade path also strips retired config keys from every daemon config\n" +
 			"file (atomic rewrite, mode preserved, backup kept) and prints one\n" +
 			"summary line before contacting the daemon.",
@@ -1019,7 +1032,19 @@ func newDaemonUpdateCmd(factory daemonClientFactory) *cobra.Command {
 			if sweepErr != nil {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: retired-key sweep: %v\n", sweepErr)
 			}
+			req := afclient.DaemonUpdateRequest{
+				TargetVersion:          strings.TrimSpace(targetVersion),
+				AllowRollback:          allowRollback,
+				AllowStrandHeadless:    allowStrandHeadless,
+				StrandHeadlessSessions: strandSessions,
+			}
 			return daemonActionRunE("update", &port, &host, factory, func(c daemonDoer) (*afclient.DaemonActionResponse, error) {
+				if req.TargetVersion != "" || req.AllowRollback || req.AllowStrandHeadless || len(req.StrandHeadlessSessions) > 0 {
+					if optClient, ok := c.(daemonUpdateWithOptionsDoer); ok {
+						return optClient.UpdateWithOptions(req)
+					}
+					return nil, errors.New("daemon client does not support update options")
+				}
 				return c.Update()
 			})(cmd, nil)
 		},
@@ -1028,6 +1053,10 @@ func newDaemonUpdateCmd(factory daemonClientFactory) *cobra.Command {
 	cmd.Flags().IntVar(&port, "port", 0, "Daemon HTTP port (default from daemon.yaml: 7734)")
 	cmd.Flags().StringVar(&host, "host", "", "Daemon HTTP host (default: 127.0.0.1)")
 	cmd.Flags().StringVar(&configPath, "config", "", "Path to daemon.yaml (default: ~/.donmai/daemon.yaml; siblings are swept too)")
+	cmd.Flags().StringVar(&targetVersion, "version", "", "Target daemon release version to install (optional)")
+	cmd.Flags().BoolVar(&allowRollback, "allow-rollback", false, "Allow installing a release older than the currently running daemon version")
+	cmd.Flags().BoolVar(&allowStrandHeadless, "allow-strand-headless", false, "Override the minimum headless-adoption version guard (requires naming every live headless session with --strand-session)")
+	cmd.Flags().StringSliceVar(&strandSessions, "strand-session", nil, "Live headless session ID acknowledged to be stranded by --allow-strand-headless (repeatable or comma-separated)")
 
 	return cmd
 }
