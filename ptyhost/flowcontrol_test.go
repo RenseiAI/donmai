@@ -105,12 +105,13 @@ func TestOutputGateAwaitReturnsAtThePauseBound(t *testing.T) {
 	cfg := OutputFlowControl{HighWaterBytes: 64, PauseBound: 40 * time.Millisecond}
 	gate := newOutputGate(&cfg, nil)
 	t.Cleanup(gate.close)
+	// The bound counts from the pause, so the clock starts before it.
+	start := time.Now()
 	gate.saturate()
 	if !gate.state().Paused {
 		t.Fatal("a saturated gate did not pause the reader")
 	}
 
-	start := time.Now()
 	done := make(chan struct{})
 	go func() { defer close(done); gate.await(nil) }()
 	select {
