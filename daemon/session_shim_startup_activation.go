@@ -59,7 +59,10 @@ func startupDeadlineReserve(deadline time.Duration) time.Duration {
 //
 // The embedder is asked for all carriers at once, as always. If that call fails
 // or leaves some out, every carrier without a receipt is asked for once more on
-// its own, so the one at fault cannot hide behind the others.
+// its own, so the one at fault cannot hide behind the others. A carrier with a
+// receipt is open, and asking for it again would open it twice. If its session
+// could not take the receipt, as when its shim is slow to store it, the same
+// receipt is tried once more instead.
 func (d *Daemon) activateStartupSessionShimCarriers(ctx context.Context, entries map[sessionshim.Identity]adoptedShim) error {
 	failures := make(map[sessionshim.Identity]error)
 	waiting := make(map[SessionShimCarrierActivation]sessionshim.Identity, len(entries))
@@ -78,6 +81,17 @@ func (d *Daemon) activateStartupSessionShimCarriers(ctx context.Context, entries
 		}
 	}
 	sortSessionShimCarrierActivations(carriers)
+	unsettled := make(map[SessionShimCarrierActivation]SessionShimCarrierActivationReceipt)
+	settle := func(receipt SessionShimCarrierActivationReceipt) {
+		id := waiting[receipt.Activation]
+		if err := d.settleSessionShimCarrierActivations(entries, []SessionShimCarrierActivationReceipt{receipt}); err != nil {
+			failures[id] = err
+			unsettled[receipt.Activation] = receipt
+			return
+		}
+		delete(failures, id)
+		delete(waiting, receipt.Activation)
+	}
 	ask := func(ctx context.Context, asked []SessionShimCarrierActivation) {
 		receipts, err := d.askSessionShimCarrierActivation(ctx, asked)
 		count := make(map[SessionShimCarrierActivation]int, len(receipts))
@@ -95,16 +109,9 @@ func (d *Daemon) activateStartupSessionShimCarriers(ctx context.Context, entries
 			}
 		}
 		for _, receipt := range receipts {
-			id, known := waiting[receipt.Activation]
-			if !known || count[receipt.Activation] != 1 {
-				continue
+			if _, known := waiting[receipt.Activation]; known && count[receipt.Activation] == 1 {
+				settle(receipt)
 			}
-			if err := d.settleSessionShimCarrierActivations(entries, []SessionShimCarrierActivationReceipt{receipt}); err != nil {
-				failures[id] = err
-				continue
-			}
-			delete(failures, id)
-			delete(waiting, receipt.Activation)
 		}
 	}
 	if len(carriers) > 0 {
@@ -116,6 +123,10 @@ func (d *Daemon) activateStartupSessionShimCarriers(ctx context.Context, entries
 		for i, carrier := range carriers {
 			left := time.Until(ends)
 			if _, still := waiting[carrier]; !still || left <= 0 || ctx.Err() != nil {
+				continue
+			}
+			if receipt, given := unsettled[carrier]; given {
+				settle(receipt)
 				continue
 			}
 			// An equal share, so that a carrier that hangs leaves time for the
