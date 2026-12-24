@@ -353,6 +353,11 @@ type statusRequest struct {
 	// many were used. Additive; omitted when none was needed.
 	TurnContinuations *agent.TurnContinuations `json:"turnContinuations,omitempty"`
 
+	// MessageTurns counts the turns that messages for the session started in
+	// this run. Additive; omitted when there was none — old platforms ignore
+	// it.
+	MessageTurns int `json:"messageTurns,omitempty"`
+
 	// PreparationSeconds is how long the session spent preparing before
 	// the agent started: workarea provisioning, dependency installs and
 	// prompt assembly, in whole seconds. Additive; omitted when the
@@ -848,7 +853,7 @@ func buildStatusRequest(creds RuntimeCredentials, r agent.Result, opts PostOptio
 		TerminalWorkareaLease:    projection,
 		TerminalArchiveReference: archiveReference,
 		ContextPack:              opts.ContextPack,
-		ExecutionSecurityRefusal: r.ExecutionSecurityRefusal, TurnContinuations: r.TurnContinuations,
+		ExecutionSecurityRefusal: r.ExecutionSecurityRefusal, TurnContinuations: r.TurnContinuations, MessageTurns: r.MessageTurns,
 		PreparationSeconds: r.PreparationSeconds, DependencyPreparation: r.DependencyPreparation,
 		BudgetBreach: r.BudgetBreach, Resumable: r.Resumable, ResumeCheckpoint: r.ResumeCheckpoint, WIPRef: r.WIPRef,
 		PostSessionWarnings: r.PostSessionWarnings,

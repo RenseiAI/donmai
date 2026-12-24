@@ -27,6 +27,14 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 - Keep the account of the default Claude login when a check reads the usage but not the account, or fails altogether. The daemon published such usage without an account, so that a signed-in host looked as if it had no login, and logged nothing. Such a check now counts as unanswered: the last usage stays published with its account, the check is tried again after a minute, and the cause is logged
 - Give a Claude login one lasting account id. The id was a hash of the whole login status, which holds the expiry of the login and paths of the host, so that every new login and every other host looked like another account. It is now a hash of the organization and the address (`claude-v2-…`), and the `itemKey` of a Claude login starts with `v2:`. A login status without an organization or an address names no account, and a Claude login whose account is not known is not reported in the observations
 - Reconnect sessions that lost their carriers together one after another. They refused each other before, and each refusal cost a wait. A session whose shim does not answer does not hold up the others
+- Deliver a message to a headless session whose harness takes none while it runs, such as Codex. It waits for the end of the running turn and starts the next one, also in a session with a plan that the host has approved. Before, it was never delivered and its sender was not told:
+  - A delivered message that is offered again, also after a restart on the same host, starts no second turn. One whose turn was cut off is sent once more with a note that it may be a repeat
+  - One that is not delivered is reported with a reason (new reasons `session_ended`, `wait_limit` and `empty_message`). `turn_unfinished` means that the agent got it, but the session ended during its turn
+  - A server can list all waiting messages (`maxInjects` and `injects` of the heartbeat). They then wait as long as the turn runs. When it offers one at a time, a message waits three minutes at most, because it holds up the others
+  - The agent sees who a message is from, the operator's first. It counts as the operator's only when the server says so in the new optional field `sender`
+  - A recalled memory block goes along with the next message and starts no turn of its own
+  - `wake_inject` and the session's budget apply to such turns. The result counts them as `messageTurns`; the runner sets no limit for them
+- Do not end a session as lost when the server refuses a delivery report (HTTP 409), for example because the message has expired. The report is dropped, and the others are sent
 
 ## v0.73.41 — 2026-12-24
 

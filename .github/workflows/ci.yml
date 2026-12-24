@@ -186,6 +186,18 @@ jobs:
           print("real Codex MCP fixtures: PASS=2 SKIP=0")
           PY
 
+      # Uses the Codex that the step above installed. A skip must fail.
+      - name: Real Codex messages for a headless session
+        run: |
+          set -euo pipefail
+          launcher="${RUNNER_TEMP}/codex-real-mcp-fixture/node_modules/.bin/codex"
+          messages_log="${RUNNER_TEMP}/codex-real-messages.log"
+          CODEX_BIN="${launcher}" GOWORK=off \
+            go test -race -tags codex_integration \
+              -run '^TestIntegration_RealCodexMessages$' \
+              -count=1 -v ./runner | tee "${messages_log}"
+          grep -q -- '^--- PASS: TestIntegration_RealCodexMessages ' "${messages_log}"
+
       # Piped through scripts/test-summary.py so the run reports how many
       # tests SKIPPED. `go test ./...` reports a skipped test the same way it
       # reports nothing at all — the package still says `ok` — so a test that

@@ -67,7 +67,14 @@ type fakeServer struct {
 	// followed by a thread/started whose only param is the Thread object
 	// (no top-level threadId); turn/start then sends no thread/started.
 	realThreadWire bool
+
+	// turnStarts, when set, says how the resume script answers each turn/start,
+	// in order: 0 accepts, a code answers with that error, turnUnanswered says
+	// nothing. Further ones are accepted. Guarded by mu.
+	turnStarts []int
 }
+
+const turnUnanswered = 1
 
 func newFakeServer() (*fakeServer, *io.PipeWriter, *io.PipeReader) {
 	// Create the two pipes the provider uses:

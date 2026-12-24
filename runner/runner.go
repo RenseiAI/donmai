@@ -655,6 +655,8 @@ type Runner struct {
 	skipSteering                      bool
 	skipPostSession                   bool
 	hbInterval                        time.Duration
+	messageWait                       time.Duration // Zero: defaultMessageWait.
+	messageLedgerDir                  string        // Empty: the state directory.
 	stepHeartbeatInterval             time.Duration
 	statusBeaconInterval              time.Duration
 	spanEmissionEnabled               bool

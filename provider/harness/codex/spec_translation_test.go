@@ -187,6 +187,9 @@ func TestSpecFieldCoverage(t *testing.T) {
 		// place before NewSpawnPlan runs.
 		"ResumeFallbackPrompt",
 		"ResumeFallback",
+		// UserTurn is consumed by agent.PrepareHarness, which puts its text in
+		// Prompt's place. start reads only whether it is set.
+		"UserTurn",
 	}
 	all := append([]string{}, translatedFields...)
 	all = append(all, ignoredFields...)

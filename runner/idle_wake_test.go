@@ -96,7 +96,7 @@ func drainWithWaker(t *testing.T, r *Runner, qw QueuedWork, p *wakeProvider, han
 	t.Helper()
 	ch := make(chan heartbeat.InjectPayload, len(msgs))
 	for i, m := range msgs {
-		ch <- heartbeat.InjectPayload{DeliveryID: fmt.Sprintf("d%d", i), Text: m}
+		ch <- heartbeat.InjectPayload{DeliveryID: fmt.Sprintf("d%d", i), Text: m, Kind: injectKindUser}
 	}
 	res := &Result{SessionID: qw.SessionID}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -143,6 +143,16 @@ func TestIdleWake_ChatMessageWakesAnIdleSession(t *testing.T) {
 	}
 	if n := deliveryNotices(sink); len(n) != 0 {
 		t.Fatalf("a delivered message sent notices %v", n)
+	}
+	// The turn is recorded as one that a message started.
+	started := 0
+	for _, ev := range sink.events {
+		if n, ok := ev.(agent.NoticeEvent); ok && n.Code == agent.UserTurnNoticeCode && n.Raw.(map[string]string)["messageTurn"] == "1" {
+			started++
+		}
+	}
+	if started != 1 {
+		t.Fatalf("recorded message turns = %d, want 1", started)
 	}
 }
 

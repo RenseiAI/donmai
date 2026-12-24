@@ -467,6 +467,13 @@ type Spec struct {
 	// known only at launch, so the switch itself is not covered by the plan;
 	// the only text it can select is. Never serialized.
 	ResumeFallback bool `json:"-"`
+
+	// UserTurn, when set, is what a resumed turn says instead of Prompt. It is
+	// written after the plan was approved, so the plan does not cover it:
+	// ApplyPreparedHarness checks spec as approved and only then puts the text in
+	// the prompt's place. Never serialized.
+	UserTurn *UserTurn `json:"-"`
+
 	// Prompt is the task-specific directive.
 	Prompt string `json:"prompt"`
 
@@ -1056,6 +1063,14 @@ type Result struct {
 	// a turn ended before the work was finished. nil when none was needed.
 	// Additive — old platforms ignore it.
 	TurnContinuations *TurnContinuations `json:"turnContinuations,omitempty"`
+
+	// MessageTurns counts the turns that messages for the session started in
+	// this run, apart from the turns the runner asked for (TurnContinuations).
+	// Messages that share a turn count once, and a turn that only recalled
+	// memory started does not count. Interactive and interview sessions are
+	// not counted. The runner sets no limit on it. Additive — old platforms
+	// ignore it.
+	MessageTurns int `json:"messageTurns,omitempty"`
 
 	// BudgetBreach names the session budget cap the runner stopped the
 	// session at. With Status "failed" (FailureMode "budget-exceeded") it is

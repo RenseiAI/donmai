@@ -251,6 +251,19 @@ func ApplyPreparedHarness(spec Spec, manifest HarnessManifest) (Spec, error) {
 		}
 		adapted, deliveredPrompt = fallback, &receipt
 	}
+	if spec.UserTurn != nil {
+		// The same order for a turn after the launch: spec has passed every
+		// check as approved, and only the user turn is replaced.
+		next, err := withUserTurn(spec)
+		if err != nil {
+			return spec, err
+		}
+		turn, receipt, err := AdaptPrompt(next, promptProfile)
+		if err != nil {
+			return spec, fmt.Errorf("agent: user turn: %w", err)
+		}
+		adapted, deliveredPrompt = turn, &receipt
+	}
 	adapted = dropDeniedAdvisoryExtensions(adapted, plan.ToolLifecycleReceipt.Entries)
 	adapted = WithToolLifecycleProfile(adapted, toolProfile.ID)
 	adapted.PromptReceipt = copyPromptReceipt(deliveredPrompt)

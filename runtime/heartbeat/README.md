@@ -44,6 +44,27 @@ Response: `{"refreshed": true}` (or 204 with no body).
 
 A `refreshed: false` response is treated as a strike-eligible failure — it means the platform did not extend the lock and the session has likely been handed off.
 
+## Messages for the session
+
+The answer may offer one message: `"inject": {"deliveryId": "...", "text": "...", "kind": "user", "sender": {...}}`. The server offers the same one until the session settles it. `OnInject` hands it to the runner; returning true acknowledges it at once. Otherwise the runner settles it later:
+
+- `AckInject(id)` when the message is delivered. It goes out as `ackedInject`, one per request, in order.
+- `DeadLetterInject(id, reason)` when it will not be delivered. It goes out in `deadLetteredInjects`.
+
+`Sync(ctx)` sends what is pending now and takes the next offer. Reports that are still pending go out in `Stop`.
+
+The server may have settled a delivery another way before, for example because it expired. It should accept such a report and ignore it. If it answers with HTTP 409 instead, the reports are sent one by one, and a refused one is dropped. It is not a strike.
+
+A consumer that can hold several messages sets `MaxInjects`, sent as `maxInjects`. A server that supports this then answers with `injects`, also when it is empty or has one entry:
+
+- `injects` lists every message that is not settled, in the order to deliver them. `inject` is ignored.
+- Its presence is the sign that a held message blocks no other one (`InjectsListed()`). Do not judge this by the number of messages.
+- Acknowledgements go out together, as `ackedInjects`.
+- `InjectStarted(id)` says that the turn with a message has begun. It goes out as `startedInjects` with every request until a report settles the message, and keeps the message from expiring. The server marks such a message with `started` when it offers it again.
+- `expiredInjects` names deliveries the server has given up. `OnInjectsExpired` gets them; the consumer drops them and reports nothing. A message that is only missing from `injects` is still wanted.
+
+`sender` is optional: `kind` (`operator`, `agent`, `platform`, `user_token`, `unknown`), `id`, and `name`, which is for display only. A missing or unknown kind never counts as the operator.
+
 ## Distinction from worker heartbeat
 
 This package is the **per-session** heartbeat. The **worker-level** heartbeat is in `daemon/heartbeat.go` and uses `POST /api/workers/<id>/heartbeat`. They have separate cadences, separate failure modes, and serve different lifecycles.

@@ -19,6 +19,19 @@ type followUpProvider struct {
 	*preparedLaunchProvider
 	firstTurn string
 	asked     agent.Spec // What the runner asked Spawn to launch.
+	// resumeErrs are what the next resumes fail with, once they got their turn.
+	resumeErrs []error
+	// firstCost and nextCost are what the first and every resumed turn report.
+	firstCost, nextCost *agent.CostData
+	// endless, when set, runs once the first turn does. That turn never ends.
+	endless func()
+	// onResume, when set, sees every resume. When it returns true the turn
+	// starts and never ends.
+	onResume func() (endless bool)
+	// firstEnd and nextEnds, when set, are how the first and the next resumed
+	// turns end instead.
+	firstEnd agent.Event
+	nextEnds [][]agent.Event
 }
 
 func (p *followUpProvider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, error) {
@@ -26,16 +39,43 @@ func (p *followUpProvider) Spawn(ctx context.Context, spec agent.Spec) (agent.Ha
 		return nil, err
 	}
 	p.asked = spec
-	return p.endedTurn(), nil
+	if p.endless != nil {
+		p.endless()
+		return endlessTurn(), nil
+	}
+	if p.firstEnd != nil {
+		return turnEndingWith(p.firstEnd), nil
+	}
+	return p.endedTurnAt(p.firstCost), nil
 }
 
-func (p *followUpProvider) endedTurn() *idleHandle {
+func turnEndingWith(end ...agent.Event) *idleHandle {
+	h := newIdleHandle()
+	h.err = agent.ErrUnsupported
+	h.events = make(chan agent.Event, 1+len(end))
+	h.events <- agent.InitEvent{SessionID: h.sid}
+	for _, event := range end {
+		h.events <- event
+	}
+	close(h.events)
+	return h
+}
+
+func endlessTurn() *idleHandle {
+	h := newIdleHandle()
+	h.events = make(chan agent.Event)
+	return h
+}
+
+func (p *followUpProvider) endedTurn() *idleHandle { return p.endedTurnAt(nil) }
+
+func (p *followUpProvider) endedTurnAt(cost *agent.CostData) *idleHandle {
 	h := newIdleHandle()
 	h.err = agent.ErrUnsupported
 	h.events = make(chan agent.Event, 3)
 	h.events <- agent.InitEvent{SessionID: h.sid}
 	h.events <- agent.AssistantTextEvent{Text: p.firstTurn}
-	h.events <- agent.ResultEvent{Success: true, Message: p.firstTurn}
+	h.events <- agent.ResultEvent{Success: true, Message: p.firstTurn, Cost: cost}
 	close(h.events)
 	return h
 }
@@ -43,6 +83,22 @@ func (p *followUpProvider) endedTurn() *idleHandle {
 func (p *followUpProvider) Resume(ctx context.Context, id string, spec agent.Spec) (agent.Handle, error) {
 	if _, err := p.launch(ctx, spec, &p.resumed); err != nil {
 		return nil, err
+	}
+	if p.onResume != nil && p.onResume() {
+		return endlessTurn(), nil
+	}
+	if len(p.resumeErrs) > 0 {
+		err := p.resumeErrs[0]
+		p.resumeErrs = p.resumeErrs[1:]
+		return nil, err
+	}
+	if len(p.nextEnds) > 0 {
+		end := p.nextEnds[0]
+		p.nextEnds = p.nextEnds[1:]
+		return turnEndingWith(end...), nil
+	}
+	if p.nextCost != nil {
+		return p.endedTurnAt(p.nextCost), nil
 	}
 	return p.inner.Resume(ctx, id, agent.Spec{ProviderConfig: map[string]any{"stub.behavior": string(stub.BehaviorResumeSteer)}})
 }

@@ -35,6 +35,10 @@ var (
 	// The outcome is final: never deliver the message again automatically
 	// (no wake, no retry with the same text); report it to its sender as
 	// delivery unknown.
+	//
+	// Provider.Resume returns it for a Spec.UserTurn that was sent and got no
+	// answer. There the caller may send the turn once more, if the text then
+	// says that it may be a repeat.
 	ErrDeliveryUnknown = errors.New("agent: the message was sent but its delivery is unknown; the agent may have run it")
 
 	// ErrNoProvider is returned when the runner cannot resolve a
