@@ -283,6 +283,7 @@ func (d *Daemon) InstallSessionShimComposition(ctx context.Context, cfg SessionS
 			// The first heartbeat has been answered, so a session whose carrier
 			// could not be activated may now publish its own recovery.
 			d.releaseStartupActivationFailures()
+			d.adoptUnansweredSessionShims()
 			return nil
 		}
 		if !retry.again(ctx, d, resolved, err) {

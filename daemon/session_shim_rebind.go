@@ -202,7 +202,7 @@ func (d *Daemon) readoptSessionShimForRebind(
 		return err
 	}
 	return d.readoptSessionShimOnce(
-		ctx, registry, cfg, id, entry, entry.controller.Hello(), entry.readoptedAtUnixNano, turn.asking,
+		ctx, registry, cfg, id, entry, entry.controller.Hello(), entry.readoptedAtUnixNano, turn.asking, nil,
 	)
 }
 

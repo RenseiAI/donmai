@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -457,9 +458,14 @@ func pendingCount(d *Daemon) int {
 func (f *successorFixture) assertServingAdopted(d *Daemon, live []int) {
 	t := f.t
 	t.Helper()
-	if got := adoptedCount(d); got != len(live) {
-		t.Fatalf("adopted sessions = %d, want %d", got, len(live))
-	}
+	// A session whose shim was slow to answer follows after the start.
+	waitForSuccessor(t, fmt.Sprintf("%d adopted sessions", len(live)), func() bool {
+		return adoptedCount(d) == len(live) && pendingCount(d) == 0 &&
+			!slices.ContainsFunc(live, func(i int) bool {
+				_, ok := d.sessionDetails.Get(f.ids[i].SessionID)
+				return !ok
+			})
+	})
 	if got := d.claimGateOccupancy(); got != len(live) {
 		t.Fatalf("capacity occupancy = %d, want %d (a held session must not be charged twice)", got, len(live))
 	}
