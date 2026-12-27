@@ -347,3 +347,111 @@ func drainUntilResult(t *testing.T, h agent.Handle) []agent.Event {
 		}
 	}
 }
+
+func TestContinuationExit(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sh")
+	}
+	const burst = `i=0
+while [ "$i" -le 70 ]; do
+ echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"progress"}]}}'
+ i=$((i+1))
+done
+`
+	const result = `echo '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{}}'`
+	for _, tc := range []struct {
+		name, parent, resume string
+		success              bool
+	}{
+		{"silent", "", "exit 0", false},
+		{"inherited", "", "sleep 6 &\n" + result, true},
+		{"previous", "sleep 6 &", result, true},
+		{"burst", "", burst + result, true},
+		{"burstFailure", "", burst + "exit 7", false},
+		{"stop", "", burst + "sleep 8", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cli := filepath.Join(t.TempDir(), "turn")
+			script := `#!/bin/sh
+case " $* " in
+ *" --resume "*)
+` + tc.resume + `
+ ;;
+ *)
+ echo '{"type":"system","subtype":"init","session_id":"fixture"}'
+` + tc.parent + "\n" + result + `
+ ;;
+esac
+`
+			if err := testexec.WriteFile(cli, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			h := spawnFake(t, cli, agent.Spec{Prompt: "start"})
+			cleanupNaturalExitHandle(t, h)
+			drainUntilResult(t, h)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			injected := make(chan error, 1)
+			go func() { injected <- h.Inject(ctx, "continue") }()
+			select {
+			case err := <-injected:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("continuation blocked before event consumption")
+			}
+			select {
+			case <-h.done:
+			case <-ctx.Done():
+				t.Fatal("previous process was not collected")
+			}
+			if tc.name == "stop" {
+				if err := h.Stop(ctx); err != nil || h.injectInFlight.Load() || ctx.Err() != nil {
+					t.Fatalf("stop did not collect continuation: %v, %v", err, ctx.Err())
+				}
+				return
+			}
+			progress := 0
+			for {
+				select {
+				case ev, ok := <-h.Events():
+					if _, text := ev.(agent.AssistantTextEvent); text {
+						progress++
+					}
+					if !ok {
+						t.Fatal("closed without a turn result")
+					}
+					if r, ok := ev.(agent.ResultEvent); ok {
+						if strings.HasPrefix(tc.resume, burst) && progress != 71 {
+							t.Fatalf("received %d progress events, want 71", progress)
+						}
+						if r.Success != tc.success || (!r.Success && len(r.Errors) == 0) {
+							t.Fatalf("unexpected result: %+v", r)
+						}
+						return
+					}
+				case <-ctx.Done():
+					t.Fatal("no terminal result after continuation exit")
+				}
+			}
+		})
+	}
+}
+
+func TestInitialExitWithoutOutput(t *testing.T) {
+	h := spawnFake(t, fakeCLI(t, ""), agent.Spec{Prompt: "start"})
+	cleanupNaturalExitHandle(t, h)
+	naturalParentReaped(t, h)
+	collect(t, h) // the diagnostic precedes the turn boundary
+	select {
+	case ev := <-h.Events():
+		if r, ok := ev.(agent.ResultEvent); !ok || r.Success || len(r.Errors) == 0 {
+			t.Fatalf("expected failed turn, got %#v", ev)
+		}
+	default:
+		t.Fatal("missing turn boundary after diagnostic")
+	}
+}
