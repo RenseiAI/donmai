@@ -204,7 +204,8 @@ type Shim struct {
 	// hold is the successor hold honoured in the current orphan episode, or
 	// nil. It is cleared by controller installation and by a new episode. See
 	// successor_hold.go.
-	hold *orphanHold
+	hold            *orphanHold
+	holdFlushQueued bool
 	// holdGeneration is the last holder generation this shim assigned; it
 	// only grows, so the newest successor wins without a wall clock.
 	holdGeneration uint64
@@ -1047,6 +1048,9 @@ func (s *Shim) disarmOrphan() {
 // disarmOrphanLocked revokes the currently armed timer before a controller is
 // exposed. s.mu must be held by the caller.
 func (s *Shim) disarmOrphanLocked() {
+	if s.hold != nil {
+		s.clearPendingHoldLocked()
+	}
 	s.orphanEpisode++
 	s.hold = nil
 	if s.orphanTimer != nil {

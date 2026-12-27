@@ -39,7 +39,7 @@ var ErrTombstoneAmbiguous = errors.New("sessionshim: multiple terminal incarnati
 // Registry is the on-disk discovery surface: one bounded, secret-free record per
 // live shim, plus a terminal tombstone per shim that reaped its own harness.
 //
-// Every write goes through the same durable publish sequence — temp file,
+// Every full record write goes through the same durable publish sequence — temp file,
 // fsync, rename, parent-directory fsync — because a torn record read by a
 // starting daemon is indistinguishable from a corrupted one, and the daemon's
 // only safe response to corruption is quarantine. Making publication atomic
@@ -153,7 +153,7 @@ func (r *Registry) PutRetainingResumeKey(rec Record) (*ResumeKey, error) {
 	recordWriteMu.Lock()
 	defer recordWriteMu.Unlock()
 	if rec.ResumeKey == nil {
-		if previous, err := r.Get(rec.Identity()); err == nil &&
+		if previous, err := r.readBase(rec.Identity().RecordName()); err == nil &&
 			previous.ShimID == rec.ShimID && previous.ProcessEpoch == rec.ProcessEpoch {
 			rec.ResumeKey = previous.ResumeKey
 		}
@@ -181,7 +181,7 @@ func (r *Registry) PutTombstone(t Tombstone) error {
 	recordWriteMu.Lock()
 	defer recordWriteMu.Unlock()
 	if t.ResumeKey == nil {
-		if rec, err := r.Get(t.Identity()); err == nil && rec.ShimID == t.ShimID && rec.ProcessEpoch == t.ProcessEpoch {
+		if rec, err := r.readBase(t.Identity().RecordName()); err == nil && rec.ShimID == t.ShimID && rec.ProcessEpoch == t.ProcessEpoch {
 			t.ResumeKey = rec.ResumeKey
 		}
 	}
@@ -243,7 +243,7 @@ func (r *Registry) Remove(id Identity) error {
 // correlation matches the expected incarnation. It is the terminal path's safe
 // alternative to legacy identity-only Remove when duplicate records coexist.
 func (r *Registry) RemoveIncarnation(id Identity, shimID string, processEpoch uint64) error {
-	entries, err := r.Scan()
+	entries, err := r.scan(r.readBase)
 	if err != nil {
 		return err
 	}
@@ -252,6 +252,9 @@ func (r *Registry) RemoveIncarnation(id Identity, shimID string, processEpoch ui
 		return err
 	}
 	defer func() { _ = root.Close() }()
+	if err := removeHold(root, id, shimID, processEpoch); err != nil {
+		return err
+	}
 	for _, entry := range entries {
 		if entry.Err != nil || entry.Record.Identity() != id || entry.Record.ShimID != shimID || entry.Record.ProcessEpoch != processEpoch {
 			continue
@@ -352,7 +355,45 @@ func (r *Registry) RemoveTombstoneIncarnation(t Tombstone) error {
 
 // Get reads one discovery record by identity.
 func (r *Registry) Get(id Identity) (Record, error) {
-	data, err := r.readEntry(id.RecordName())
+	return r.readLive(id.RecordName())
+}
+
+func holdName(id Identity, shimID string, epoch uint64) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x1f%s\x1f%d", id.Key(), shimID, epoch)))
+	return hex.EncodeToString(sum[:]) + ".hold"
+}
+
+func removeHold(root *os.Root, id Identity, shimID string, epoch uint64) error {
+	if err := root.Remove(holdName(id, shimID, epoch)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("sessionshim: remove pending hold: %w", err)
+	}
+	return nil
+}
+
+func (r *Registry) readLive(name string) (Record, error) {
+	rec, err := r.readBase(name)
+	if err != nil {
+		return Record{}, err
+	}
+	data, err := r.readEntry(holdName(rec.Identity(), rec.ShimID, rec.ProcessEpoch))
+	if errors.Is(err, fs.ErrNotExist) {
+		// A flush may have replaced the base and removed the pending
+		// deadline between our two opens.
+		return r.readBase(name)
+	}
+	if err != nil {
+		return Record{}, err
+	}
+	until, err := strconv.ParseInt(string(data), 10, 64)
+	if err != nil || until <= 0 || len(data) != 19 {
+		return Record{}, fmt.Errorf("%w: invalid pending deadline", ErrRecordInvalid)
+	}
+	rec.OrphanDeadlineUnixNano = until
+	return rec, nil
+}
+
+func (r *Registry) readBase(name string) (Record, error) {
+	data, err := r.readEntry(name)
 	if err != nil {
 		return Record{}, err
 	}
@@ -414,6 +455,10 @@ type ScanEntry struct {
 // Scan reads every discovery record in the registry, sorted by filename for
 // deterministic classification order.
 func (r *Registry) Scan() ([]ScanEntry, error) {
+	return r.scan(r.readLive)
+}
+
+func (r *Registry) scan(read func(string) (Record, error)) ([]ScanEntry, error) {
 	if err := r.checkDirMode(); err != nil {
 		return nil, err
 	}
@@ -424,14 +469,7 @@ func (r *Registry) Scan() ([]ScanEntry, error) {
 	out := make([]ScanEntry, 0, len(names))
 	for _, name := range names {
 		e := ScanEntry{Name: name}
-		data, err := r.readEntry(name)
-		if err != nil {
-			e.Err = err
-			out = append(out, e)
-			continue
-		}
-		rec, err := decodeRecord(data)
-		e.Record, e.Err = rec, err
+		e.Record, e.Err = read(name)
 		out = append(out, e)
 	}
 	return out, nil
@@ -684,6 +722,10 @@ func checkOwnedBySelf(info fs.FileInfo, name string) error {
 // file, fsync, rename over the target, then a parent-directory fsync so the
 // rename itself survives a crash. Every step is confined to the registry root.
 func (r *Registry) publish(name string, data []byte) error {
+	return r.replace(name, data, true)
+}
+
+func (r *Registry) replace(name string, data []byte, durable bool) error {
 	root, err := r.openRoot()
 	if err != nil {
 		return err
@@ -707,15 +749,20 @@ func (r *Registry) publish(name string, data []byte) error {
 		_ = f.Close()
 		return fmt.Errorf("sessionshim: write temp record: %w", err)
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("sessionshim: sync temp record: %w", err)
+	if durable {
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("sessionshim: sync temp record: %w", err)
+		}
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("sessionshim: close temp record: %w", err)
 	}
 	if err := root.Rename(tmpName, name); err != nil {
 		return fmt.Errorf("sessionshim: publish record: %w", err)
+	}
+	if !durable {
+		return nil
 	}
 	dir, err := root.Open(".")
 	if err != nil {

@@ -280,8 +280,8 @@ func (s *Shim) serveOrphanKeepalive(w *shimwire.Writer, msg shimwire.Message) er
 // deadline already fired is on its way to a terminal observation that nothing
 // may take back (§D8, §D10).
 func (s *Shim) refreshOrphanDeadline() (time.Time, bool) {
-	deadline := s.now().Add(s.orphan.Deadline)
 	s.mu.Lock()
+	deadline := s.now().Add(s.orphan.Deadline)
 	if s.phase != shimwire.PhaseOrphaned || s.orphanTimer == nil {
 		s.mu.Unlock()
 		return time.Time{}, false
@@ -291,9 +291,22 @@ func (s *Shim) refreshOrphanDeadline() (time.Time, bool) {
 		s.mu.Unlock()
 		return time.Time{}, false
 	}
+	// A queued hold flush must never overwrite a subsequent keepalive.
+	if s.hold != nil {
+		if err := s.stageHoldLocked(deadline); err != nil {
+			s.orphanTimer.Reset(s.hold.until.Sub(s.now()))
+			s.mu.Unlock()
+			return time.Time{}, false
+		}
+		s.hold.until = deadline
+		s.orphanTimer.Reset(deadline.Sub(s.now()))
+		s.mu.Unlock()
+		return deadline, true
+	}
+	episode := s.orphanEpisode
 	s.orphanTimer.Reset(s.orphan.Deadline)
 	s.mu.Unlock()
-	if err := s.publishRecordWithDeadline(deadline); err != nil {
+	if err := s.publishOrphanRecord(episode, deadline); err != nil {
 		s.logger.Warn("sessionshim: republish record on orphan keepalive",
 			"session", s.id.String(), "error", err)
 	}
