@@ -402,3 +402,134 @@ func TestAHoldEndsWithItsContext(t *testing.T) {
 		t.Errorf("the hold ended after %v with %v", time.Since(began), err)
 	}
 }
+
+func TestHoldDuringRecordSync(t *testing.T) {
+	clock := fakeclock.New(time.Unix(1_800_000_000, 0))
+	reg, shim, id := startHeldShim(t, clock)
+	rec, err := reg.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shim.recordMu.Lock()
+	defer shim.recordMu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	for range 2 {
+		clock.Advance(time.Second)
+		result, err := HoldOrphan(ctx, rec, HoldOptions{HolderID: "successor"})
+		if err != nil {
+			t.Fatal("hold did not complete while the record writer was blocked")
+		}
+		fresh, err := NewRegistry(reg.Dir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := fresh.Get(id)
+		if err != nil || !got.OrphanDeadline().Equal(result.Deadline) {
+			t.Fatalf("get deadline %v, want %v: %v", got.OrphanDeadline(), result.Deadline, err)
+		}
+		entries, err := fresh.Scan()
+		if err != nil || len(entries) != 1 || entries[0].Err != nil || !entries[0].Record.OrphanDeadline().Equal(result.Deadline) {
+			t.Fatalf("scan missed confirmed deadline: %v", err)
+		}
+	}
+
+	clock.Advance(time.Second)
+	deadline, err := KeepAlive(ctx, rec, KeepAliveOptions{})
+	if err != nil {
+		t.Fatal("keepalive blocked behind a pending hold")
+	}
+	shim.recordMu.Unlock()
+	defer shim.recordMu.Lock()
+	for limit := time.Now().Add(3 * time.Second); time.Now().Before(limit); time.Sleep(time.Millisecond) {
+		_, err := reg.readEntry(holdName(id, rec.ShimID, rec.ProcessEpoch))
+		if errors.Is(err, os.ErrNotExist) {
+			got, err := reg.Get(id)
+			if err != nil || !got.OrphanDeadline().Equal(deadline) {
+				t.Fatal("flush lost the latest deadline")
+			}
+			return
+		}
+	}
+	t.Fatal("pending deadline never flushed")
+}
+
+func TestHoldWriteFailure(t *testing.T) {
+	clock := fakeclock.New(time.Unix(1_800_000_000, 0))
+	reg, shim, id := startHeldShim(t, clock)
+	rec, err := reg.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := reg.Dir() + "/" + holdName(id, rec.ShimID, rec.ProcessEpoch)
+	clock.Advance(time.Second)
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := HoldOrphan(t.Context(), rec, HoldOptions{HolderID: "a"}); !errors.Is(err, ErrKeepAliveRefused) {
+		t.Fatal("unpublished hold was not refused")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(incidentOrphanDeadline - time.Second)
+	select {
+	case <-shim.TerminalDone():
+	case <-time.After(3 * time.Second):
+		t.Fatal("failed hold extended timer")
+	}
+}
+
+func TestHoldSurvivesFailedFlush(t *testing.T) {
+	clock := fakeclock.New(time.Unix(1_800_000_000, 0))
+	reg, shim, id := startHeldShim(t, clock)
+	clock.Advance(time.Second)
+	shim.recordMu.Lock()
+	shim.resumeKey = &ResumeKey{} // fail full record validation
+	shim.recordMu.Unlock()
+	result, err := holdOnce(t, reg, id, "a", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for limit := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
+		shim.recordMu.Lock()
+		shim.mu.Lock()
+		queued := shim.holdFlushQueued
+		shim.mu.Unlock()
+		if !queued {
+			shim.resumeKey = nil
+		}
+		shim.recordMu.Unlock()
+		if !queued {
+			break
+		}
+		if time.Now().After(limit) {
+			t.Fatal("flush never ran")
+		}
+	}
+	got, err := reg.Get(id)
+	if err != nil || !got.OrphanDeadline().Equal(result.Deadline) {
+		t.Fatal("failed flush lost confirmed deadline")
+	}
+	path := reg.Dir() + "/" + holdName(id, got.ShimID, got.ProcessEpoch)
+	adopted, err := Adopt(t.Context(), AdoptOptions{Registry: reg, ControllerID: "a"})
+	if err != nil || len(adopted.Adopted) != 1 {
+		t.Fatal("adoption failed")
+	}
+	defer adopted.Close()
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("adoption retained pending hold")
+	}
+	if err := os.WriteFile(path, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Get(id); !errors.Is(err, ErrRecordInvalid) {
+		t.Fatal("accepted torn deadline")
+	}
+	if err := shim.Terminate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("terminal hold left behind")
+	}
+}
