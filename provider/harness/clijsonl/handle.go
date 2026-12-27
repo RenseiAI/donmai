@@ -702,9 +702,8 @@ func (h *Handle) doStop(ctx context.Context) error {
 // same channel. Stop() owns the close after all subprocesses have
 // terminated.
 //
-// On EOF without a terminal ResultEvent it emits a synthetic
-// ErrorEvent (code "spawn_no_result") so the runner observes the
-// failure rather than waiting silently.
+// On EOF or scan failure without a terminal result, emit both
+// a diagnostic and a failed result to end the turn.
 func (h *Handle) readStdout(stdout io.ReadCloser, wait <-chan error) {
 	defer close(h.done)
 	defer func() {
@@ -743,10 +742,11 @@ func (h *Handle) readStdout(stdout io.ReadCloser, wait <-chan error) {
 		}
 	}
 	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-		h.sendEvent(agent.ErrorEvent{
-			Message: fmt.Sprintf("provider/claude: stdout scan: %v", err),
-			Code:    "stdout_scan",
-		})
+		msg := fmt.Sprintf("provider/claude: stdout scan: %v", err)
+		h.sendEvent(agent.ErrorEvent{Message: msg, Code: "stdout_scan"})
+		if !terminal {
+			h.sendEvent(agent.ResultEvent{Errors: []string{msg}, ErrorSubtype: "stdout_scan"})
+		}
 		return
 	}
 	if terminal {

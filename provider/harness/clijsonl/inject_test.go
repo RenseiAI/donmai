@@ -455,3 +455,35 @@ func TestInitialExitWithoutOutput(t *testing.T) {
 		t.Fatal("missing turn boundary after diagnostic")
 	}
 }
+
+func TestInitialScanFailure(t *testing.T) {
+	const success = `{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{}}` + "\n"
+	for _, prefix := range []string{"", success} {
+		h := spawnFake(t, fakeCLI(t, prefix+strings.Repeat("x", 4<<20)), agent.Spec{Prompt: "start"})
+		cleanupNaturalExitHandle(t, h)
+		naturalParentReaped(t, h)
+		// The reader is done. Expect one diagnostic and exactly one result.
+		var events []agent.Event
+		for len(h.Events()) > 0 {
+			events = append(events, <-h.Events())
+		}
+		if len(events) != 2 {
+			t.Fatalf("expected scan diagnostic and one result, got %#v", events)
+		}
+		first, second := events[0], events[1]
+		if prefix != "" {
+			first, second = second, first // the real result preceded the oversized line
+		}
+		diag, ok := first.(agent.ErrorEvent)
+		if !ok || diag.Code != "stdout_scan" || !strings.Contains(diag.Message, "token too long") {
+			t.Fatalf("expected scan diagnostic, got %#v", first)
+		}
+		r, ok := second.(agent.ResultEvent)
+		if !ok || r.Success != (prefix != "") {
+			t.Fatalf("unexpected result: %#v", second)
+		}
+		if !r.Success && (r.ErrorSubtype != diag.Code || len(r.Errors) != 1 || r.Errors[0] != diag.Message) {
+			t.Fatalf("missing scan failure details: %#v", r)
+		}
+	}
+}
