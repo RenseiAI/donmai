@@ -9,10 +9,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
@@ -96,7 +98,7 @@ func TestThreeStrikeTrips(t *testing.T) {
 	var hits atomic.Int64
 	srv := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
-		http.Error(w, "no", http.StatusInternalServerError)
+		http.Error(w, "no", http.StatusForbidden)
 	})
 
 	cfg := heartbeat.Config{
@@ -1025,6 +1027,7 @@ func TestHeartbeatLossFatalityBySessionClass(t *testing.T) {
 				SessionID:          "s1",
 				BaseURL:            srv.URL,
 				HTTPClient:         srv.Client(),
+				ContactTimeout:     100 * time.Millisecond,
 				Interval:           5 * time.Millisecond,
 				MaxAttemptsPerTick: 1,
 				StrikesUntilLost:   3,
@@ -1712,6 +1715,7 @@ func TestLastFailureStatusRetainsTheTrippingStatus(t *testing.T) {
 			SessionID:          "s1",
 			BaseURL:            srv.URL,
 			HTTPClient:         srv.Client(),
+			ContactTimeout:     100 * time.Millisecond,
 			Interval:           5 * time.Millisecond,
 			MaxAttemptsPerTick: 1,
 			StrikesUntilLost:   3,
@@ -1744,6 +1748,7 @@ func TestLastFailureStatusRetainsTheTrippingStatus(t *testing.T) {
 		p, err := heartbeat.New(heartbeat.Config{
 			SessionID:          "s1",
 			BaseURL:            "http://127.0.0.1:1",
+			ContactTimeout:     100 * time.Millisecond,
 			Interval:           5 * time.Millisecond,
 			MaxAttemptsPerTick: 1,
 			StrikesUntilLost:   3,
@@ -2011,6 +2016,7 @@ func TestTransportAfterAuthFailureRetainsZero(t *testing.T) {
 		SessionID:          "s1",
 		BaseURL:            srv.URL,
 		HTTPClient:         srv.Client(),
+		ContactTimeout:     100 * time.Millisecond,
 		Interval:           5 * time.Millisecond,
 		MaxAttemptsPerTick: 1,
 		StrikesUntilLost:   3,
@@ -2164,4 +2170,81 @@ func TestConfirmOwnership(t *testing.T) {
 			}
 		})
 	}
+}
+
+type pulseTransport func(*http.Request) (*http.Response, error)
+
+func (f pulseTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestContactGap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, answer := range []string{"recover", "stop", "refuse", "expire", "401", "403", "404", "interactive", "stall"} {
+			start := time.Now()
+			logs := &threadSafeBuffer{}
+			class := ""
+			if answer == "interactive" {
+				class = heartbeat.SessionClassInteractive
+			}
+			client := &http.Client{Transport: pulseTransport(func(r *http.Request) (*http.Response, error) {
+				elapsed := time.Since(start)
+				status, body := 200, `{"refreshed":true}`
+				switch {
+				case elapsed == 0:
+				case answer == "stall":
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				case elapsed <= 2*time.Minute:
+					return nil, io.EOF
+				case elapsed <= 9*time.Minute || answer == "expire" || class != "":
+					status = 503
+				case answer == "stop":
+					body = `{"stop":true}`
+				case answer == "refuse":
+					body = `{"refreshed":false}`
+				case answer != "recover":
+					status, _ = strconv.Atoi(answer)
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			p, err := heartbeat.New(heartbeat.Config{SessionID: "s", BaseURL: "https://example.org", HTTPClient: client, Logger: captureLogger(logs), SessionClass: class, MaxAttemptsPerTick: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = p.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			check := func(after time.Duration, want bool) {
+				time.Sleep(after)
+				synctest.Wait()
+				lost := false
+				select {
+				case <-p.LostOwnership():
+					lost = true
+				default:
+				}
+				if lost != want {
+					t.Fatalf("%s at %v: lost=%t", answer, time.Since(start), lost)
+				}
+			}
+			check(2*time.Minute, false)
+			check(7*time.Minute, false)
+			switch answer {
+			case "expire", "stall":
+				check(time.Minute, true)
+			case "interactive":
+				check(2*time.Minute, false)
+			case "recover":
+				check(2*time.Minute, false)
+				if got := logs.String(); strings.Count(got, "WARN") != 2 || !strings.Contains(got, `"gap":`+strconv.FormatInt((9*time.Minute+30*time.Second).Nanoseconds(), 10)) || p.Strikes() != 0 {
+					t.Fatalf("recovery: %s", got)
+				}
+			default:
+				check(30*time.Second, true)
+				if p.StopRequested() != (answer == "stop") {
+					t.Fatal(answer)
+				}
+			}
+			_ = p.Stop()
+		}
+	})
 }

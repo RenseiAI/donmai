@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -20,7 +21,10 @@ import (
 // consistency in operator dashboards.
 const DefaultInterval = 30 * time.Second
 
-// DefaultStrikesUntilLost is the consecutive-failure threshold that
+// DefaultContactTimeout bounds headless execution without a successful refresh.
+const DefaultContactTimeout = 10 * time.Minute
+
+// DefaultStrikesUntilLost is the consecutive rejection threshold that
 // triggers a LostOwnership event. Mirrors MAX_HEARTBEAT_FAILURES from
 // the legacy TS worker-runner.ts. Interactive sessions are exempt from
 // the fuse entirely — see SessionClassInteractive.
@@ -166,6 +170,8 @@ type Config struct {
 	// StrikesUntilLost overrides DefaultStrikesUntilLost. Zero falls
 	// back to default.
 	StrikesUntilLost int
+	// ContactTimeout overrides DefaultContactTimeout for transport failures and 5xx.
+	ContactTimeout time.Duration
 	// MaxAttemptsPerTick overrides DefaultMaxAttemptsPerTick. Zero
 	// falls back to default.
 	MaxAttemptsPerTick int
@@ -332,13 +338,15 @@ type Pulser struct {
 	cfg            Config
 	onHeartbeatAck func(int64)
 
-	mu       sync.Mutex
-	stopped  bool
-	stopCh   chan struct{}
-	doneCh   chan struct{}
-	lostCh   chan struct{}
-	strikes  atomic.Int64
-	lastTick atomic.Int64 // unix-millis
+	mu          sync.Mutex
+	stopped     bool
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+	lostCh      chan struct{}
+	strikes     atomic.Int64
+	lastContact atomic.Pointer[time.Time]
+	offline     bool         // owned by the tick loop
+	lastTick    atomic.Int64 // unix-millis
 	// lastFailureStatus is the HTTP status of the most recent failed
 	// lock-refresh tick (a 401/403 auth rejection, a 500, ...). Zero when
 	// the last failure carried no HTTP response (transport error, decode
@@ -711,10 +719,10 @@ func (p *Pulser) LastTick() int64 {
 	return p.lastTick.Load()
 }
 
-// Degraded reports whether an interactive pulser is in the non-fatal
+// Degraded reports whether a pulser is in the non-fatal
 // heartbeat-loss state (control plane unreachable / refresh refused past
-// the strike threshold, session deliberately kept alive). Always false
-// for non-interactive classes — they trip the fatal fuse instead. Clears
+// the strike threshold, session deliberately kept alive). Headless
+// sessions degrade during their bounded contact gap. Clears
 // automatically on the next successful tick.
 func (p *Pulser) Degraded() bool {
 	return p.degraded.Load()
@@ -735,6 +743,8 @@ func (p *Pulser) Start(ctx context.Context) error {
 	if p.lostCh == nil {
 		p.lostCh = make(chan struct{})
 	}
+	now := p.cfg.now()
+	p.lastContact.Store(&now)
 	p.stopCh = make(chan struct{})
 	p.doneCh = make(chan struct{})
 	p.mu.Unlock()
@@ -850,8 +860,16 @@ func (p *Pulser) run(ctx context.Context) {
 	ticker := time.NewTicker(p.cfg.interval())
 	defer ticker.Stop()
 
-	for {
+	for !p.ownershipLost() {
+		var expiry <-chan time.Time
+		if p.offline {
+			expiry = time.After(p.remainingContactTime())
+		}
 		select {
+		case <-expiry:
+			if p.tripped() {
+				return
+			}
 		case <-ctx.Done():
 			return
 		case <-p.stopChannel():
@@ -911,8 +929,8 @@ func (p *Pulser) ownershipLost() bool {
 	}
 }
 
-// tripped reports whether the strike counter has reached the lost
-// threshold. The first transition closes the LostOwnership channel.
+// tripped checks the contact deadline during outages and the strike
+// threshold for rejections. The first transition closes the LostOwnership channel.
 // Interactive sessions have no fuse: heartbeat loss degrades (see
 // SessionClassInteractive / Degraded) instead of closing LostOwnership,
 // so for them tripped always reports false regardless of strikes.
@@ -920,7 +938,11 @@ func (p *Pulser) tripped() bool {
 	if p.cfg.interactiveClass() {
 		return false
 	}
-	if int(p.strikes.Load()) < p.cfg.strikesUntilLost() {
+	if p.offline {
+		if p.remainingContactTime() > 0 {
+			return false
+		}
+	} else if int(p.strikes.Load()) < p.cfg.strikesUntilLost() {
 		return false
 	}
 	p.mu.Lock()
@@ -1052,15 +1074,39 @@ func (p *Pulser) ackObserver() func(int64) {
 	return p.onHeartbeatAck
 }
 
+func (p *Pulser) remainingContactTime() time.Duration {
+	limit := p.cfg.ContactTimeout
+	if limit <= 0 {
+		limit = DefaultContactTimeout
+	}
+	return limit - p.cfg.now().Sub(*p.lastContact.Load())
+}
+
 // tick performs one heartbeat attempt — including up to maxAttempts
 // inner HTTP retries — and updates the strike counter. Returns no
 // error: state is observed via Strikes / LostOwnership.
 func (p *Pulser) tick(ctx context.Context) {
+	if !p.cfg.interactiveClass() {
+		remaining := p.remainingContactTime()
+		if p.offline && remaining <= 0 {
+			return
+		}
+		if remaining > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, remaining)
+			defer cancel()
+		}
+	}
 	attempts := p.cfg.maxAttempts()
 	var lastErr error
+attemptLoop:
 	for n := 1; n <= attempts; n++ {
+		if deadline, ok := ctx.Deadline(); n > 1 && (ctx.Err() != nil || ok && !time.Now().Before(deadline)) {
+			break
+		}
 		err := p.doRefresh(ctx)
 		if err == nil {
+			p.offline = false
 			prev := p.strikes.Swap(0)
 			// A recovered tick clears the retained failure status so a
 			// later, unrelated ownership loss (hand-off, stop) does not
@@ -1089,6 +1135,9 @@ func (p *Pulser) tick(ctx context.Context) {
 			return
 		}
 		lastErr = err
+		if p.ownershipLost() {
+			return
+		}
 		if n < attempts {
 			backoff := time.Duration(1<<(n-1)) * time.Second
 			if p.cfg.Sleep != nil {
@@ -1096,7 +1145,7 @@ func (p *Pulser) tick(ctx context.Context) {
 			} else {
 				select {
 				case <-ctx.Done():
-					return
+					break attemptLoop
 				case <-time.After(backoff):
 				}
 			}
@@ -1114,6 +1163,17 @@ func (p *Pulser) tick(ctx context.Context) {
 		p.lastFailureStatus.Store(0)
 	}
 	strike := p.strikes.Add(1)
+	var transport *url.Error
+	unanswered := errors.As(lastErr, &transport) || errors.Is(lastErr, context.DeadlineExceeded)
+	serverFailure := statusErr != nil && statusErr.status >= 500 && statusErr.status < 600
+	if !p.cfg.interactiveClass() && (unanswered || serverFailure) {
+		p.offline = true
+		if p.degraded.CompareAndSwap(false, true) {
+			p.cfg.logger().Warn("heartbeat: continuing without contact", "sessionId", p.cfg.SessionID, "err", lastErr)
+		}
+		return
+	}
+	p.offline = false
 	p.cfg.logger().Warn("heartbeat tick failed",
 		"sessionId", p.cfg.SessionID,
 		"strike", strike,
@@ -1235,6 +1295,11 @@ func (e *lockRefreshStatusError) Error() string { return e.msg }
 // body (some operator-mode deployments respond 204) — the request landed
 // but there is nothing to decode.
 func (p *Pulser) postRefresh(ctx context.Context, acks []string, dead []DeadLetteredInject, maxInjects int) (*refreshResponse, error) {
+	if !p.cfg.interactiveClass() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultInterval)
+		defer cancel()
+	}
 	creds := p.cfg.credentials(ctx)
 	request := refreshRequest{
 		WorkerID:            creds.WorkerID,
@@ -1273,6 +1338,9 @@ func (p *Pulser) postRefresh(ctx context.Context, acks []string, dead []DeadLett
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode < 500 {
+			p.recordContact(false)
+		}
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			// Auth-shaped failure: the credentials this tick presented were
 			// rejected — almost always a worker runtime token that expired
@@ -1294,11 +1362,24 @@ func (p *Pulser) postRefresh(ctx context.Context, acks []string, dead []DeadLett
 	var out refreshResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		if errors.Is(err, io.EOF) {
+			p.recordContact(true)
 			return nil, nil
 		}
 		return nil, fmt.Errorf("decode: %w", err)
 	}
+	p.recordContact(out.Refreshed && !out.Stop)
 	return &out, nil
+}
+
+func (p *Pulser) recordContact(accepted bool) {
+	now := p.cfg.now()
+	prev := p.lastContact.Load()
+	if accepted {
+		p.lastContact.Store(&now)
+	}
+	if prev != nil && !p.cfg.interactiveClass() && p.degraded.CompareAndSwap(true, false) {
+		p.cfg.logger().Warn("heartbeat: contact restored", "sessionId", p.cfg.SessionID, "gap", now.Sub(*prev))
+	}
 }
 
 // isReportConflict reports whether the server refused a refresh because of a
