@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -797,4 +798,65 @@ func TestRun_OmitsBaseSHAWithoutExplicitBase(t *testing.T) {
 			}
 		})
 	}
+}
+
+type deliveryTransport func(*http.Request) (*http.Response, error)
+
+func (f deliveryTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRunDeliveryGap(t *testing.T) {
+	h := newRunnerHarness(t)
+	qw := h.queuedWork("outage")
+	qw.PlatformURL = "" // validation failure uses the same terminal delivery path
+	synctest.Test(t, func(t *testing.T) {
+		for _, mode := range []string{"recover", "shutdown", "timeout", "custom", "stopped"} {
+			ctx, cancel := context.WithCancel(t.Context())
+			start := time.Now()
+			completions, statuses, attempts := 0, 0, 0
+			h.runner.contactTimeout = 0
+			if mode == "custom" {
+				h.runner.contactTimeout = 90 * time.Second
+			}
+			if mode == "stopped" {
+				cancel()
+			}
+			client := &http.Client{Transport: deliveryTransport(func(req *http.Request) (*http.Response, error) {
+				attempts++
+				code := 503
+				if mode == "shutdown" || mode == "stopped" {
+					time.AfterFunc(time.Second, cancel)
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				if mode == "recover" && time.Since(start) < 2*time.Minute {
+					return nil, context.DeadlineExceeded
+				}
+				if mode == "recover" {
+					if strings.HasSuffix(req.URL.Path, "/completion") {
+						completions++
+						code = 200
+					} else if time.Since(start) >= 3*time.Minute {
+						statuses++
+						code = 200
+					}
+				}
+				return &http.Response{StatusCode: code, Body: http.NoBody}, nil
+			})}
+			poster, err := result.NewPoster(result.Options{PlatformURL: "https://example.org", WorkerID: "worker", HTTPClient: client})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.runner.poster = poster
+			_, _ = h.runner.Run(ctx, qw)
+			cancel()
+			elapsed := time.Since(start)
+			want := map[string]time.Duration{"shutdown": time.Second, "stopped": time.Second, "custom": 90 * time.Second, "timeout": 10 * time.Minute}
+			if mode == "recover" && (completions != 1 || statuses != 1) {
+				t.Errorf("accepted %d completions and %d statuses", completions, statuses)
+			}
+			if mode != "recover" && elapsed != want[mode] || attempts > 40 {
+				t.Errorf("%s after %s: completion=%d status=%d attempts=%d", mode, elapsed, completions, statuses, attempts)
+			}
+		}
+	})
 }

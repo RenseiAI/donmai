@@ -456,10 +456,11 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		// The runner rebinds it via Pulser.SetAckObserver once the
 		// workarea exists, so a nil observer here is the normal
 		// pre-provision state, not a misconfiguration.
-		Interval:   r.hbInterval,
-		HTTPClient: r.httpClient,
-		Logger:     r.logger,
-		OnInject:   onInject,
+		Interval:       r.hbInterval,
+		ContactTimeout: r.contactTimeout,
+		HTTPClient:     r.httpClient,
+		Logger:         r.logger,
+		OnInject:       onInject,
 	}, nil)
 	if err != nil {
 		// Heartbeat is non-fatal at construction time only when
