@@ -119,7 +119,16 @@ func DecorateProvider(p Provider, decorate ExtensionDecorator) Provider {
 		return p
 	}
 	if hp, ok := p.(HarnessProvider); ok {
-		return decoratedHarnessProvider{HarnessProvider: hp, decorate: decorate}
+		wrapped := decoratedHarnessProvider{HarnessProvider: hp, decorate: decorate}
+		// Headless capture discovers the locator on the registered provider.
+		// Embedding HarnessProvider alone hides that optional capability.
+		if locator, ok := hp.(ConversationLocator); ok {
+			return struct {
+				decoratedHarnessProvider
+				ConversationLocator
+			}{wrapped, locator}
+		}
+		return wrapped
 	}
 	return decoratedProvider{Provider: p, decorate: decorate}
 }

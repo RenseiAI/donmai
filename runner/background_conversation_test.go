@@ -1,0 +1,138 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/provider/harness/stub"
+	"github.com/RenseiAI/donmai/runtime/conversation"
+)
+
+type backgroundProvider struct {
+	agent.Provider
+	harness agent.HarnessName
+	state   agent.ConversationState
+}
+
+func (p backgroundProvider) Manifest() agent.HarnessManifest {
+	return agent.HarnessManifest{Name: p.harness}
+}
+
+func (p backgroundProvider) ConversationState(agent.Spec, string) (agent.ConversationState, bool) {
+	return p.state, true
+}
+
+func TestBackgroundConversation(t *testing.T) {
+	for _, tc := range []struct {
+		harness   agent.HarnessName
+		kind, key string
+	}{
+		{agent.HarnessCodex, conversation.StateKindCodexHome, "CODEX_API_KEY"},
+		{agent.HarnessClaudeCode, conversation.StateKindClaudeConfig, "ANTHROPIC_API_KEY"},
+	} {
+		t.Run(string(tc.harness), func(t *testing.T) {
+			inner, err := stub.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			home := t.TempDir()
+			p := backgroundProvider{inner, tc.harness, agent.ConversationState{Kind: tc.kind, Path: home}}
+			provider := agent.DecorateProvider(p, func(agent.Spec) []agent.ExtensionDelivery { return nil })
+			store := conversation.NewStore(t.TempDir())
+			qw := QueuedWork{}
+			qw.SessionID = "background"
+			spec := agent.Spec{Env: map[string]string{tc.key: t.Name()}}
+			r := &Runner{
+				logger:      slog.Default(),
+				loginLookup: codexLoginAt(home),
+				conversationReporter: func(_ context.Context, id string, c conversation.Capture) {
+					if _, err := store.Capture(id, c, time.Now()); err != nil {
+						t.Error(err)
+					}
+				},
+			}
+			h, err := r.spawnWithRetry(t.Context(), provider, spec, qw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var conversationID string
+			for event := range h.Events() {
+				if init, ok := event.(agent.InitEvent); ok {
+					conversationID = init.SessionID
+				}
+			}
+			r.finishConversationCapture(qw.SessionID)
+			rec, found, err := store.Finalize(qw.SessionID, conversation.EndStatusEnded, "", time.Now(), time.Hour)
+			if !found || err != nil {
+				t.Fatalf("ended without conversation record (found=%v, err=%v)", found, err)
+			}
+			want := conversation.CredentialFor(string(tc.harness), spec.Env, nil, home)
+			if !want.Known() || rec.Credential != want || rec.ConversationID != conversationID {
+				t.Fatal("wrong conversation or account")
+			}
+		})
+	}
+}
+
+func TestConversationReportRetry(t *testing.T) {
+	var calls atomic.Int32
+	store := conversation.NewStore(t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		var c conversation.Capture
+		if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
+			t.Error(err)
+		}
+		if _, err := store.Capture("background", c, time.Now()); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer srv.Close()
+	report := NewDaemonConversationReporter(srv.Client(), srv.URL, "", nil)
+	report(t.Context(), "background", conversation.Capture{Harness: conversation.HarnessCodex, ConversationID: "thread", StateKind: conversation.StateKindCodexHome, StatePath: t.TempDir()})
+	if _, found, err := store.Get("background"); !found || err != nil || calls.Load() != 2 {
+		t.Fatalf("capture missing after temporary refusal, attempts=%d", calls.Load())
+	}
+}
+
+func TestConversationReportWarning(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "private detail", http.StatusForbidden) }))
+	defer srv.Close()
+	var buf bytes.Buffer
+	report := NewDaemonConversationReporter(srv.Client(), srv.URL, "", slog.New(slog.NewTextHandler(&buf, nil)))
+	report(t.Context(), "background", conversation.Capture{})
+	if s := buf.String(); !strings.Contains(s, "WARN") || !strings.Contains(s, "403") || strings.Contains(s, "private detail") {
+		t.Fatal("missing safe warning with refusal status")
+	}
+}
+
+func TestConversationReportTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		calls := 0
+		client := &http.Client{Transport: deliveryTransport(func(req *http.Request) (*http.Response, error) {
+			calls++
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})}
+		report := NewDaemonConversationReporter(client, "http://example.invalid", "", slog.New(slog.NewTextHandler(&buf, nil)))
+		start := time.Now()
+		report(t.Context(), "background", conversation.Capture{})
+		if calls != 3 || time.Since(start) > conversationReportTimeout || !strings.Contains(buf.String(), "request timed out") {
+			t.Fatalf("unexpected timeout handling after %d calls in %s", calls, time.Since(start))
+		}
+	})
+}

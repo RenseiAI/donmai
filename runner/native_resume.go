@@ -278,7 +278,7 @@ func (r *Runner) finishConversationCapture(sessionID string) {
 	w.attempt()
 }
 
-// conversationReportTimeout bounds one capture POST to the daemon.
+// conversationReportTimeout bounds all attempts to report a capture to the daemon.
 const conversationReportTimeout = 5 * time.Second
 
 // NewDaemonConversationReporter posts captures to the admitting daemon's
@@ -298,29 +298,60 @@ func NewDaemonConversationReporter(client *http.Client, daemonURL, token string,
 	return func(ctx context.Context, sessionID string, capture conversation.Capture) {
 		body, err := json.Marshal(capture)
 		if err != nil {
+			logger.Warn("conversation capture failed", "reason", "cannot encode capture")
 			return
 		}
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), conversationReportTimeout)
+		// Keep the original shutdown budget. Reuse the same capture (including
+		// its account) even if the first write succeeded but its reply was lost.
+		budget, cancel := context.WithTimeout(context.WithoutCancel(ctx), conversationReportTimeout)
 		defer cancel()
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, daemonURL+"/api/daemon/sessions/"+sessionID+"/conversation", bytes.NewReader(body))
-		if err != nil {
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			logger.Debug("conversation capture dropped", "sessionId", sessionID, "err", err)
-			return
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode >= 300 {
-			logger.Debug("conversation capture refused", "sessionId", sessionID, "status", resp.StatusCode)
+		const attempts = 3
+		url := daemonURL + "/api/daemon/sessions/" + sessionID + "/conversation"
+		for attempt := 1; attempt <= attempts; attempt++ {
+			status, reason := postConversation(budget, client, url, token, body)
+			if reason == "" {
+				return
+			}
+			if attempt == attempts || budget.Err() != nil {
+				logger.Warn("conversation capture failed", "reason", reason, "status", status, "attempts", attempt)
+				return
+			}
+			select {
+			case <-budget.Done():
+				logger.Warn("conversation capture failed", "reason", "report deadline exceeded", "attempts", attempt)
+				return
+			case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
+			}
 		}
 	}
+}
+
+// Return only safe diagnostics. Neither transport errors nor daemon response
+// bodies are suitable for logging.
+func postConversation(ctx context.Context, client *http.Client, url, token string, body []byte) (int, string) {
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return 0, "invalid capture request"
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return 0, "request timed out"
+		}
+		return 0, "transport error"
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, "daemon refused capture"
+	}
+	return resp.StatusCode, ""
 }
