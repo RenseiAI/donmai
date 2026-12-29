@@ -645,7 +645,7 @@ func TestHandlePollWorkItemReportsResumeRefusalTerminal(t *testing.T) {
 	}
 	body := orchestrator.statusBodies[0]
 	if string(body["status"]) != `"failed"` || string(body["failureMode"]) != `"`+FailureNativeResumeRefused+`"` ||
-		!strings.Contains(string(body["error"]), conversation.ReasonCredentialMismatch) {
+		!strings.Contains(string(body["error"]), "not delivered") || !strings.Contains(string(body["error"]), conversation.ReasonCredentialMismatch) {
 		t.Fatalf("status body status=%s failureMode=%s error=%s", body["status"], body["failureMode"], body["error"])
 	}
 	if orchestrator.nacks != 0 {
@@ -1005,5 +1005,15 @@ func TestHandlePollWorkItemReleasesAClaimPinnedElsewhere(t *testing.T) {
 	}
 	if len(d.ActiveSessions()) != 0 {
 		t.Fatal("a claim pinned elsewhere started a session")
+	}
+}
+
+func TestBackgroundConversationMissingAtExit(t *testing.T) {
+	d := newConversationDaemon(t)
+	logs, restore := captureSlog(t)
+	defer restore()
+	d.onSessionEndedConversation(SessionEvent{Kind: SessionEventEnded, Spec: SessionSpec{SessionID: "background", Harness: conversation.HarnessCodex}})
+	if s := string(logs.snapshot()); !strings.Contains(s, "WARN") || !strings.Contains(s, "no conversation capture received") {
+		t.Fatal("missing warning for session ending without a capture")
 	}
 }

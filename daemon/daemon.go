@@ -3907,7 +3907,7 @@ func (d *Daemon) reportResumeRefusal(orchestratorURL, sessionID string, refusal 
 	ctx, cancel := context.WithTimeout(context.Background(), executionSecurityRefusalReportTimeout)
 	defer cancel()
 	outcome := poster.PostWithOptionsOutcome(ctx, sessionID, agent.Result{
-		Status: "failed", FailureMode: FailureNativeResumeRefused, Error: refusal.Error(),
+		Status: "failed", FailureMode: FailureNativeResumeRefused, Error: "Follow-up not delivered: " + refusal.Error(),
 	}, result.PostOptions{})
 	return outcome.StatusErr
 }

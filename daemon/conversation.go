@@ -78,10 +78,11 @@ func (d *Daemon) sessionRunningHere(id string) bool {
 
 // finalizeConversation closes id's record at its end: retain the
 // conversation, delete declared credentials, stamp the retention deadline.
-func (d *Daemon) finalizeConversation(id, status, reason string) {
+func (d *Daemon) finalizeConversation(id, status, reason string) (missing bool) {
 	store := d.conversationStore()
 	if store == nil || id == "" {
-		return
+		slog.Warn("daemon: cannot verify conversation record at session end", "reason", "conversation store or session unavailable")
+		return false
 	}
 	retention := d.conversationRetention()
 	if out, ok := store.ResumeOutcomeOf(id); ok && out.RetentionDays != nil {
@@ -99,6 +100,7 @@ func (d *Daemon) finalizeConversation(id, status, reason string) {
 			"daemon: conversation retained", "session_id", id, "files", rec.RetainedFiles,
 			"credentials_deleted", len(rec.CredentialsDeleted), "retain_until", rec.RetainUntil)
 	}
+	return !found && err == nil
 }
 
 // onSessionEndedConversation is the spawner hook that closes a session's
@@ -111,7 +113,10 @@ func (d *Daemon) onSessionEndedConversation(ev SessionEvent) {
 	if ev.ExitErr != nil {
 		status, reason = conversation.EndStatusFailed, ev.ExitErr.Error()
 	}
-	d.finalizeConversation(ev.Spec.SessionID, status, reason)
+	missing := d.finalizeConversation(ev.Spec.SessionID, status, reason)
+	if missing && (ev.Spec.Harness == conversation.HarnessCodex || ev.Spec.Harness == conversation.HarnessClaude) {
+		slog.Warn("daemon: session ended without a conversation record", "reason", "no conversation capture received")
+	}
 }
 
 // Predecessor liveness as the resume preflight states it, with the kind of
