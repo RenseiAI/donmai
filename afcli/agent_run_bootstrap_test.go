@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -75,7 +76,7 @@ func startBootstrapDaemon(t *testing.T) (*daemon.Daemon, *daemon.Server, func())
 // seedBootstrapSession stores one credentialed session detail and returns
 // the read credential the daemon states in the spawned worker's
 // environment. It fails the test when the spawner does not state one.
-func seedBootstrapSession(t *testing.T, d *daemon.Daemon, srv *daemon.Server, id string) string {
+func seedBootstrapSession(t *testing.T, d *daemon.Daemon, platformURL, id string) string {
 	t.Helper()
 	detail := &daemon.SessionDetail{
 		SessionID:             id,
@@ -83,7 +84,7 @@ func seedBootstrapSession(t *testing.T, d *daemon.Daemon, srv *daemon.Server, id
 		Ref:                   "main",
 		WorkerID:              "wkr_bootstrap",
 		AuthToken:             "tok-bootstrap-live",
-		PlatformURL:           "https://platform.example.com",
+		PlatformURL:           platformURL,
 		McpAuthToken:          "mcp-bootstrap-live",
 		McpAuthTokenExpiresAt: "2030-01-01T00:00:00Z",
 		IssueIdentifier:       "DEMO-1",
@@ -100,7 +101,6 @@ func seedBootstrapSession(t *testing.T, d *daemon.Daemon, srv *daemon.Server, id
 	if !ok || tok == "" {
 		t.Fatalf("daemon states no read credential for %q", id)
 	}
-	_ = srv
 	return tok
 }
 
@@ -114,7 +114,16 @@ func seedBootstrapSession(t *testing.T, d *daemon.Daemon, srv *daemon.Server, id
 func TestAgentRunBootstrapEndToEnd(t *testing.T) {
 	d, srv, cleanup := startBootstrapDaemon(t)
 	defer cleanup()
-	stated := seedBootstrapSession(t, d, srv, "bootstrap-e2e")
+	var completions atomic.Int32
+	platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/sessions/bootstrap-e2e/completion" {
+			completions.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"refreshed":true,"ok":true}`))
+	}))
+	defer platform.Close()
+	stated := seedBootstrapSession(t, d, platform.URL, "bootstrap-e2e")
 
 	daemonURL := "http://" + srv.Addr()
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -170,7 +179,9 @@ func TestAgentRunBootstrapEndToEnd(t *testing.T) {
 	defer slog.SetDefault(prevLogger)
 	cmd := &cobra.Command{}
 	cmd.SetOut(testBootstrapDiscard{})
-	err = runAgentRun(context.Background(), cmd, &agentRunOpts{
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	err = runAgentRun(ctx, cmd, &agentRunOpts{
 		sessionID: "bootstrap-e2e",
 		daemonURL: daemonURL,
 		worktree:  t.TempDir(),
@@ -181,6 +192,10 @@ func TestAgentRunBootstrapEndToEnd(t *testing.T) {
 	}
 	if strings.Contains(logBuf.String(), "carries no runtime credential") {
 		t.Errorf("runAgentRun bootstrapped from a credential-free detail despite the stated read credential; log: %s", logBuf.String())
+	}
+
+	if got := completions.Load(); got != 1 {
+		t.Errorf("bootstrap completion posts = %d, want 1", got)
 	}
 
 	// 4. Bootstrap consumed the read credential: the worker drops it from
@@ -199,8 +214,8 @@ func TestAgentRunBootstrapEndToEnd(t *testing.T) {
 func TestAgentRunBootstrapReadTokenScoped(t *testing.T) {
 	d, srv, cleanup := startBootstrapDaemon(t)
 	defer cleanup()
-	tokA := seedBootstrapSession(t, d, srv, "scoped-a")
-	seedBootstrapSession(t, d, srv, "scoped-b")
+	tokA := seedBootstrapSession(t, d, "https://platform.example.com", "scoped-a")
+	seedBootstrapSession(t, d, "https://platform.example.com", "scoped-b")
 
 	daemonURL := "http://" + srv.Addr()
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -291,7 +306,7 @@ func (t *statusRecordingTransport) last() int {
 func TestAgentRunLiveQuotaUpdateDeliversWithSessionCredential(t *testing.T) {
 	d, srv, cleanup := startBootstrapDaemon(t)
 	defer cleanup()
-	stated := seedBootstrapSession(t, d, srv, "quota-delivery")
+	stated := seedBootstrapSession(t, d, "https://platform.example.com", "quota-delivery")
 
 	daemonURL := "http://" + srv.Addr()
 	update := agent.UsageEvent{Usage: &agent.UsageLimitsUpdate{
@@ -324,7 +339,7 @@ func TestAgentRunLiveQuotaUpdateDeliversWithSessionCredential(t *testing.T) {
 	}
 
 	// The session credential names no other session either.
-	seedBootstrapSession(t, d, srv, "quota-other")
+	seedBootstrapSession(t, d, "https://platform.example.com", "quota-other")
 	cross := &statusRecordingTransport{base: http.DefaultTransport}
 	reporter = runner.NewQuotaReporter(
 		&http.Client{Timeout: 10 * time.Second, Transport: cross},
