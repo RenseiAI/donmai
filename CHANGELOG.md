@@ -8,6 +8,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
+No unreleased changes.
+
+## v0.73.42 — 2026-12-30
+
 ### Fixes
 
 - Publish a session's finished work also when the repository's pre-push hook is slow. The runner's own push at the end of a session now runs the hook first (`git push --dry-run`) and then uploads the commit that the hook accepted (`git push --no-verify`):
