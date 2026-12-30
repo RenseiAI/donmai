@@ -11,6 +11,35 @@ import (
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 )
 
+// Hold the first injected turn until the server has offered both blocks.
+// The first Inject call has not returned, so neither can be acknowledged.
+func waitForSecondOffer(t *testing.T, platform *recordingPlatformServer) func() {
+	t.Helper()
+	t.Cleanup(func() {
+		acks, _ := platform.injectReports()
+		if !slices.Contains(acks, "dlv-1") || !slices.Contains(acks, "dlv-2") {
+			t.Errorf("expected both acknowledgements after delivery: %v", acks)
+		}
+	})
+	return func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			platform.mu.Lock()
+			offered := len(platform.pendingInjects) == 0
+			platform.mu.Unlock()
+			acks, _ := platform.injectReports()
+			if offered {
+				if len(acks) != 0 {
+					t.Errorf("acknowledged before handover: %v", acks)
+				}
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Error("second inject was never offered")
+	}
+}
+
 // TestRun_ToolCallsSumAcrossContinuation pins that the terminal envelope
 // sums tool calls across the initial turn and a continuation turn.
 func TestRun_ToolCallsSumAcrossContinuation(t *testing.T) {
@@ -93,18 +122,7 @@ func TestRun_ToolCallsAndScalarsAcrossBufferedInjects(t *testing.T) {
 	platform := newRecordingPlatformServer(t)
 	platform.queueInject(heartbeat.InjectPayload{DeliveryID: "dlv-1", Text: "recall: first memory block"})
 	platform.queueInject(heartbeat.InjectPayload{DeliveryID: "dlv-2", Text: "recall: second memory block"})
-	// Hold the first inject turn until the second inject is buffered (its
-	// ack has reached the platform), so the drain delivers both.
-	secondBuffered := func() {
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			if acks, _ := platform.injectReports(); slices.Contains(acks, "dlv-2") {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Errorf("second inject was never buffered")
-	}
+	secondBuffered := waitForSecondOffer(t, platform)
 	res, provider := runScriptedSession(t, scriptedSession{
 		workType:          WorkTypeQAStr,
 		repository:        followUpRepository,
@@ -150,16 +168,7 @@ func TestRun_InjectFirstTrustedURLPreservedOverChatterOverflow(t *testing.T) {
 	platform := newRecordingPlatformServer(t)
 	platform.queueInject(heartbeat.InjectPayload{DeliveryID: "dlv-1", Text: "recall: first memory block"})
 	platform.queueInject(heartbeat.InjectPayload{DeliveryID: "dlv-2", Text: "recall: second memory block"})
-	secondBuffered := func() {
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			if acks, _ := platform.injectReports(); slices.Contains(acks, "dlv-2") {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Errorf("second inject was never buffered")
-	}
+	secondBuffered := waitForSecondOffer(t, platform)
 	var chatter []agent.Event
 	pulls := map[int]string{7: pullAtSessionCommit, 8: pullAtSessionCommit}
 	for n := 101; n <= 170; n++ {
@@ -186,16 +195,7 @@ func TestRun_BufferedInjectNarrativeHintIsPreserved(t *testing.T) {
 	platform := newRecordingPlatformServer(t)
 	platform.queueInject(heartbeat.InjectPayload{DeliveryID: "dlv-1", Text: "recall: first memory block"})
 	platform.queueInject(heartbeat.InjectPayload{DeliveryID: "dlv-2", Text: "recall: second memory block"})
-	secondBuffered := func() {
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			if acks, _ := platform.injectReports(); slices.Contains(acks, "dlv-2") {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Errorf("second inject was never buffered")
-	}
+	secondBuffered := waitForSecondOffer(t, platform)
 	res, _ := runScriptedSession(t, scriptedSession{
 		workType: "development", repository: followUpRepository,
 		pulls:             map[int]string{7: pullAtSessionCommit},

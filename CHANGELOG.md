@@ -8,6 +8,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
+### Fixes
+
+- A message to a background session now counts as delivered only after the agent receives it. Messages that arrive during later turns also get a turn or a reason they could not be delivered. The server hears when a turn starts even if it switches between offering a list and a single message
+
 ### Chores
 
 - `make ship`, `make release` and `make test-podman` give each package 20 minutes instead of Go's default of 10, so that a busy machine no longer turns the test gate red when no test has failed

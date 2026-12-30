@@ -180,8 +180,8 @@ const (
 	injectFromPerson
 )
 
-// policedInjects keeps a message that wake_inject refuses out of a buffer that
-// acknowledges what it takes. The message is reported as not delivered instead,
+// policedInjects keeps a message that wake_inject refuses out of the
+// delivery queue. The message is reported as not delivered instead,
 // so its sender learns of the refusal. Used on the heartbeat goroutine only.
 type policedInjects struct {
 	qw     QueuedWork

@@ -83,6 +83,8 @@ func TestRun_FollowupFailureControlsTerminalEnvelope(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			h := newRunnerHarness(t)
+			h.runner.messageLedgerDir = t.TempDir()
+			var acknowledged bool
 			release := make(chan struct{})
 			var releaseOnce sync.Once
 			original := h.server.Config.Handler
@@ -95,10 +97,14 @@ func TestRun_FollowupFailureControlsTerminalEnvelope(t *testing.T) {
 					}
 					_ = json.NewDecoder(r.Body).Decode(&body)
 					if body.AckedInject == "fixture-followup" {
-						releaseOnce.Do(func() { close(release) })
+						wireMu.Lock()
+						acknowledged = true
+						wireMu.Unlock()
 						_ = json.NewEncoder(w).Encode(map[string]any{"refreshed": true})
 						return
 					}
+					// The offer releases the first turn. Acknowledgement waits for Inject.
+					releaseOnce.Do(func() { close(release) })
 					_ = json.NewEncoder(w).Encode(map[string]any{"refreshed": true, "inject": map[string]any{"deliveryId": "fixture-followup", "text": "follow-up context"}})
 					return
 				}
@@ -143,6 +149,9 @@ func TestRun_FollowupFailureControlsTerminalEnvelope(t *testing.T) {
 			}
 			wireMu.Lock()
 			defer wireMu.Unlock()
+			if !acknowledged {
+				t.Error("the injected follow-up was never acknowledged")
+			}
 			if len(statuses) == 0 {
 				t.Fatal("actual result poster emitted no terminal status")
 			}

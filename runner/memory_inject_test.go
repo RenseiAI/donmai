@@ -12,6 +12,30 @@ import (
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 )
 
+func drainTestMessages(ctx context.Context, t *testing.T, r *Runner, provider agent.Provider, handle *agent.Handle, qw QueuedWork, sink activitySink, payloads ...heartbeat.InjectPayload) streamObservation {
+	t.Helper()
+	r.messageLedgerDir = t.TempDir()
+	m := r.newSessionMessages(qw.SessionID, true)
+	m.inject = true
+	m.showOn(sink)
+	defer m.close(false)
+	res := &Result{SessionID: qw.SessionID}
+	enforcer := NewBudgetEnforcer(nil, time.Now())
+	for _, payload := range payloads {
+		m.offer(payload)
+	}
+	var turn streamObservation
+	for m.any() && ctx.Err() == nil {
+		next, running := r.deliverSessionMessages(ctx, provider, *handle, agent.Spec{Prompt: "first"}, qw, res, m, nil)
+		*handle = next
+		if running {
+			turn, _ = r.consumeEventsWithoutStallDetector(ctx, next, t.TempDir(), qw, res, enforcer, sink, nil, nil)
+			m.finished()
+		}
+	}
+	return turn
+}
+
 // TestDrainMemoryInjects_DeliversBufferedBlock verifies the Wave 3 runtime
 // memory drain: a buffered InjectPayload at the post-terminal seam is
 // delivered into the live session and the resume turn's events (including
@@ -40,17 +64,13 @@ func TestDrainMemoryInjects_DeliversBufferedBlock(t *testing.T) {
 	defer func() { _ = handle.Stop(context.Background()) }()
 
 	// Pre-buffer one inject as the heartbeat transport would have.
-	injectCh := make(chan heartbeat.InjectPayload, 8)
 	const memText = "recall: reuse afclient/retry.go, do not write a new retry loop"
-	injectCh <- heartbeat.InjectPayload{DeliveryID: "dlv-1", Text: memText}
+	payload := heartbeat.InjectPayload{DeliveryID: "dlv-1", Text: memText}
 
 	rec := &recordingSink{}
-	wpath := t.TempDir()
 	qw := QueuedWork{QueuedWork: queuedWorkBase("REN-MEM-1")}
-	res := &Result{SessionID: qw.SessionID}
-	enforcer := NewBudgetEnforcer(nil, time.Now())
 
-	r.drainMemoryInjects(ctx, handle, wpath, qw, res, enforcer, rec, nil, injectCh, nil, nil)
+	drainTestMessages(ctx, t, r, p, &handle, qw, rec, payload)
 
 	// The resume turn must have produced an AssistantTextEvent echoing the
 	// injected block (the stub prefixes it with "injected: ").
@@ -73,16 +93,14 @@ func TestDrainMemoryInjects_DeliversBufferedBlock(t *testing.T) {
 func TestDrainMemoryInjects_EmptyChannelNoop(t *testing.T) {
 	r := minimalRunner(t)
 
-	injectCh := make(chan heartbeat.InjectPayload, 8)
 	rec := &recordingSink{}
 	handle := &fakeHandle{events: make(chan agent.Event)} // never read
 	qw := QueuedWork{QueuedWork: queuedWorkBase("REN-MEM-2")}
-	res := &Result{SessionID: qw.SessionID}
-	enforcer := NewBudgetEnforcer(nil, time.Now())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	got := r.drainMemoryInjects(ctx, handle, t.TempDir(), qw, res, enforcer, rec, nil, injectCh, nil, nil)
+	var live agent.Handle = handle
+	got := drainTestMessages(ctx, t, r, nil, &live, qw, rec)
 
 	if got.terminalEvent != nil || got.pullRequestURL != "" {
 		t.Fatalf("expected zero observation on empty drain, got %+v", got)
@@ -104,17 +122,15 @@ func TestDrainMemoryInjects_SkipsEmptyText(t *testing.T) {
 	// empty-text block was never delivered.
 	handle := &recordInjectHandle{events: make(chan agent.Event)}
 
-	injectCh := make(chan heartbeat.InjectPayload, 8)
-	injectCh <- heartbeat.InjectPayload{DeliveryID: "dlv-empty", Text: "   \n\t "}
+	payload := heartbeat.InjectPayload{DeliveryID: "dlv-empty", Text: "   \n\t "}
 
 	rec := &recordingSink{}
 	qw := QueuedWork{QueuedWork: queuedWorkBase("REN-MEM-3")}
-	res := &Result{SessionID: qw.SessionID}
-	enforcer := NewBudgetEnforcer(nil, time.Now())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	r.drainMemoryInjects(ctx, handle, t.TempDir(), qw, res, enforcer, rec, nil, injectCh, nil, nil)
+	var live agent.Handle = handle
+	drainTestMessages(ctx, t, r, nil, &live, qw, rec, payload)
 
 	if got := handle.injectCount(); got != 0 {
 		t.Fatalf("empty-text block must not be delivered; Inject called %d times", got)
@@ -125,7 +141,7 @@ func TestDrainMemoryInjects_SkipsEmptyText(t *testing.T) {
 // newInjectAcceptor — the exact function runLoop wires into the heartbeat).
 // These tests deliberately call the real thing: the previous local mirror of
 // this closure meant deleting the production code left them green.
-// ackOnBuffer=true is the headless/interview wiring these tests cover;
+// ackOnBuffer=true is the interview wiring these tests cover;
 // TestInjectAcceptor_AckMode covers both modes side by side.
 func newTestInjectAcceptor(seenInject map[string]struct{}, injectCh chan heartbeat.InjectPayload) func(heartbeat.InjectPayload) bool {
 	return newInjectAcceptor(injectCh, seenInject, slog.New(slog.DiscardHandler), "test-session", true)
@@ -146,7 +162,7 @@ func TestInjectAcceptor_AckMode(t *testing.T) {
 		wantFresh   bool // ack for a first-time delivery that buffers fine
 		wantSeen    bool // ack for a re-offer of something already buffered
 	}{
-		{name: "headless and interview ack on buffer", ackOnBuffer: true, wantFresh: true, wantSeen: true},
+		{name: "interviews ack on buffer", ackOnBuffer: true, wantFresh: true, wantSeen: true},
 		{name: "interactive acks on delivery, not on buffer", ackOnBuffer: false, wantFresh: false, wantSeen: false},
 	}
 

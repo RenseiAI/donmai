@@ -500,6 +500,8 @@ func runScriptedSession(t *testing.T, cfg scriptedSession) (*Result, *verdictScr
 		o.HeartbeatInterval = cfg.heartbeatInterval
 		o.KitComposer = cfg.kitComposer
 	})
+	// Scripted sessions reuse delivery IDs across independent tests.
+	r.messageLedgerDir = t.TempDir()
 	r.stepHeartbeatInterval = cfg.stepHeartbeatInterval
 	r.statusBeaconInterval = cfg.statusBeaconInterval
 	r.skipSteering = cfg.skipSteering

@@ -185,7 +185,7 @@ func TestARequestNeverSaysBothAboutADelivery(t *testing.T) {
 }
 
 // TestAStartedMessageIsNamedUntilItIsSettled: the server lets it expire
-// otherwise. One that does not list its messages is not told.
+// otherwise. Switching to single offers does not settle a listed message.
 func TestAStartedMessageIsNamedUntilItIsSettled(t *testing.T) {
 	t.Parallel()
 	s := &reportServer{lists: true, refused: map[string]bool{"c": true}}
@@ -205,7 +205,7 @@ func TestAStartedMessageIsNamedUntilItIsSettled(t *testing.T) {
 	p.Sync(t.Context())
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if want := []string{"", "a b c d", "a b c d", "c d", "c d", "c d", "d", "d", ""}; !slices.Equal(s.begun, want) {
+	if want := []string{"", "a b c d", "a b c d", "c d", "c d", "c d", "d", "d", "d"}; !slices.Equal(s.begun, want) {
 		t.Fatalf("named as begun = %q, want %q", s.begun, want)
 	}
 }
