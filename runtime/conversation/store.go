@@ -202,6 +202,12 @@ func (s *Store) putLocked(rec Record) error {
 // Capture records (or refreshes) what a running session reported. A
 // capture after the session ended is refused: the end froze the record.
 func (s *Store) Capture(id string, c Capture, now time.Time) (Record, error) {
+	return s.CaptureWithFallback(id, c, now, Credential{})
+}
+
+// CaptureWithFallback uses a launch or host identity only when neither
+// the incoming capture nor the stored session identified the account.
+func (s *Store) CaptureWithFallback(id string, c Capture, now time.Time, fallback Credential) (Record, error) {
 	if err := c.Validate(); err != nil {
 		return Record{}, err
 	}
@@ -217,8 +223,22 @@ func (s *Store) Capture(id string, c Capture, now time.Time) (Record, error) {
 	if !found {
 		rec = Record{SessionID: id, CapturedAt: now}
 	}
+	if rec.SessionID != id || (rec.OrganizationID != "" && c.OrganizationID != "" && rec.OrganizationID != c.OrganizationID) {
+		return Record{}, errors.New("conversation: capture does not match recorded owner")
+	}
+	if c.OrganizationID == "" {
+		c.OrganizationID = rec.OrganizationID
+	}
 	prev := rec.Capture
 	rec.Capture = c
+	if !rec.Credential.Known() && prev.Credential.Known() {
+		// Preserve the earlier recorded account identity if a later refresh
+		// capture did not include one.
+		rec.Credential = prev.Credential
+	}
+	if !rec.Credential.Known() && fallback.Known() {
+		rec.Credential = fallback
+	}
 	if rec.HarnessPID == 0 {
 		// A later capture that learned no process keeps the earlier one.
 		rec.HarnessPID, rec.HarnessStartedAt = prev.HarnessPID, prev.HarnessStartedAt

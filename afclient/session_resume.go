@@ -33,6 +33,7 @@ type SessionResumeWorkspaceOutcome struct {
 // SessionResumeRequest is the request payload for
 // POST /api/daemon/sessions/<id>/resume.
 type SessionResumeRequest struct {
+	OrganizationID     string `json:"organizationId,omitempty"`
 	Mode               string `json:"mode,omitempty"`
 	DryRun             bool   `json:"dryRun"`
 	Harness            string `json:"harness,omitempty"`
@@ -42,10 +43,18 @@ type SessionResumeRequest struct {
 	Repository         string `json:"repository,omitempty"`
 }
 
+// SessionResumeCredential identifies which provider account or API key a
+// conversation or host runs under, without carrying any secret.
+type SessionResumeCredential struct {
+	Kind        string `json:"kind,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+}
+
 // SessionResumeResponse is the response payload from
 // POST /api/daemon/sessions/<id>/resume.
 type SessionResumeResponse struct {
 	PredecessorSessionID string                         `json:"predecessorSessionId"`
+	InheritedFrom        string                         `json:"inheritedFrom,omitempty"`
 	RequestedMode        string                         `json:"requestedMode"`
 	Mode                 string                         `json:"mode,omitempty"`
 	Refused              bool                           `json:"refused"`
@@ -55,6 +64,10 @@ type SessionResumeResponse struct {
 	Branch               string                         `json:"branch,omitempty"`
 	DryRun               bool                           `json:"dryRun"`
 	CredentialSource     string                         `json:"credentialSource,omitempty"`
+	ConversationLogin    *SessionResumeCredential       `json:"conversationLogin,omitempty"`
+	CurrentLogin         *SessionResumeCredential       `json:"currentLogin,omitempty"`
+	LoginStatus          string                         `json:"loginStatus,omitempty"`
+	SavedStateAvailable  bool                           `json:"savedStateAvailable"`
 	ResumedBy            string                         `json:"resumedBy,omitempty"`
 	Predecessor          string                         `json:"predecessor"`
 	PredecessorEvidence  string                         `json:"predecessorEvidence"`

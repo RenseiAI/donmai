@@ -28,6 +28,8 @@ const ReasonPredecessorAlreadyResumed = "predecessor_already_resumed"
 // carrying a resume directive: the mode it asked for, the mode it used, and
 // why they differ.
 type ResumeOutcome struct {
+	// EndStatus is empty until the daemon observes a terminal event.
+	EndStatus            string   `json:"endStatus,omitempty"`
 	PredecessorSessionID string   `json:"predecessorSessionId"`
 	RequestedMode        Mode     `json:"requestedMode"`
 	Mode                 Mode     `json:"mode"`
@@ -97,13 +99,13 @@ func (s *Store) SuccessorOf(predecessor string) (string, bool) {
 // ReleaseSuccessor withdraws successor's claim on predecessor (its launch
 // did not happen). Another successor's claim is left alone.
 func (s *Store) ReleaseSuccessor(predecessor, successor string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if holder, ok := s.SuccessorOf(predecessor); !ok || holder != successor {
 		return
 	}
 	if dir, err := s.sessionDir(predecessor); err == nil {
-		s.mu.Lock()
 		_ = os.Remove(filepath.Join(dir, successorFileName))
-		s.mu.Unlock()
 	}
 }
 

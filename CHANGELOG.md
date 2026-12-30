@@ -8,6 +8,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
+### Features
+
+- Conversation details, resume previews and diagnostics now compare provider logins. Details and previews also show whether saved state is available. Native retries can follow failed launches back to the original conversation. Set `sessionConversation.maxInheritanceDepth` to limit the search (default 16, maximum 128).
+
 ### Fixes
 
 - A message to a background session now counts as delivered only after the agent receives it. Messages that arrive during later turns also get a turn or a reason they could not be delivered. The server hears when a turn starts even if it switches between offering a list and a single message

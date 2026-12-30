@@ -90,9 +90,11 @@ type DiagnosticWorkspace struct {
 // identity, current identity, liveness, retention, and workspace.
 type ConversationDiagnoseResponse struct {
 	SessionID          string                `json:"sessionId"`
+	InheritedFrom      string                `json:"inheritedFrom,omitempty"`
 	OrganizationID     string                `json:"organizationId,omitempty"`
 	Mode               string                `json:"mode,omitempty"`
 	EligibleNative     bool                  `json:"eligibleNative"`
+	LoginStatus        string                `json:"loginStatus,omitempty"`
 	Reasons            []conversation.Reason `json:"reasons,omitempty"`
 	Discovery          DiagnosticDiscovery   `json:"discovery"`
 	HistoricalIdentity DiagnosticIdentity    `json:"historicalIdentity"`
@@ -102,15 +104,21 @@ type ConversationDiagnoseResponse struct {
 	Workspace          DiagnosticWorkspace   `json:"workspace"`
 }
 
+func conversationRequestOrg(r *http.Request) string {
+	for _, value := range []string{r.URL.Query().Get("organizationId"), r.URL.Query().Get("org"), r.Header.Get("X-Donmai-Org")} {
+		if org := strings.TrimSpace(value); org != "" {
+			return org
+		}
+	}
+	return ""
+}
+
 // handleConversationDiagnose serves
 // GET /api/daemon/sessions/<id>/conversation/diagnose. It is strictly
 // read-only and never writes to disk or mutates daemon state.
 func (s *Server) handleConversationDiagnose(w http.ResponseWriter, r *http.Request, id string) {
 	q := r.URL.Query()
-	orgID := strings.TrimSpace(q.Get("organizationId"))
-	if orgID == "" {
-		orgID = strings.TrimSpace(r.Header.Get("X-Donmai-Org"))
-	}
+	orgID := conversationRequestOrg(r)
 	resp, status := s.daemon.DiagnoseConversation(id, ConversationDiagnoseRequest{
 		OrganizationID: orgID,
 		Mode:           strings.TrimSpace(q.Get("mode")),
@@ -147,9 +155,11 @@ func (d *Daemon) DiagnoseConversation(predecessorID string, req ConversationDiag
 	ev := res.eval
 	resp := &ConversationDiagnoseResponse{
 		SessionID:          predecessorID,
+		InheritedFrom:      res.inheritedFrom,
 		OrganizationID:     strings.TrimSpace(req.OrganizationID),
 		Mode:               string(ev.mode),
 		EligibleNative:     !ev.refused && ev.mode == conversation.ModeNative,
+		LoginStatus:        ev.loginStatus,
 		Reasons:            ev.reasons,
 		Discovery:          buildDiagnosticDiscovery(res),
 		HistoricalIdentity: buildHistoricalIdentity(res),
@@ -181,7 +191,7 @@ func buildDiagnosticDiscovery(res resumeResolution) DiagnosticDiscovery {
 }
 
 func buildHistoricalIdentity(res resumeResolution) DiagnosticIdentity {
-	if res.eval.rec == nil && res.candidate == nil {
+	if res.eval.rec == nil && res.candidate == nil && !res.eval.conversationCredential.Known() {
 		return DiagnosticIdentity{
 			Status:  "not_applicable",
 			Message: "no predecessor record or candidate available to verify historical account",
