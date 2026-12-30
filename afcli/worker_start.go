@@ -137,6 +137,8 @@ func runWorkerStart(flags *workerStartFlags) error {
 
 	c := worker.NewClient(baseURL, token)
 
+	scanLane := codesurvival.NewLane(codesurvival.Options{WorkerVersion: version})
+
 	// The kg-extraction lane: the capability tag and the executor come from ONE
 	// value, so this process can never advertise the tag without running the
 	// work (see kgextract.Lane). The resident daemon builds the same lane from
@@ -154,7 +156,7 @@ func runWorkerStart(flags *workerStartFlags) error {
 	// the claim POPS the item off the org queue — so advertising a lane this
 	// process does not run would drop the work outright. Merge with any
 	// operator-supplied --capabilities, deduped.
-	registerRequest := workerStartRegisterRequest(flags, hostname, os.Getpid(), version, kgLane.Capability)
+	registerRequest := workerStartRegisterRequest(flags, hostname, os.Getpid(), version, scanLane.Capability, kgLane.Capability)
 	resp, err := c.Register(ctx, registerRequest)
 	if err != nil {
 		return fmt.Errorf("worker start: %w", err)
@@ -190,13 +192,7 @@ func runWorkerStart(flags *workerStartFlags) error {
 	// loop hands every batchWork[]/kgExtractWork[] item to this one handler, which
 	// dispatches on WorkType to the matching executor. An unknown work-type is
 	// logged + skipped (graceful degradation; never crashes the loop).
-	survivalExec := codesurvival.NewExecutor(codesurvival.Options{
-		WorkerVersion: version,
-	})
-	batchHandler := batchHandlerMux(
-		codesurvival.BatchHandler(survivalExec),
-		kgLane.Handler,
-	)
+	batchHandler := batchHandlerMux(scanLane.Handler, kgLane.Handler)
 
 	wg.Add(1)
 	go func() {
@@ -255,9 +251,9 @@ func runWorkerStart(flags *workerStartFlags) error {
 	return nil
 }
 
-func workerStartRegisterRequest(flags *workerStartFlags, hostname string, pid int, version, kgCapability string) worker.RegisterRequest {
+func workerStartRegisterRequest(flags *workerStartFlags, hostname string, pid int, version, scanCapability, kgCapability string) worker.RegisterRequest {
 	capabilities := worker.MergeCapabilities(flags.capabilities,
-		codesurvival.WorkTypeCodeSurvivalScan,
+		scanCapability,
 		kgCapability,
 	)
 	request := worker.RegisterRequest{

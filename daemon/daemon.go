@@ -1939,6 +1939,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	slog.Info("daemon: detected substrate capabilities",
 		"count", len(cs.Capabilities()))
 
+	scanLane := daemonScanLane(d.EffectiveVersion())
 	var (
 		regResp *RegisterResponse
 		regOpts RegistrationOptions
@@ -1957,7 +1958,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		for i, c := range detected {
 			provides[i] = ProvideCapability{Kind: string(c.Kind)}
 		}
-		regCaps := effectiveRegistrationCapabilities(d.opts.RegistrationCapabilities)
+		regCaps := effectiveRegistrationCapabilities(d.opts.RegistrationCapabilities, scanLane)
 		regCaps = preflightRegistrationCapabilities(regCaps, d.opts.ExecutionPreflightRegistrar, d.opts.ExecutionPreflightStore, d.opts.ProviderRegistry)
 		var workareaExecutors []workarea.ExecutorCapabilityAttestation
 		if provider, ok := d.opts.ProviderRegistry.(WorkareaCapabilityProvider); ok {
@@ -2577,6 +2578,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 				interval = 5
 			}
 			poller := NewPollService(PollOptions{
+				OnCodeSurvival:  scanLane.Handler,
 				WorkerID:        regResp.WorkerID,
 				OrchestratorURL: cfg.Orchestrator.URL,
 				RuntimeJWT:      regResp.RuntimeToken,

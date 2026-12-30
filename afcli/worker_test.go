@@ -197,6 +197,7 @@ func TestConfigureWorkerLogging(t *testing.T) {
 // this process executes but does not advertise never receives work; a lane it
 // advertises but does not execute has its work claimed and dropped.
 func TestWorkerStartCapabilities(t *testing.T) {
+	scanLane := codesurvival.NewLane(codesurvival.Options{})
 	kgLane := kgextract.NewLane(kgextract.Options{})
 
 	cases := []struct {
@@ -216,7 +217,9 @@ func TestWorkerStartCapabilities(t *testing.T) {
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			got := worker.MergeCapabilities(tc.operator, codesurvival.WorkTypeCodeSurvivalScan, kgLane.Capability)
+			flags := &workerStartFlags{capabilities: tc.operator}
+			request := workerStartRegisterRequest(flags, "", 1, "test", scanLane.Capability, kgLane.Capability)
+			_, got := request.ResolveCapabilities()
 			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
 				t.Fatalf("capabilities(%v) = %v, want %v", tc.operator, got, tc.want)
 			}
@@ -247,7 +250,7 @@ func TestWorkerStartRegistrationCarriesExactCapabilityTags(t *testing.T) {
 	request := workerStartRegisterRequest(&workerStartFlags{
 		capabilities: []string{"gpu", kgextract.WorkTypeKGExtraction},
 		maxAgents:    3,
-	}, "worker-capability-test", 42, "test", kgextract.WorkTypeKGExtraction)
+	}, "worker-capability-test", 42, "test", codesurvival.NewLane(codesurvival.Options{}).Capability, kgextract.WorkTypeKGExtraction)
 	client := worker.NewClient(server.URL, "rsp_test_capability_tags")
 	if _, err := client.Register(context.Background(), request); err != nil {
 		t.Fatalf("register: %v", err)
@@ -323,5 +326,13 @@ func TestBatchHandlerMux_RoutesByBatchKind(t *testing.T) {
 				t.Fatalf("survival %d kg %d; want survival %v kg %v", survivalHits, kgHits, tc.wantSurvival, tc.wantKG)
 			}
 		})
+	}
+}
+
+func TestWorkerStartCapabilityComesFromScanLane(t *testing.T) {
+	request := workerStartRegisterRequest(&workerStartFlags{}, "", 1, "test", "scan-test", kgextract.WorkTypeKGExtraction)
+	_, tags := request.ResolveCapabilities()
+	if got := strings.Join(tags, ","); got != "scan-test,kg-extraction" {
+		t.Errorf("registration ignored scan lane, got %q", got)
 	}
 }

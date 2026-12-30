@@ -57,6 +57,7 @@ type Executor struct {
 	httpClient    *http.Client
 	logger        *slog.Logger
 	workerVersion string
+	returnErrors  bool
 	// poolProviderID stamps ScanExecutorInfo.poolProviderId (e.g. "e2b",
 	// "local"). Empty falls back to "unknown".
 	poolProviderID string
@@ -84,6 +85,9 @@ type Options struct {
 	HTTPClient *http.Client
 	// Logger overrides slog.Default().
 	Logger *slog.Logger
+	// CallerLogsFailures hands diagnostics to the caller as one error per
+	// incomplete job, including skipped scans and failed result delivery.
+	CallerLogsFailures bool
 	// WorkerVersion stamps ScanExecutorInfo.workerVersion.
 	WorkerVersion string
 	// PoolProviderID stamps ScanExecutorInfo.poolProviderId.
@@ -105,6 +109,7 @@ func NewExecutor(opts Options) *Executor {
 		httpClient:     opts.HTTPClient,
 		logger:         opts.Logger,
 		workerVersion:  opts.WorkerVersion,
+		returnErrors:   opts.CallerLogsFailures,
 		poolProviderID: opts.PoolProviderID,
 		tsRunner:       opts.TSRunner,
 		wCold:          opts.WCold,
@@ -120,7 +125,9 @@ func NewExecutor(opts Options) *Executor {
 	if e.httpClient == nil {
 		e.httpClient = http.DefaultClient
 	}
-	if e.logger == nil {
+	if opts.CallerLogsFailures {
+		e.logger = slog.New(slog.DiscardHandler)
+	} else if e.logger == nil {
 		e.logger = slog.Default()
 	}
 	if e.workerVersion == "" {
@@ -141,12 +148,9 @@ func NewExecutor(opts Options) *Executor {
 	return e
 }
 
-// Handle is the batch-handler entry point for a code-survival-scan item. It is
-// best-effort by contract: every failure logs + reports a status:"failed" (or
-// "skipped") result and returns nil so the poll loop NEVER crashes and NEVER
-// touches the agent path. It returns a non-nil error only when the work item is
-// rejected before any work begins (org-claim mismatch / unknown contract
-// version) so the poll loop can log the rejection — the loop still continues.
+// Handle rejects invalid claims before scanning. By default it logs later
+// failures and returns nil after attempting to post the result. When
+// CallerLogsFailures is set, the caller receives the error for logging.
 func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) error {
 	log := e.logger.With(
 		"batchJobId", item.BatchJobID,
@@ -177,7 +181,14 @@ func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) error {
 
 	// (e) POST the result. Best-effort — a POST failure does not crash the loop.
 	if err := e.postResult(ctx, log, item, res); err != nil {
+		if e.returnErrors {
+			// Transport errors may include the result URL.
+			return errors.New("codesurvival: result POST failed")
+		}
 		log.Warn("code-survival: result POST failed (non-fatal)", "err", err)
+	}
+	if e.returnErrors && (res.Status == StatusSkipped || res.Status == StatusFailed) {
+		return fmt.Errorf("codesurvival: scan %s", res.Status)
 	}
 	return nil
 }
@@ -187,7 +198,7 @@ func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) error {
 // folded into a status:"failed"/"skipped" result so the caller can always POST
 // something. The credential is scrubbed via the workarea Release defer.
 func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkItem) CodeSurvivalScanResult {
-	base := e.baseResult(item)
+	base := e.baseResult(ctx, item)
 
 	// (b) Acquire workarea + clone the repo deep enough to reach mergeSha.
 	wa, err := e.workareas()
@@ -345,9 +356,9 @@ func (e *Executor) applyReachability(ctx context.Context, log *slog.Logger, base
 // baseResult builds the result skeleton shared by every exit path: the contract
 // version, echoed identifiers, RW3-null reachability fields, an empty (never
 // nil) perSymbol slice, and executor info.
-func (e *Executor) baseResult(item BatchWorkItem) CodeSurvivalScanResult {
+func (e *Executor) baseResult(ctx context.Context, item BatchWorkItem) CodeSurvivalScanResult {
 	gitVer := ""
-	if v, err := e.git.run(context.Background(), "", "--version"); err == nil {
+	if v, err := e.git.run(ctx, "", "--version"); err == nil {
 		gitVer = strings.TrimSpace(strings.TrimPrefix(v, "git version "))
 	}
 	return CodeSurvivalScanResult{

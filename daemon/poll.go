@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/codesurvival"
 	"github.com/RenseiAI/donmai/executioncell"
 	"github.com/RenseiAI/donmai/internal/kit"
 	"github.com/RenseiAI/donmai/kgextract"
@@ -508,6 +509,8 @@ type PollResponse struct {
 	// safe (no producer emits it unless landing triggers are staged).
 	LandingWork []LandingWorkItem `json:"landingWork,omitempty"`
 
+	BatchWork []worker.BatchWorkItem `json:"batchWork,omitempty"`
+
 	// KgExtractWork is the non-agent kg-extraction lane, a sibling of work[]
 	// and landingWork[] on the same poll response. Each item is a batch job,
 	// never a session: it is not admitted to the spawner, does not count toward
@@ -610,6 +613,9 @@ type PollOptions struct {
 	// behaviour. The callback MUST NOT block: it runs on the poll goroutine.
 	ClaimSuspendedForOrg func(orgID string) (suspended bool, reason string)
 
+	// OnCodeSurvival runs one batchWork scan. A nil handler uses the shared scan lane.
+	OnCodeSurvival worker.BatchHandler
+
 	// OnKgExtractWork executes ONE claimed kgExtractWork[] item. It runs on its
 	// own goroutine (bounded by maxConcurrentKgExtract), never on the poll
 	// goroutine, so a long extraction cannot stall session claiming or inbox
@@ -633,6 +639,9 @@ type PollOptions struct {
 // waiting item is abandoned only when the service is shutting down.
 const maxConcurrentKgExtract = 2
 
+// Queueing and execution share one budget inside the one-hour claim.
+const codeSurvivalTimeout = 50 * time.Minute
+
 // PollService manages the periodic poll goroutine. Like HeartbeatService it is
 // safe to Start / Stop multiple times; consecutive Starts are idempotent.
 type PollService struct {
@@ -653,6 +662,9 @@ type PollService struct {
 	// done). kgSem bounds their concurrency.
 	kgWG  sync.WaitGroup
 	kgSem chan struct{}
+
+	scanWG  sync.WaitGroup
+	scanSem chan struct{}
 }
 
 // NewPollService constructs a PollService from opts. OnWork must be non-nil.
@@ -681,7 +693,11 @@ func NewPollService(opts PollOptions) *PollService {
 			PlatformBaseURL: opts.OrchestratorURL,
 		}).Handler
 	}
+	if opts.OnCodeSurvival == nil {
+		opts.OnCodeSurvival = daemonScanLane(opts.WorkerVersion).Handler
+	}
 	return &PollService{
+		scanSem:  make(chan struct{}, 1),
 		opts:     opts,
 		workerID: opts.WorkerID,
 		jwt:      opts.RuntimeJWT,
@@ -730,12 +746,13 @@ func (p *PollService) Start() {
 	go func() {
 		defer close(done)
 		p.loop(ctx)
-		// Join in-flight kg-extraction executions before publishing completion:
+		// Join in-flight scans and kg-extraction executions before publishing completion:
 		// each one owns a claimed item and posts its result, so a stop that
 		// reported "done" while they ran would look like a clean shutdown that
 		// silently abandoned claimed work. Callers are still never held past
 		// their own deadline — StopContext selects on the caller's context.
 		p.kgWG.Wait()
+		p.scanWG.Wait()
 	}()
 }
 
@@ -926,6 +943,11 @@ func (p *PollService) pollOnce(ctx context.Context) {
 	}
 	resp, err := callPollEndpoint(ctx, p.opts.HTTPClient, p.opts.OrchestratorURL, workerID, jwt)
 	if err == nil {
+		// Start the claim budget before any synchronous session callbacks.
+		deadline := time.Now().Add(codeSurvivalTimeout)
+		for _, item := range resp.BatchWork {
+			p.dispatchCodeSurvival(ctx, item, deadline)
+		}
 		if resp.claimAttemptBindingRefusal != "" {
 			p.opts.LogWarn(
 				"daemon poll: claim-attempt proof binding refused (%s)",
@@ -1018,6 +1040,36 @@ func isSessionShimAdoptionNotReady(err error) bool {
 	var pollErr *PollHTTPError
 	return errors.As(err, &pollErr) && pollErr.Status == http.StatusServiceUnavailable &&
 		strings.Contains(pollErr.Body, "SESSION_SHIM_ADOPTION_NOT_READY")
+}
+
+func daemonScanLane(version string) codesurvival.Lane {
+	return codesurvival.NewLane(codesurvival.Options{CallerLogsFailures: true, WorkerVersion: version})
+}
+
+func (p *PollService) dispatchCodeSurvival(parent context.Context, item worker.BatchWorkItem, deadline time.Time) {
+	ctx, cancel := context.WithDeadline(parent, deadline)
+	p.scanWG.Go(func() {
+		defer cancel()
+		select {
+		case p.scanSem <- struct{}{}:
+			defer func() { <-p.scanSem }()
+		case <-ctx.Done():
+		}
+		// Both cases may be ready when the previous scan releases its slot.
+		err := ctx.Err()
+		if err == nil && !time.Now().Before(deadline) {
+			err = context.DeadlineExceeded
+		}
+		if err == nil {
+			err = p.opts.OnCodeSurvival(ctx, item)
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
+		}
+		if err != nil {
+			p.opts.LogWarn("daemon poll: code-survival scan %q incomplete: %q", item.BatchJobID, err)
+		}
+	})
 }
 
 // dispatchKgExtract executes one claimed kg-extraction item off the poll

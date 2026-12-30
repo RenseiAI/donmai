@@ -1766,14 +1766,14 @@ func TestDaemonHandlePollWorkItem_PreservesTypedDenialWhenDeniedReceiptPersisten
 	}
 
 	truthful := false
-	for _, capability := range effectiveRegistrationCapabilities(nil) {
+	for _, capability := range effectiveRegistrationCapabilities(nil, daemonScanLane("test")) {
 		if capability == receiptPreflightNackReasonCapability {
 			truthful = true
 			break
 		}
 	}
 	if !truthful {
-		t.Fatalf("registration capabilities = %v, missing implemented NACK producer %q", effectiveRegistrationCapabilities(nil), receiptPreflightNackReasonCapability)
+		t.Fatalf("registration capabilities = %v, missing implemented NACK producer %q", effectiveRegistrationCapabilities(nil, daemonScanLane("test")), receiptPreflightNackReasonCapability)
 	}
 }
 
