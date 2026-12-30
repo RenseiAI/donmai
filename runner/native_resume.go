@@ -120,8 +120,11 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 		}
 	}
 	proc := harnessProcessIdentity(pid)
+	launchGetenv, launchHome := r.loginSource()
+	harness := harnessNameOf(provider)
+	launchEnv := conversation.CredentialEnv(harness, string(spec.AuthMode), spec.Env)
+	launchHostCred := conversation.CredentialFor(harness, launchEnv, launchGetenv, launchHome)
 	capture := func(id string, where agent.ConversationState) conversation.Capture {
-		harness := harnessNameOf(provider)
 		c := conversation.Capture{
 			Harness:         harness,
 			AdapterVersion:  qw.toolLifecycleProfileID,
@@ -135,10 +138,17 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 			HarnessPID:      pid,
 		}
 		c.HarnessStartedAt, c.HarnessStartTicks, c.HarnessBootID = proc.StartedAt, proc.StartTicks, proc.BootID
-		// The account the session itself ran with: its own state login
-		// file (a private codex home's auth.json), else the host login.
-		getenv, home := r.loginSource()
-		c.Credential = conversation.SessionCredential(c, conversation.CredentialEnv(harness, string(spec.AuthMode), spec.Env), getenv, home)
+		// Keep SessionCredential's precedence: a key actually sent to
+		// the child, then private state, then the launch-time host login.
+		c.Credential = launchHostCred
+		if launchHostCred.Kind != conversation.CredentialKindAPIKey {
+			if private := conversation.StateCredential(c); private.Known() {
+				c.Credential = private
+			} else if !launchHostCred.Known() {
+				getenv, home := r.loginSource()
+				c.Credential = conversation.CredentialFor(harness, launchEnv, getenv, home)
+			}
+		}
 		if nr := qw.NativeResume; nr != nil {
 			c.ResumedFrom, c.ResumeReasons = resumeOutcome(*nr, id, resumeErr)
 			if resumeErr == nil && len(c.ResumeReasons) > 0 {

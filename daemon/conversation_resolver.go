@@ -124,13 +124,54 @@ func (d *Daemon) orphanDiscoverers() []orphanDiscoverer {
 	}
 }
 
+type predecessorLock struct {
+	sync.Mutex
+	users int // holders and waiters, protected by conversationLocksMu
+}
+
 // lockPredecessor acquires the per-predecessor mutex used to serialize
 // claim-time rediscovery, retention, and successor admission.
 func (d *Daemon) lockPredecessor(predecessorID string) func() {
-	v, _ := d.conversationLocks.LoadOrStore(predecessorID, &sync.Mutex{})
-	mu := v.(*sync.Mutex) //nolint:forcetypeassert // map stores only *sync.Mutex.
-	mu.Lock()
-	return mu.Unlock
+	d.conversationLocksMu.Lock()
+	if d.conversationLocks == nil {
+		d.conversationLocks = make(map[string]*predecessorLock)
+	}
+	lock := d.conversationLocks[predecessorID]
+	if lock == nil {
+		lock = &predecessorLock{}
+		d.conversationLocks[predecessorID] = lock
+	}
+	lock.users++
+	d.conversationLocksMu.Unlock()
+
+	lock.Lock()
+	return func() {
+		lock.Unlock()
+		d.conversationLocksMu.Lock()
+		lock.users--
+		if lock.users == 0 {
+			delete(d.conversationLocks, predecessorID)
+		}
+		d.conversationLocksMu.Unlock()
+	}
+}
+
+// lockPredecessors acquires two per-predecessor mutexes in deterministic
+// lexicographical order so inherited resume admission never deadlocks.
+func (d *Daemon) lockPredecessors(a, b string) func() {
+	if a == b {
+		return d.lockPredecessor(a)
+	}
+	first, second := a, b
+	if first > second {
+		first, second = second, first
+	}
+	u1 := d.lockPredecessor(first)
+	u2 := d.lockPredecessor(second)
+	return func() {
+		u2()
+		u1()
+	}
 }
 
 // conversationNow returns the daemon's current time (test-injectable).
@@ -271,25 +312,53 @@ func (d *Daemon) shimReapedTombstone(sessionID, organizationID string) (sessions
 	return tomb, true
 }
 
-// liveShimRecordAlive reports whether a live shim record exists for the
-// exact (orgID, sessionID) whose process is not proven dead.
-func (d *Daemon) liveShimRecordAlive(sessionID, organizationID string) bool {
-	if sessionID == "" {
-		return false
-	}
+// shimLiveness distinguishes a missing or dead shim from a registry
+// that cannot establish whether a session is still running.
+func (d *Daemon) shimLiveness(sessionID, organizationID string) conversation.Liveness {
 	registry, err := d.sessionShimRegistry()
 	if err != nil {
-		return false
+		return conversation.LivenessUnproven
 	}
-	orgID := d.effectiveShimOrgID(organizationID)
-	rec, err := registry.Get(sessionshim.Identity{OrgID: orgID, SessionID: sessionID})
+	classify := func(rec sessionshim.Record) conversation.Liveness {
+		if rec.PID <= 0 {
+			return conversation.LivenessUnproven
+		}
+		if d.ownerProcessAlive(rec.PID, rec.ProcessStartedAt, rec.ProcessStartTicks, rec.BootID) {
+			return conversation.LivenessRunning
+		}
+		return conversation.LivenessEnded
+	}
+	if orgID := strings.TrimSpace(organizationID); orgID != "" {
+		// Get only reads the named entry. Check the directory as Scan does,
+		// including when a cached registry has since become inaccessible.
+		info, err := os.Stat(registry.Dir())
+		if err != nil || !info.IsDir() || info.Mode().Perm()&^sessionshim.RegistryDirMode != 0 {
+			return conversation.LivenessUnproven
+		}
+		rec, err := registry.Get(sessionshim.Identity{OrgID: orgID, SessionID: sessionID})
+		if errors.Is(err, os.ErrNotExist) {
+			return conversation.LivenessEnded
+		}
+		if err != nil {
+			return conversation.LivenessUnproven
+		}
+		return classify(rec)
+	}
+	entries, err := registry.Scan()
 	if err != nil {
-		return false
+		return conversation.LivenessUnproven
 	}
-	if rec.PID <= 0 {
-		return true
+	for _, entry := range entries {
+		if entry.Err != nil {
+			return conversation.LivenessUnproven
+		}
+		if entry.Record.SessionID == sessionID {
+			if state := classify(entry.Record); state != conversation.LivenessEnded {
+				return state
+			}
+		}
 	}
-	return d.ownerProcessAlive(rec.PID, rec.ProcessStartedAt, rec.ProcessStartTicks, rec.BootID)
+	return conversation.LivenessEnded
 }
 
 // resolvedCandidate is an unpersisted candidate discovered via explicit
@@ -310,6 +379,8 @@ type resolvedCandidate struct {
 // so preview, claim, and diagnostics observe the exact same resolution.
 type resumeResolution struct {
 	eval                    resumeEvaluation
+	inheritedFrom           string
+	inheritedChain          []string
 	recordState             conversation.RecordState
 	recordErr               error
 	stateReadable           bool
@@ -330,6 +401,37 @@ type resumeResolution struct {
 	historicalProof         conversation.AccountProof
 	originalCwd             string
 	now                     time.Time
+}
+
+// Each launch receipt can establish ownership even when a failed spawn
+// left no conversation record. Check the successor chain and its source.
+func inheritanceReceiptsMatchOrg(store *conversation.Store, orgID, source string, chain []string) bool {
+	_, ok := receiptScope(store, orgID, source, chain)
+	return ok
+}
+
+func receiptScope(store *conversation.Store, orgID, source string, chain []string) (string, bool) {
+	for _, id := range append(chain, source) {
+		receipt, found, err := store.GetLaunchReceipt(id)
+		if orgID == "" {
+			orgID = receipt.OrganizationID
+		}
+		if err != nil || (found && receipt.OrganizationID != "" && receipt.OrganizationID != orgID) {
+			return "", false
+		}
+	}
+	return orgID, true
+}
+
+// Stop before discovery or login fallback can expose a conflicting identity.
+func refusedConversationScope(now time.Time) resumeResolution {
+	return resumeResolution{
+		now: now, recordState: conversation.RecordStateAbsent, discoveryStatus: "not_found",
+		eval: resumeEvaluation{
+			refused: true, loginStatus: LoginStatusUnknown,
+			reasons: []conversation.Reason{{Code: conversation.ReasonStateMissing, Message: "cannot verify conversation owner"}},
+		},
+	}
 }
 
 // resolveResume runs the single read-only resolution pipeline shared by
@@ -353,39 +455,74 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 		now:             now,
 	}
 
+	effectiveID := in.predecessorID
+	// A receipt can constrain a stored record, but cannot authorize
+	// discovery in an organization the caller did not specify.
+	recordOrg := orgID
+	if store != nil {
+		srcID, chain, exhausted := d.effectiveConversationSource(store, in.predecessorID, orgID)
+		if exhausted {
+			res.discoveryStatus = "error"
+			res.discoveryReason = reasonInheritanceDepth
+			res.discoveryMessage = "native resume inheritance reached the configured depth limit"
+			res.eval = resumeEvaluation{refused: true, loginStatus: LoginStatusUnknown, reasons: []conversation.Reason{{Code: res.discoveryReason, Message: res.discoveryMessage}}}
+			return res
+		}
+		var ok bool
+		recordOrg, ok = receiptScope(store, orgID, srcID, chain)
+		if !ok {
+			return refusedConversationScope(now)
+		}
+		if srcID != in.predecessorID {
+			effectiveID = srcID
+			res.inheritedFrom = srcID
+			res.inheritedChain = chain
+		}
+	}
+
 	// Step 1: Inspect the durable conversation record without mutating disk.
 	var rec *conversation.Record
 	if store != nil {
-		got, state, err := store.Inspect(in.predecessorID, now)
+		got, state, err := store.Inspect(effectiveID, now)
 		res.recordState = state
 		res.recordErr = err
 		if state == conversation.RecordStateValid || state == conversation.RecordStateExpired {
 			// Enforce strict tenant isolation when the record carries an org id.
-			if got.OrganizationID != "" && orgID != "" && got.OrganizationID != orgID {
-				res.recordState = conversation.RecordStateAbsent
-				res.recordErr = nil
-			} else {
-				rec = &got
-				res.originalCwd = got.Cwd
-				res.discoveryStatus = "retained_record"
-				res.discoverySource = "store"
-				res.discoveryPath = got.StatePath
-				if got.Credential.Known() {
-					res.historicalSource = "record"
+			if got.SessionID != effectiveID || (got.OrganizationID != "" && recordOrg != "" && got.OrganizationID != recordOrg) {
+				return refusedConversationScope(now)
+			}
+			if !got.Credential.Known() {
+				if receipt, hasReceipt, rerr := store.GetLaunchReceipt(effectiveID); rerr == nil && hasReceipt && receipt.Credential.Known() &&
+					(receipt.OrganizationID == "" || orgID == "" || receipt.OrganizationID == orgID) {
+					got.Credential = receipt.Credential
+					res.historicalSource = "launch_receipt"
 					res.historicalProof = conversation.AccountProof{
-						Credential: got.Credential,
+						Credential: receipt.Credential,
 						Status:     conversation.AccountProofVerified,
-						Source:     "record",
+						Source:     "launch_receipt",
 					}
-				} else {
-					res.historicalProof = conversation.AccountProof{Status: conversation.AccountProofMissing}
 				}
+			}
+			rec = &got
+			res.originalCwd = got.Cwd
+			res.discoveryStatus = "retained_record"
+			res.discoverySource = "store"
+			res.discoveryPath = got.StatePath
+			if got.Credential.Known() && res.historicalProof.Status == "" {
+				res.historicalSource = "record"
+				res.historicalProof = conversation.AccountProof{
+					Credential: got.Credential,
+					Status:     conversation.AccountProofVerified,
+					Source:     "record",
+				}
+			} else if !got.Credential.Known() {
+				res.historicalProof = conversation.AccountProof{Status: conversation.AccountProofMissing}
 			}
 		}
 	}
 
 	// Probe liveness strictly read-only (never finalizes here).
-	liveness, evidence, endedAt, provablyDead := d.probeLiveness(in.predecessorID, orgID, rec)
+	liveness, evidence, endedAt, provablyDead := d.probeLiveness(effectiveID, orgID, rec)
 	res.liveness = liveness
 	res.livenessEndedAt = endedAt
 	res.provablyDead = provablyDead
@@ -413,13 +550,13 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 	case conversation.RecordStateValid:
 		if liveness == conversation.LivenessProvenDead {
 			res.needsFinalizeProvenDead = true
-			res.stateReadable = store.RetainedReadable(in.predecessorID) || conversation.CaptureReadable(rec.Capture)
+			res.stateReadable = store.RetainedReadable(effectiveID) || conversation.CaptureReadable(rec.Capture)
 			// Evaluate preconditions as if closed as failed, without mutating disk.
 			endCopy := endedAt
 			if endCopy.IsZero() {
 				endCopy = now
 			}
-			until := endCopy.Add(d.conversationRetentionFor(in.predecessorID))
+			until := endCopy.Add(d.conversationRetentionFor(effectiveID))
 			if rec.RetainUntil != nil && rec.RetainUntil.Before(until) {
 				until = *rec.RetainUntil
 			}
@@ -443,10 +580,10 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 			rec = &inMem
 			liveness = conversation.LivenessEnded
 		} else {
-			res.stateReadable = store.RetainedReadable(in.predecessorID)
+			res.stateReadable = store.RetainedReadable(effectiveID)
 		}
 	case conversation.RecordStateExpired:
-		res.stateReadable = store.RetainedReadable(in.predecessorID)
+		res.stateReadable = store.RetainedReadable(effectiveID)
 	case conversation.RecordStateAbsent:
 		if liveness == conversation.LivenessEnded && store != nil {
 			// Step 2: Explicit adopt locator OR exact org-scoped shim key/tombstone.
@@ -454,7 +591,7 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 			adoptSource := "explicit_adopt"
 			adoptEndedAt := endedAt
 			if adopt == nil {
-				if shimAdopt, shimSource, shimEnd := d.shimResumeKeyAdoptionWithMeta(in.predecessorID, orgID); shimAdopt != nil {
+				if shimAdopt, shimSource, shimEnd := d.shimResumeKeyAdoptionWithMeta(effectiveID, orgID); shimAdopt != nil {
 					adopt = shimAdopt
 					adoptSource = shimSource
 					if !shimEnd.IsZero() {
@@ -464,7 +601,7 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 			}
 			switch {
 			case adopt != nil:
-				cand, reason := d.inspectCodexAdopt(in.predecessorID, orgID, *adopt, adoptSource, adoptEndedAt, now)
+				cand, reason := d.inspectCodexAdopt(effectiveID, orgID, *adopt, adoptSource, adoptEndedAt, now)
 				if reason != nil {
 					switch reason.Code {
 					case conversation.ReasonDiscoveryIncomplete:
@@ -490,6 +627,7 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 						res.discoveryReason = conversation.ReasonCandidateChanged
 						res.discoveryMessage = stateReason.Message
 					} else {
+						backfillCandidateCredentialFromReceipt(store, effectiveID, orgID, cand)
 						res.candidate = cand
 						res.discoveryStatus = "shim_key"
 						if adoptSource == "explicit_adopt" {
@@ -502,7 +640,7 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 						res.originalCwd = cand.capture.Cwd
 						res.historicalProof = cand.accountProof
 						res.historicalSource = cand.accountProof.Source
-						rec = candidateRecord(in.predecessorID, cand, now)
+						rec = candidateRecord(effectiveID, cand, now)
 						res.stateReadable = true
 					}
 				}
@@ -510,7 +648,17 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 				// Step 3: Bounded orphan discovery ONLY for an authorized,
 				// provably-dead predecessor (independent reaped evidence, no
 				// live owner).
-				d.resolveOrphanDiscovery(in, orgID, endedAt, now, &res, &rec, &liveness, &evidence, &stateReason)
+				orphanIn := in
+				orphanIn.predecessorID = effectiveID
+				d.resolveOrphanDiscovery(orphanIn, orgID, endedAt, now, &res, &rec, &liveness, &evidence, &stateReason)
+				if res.candidate != nil && !res.candidate.capture.Credential.Known() {
+					backfillCandidateCredentialFromReceipt(store, effectiveID, orgID, res.candidate)
+					if res.candidate.capture.Credential.Known() {
+						res.historicalProof = res.candidate.accountProof
+						res.historicalSource = res.candidate.accountProof.Source
+						rec = candidateRecord(effectiveID, res.candidate, now)
+					}
+				}
 			default:
 				res.discoveryStatus = "skipped"
 				res.discoveryMessage = "orphan discovery requires independent terminal or reaped proof that the predecessor is dead"
@@ -523,15 +671,18 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 
 	ev := resumeEvaluation{
 		rec:              rec,
-		harness:          in.harness,
+		inheritedFrom:    res.inheritedFrom,
+		harness:          conversation.NormalizeHarness(in.harness),
 		predecessor:      predecessorClass(evidence),
 		evidence:         evidence,
 		candidateBinding: res.discoveryBinding,
 	}
 	if rec != nil {
 		ev.conversationID, ev.branch = rec.ConversationID, rec.Branch
+		ev.conversationCredential = rec.Credential
+		ev.savedStateAvailable = rec.Retained && res.stateReadable && !rec.Expired(now)
 		if ev.harness == "" {
-			ev.harness = rec.Harness
+			ev.harness = conversation.NormalizeHarness(rec.Harness)
 		}
 		if in.conversationID != "" && in.conversationID != rec.ConversationID {
 			pre = append(pre, conversation.Reason{
@@ -540,18 +691,33 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 			})
 		}
 	}
+	if rec == nil && store != nil && res.recordState == conversation.RecordStateAbsent {
+		// A receipt identifies the launch but cannot make it resumable.
+		if receipt, ok, err := store.GetLaunchReceipt(effectiveID); err == nil && ok && (orgID == "" || receipt.OrganizationID == "" || receipt.OrganizationID == orgID) {
+			if ev.harness == "" {
+				ev.harness = receipt.Harness
+			}
+			ev.conversationCredential = receipt.Credential
+			if receipt.Credential.Known() {
+				res.historicalProof = conversation.AccountProof{Credential: receipt.Credential, Status: conversation.AccountProofVerified, Source: "launch_receipt"}
+			}
+		}
+	}
 	if in.credential != nil && in.credential.Known() {
 		ev.credential, ev.credentialSource = *in.credential, "request"
 	} else if ev.harness != "" {
 		ev.credential, ev.credentialSource = d.hostCredential(ev.harness, in.authMode, in.env), "host"
 	}
+	ev.loginStatus = classifyLoginStatus(ev.conversationCredential, ev.credential)
 	if store != nil {
-		if holder, ok := store.SuccessorOf(in.predecessorID); ok && holder != in.successorID {
-			ev.resumedBy = holder
-			pre = append(pre, conversation.Reason{
-				Code:    conversation.ReasonPredecessorAlreadyResumed,
-				Message: "session " + holder + " already resumed this conversation; a predecessor resumes at most once",
-			})
+		if holder, ok := store.SuccessorOf(effectiveID); ok && holder != in.successorID {
+			if res.inheritedFrom == "" || !containsSessionID(res.inheritedChain, holder) {
+				ev.resumedBy = holder
+				pre = append(pre, conversation.Reason{
+					Code:    conversation.ReasonPredecessorAlreadyResumed,
+					Message: "session " + holder + " already resumed this conversation; a predecessor resumes at most once",
+				})
+			}
 		}
 	}
 	decision := conversation.DecideWithStateReason(
@@ -809,7 +975,7 @@ func (d *Daemon) probeLiveness(sessionID, orgID string, rec *conversation.Record
 	if d.sessionRunningHere(sessionID) {
 		return conversation.LivenessRunning, EvidenceRunningHere, time.Time{}, false
 	}
-	if d.liveShimRecordAlive(sessionID, orgID) {
+	if d.shimLiveness(sessionID, orgID) != conversation.LivenessEnded {
 		return conversation.LivenessUnproven, EvidenceNoProof, time.Time{}, false
 	}
 	if rec == nil {
@@ -965,6 +1131,28 @@ func hasPathTraversalSegment(p string) bool {
 		}
 	}
 	return false
+}
+
+func backfillCandidateCredentialFromReceipt(store *conversation.Store, sessionID, orgID string, cand *resolvedCandidate) {
+	if store == nil || cand == nil || cand.capture.Credential.Known() {
+		return
+	}
+	if cand.accountProof.Status != "" && cand.accountProof.Status != conversation.AccountProofMissing {
+		return
+	}
+	receipt, hasReceipt, err := store.GetLaunchReceipt(sessionID)
+	if err != nil || !hasReceipt || !receipt.Credential.Known() {
+		return
+	}
+	if receipt.OrganizationID != "" && orgID != "" && receipt.OrganizationID != orgID {
+		return
+	}
+	cand.capture.Credential = receipt.Credential
+	cand.accountProof = conversation.AccountProof{
+		Credential: receipt.Credential,
+		Status:     conversation.AccountProofVerified,
+		Source:     "launch_receipt",
+	}
 }
 
 func firstNonEmpty(a, b string) string {

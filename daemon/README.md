@@ -814,6 +814,18 @@ An interactive codex successor stages the rollout into its own private
 `CODEX_HOME` (never the predecessor's `auth.json`; it gets this host's
 login fresh) and runs `codex resume <thread-id>` in its new worktree.
 
+**Login and saved state.** Conversation details and resume previews report
+`loginStatus` as `match`, `different`, or `unknown` when either login cannot
+be verified. The daemon never substitutes its current login for a missing
+session login. `savedStateAvailable` means the retained state is readable
+and unexpired. A launch receipt alone cannot provide saved state.
+
+If a native successor fails before capture, `inheritedFrom` names the
+predecessor that supplies the conversation. Set
+`sessionConversation.maxInheritanceDepth` to limit the number of failed
+launches followed (1–128, default 16 when omitted or zero). Exceeding
+the limit returns `inheritance_depth_exhausted`.
+
 **Sessions that ended before capture.** With no record for the
 predecessor, the daemon adopts surviving codex state: the directive's (or
 preflight's) `adopt: {codexHome, conversationId?, cwd?, branch?}`, or else the resume key the session shim recorded for an

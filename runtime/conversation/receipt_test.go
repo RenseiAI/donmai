@@ -52,15 +52,16 @@ func TestLaunchReceiptRoundTrip(t *testing.T) {
 		{
 			name: "claude alias normalized and project dir derived from cwd",
 			in: LaunchReceipt{
-				SessionID:      "sess-claude-1",
-				OrganizationID: "org-alpha",
-				Harness:        "claude",
-				Credential:     Credential{Kind: CredentialKindHostLogin, Fingerprint: "0123456789abcdef0123456789abcdef"},
-				Cwd:            "/tmp/worktrees/sess-claude-1",
-				Branch:         "feat/alpha",
-				Locator:        LaunchLocator{ClaudeConfigDir: "/tmp/claude-cfg"},
-				LaunchedAt:     now,
-				RetentionDays:  &days,
+				SessionID:            "sess-claude-1",
+				PredecessorSessionID: "sess-claude-0",
+				OrganizationID:       "org-alpha",
+				Harness:              "claude",
+				Credential:           Credential{Kind: CredentialKindHostLogin, Fingerprint: "0123456789abcdef0123456789abcdef"},
+				Cwd:                  "/tmp/worktrees/sess-claude-1",
+				Branch:               "feat/alpha",
+				Locator:              LaunchLocator{ClaudeConfigDir: "/tmp/claude-cfg"},
+				LaunchedAt:           now,
+				RetentionDays:        &days,
 			},
 			wantHarness: HarnessClaude,
 			wantProjDir: ClaudeProjectDirName("/tmp/worktrees/sess-claude-1"),
@@ -111,6 +112,9 @@ func TestLaunchReceiptRoundTrip(t *testing.T) {
 			}
 			if got.SessionID != tc.in.SessionID {
 				t.Errorf("SessionID = %q, want %q", got.SessionID, tc.in.SessionID)
+			}
+			if got.PredecessorSessionID != tc.in.PredecessorSessionID {
+				t.Errorf("PredecessorSessionID = %q, want %q", got.PredecessorSessionID, tc.in.PredecessorSessionID)
 			}
 			if got.OrganizationID != tc.in.OrganizationID {
 				t.Errorf("OrganizationID = %q, want %q", got.OrganizationID, tc.in.OrganizationID)
@@ -395,6 +399,8 @@ func TestLaunchReceiptSecurityAndErrors(t *testing.T) {
 			receipt LaunchReceipt
 		}{
 			{name: "missing harness", receipt: LaunchReceipt{SessionID: "s1", LaunchedAt: now}},
+			{name: "invalid predecessor", receipt: LaunchReceipt{SessionID: "s1", Harness: HarnessCodex, PredecessorSessionID: "a/b", LaunchedAt: now}},
+			{name: "double dot predecessor", receipt: LaunchReceipt{SessionID: "s1", Harness: HarnessCodex, PredecessorSessionID: "a..b", LaunchedAt: now}},
 			{name: "unsupported version", receipt: LaunchReceipt{Version: 2, SessionID: "s1", Harness: HarnessCodex, LaunchedAt: now}},
 			{name: "relative cwd", receipt: LaunchReceipt{SessionID: "s1", Harness: HarnessCodex, Cwd: "rel/dir", LaunchedAt: now}},
 			{name: "relative codexHome", receipt: LaunchReceipt{SessionID: "s1", Harness: HarnessCodex, Locator: LaunchLocator{CodexHome: "rel/home"}, LaunchedAt: now}},

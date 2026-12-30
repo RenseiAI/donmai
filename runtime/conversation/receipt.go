@@ -65,16 +65,17 @@ type LaunchLocator struct {
 // the session launched with. It never carries raw tokens, API keys, or login
 // file contents.
 type LaunchReceipt struct {
-	Version        int           `json:"version"`
-	SessionID      string        `json:"sessionId"`
-	OrganizationID string        `json:"organizationId,omitempty"`
-	Harness        string        `json:"harness"`
-	Credential     Credential    `json:"credential,omitzero"`
-	Cwd            string        `json:"cwd,omitempty"`
-	Branch         string        `json:"branch,omitempty"`
-	Locator        LaunchLocator `json:"locator,omitzero"`
-	LaunchedAt     time.Time     `json:"launchedAt"`
-	RetentionDays  *int          `json:"retentionDays,omitempty"`
+	Version              int           `json:"version"`
+	SessionID            string        `json:"sessionId"`
+	PredecessorSessionID string        `json:"predecessorSessionId,omitempty"`
+	OrganizationID       string        `json:"organizationId,omitempty"`
+	Harness              string        `json:"harness"`
+	Credential           Credential    `json:"credential,omitzero"`
+	Cwd                  string        `json:"cwd,omitempty"`
+	Branch               string        `json:"branch,omitempty"`
+	Locator              LaunchLocator `json:"locator,omitzero"`
+	LaunchedAt           time.Time     `json:"launchedAt"`
+	RetentionDays        *int          `json:"retentionDays,omitempty"`
 }
 
 // Expired reports whether a receipt without a conversation record has passed
@@ -244,6 +245,7 @@ func prepareLaunchReceipt(in LaunchReceipt) (LaunchReceipt, error) {
 	if out.Version == 0 {
 		out.Version = LaunchReceiptVersion
 	}
+	out.PredecessorSessionID = strings.TrimSpace(out.PredecessorSessionID)
 	out.OrganizationID = strings.TrimSpace(out.OrganizationID)
 	out.Harness = NormalizeHarness(out.Harness)
 	out.Branch = strings.TrimSpace(out.Branch)
@@ -288,6 +290,9 @@ func validateLaunchReceipt(r LaunchReceipt, expectedSessionID string) error {
 		return errors.New("harness is required")
 	case r.LaunchedAt.IsZero():
 		return errors.New("launchedAt is required")
+	}
+	if r.PredecessorSessionID != "" && (!sessionIDPattern.MatchString(r.PredecessorSessionID) || strings.Contains(r.PredecessorSessionID, "..")) {
+		return errors.New("predecessorSessionId is invalid")
 	}
 	if r.Credential.Kind != "" || r.Credential.Fingerprint != "" {
 		if !r.Credential.Known() {

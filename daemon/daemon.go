@@ -766,7 +766,8 @@ type Daemon struct {
 	conversations     *conversation.Store
 	// conversationLocks serializes claim-time orphan adoption and successor
 	// admission per predecessor session id.
-	conversationLocks sync.Map
+	conversationLocksMu sync.Mutex
+	conversationLocks   map[string]*predecessorLock
 
 	// controlURL is the base URL of the local control API above, published by
 	// Server.Start once the listener has bound. Workers this daemon spawns are

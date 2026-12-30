@@ -177,6 +177,8 @@ type Config struct {
 // session's harness conversation when daemon.yaml sets none.
 const DefaultSessionConversationRetentionDays = 30
 
+const maxConversationInheritanceDepth = 128
+
 // SessionShimFileConfig holds the per-host session-shim switches exposed in
 // daemon.yaml. Every field defaults to false so an omitted block preserves
 // today's direct-owned behaviour unchanged.
@@ -204,6 +206,9 @@ type SessionShimFileConfig struct {
 // are deleted at the end) so a successor can resume it natively
 // (ADR-2026-11-23, 2026-12-17 amendment).
 type SessionConversationConfig struct {
+	// MaxInheritanceDepth limits failed native launches followed per lookup.
+	// Zero uses the default of 16. The maximum is 128.
+	MaxInheritanceDepth int `yaml:"maxInheritanceDepth,omitempty" json:"maxInheritanceDepth,omitempty"`
 	// RetentionDays is the retention period in days. Absent or zero means
 	// DefaultSessionConversationRetentionDays; a negative value keeps
 	// nothing past the next sweep.
@@ -1330,6 +1335,9 @@ func syncLegacyProjectProjection(c *Config) {
 
 // validateConfig enforces required fields and value ranges.
 func validateConfig(c *Config) error {
+	if n := c.SessionConversation.MaxInheritanceDepth; n < 0 || n > maxConversationInheritanceDepth {
+		return fmt.Errorf("sessionConversation.maxInheritanceDepth must be between 0 and 128")
+	}
 	if localRuntimeRequested(c) && c.APIVersion == LocalRuntimeConfigAPIVersion {
 		if err := ValidateLocalExecutionSecurity(c); err != nil {
 			return err

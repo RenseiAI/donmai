@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -133,6 +134,23 @@ func claudeFixture(t *testing.T) Capture {
 	writeFile(t, filepath.Join(cfg, "projects/-old-cwd/conv-2.jsonl"), "unrelated\n")
 	writeFile(t, filepath.Join(cfg, ".credentials.json"), "secret")
 	return Capture{Harness: HarnessClaude, ConversationID: "conv-1", StateKind: StateKindClaudeConfig, StatePath: cfg, Cwd: "/old/cwd"}
+}
+
+func TestRecapturePreservesKnownCredential(t *testing.T) {
+	t.Parallel()
+	store := NewStore(t.TempDir())
+	c := codexFixture(t)
+	want := Credential{Kind: CredentialKindHostLogin, Fingerprint: "login-a"}
+	c.Credential = want
+	now := time.Now()
+	if _, err := store.Capture("s1", c, now); err != nil {
+		t.Fatal(err)
+	}
+	c.Credential = Credential{}
+	rec, err := store.Capture("s1", c, now.Add(time.Minute))
+	if err != nil || rec.Credential != want {
+		t.Fatalf("refresh credential = %v, err = %v, want %v", rec.Credential, err, want)
+	}
 }
 
 func TestFinalizeRetainsConversationAndDeletesCredentials(t *testing.T) {
@@ -407,5 +425,28 @@ func TestStoreRefusesUnsafeSessionIDs(t *testing.T) {
 		if _, err := store.RetainedPath(id); err != nil {
 			t.Errorf("RetainedPath(%q) err = %v, want accepted", id, err)
 		}
+	}
+}
+
+func TestConcurrentSuccessorReplacement(t *testing.T) {
+	t.Parallel()
+	store := NewStore(t.TempDir())
+	for range 64 {
+		if _, ok, err := store.ClaimSuccessor("pred", "old"); err != nil || !ok {
+			t.Fatalf("initial claim: %v", err)
+		}
+		start := make(chan struct{})
+		var group sync.WaitGroup
+		for range 8 {
+			group.Go(func() { <-start; store.ReleaseSuccessor("pred", "old") })
+		}
+		close(start)
+		store.ReleaseSuccessor("pred", "old")
+		_, ok, err := store.ClaimSuccessor("pred", "new")
+		group.Wait()
+		if holder, found := store.SuccessorOf("pred"); err != nil || !ok || !found || holder != "new" {
+			t.Fatalf("replacement claim: ok %v, holder %q, err %v", ok, holder, err)
+		}
+		store.ReleaseSuccessor("pred", "new")
 	}
 }
