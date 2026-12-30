@@ -543,7 +543,7 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 	if in.credential != nil && in.credential.Known() {
 		ev.credential, ev.credentialSource = *in.credential, "request"
 	} else if ev.harness != "" {
-		ev.credential, ev.credentialSource = d.hostCredential(ev.harness, in.env), "host"
+		ev.credential, ev.credentialSource = d.hostCredential(ev.harness, in.authMode, in.env), "host"
 	}
 	if store != nil {
 		if holder, ok := store.SuccessorOf(in.predecessorID); ok && holder != in.successorID {
