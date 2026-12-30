@@ -476,7 +476,7 @@ func (p *Pulser) forgetStartedLocked(deliveryID string) {
 }
 
 // InjectsListed reports whether the server lists every unsettled message of the
-// session, as its latest answer did. One that does not holds the next message
+// session, as its latest nonempty answer did. One that does not holds the next message
 // back until the current one is settled, so a consumer must not hold a message
 // for long then. False on a nil Pulser.
 func (p *Pulser) InjectsListed() bool { return p != nil && p.injectsListed.Load() }
@@ -1225,8 +1225,8 @@ type refreshRequest struct {
 	// AckedInjects replaces AckedInject once the server has answered with
 	// Injects: every delivery to acknowledge, not only one.
 	AckedInjects []string `json:"ackedInjects,omitempty"`
-	// StartedInjects are unsettled deliveries whose turn has begun. Only sent
-	// once the server has answered with Injects.
+	// StartedInjects names listed deliveries whose turn has begun. Repeat them
+	// until settled, even when the latest offer used a single acknowledgement.
 	StartedInjects []string `json:"startedInjects,omitempty"`
 	// MaxInjects asks for the answer to list all unsettled messages
 	// (Config.MaxInjects), up to this many.
@@ -1306,10 +1306,11 @@ func (p *Pulser) postRefresh(ctx context.Context, acks []string, dead []DeadLett
 		IssueID:             p.cfg.IssueID,
 		MaxInjects:          maxInjects,
 		DeadLetteredInjects: dead,
+		StartedInjects:      p.startedState(),
 		SessionClass:        p.cfg.SessionClass,
 	}
 	if p.InjectsListed() {
-		request.AckedInjects, request.StartedInjects = acks, p.startedState()
+		request.AckedInjects = acks
 	} else if len(acks) > 0 {
 		request.AckedInject = acks[0]
 	}
@@ -1450,8 +1451,8 @@ func (p *Pulser) doRefresh(ctx context.Context) error {
 	// below.
 	p.noteAckEchoed(acks, dead)
 	if out == nil {
-		p.injectsListed.Store(false)
-		// Empty-body 204-style response: accepted, nothing to decode.
+		// A 204 confirms receipt but says nothing about list support.
+		// Keep reporting starts for outstanding listed deliveries.
 		return nil
 	}
 	if out.Stop {

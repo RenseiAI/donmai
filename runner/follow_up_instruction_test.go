@@ -29,7 +29,8 @@ type followUpProvider struct {
 	endless func()
 	// onResume, when set, sees every resume. When it returns true the turn
 	// starts and never ends.
-	onResume func() (endless bool)
+	onResume      func() (endless bool)
+	resumeFailure func(context.Context) error
 	// firstEnd and nextEnds, when set, are how the first and the next resumed
 	// turns end instead.
 	firstEnd agent.Event
@@ -88,6 +89,9 @@ func (p *followUpProvider) endedTurnAt(cost *agent.CostData) *idleHandle {
 func (p *followUpProvider) Resume(ctx context.Context, id string, spec agent.Spec) (agent.Handle, error) {
 	if _, err := p.launch(ctx, spec, &p.resumed); err != nil {
 		return nil, err
+	}
+	if p.resumeFailure != nil {
+		return nil, p.resumeFailure(ctx)
 	}
 	if p.onResume != nil && p.onResume() {
 		return endlessTurn(), nil

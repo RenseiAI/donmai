@@ -14,7 +14,7 @@ import (
 // This file is the interactive half of the runtime-inject rail.
 //
 // The headless path folds a buffered inject into the model as a follow-up turn
-// at the post-terminal seam (drainMemoryInjects); the interview path parks on
+// at the post-terminal seam (sessionMessages); the interview path parks on
 // injectCh and resumes the session per inject. An interactive PTY session has
 // neither seam — there is no turn boundary to wait for and no Handle.Inject to
 // call (the PTY handle answers agent.ErrUnsupported; the terminal is the input

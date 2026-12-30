@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -31,6 +33,7 @@ type messageServer struct {
 	refuse   bool              // The session belongs to another run.
 	stop     bool              // The operator has stopped the session.
 	beats    int
+	empty204 bool
 	expired  []string
 	started  []string // In the order their turns began.
 	lists    bool     // The server knows the list of messages.
@@ -93,6 +96,10 @@ func (s *messageServer) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.refresh != nil {
 			s.refresh()
+		}
+		if s.empty204 {
+			w.WriteHeader(http.StatusNoContent)
+			return
 		}
 		answer := map[string]any{"refreshed": !s.refuse, "stop": s.stop}
 		if s.lists && body.Max > 0 {
@@ -561,29 +568,48 @@ func TestAListedMessageIsSettledAfterItsTurn(t *testing.T) {
 // TestAServerHearsThatATurnHasBegun: at once, not with the next heartbeat.
 func TestAServerHearsThatATurnHasBegun(t *testing.T) {
 	t.Parallel()
-	server := newMessageServer(t, message("m1"))
-	server.lists = true
-	l, p := newMessageLaunch(t, server)
-	l.h.runner.hbInterval = time.Hour
-	p.onResume = func() bool { return true } // The turn never ends.
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	server.mu.Lock()
-	server.refresh = func() {
-		if len(server.started) > 0 {
-			cancel()
-		}
+	for _, second := range []string{"empty", "single"} {
+		t.Run(second, func(t *testing.T) {
+			t.Parallel()
+			server := newMessageServer(t, message("m1"))
+			server.lists = true
+			l, p := newMessageLaunch(t, server)
+			l.h.runner.hbInterval = time.Hour
+			p.onResume = func() bool { return true } // The turn never ends.
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			var begun []string
+			server.refresh = func() {
+				server.beats++
+				switch server.beats {
+				case 2:
+					if second == "empty" {
+						server.empty204 = true
+					} else {
+						server.lists = false
+						server.queue = []heartbeat.InjectPayload{message("single")}
+					}
+				case 3:
+					server.empty204, server.lists = false, true
+					// Snapshot before cancellation. The final refresh is too late.
+					begun = slices.Clone(server.started)
+					if second == "single" && server.settled["single"] != "delivered" {
+						t.Error("third refresh missed the single acknowledgement")
+					}
+					cancel()
+				}
+			}
+			_, _ = l.h.runner.Run(ctx, l.work)
+			server.mu.Lock()
+			defer server.mu.Unlock()
+			if !slices.Equal(begun, []string{"m1"}) || !errors.Is(ctx.Err(), context.Canceled) {
+				t.Fatalf("starts on third refresh = %q, context = %v", begun, ctx.Err())
+			}
+			if server.settled["m1"] != "turn_unfinished" {
+				t.Fatalf("outcomes = %v", server.settled)
+			}
+		})
 	}
-	server.mu.Unlock()
-	_, _ = l.h.runner.Run(ctx, l.work)
-	server.mu.Lock()
-	begun := slices.Clone(server.started)
-	server.mu.Unlock()
-	// The last request, at the end of the session, names the turn in any case.
-	if !slices.Equal(begun, []string{"m1"}) || !errors.Is(ctx.Err(), context.Canceled) {
-		t.Fatalf("turns reported as begun: %q, during the turn: %v", begun, errors.Is(ctx.Err(), context.Canceled))
-	}
-	assertOutcomes(t, server, "m1:turn_unfinished")
 }
 
 // TestAFailedTurnDoesNotSettleItsMessage: the agent may not have come to it. The
@@ -809,11 +835,25 @@ func TestAMessageStaysWithATakenOverSession(t *testing.T) {
 // unfinished work continued still gets a turn of its own.
 func TestAMessageDuringAFollowUpTurn(t *testing.T) {
 	t.Parallel()
+	t.Run("resume", func(t *testing.T) { checkFollowUpMessage(t, false) })
+	t.Run("inject", func(t *testing.T) { checkFollowUpMessage(t, true) })
+}
+
+func checkFollowUpMessage(t *testing.T, inject bool) {
+	t.Helper()
 	server := newMessageServer(t)
 	l, p := newMessageLaunch(t, server)
+	p.caps.SupportsMessageInjection = inject
+	if inject {
+		// Keep returning an idle handle so the wake prompt is observable.
+		p.nextCost = &agent.CostData{}
+	}
 	l.h.runner.skipSteering = false
 	p.firstTurn = "I have read the code."
 	p.onResume = func() bool {
+		if inject {
+			p.firstTurn = "All done.\nWORK_RESULT:passed"
+		}
 		if len(p.resumed) == 1 {
 			server.mu.Lock()
 			defer server.mu.Unlock()
@@ -824,7 +864,7 @@ func TestAMessageDuringAFollowUpTurn(t *testing.T) {
 	_, _ = l.run(t)
 	var with []int // The resumed turns that had the message.
 	for i, text := range turnTexts(p) {
-		if strings.Contains(text, "> text of m1") {
+		if inject && text == "text of m1" || !inject && strings.Contains(text, "> text of m1") {
 			with = append(with, i)
 		}
 	}
@@ -941,4 +981,743 @@ func TestWaitingMessagesShareATurn(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("unquoted lines:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
+}
+
+func TestInjectableBudgetStop(t *testing.T) {
+	t.Parallel()
+	server := newMessageServer(t, message("m1"))
+	l, p := newMessageLaunch(t, server)
+	p.caps.SupportsMessageInjection = true
+	l.work.StageBudget = &prompt.StageBudget{MaxTokens: 10}
+	p.firstCost = &agent.CostData{InputTokens: 100}
+	if res, _ := l.run(t); res.BudgetBreach == nil {
+		t.Fatal("expected budget stop")
+	}
+	assertMessages(t, p)
+	assertOutcomes(t, server, "m1:session_ended")
+}
+
+func TestInjectableSessionEndsBeforeDelivery(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{FailureAgentBlocked, FailureOperatorCancelled} {
+		t.Run(mode, func(t *testing.T) {
+			server := newMessageServer(t, message("m1"))
+			l, p := newMessageLaunch(t, server)
+			p.caps.SupportsMessageInjection = true
+			p.firstTurn = "AGENT_BLOCKED: no access"
+			if mode == FailureOperatorCancelled {
+				l.h.runner.hbInterval = 20 * time.Millisecond
+				p.endless = func() {
+					server.mu.Lock()
+					defer server.mu.Unlock()
+					server.stop = true
+				}
+			}
+			res, _ := l.run(t)
+			if res.FailureMode != mode {
+				t.Fatalf("unexpected stop: %s", res.FailureMode)
+			}
+			assertMessages(t, p)
+			assertOutcomes(t, server, "m1:session_ended")
+		})
+	}
+}
+
+func TestInjectableFollowUp(t *testing.T) {
+	t.Parallel()
+	server := newMessageServer(t, message("m1"))
+	l, p := newMessageLaunch(t, server)
+	p.caps.SupportsMessageInjection = true
+	p.nextCost = &agent.CostData{}
+	p.onResume = func() bool {
+		if len(p.resumed) == 1 {
+			if len(server.outcomes()) != 0 {
+				t.Error("message acknowledged before resume succeeded")
+			}
+			server.mu.Lock()
+			server.queue = append(server.queue, message("m2"))
+			server.mu.Unlock()
+		}
+		return false
+	}
+	res, err := l.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MessageTurns != 2 || !slices.Equal(turnTexts(p), []string{"text of m1", "text of m2"}) {
+		t.Fatalf("message turns = %d, prompts = %q", res.MessageTurns, turnTexts(p))
+	}
+	assertOutcomes(t, server, "m1:delivered", "m2:delivered")
+}
+
+func TestInjectableFailedWakeKeepsNextMessage(t *testing.T) {
+	t.Parallel()
+	server := newMessageServer(t, message("m1"), message("m2"))
+	server.lists = true
+	l, p := newMessageLaunch(t, server)
+	p.caps.SupportsMessageInjection = true
+	p.resumeErrs = []error{errors.New("wake failed")}
+	p.nextCost = &agent.CostData{}
+	res, err := l.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertOutcomes(t, server, "m1:resume_failed", "m2:delivered")
+	if res.MessageTurns != 1 || !slices.Equal(turnTexts(p), []string{"text of m1", "text of m2"}) {
+		t.Fatalf("message turns = %d, prompts = %q", res.MessageTurns, turnTexts(p))
+	}
+}
+
+func TestInjectableRepeatedOffer(t *testing.T) {
+	t.Parallel()
+	server := newMessageServer(t, message("m1"))
+	server.loseAcks = 1
+	l, p := newMessageLaunch(t, server)
+	p.caps.SupportsMessageInjection = true
+	// Provisioning outlasts the single-offer wait limit for resume-only harnesses.
+	l.h.runner.messageWait = time.Nanosecond
+	p.nextCost = &agent.CostData{}
+	l.mustRun(t)
+	assertOutcomes(t, server, "m1:delivered")
+	if !slices.Equal(turnTexts(p), []string{"text of m1"}) {
+		t.Fatalf("repeated offer started turns %q", turnTexts(p))
+	}
+}
+
+func TestInjectableHandoverError(t *testing.T) {
+	t.Parallel()
+	r := minimalRunner(t)
+	r.messageLedgerDir = t.TempDir()
+	qw := QueuedWork{QueuedWork: queuedWorkBase("handover")}
+	m := r.newSessionMessages(qw.SessionID, true)
+	m.inject = true
+	defer m.close(false)
+	report := &reportedMessages{}
+	m.reportTo(report)
+	m.offer(message("m1"))
+	m.offer(message("m2"))
+	h := newIdleHandle()
+	h.err = errors.New("write failed")
+	res := &Result{}
+	deliver := func() bool {
+		_, running := r.deliverSessionMessages(t.Context(), nil, h, agent.Spec{}, qw, res, m, nil)
+		return running
+	}
+	if deliver() || !m.any() || !slices.Equal(report.got, []string{"m1:inject_failed"}) {
+		t.Fatalf("after failure: %v, waiting = %v", report.got, m.any())
+	}
+	h.err = nil
+	if !deliver() || h.injectCount() != 2 || !slices.Equal(report.got, []string{"m1:inject_failed", "m2:delivered"}) {
+		t.Fatalf("after second inject: %v, attempts = %d", report.got, h.injectCount())
+	}
+	m.finished()
+}
+
+func TestInjectableServerExpiry(t *testing.T) {
+	t.Parallel()
+	server := newMessageServer(t, message("m1"), message("m2"))
+	server.lists = true
+	server.refresh = func() {
+		if server.beats++; server.beats == 2 {
+			server.expired, server.queue = []string{"m1"}, server.queue[1:]
+		}
+	}
+	l, p := newMessageLaunch(t, server)
+	p.caps.SupportsMessageInjection = true
+	p.nextCost = &agent.CostData{}
+	l.mustRun(t)
+	assertOutcomes(t, server, "m2:delivered")
+	if !slices.Equal(turnTexts(p), []string{"text of m2"}) {
+		t.Fatalf("after server expiry got turns %q", turnTexts(p))
+	}
+}
+
+func TestInjectableTakeoverDuringWake(t *testing.T) {
+	t.Parallel()
+	checkTakeoverDuringWake(t, true)
+}
+
+func TestResumeOnlyTakeoverDuringWake(t *testing.T) {
+	t.Parallel()
+	checkTakeoverDuringWake(t, false)
+}
+
+func checkTakeoverDuringWake(t *testing.T, inject bool) {
+	t.Helper()
+	server := newMessageServer(t, message("m1"))
+	server.lists = true
+	l, p := newMessageLaunch(t, server)
+	l.h.runner.hbInterval = 20 * time.Millisecond
+	p.caps.SupportsMessageInjection = inject
+	p.resumeFailure = func(ctx context.Context) error {
+		server.mu.Lock()
+		server.refuse = true
+		server.mu.Unlock()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	res, err := l.run(t)
+	if res.FailureMode != FailureLostOwnership || !errors.Is(err, heartbeat.ErrLostOwnership) {
+		t.Errorf("status=%s failure=%s err=%v", res.Status, res.FailureMode, err)
+	}
+	if len(p.resumed) != 1 {
+		t.Errorf("resume attempts = %d, want 1", len(p.resumed))
+	}
+	if past := l.h.runner.newSessionMessages(l.work.SessionID, true).ledger.get("m1"); past.State != messageSending {
+		t.Errorf("interrupted wake recorded %+v", past)
+	}
+	assertOutcomes(t, server)
+	server.mu.Lock()
+	server.refuse = false
+	server.mu.Unlock()
+	again := runAgain(t, l, server)
+	assertMessages(t, again, "m1")
+	assertOutcomes(t, server, "m1:delivered")
+}
+
+func TestInjectableBoundaryStop(t *testing.T) {
+	t.Parallel()
+	server := newMessageServer(t, message("m1"))
+	server.refresh = func() { server.stop = server.settled["m1"] == "resume_failed" }
+	l, p := newMessageLaunch(t, server)
+	p.caps.SupportsMessageInjection = true
+	p.resumeErrs = []error{errors.New("wake failed")}
+	res, err := l.run(t)
+	assertOutcomes(t, server, "m1:resume_failed")
+	if res.FailureMode != FailureOperatorCancelled || !errors.Is(err, heartbeat.ErrLostOwnership) {
+		t.Fatalf("status=%s failure=%s err=%v", res.Status, res.FailureMode, err)
+	}
+}
+
+func TestReplayBoundary(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, failure string
+		initial       bool
+	}{
+		{"initial stop", FailureOperatorCancelled, true},
+		{"final stop", FailureOperatorCancelled, false},
+		{"final takeover", FailureLostOwnership, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newMessageServer(t)
+			l, p := newMessageLaunch(t, server)
+			p.caps.SupportsMessageInjection = true
+			if tc.initial {
+				p.beforeEnd = func() {
+					server.mu.Lock()
+					server.stop = true
+					server.mu.Unlock()
+				}
+			} else {
+				server.queue = []heartbeat.InjectPayload{message("m1")}
+				server.refresh = func() {
+					if server.settled["m1"] == "delivered" {
+						server.stop = tc.failure == FailureOperatorCancelled
+						server.refuse = !server.stop
+					}
+				}
+			}
+			res, err := l.run(t)
+			if res.Status != "failed" || res.FailureMode != tc.failure || !errors.Is(err, heartbeat.ErrLostOwnership) {
+				t.Errorf("status=%s failure=%s err=%v", res.Status, res.FailureMode, err)
+			}
+			if tc.initial {
+				assertMessages(t, p)
+			} else {
+				if !slices.Equal(turnTexts(p), []string{"text of m1"}) {
+					t.Errorf("turns = %q", turnTexts(p))
+				}
+				assertOutcomes(t, server, "m1:delivered")
+			}
+		})
+	}
+}
+
+func TestInjectableStopDuringWake(t *testing.T) {
+	t.Parallel()
+	server := newMessageServer(t, message("m1"), message("m2"))
+	server.lists = true
+	l, p := newMessageLaunch(t, server)
+	l.h.runner.hbInterval = 20 * time.Millisecond
+	p.caps.SupportsMessageInjection = true
+	p.resumeFailure = func(ctx context.Context) error {
+		server.mu.Lock()
+		server.stop = true
+		server.mu.Unlock()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	res, err := l.run(t)
+	if res.FailureMode != FailureOperatorCancelled || !errors.Is(err, heartbeat.ErrLostOwnership) || len(p.resumed) != 1 {
+		t.Fatalf("failure=%s err=%v wakes=%d", res.FailureMode, err, len(p.resumed))
+	}
+	for _, id := range []string{"m1", "m2"} {
+		if got := l.h.runner.newSessionMessages(l.work.SessionID, true).ledger.get(id); got.State != messageNotDelivered || got.Reason != messageSessionEnded {
+			t.Errorf("%s recorded %+v", id, got)
+		}
+	}
+	assertOutcomes(t, server, "m1:session_ended", "m2:session_ended")
+}
+
+func TestInjectableDurationDuringWake(t *testing.T) {
+	t.Parallel()
+	checkDurationDuringWake(t, true)
+}
+
+func TestResumeOnlyDurationDuringWake(t *testing.T) {
+	t.Parallel()
+	checkDurationDuringWake(t, false)
+}
+
+func checkDurationDuringWake(t *testing.T, inject bool) {
+	t.Helper()
+	server := newMessageServer(t, message("m1"))
+	l, p := newMessageLaunch(t, server)
+	l.work.StageBudget = &prompt.StageBudget{MaxDurationSeconds: 3}
+	// The worker gives the run the stage deadline. Advance it only once
+	// Resume is waiting. Keep the absolute deadline ahead of wall time so
+	// provisioning cannot spend the budget on a busy test host.
+	clock, _ := newFakeClock()
+	const limit = 3 * time.Second
+	runCtx, cancel := clock.withTimeout(t.Context(), limit)
+	defer cancel()
+	start := time.Now().Add(time.Hour)
+	l.h.runner.now = func() time.Time {
+		clock.mu.Lock()
+		defer clock.mu.Unlock()
+		return start.Add(clock.now)
+	}
+	p.caps.SupportsMessageInjection = inject
+	p.resumeFailure = func(ctx context.Context) error {
+		clock.advance(limit)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	res, err := l.h.runner.Run(runCtx, l.work)
+	var breach *BudgetExceededError
+	if len(p.resumed) != 1 || !errors.As(err, &breach) || breach.Cap != CapDuration || res.Status != "failed" || res.FailureMode != FailureBudgetExceeded {
+		t.Errorf("wakes=%d status=%s failure=%s err=%v", len(p.resumed), res.Status, res.FailureMode, err)
+	}
+	if res.BudgetBreach == nil || res.BudgetBreach.Cap != string(CapDuration) || res.BudgetReport == nil || res.BudgetReport.CapBreached != CapDuration {
+		t.Errorf("breach=%+v report=%+v", res.BudgetBreach, res.BudgetReport)
+	}
+	assertOutcomes(t, server, "m1:session_ended")
+}
+
+func TestInjectableOfferPolicy(t *testing.T) {
+	t.Parallel()
+	server := newMessageServer(t, message("m1"))
+	l, p := newMessageLaunch(t, server)
+	p.caps.SupportsMessageInjection = true
+	l.work.ResolvedProfile.AuthMode = agent.AuthBYOK
+	l.work.ProviderPolicy = json.RawMessage(`{"contractVersion":"provider-policy/v1","digest":"dg","provider":"openai","harness":"codex","loginType":"own_key","switches":{"wake_inject":"off"}}`)
+	l.mustRun(t)
+	assertMessages(t, p)
+	assertOutcomes(t, server, "m1:provider-policy-refused")
+	if got := l.h.runner.newSessionMessages(l.work.SessionID, true).ledger.get("m1"); got.State != "" {
+		t.Errorf("refused offer reached delivery ledger: %+v", got)
+	}
+}
+
+func TestInjectableSingleMemory(t *testing.T) {
+	t.Parallel()
+	memory := message("m1")
+	memory.Kind = "memory"
+	server := newMessageServer(t, memory)
+	l, p := newMessageLaunch(t, server)
+	p.caps.SupportsMessageInjection = true
+	p.nextCost = &agent.CostData{}
+	res, err := l.run(t)
+	if err != nil || res.MessageTurns != 0 || !slices.Equal(turnTexts(p), []string{memory.Text}) {
+		t.Fatalf("err=%v user turns=%d prompts=%q", err, res.MessageTurns, turnTexts(p))
+	}
+	assertOutcomes(t, server, "m1:delivered")
+}
+
+func TestInjectablePolicyNotice(t *testing.T) {
+	t.Parallel()
+	r := minimalRunner(t)
+	r.messageLedgerDir = t.TempDir()
+	sink := &recordingSink{}
+	qw := qwWithPolicy(t, r, policyForTest(t, map[string]string{"wake_inject": "off"}), sink)
+	m := r.newSessionMessages(qw.SessionID, true)
+	m.inject = true
+	m.showOn(sink)
+	defer m.close(false)
+	m.offer(message("m1"))
+	h := newIdleHandle()
+	_, running := r.deliverSessionMessages(t.Context(), nil, h, agent.Spec{}, qw, &Result{}, m, nil)
+	if running || h.injectCount() != 0 {
+		t.Fatal("refused message reached the handle")
+	}
+	wantRefusalNotice(t, sink, "wake_inject")
+}
+
+func TestResumeOnlyStopDuringWake(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"stopped", context.Canceled, "session_ended"},
+		{"uncertain", agent.ErrDeliveryUnknown, "sent_not_confirmed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newMessageServer(t, message("m1"))
+			server.lists = true
+			l, p := newMessageLaunch(t, server)
+			l.h.runner.hbInterval = 20 * time.Millisecond
+			p.resumeFailure = func(ctx context.Context) error {
+				server.mu.Lock()
+				server.stop = true
+				server.mu.Unlock()
+				<-ctx.Done()
+				return tc.err
+			}
+			res, err := l.run(t)
+			if res.FailureMode != FailureOperatorCancelled || !errors.Is(err, heartbeat.ErrLostOwnership) || len(p.resumed) != 1 {
+				t.Fatalf("failure=%s err=%v attempts=%d", res.FailureMode, err, len(p.resumed))
+			}
+			if got := l.h.runner.newSessionMessages(l.work.SessionID, true).ledger.get("m1"); got.State != messageNotDelivered || got.Reason != tc.want {
+				t.Errorf("ledger = %+v, want %s", got, tc.want)
+			}
+			assertOutcomes(t, server, "m1:"+tc.want)
+		})
+	}
+}
+
+// A failed resume can return after the heartbeat loses ownership but before
+// the runner cancels the stream. The old owner must not retry in that gap.
+func TestResumeOnlyTakeoverBeforeCancellation(t *testing.T) {
+	t.Parallel()
+	server := newMessageServer(t)
+	server.refuse = true
+	l, p := newMessageLaunch(t, server)
+	pulser, err := heartbeat.New(heartbeat.Config{
+		SessionID: l.work.SessionID, WorkerID: "worker", IssueID: "issue", BaseURL: server.URL, AuthToken: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.resumeFailure = func(ctx context.Context) error {
+		if err := pulser.ConfirmOwnership(ctx); !errors.Is(err, heartbeat.ErrLostOwnership) {
+			t.Fatalf("confirm ownership = %v", err)
+		}
+		return errors.New("resume interrupted")
+	}
+	r := l.h.runner
+	m := r.newSessionMessages(l.work.SessionID, true)
+	defer m.close(true)
+	report := &reportedMessages{}
+	m.reportTo(report)
+	m.offer(message("m1"))
+	_, running := r.deliverSessionMessages(t.Context(), p, newIdleHandle(), agent.Spec{}, l.work, &Result{}, m, pulser)
+	if running || len(p.resumed) != 1 || len(report.got) != 0 || m.ledger.get("m1").State != messageSending {
+		t.Fatalf("running=%t attempts=%d refused=%v reports=%v ledger=%+v", running, len(p.resumed), p.refused, report.got, m.ledger.get("m1"))
+	}
+}
+
+func TestMessageRefreshDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name, workType, turn                                 string
+		delivered, takeover, blocked, hostStop, sessionLimit bool
+		afterFollowUp, continued, takeoverAtDraft            bool
+	}{
+		{name: "missing pull request"},
+		{name: "host stop after delivery", delivered: true, hostStop: true},
+		{name: "session limit after delivery", delivered: true, sessionLimit: true},
+		{name: "host stop before push", hostStop: true},
+		{name: "host stop after decline", blocked: true, hostStop: true},
+		{name: "deadline after decline", blocked: true},
+		{name: "deadline after decline on a continued pull request", blocked: true, continued: true},
+		{name: "deadline after research", workType: WorkTypeResearch, turn: "WORK_RESULT:passed"},
+		{name: "deadline after research without a marker", workType: WorkTypeResearch, turn: "All done."},
+		{name: "deadline after a failed verdict", workType: WorkTypeQAStr, turn: "WORK_RESULT:failed"},
+		{name: "deadline after a follow-up", turn: "I have read the code.", afterFollowUp: true},
+		{name: "already delivered", delivered: true},
+		{name: "takeover", takeover: true},
+		{name: "takeover during draft check after deadline", takeoverAtDraft: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newMessageServer(t)
+			l, p := newMessageLaunch(t, server)
+			l.h.runner.skipSteering = false
+			l.h.runner.hbInterval = time.Hour
+			stageLimit := !tc.hostStop && !tc.sessionLimit
+			if stageLimit {
+				l.work.StageBudget = &prompt.StageBudget{MaxDurationSeconds: 3}
+			}
+			push := tc.hostStop && !tc.delivered && !tc.blocked
+			if push {
+				l.h.runner.skipSteering = true
+				l.h.runner.skipBackstop = false
+				stubGhOnPath(t, 0, followUpPR)
+			}
+			if tc.blocked {
+				p.firstTurn = "AGENT_BLOCKED: missing details"
+			}
+			if tc.workType != "" {
+				l.work.WorkType = tc.workType
+			}
+			if tc.turn != "" {
+				p.firstTurn = tc.turn
+			}
+			if tc.continued {
+				l.work.Repository = followUpRepository
+				bare := githubRepositoryFixture(t, followUpRepository)
+				gitRun(t, bare, "branch", "continued", "main")
+				setPullRef(t, bare, 7, pullAtSessionCommit)
+				l.work.ContinuePullRequest = &prompt.ContinuePullRequest{Number: 7, HeadRef: "continued", HeadSha: gitRun(t, bare, "rev-parse", "main")}
+			}
+			if tc.delivered || tc.takeoverAtDraft {
+				l.work.Repository = followUpRepository
+				setPullRef(t, githubRepositoryFixture(t, followUpRepository), 7, pullAtSessionCommit)
+				p.firstTurn = followUpPR + "\nWORK_RESULT:passed"
+			}
+			clock, _ := newFakeClock()
+			const limit = 3 * time.Second
+			ctx, cancel := clock.withTimeout(t.Context(), limit)
+			defer cancel()
+			start := time.Now().Add(time.Hour)
+			l.h.runner.now = func() time.Time {
+				clock.mu.Lock()
+				defer clock.mu.Unlock()
+				return start.Add(clock.now)
+			}
+			if tc.takeoverAtDraft {
+				p.firstTurn = followUpPR // Only the pull request determines delivery.
+				var stream context.Context
+				var pulse *heartbeat.Pulser
+				l.h.runner.observeStream = func(ctx context.Context, p *heartbeat.Pulser) {
+					stream, pulse = ctx, p
+				}
+				l.h.runner.pullRequestDraftLookup = func(context.Context, string, string) (bool, error) {
+					// The refresh passed ownership and expired the clock. Wait for
+					// the deadline to propagate before the takeover cancels the stream.
+					select {
+					case <-stream.Done():
+						if !errors.Is(stream.Err(), context.DeadlineExceeded) {
+							t.Fatalf("stream ended with %v", stream.Err())
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatal("stage deadline did not reach the stream")
+					}
+					server.mu.Lock()
+					server.refuse = true
+					server.mu.Unlock()
+					pulse.Sync(t.Context())
+					return true, nil // A draft still needs another turn.
+				}
+			}
+			atRefresh := func() {
+				if push {
+					if err := os.WriteFile(filepath.Join(p.asked.Cwd, "change.txt"), []byte("change"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				server.mu.Lock()
+				defer server.mu.Unlock()
+				server.refresh = func() {
+					server.refresh = nil
+					switch {
+					case tc.takeover:
+						server.refuse = true
+					case tc.hostStop:
+						cancel()
+					default:
+						clock.advance(limit)
+					}
+				}
+			}
+			followUps := 0
+			if tc.afterFollowUp {
+				followUps = 1
+				p.onResume = func() bool { atRefresh(); return false }
+			} else {
+				p.beforeEnd = atRefresh
+			}
+			res, err := l.h.runner.Run(ctx, l.work)
+			if len(p.resumed) != followUps {
+				t.Errorf("follow-up turns = %d, want %d", len(p.resumed), followUps)
+			}
+			if tc.takeover || tc.takeoverAtDraft {
+				if !errors.Is(err, heartbeat.ErrLostOwnership) || res.FailureMode != FailureLostOwnership || res.BudgetBreach != nil {
+					t.Errorf("failure=%s err=%v", res.FailureMode, err)
+				}
+				return
+			}
+			// The budget ends only a run that needs another turn.
+			if !stageLimit || tc.blocked || tc.delivered || tc.workType != "" {
+				if res.BudgetBreach != nil {
+					t.Errorf("unexpected breach: %v", res.BudgetBreach)
+				}
+			} else if res.BudgetBreach == nil || res.BudgetBreach.Cap != string(CapDuration) || res.BudgetReport == nil || res.BudgetReport.CapBreached != CapDuration {
+				t.Errorf("duration breach missing, status=%s", res.Status)
+			}
+			var breach *BudgetExceededError
+			switch {
+			case push:
+				if res.BackstopReport == nil || !res.BackstopReport.Pushed {
+					t.Errorf("push missing, failure=%s report=%+v err=%v", res.FailureMode, res.BackstopReport, err)
+				}
+			case tc.continued:
+				if res.Status != "failed" || !strings.Contains(res.Error, "has no new commit since dispatch") {
+					t.Errorf("status=%s failure=%s error=%q", res.Status, res.FailureMode, res.Error)
+				}
+			case tc.blocked:
+				if res.Status != "failed" || res.FailureMode != FailureAgentBlocked {
+					t.Errorf("status=%s failure=%s err=%v", res.Status, res.FailureMode, err)
+				}
+			case tc.workType != "":
+				if want, _ := strings.CutPrefix(tc.turn, "WORK_RESULT:"); err != nil || res.Status != "completed" || (want != tc.turn && res.WorkResult != want) {
+					t.Errorf("status=%s result=%s err=%v", res.Status, res.WorkResult, err)
+				}
+			case tc.delivered:
+				if err != nil || res.Status != "completed" || res.PullRequestURL != followUpPR || res.WorkResult != "passed" {
+					t.Errorf("status=%s result=%s pull=%q err=%v", res.Status, res.WorkResult, res.PullRequestURL, err)
+				}
+			default:
+				if !errors.As(err, &breach) || breach.Cap != CapDuration || res.Status != "failed" || res.FailureMode != FailureBudgetExceeded {
+					t.Errorf("status=%s failure=%s err=%v", res.Status, res.FailureMode, err)
+				}
+			}
+		})
+	}
+}
+
+func TestMessageHandoverTakeover(t *testing.T) {
+	t.Parallel()
+	for _, inject := range []bool{false, true} {
+		for _, mode := range []string{"single", "listed", "unconfirmed"} {
+			t.Run(fmt.Sprintf("inject=%t/%s", inject, mode), func(t *testing.T) {
+				server := newMessageServer(t, message("m1"))
+				server.lists = mode == "listed"
+				server.loseAcks = 1
+				l, p := newMessageLaunch(t, server)
+				p.caps.SupportsMessageInjection = inject
+				l.h.runner.hbInterval = 20 * time.Millisecond
+				// Take over on the heartbeat carrying the lost acknowledgement
+				// or the listed message's start, while the turn is still open.
+				server.refresh = func() {
+					if server.loseAcks == 0 || len(server.started) > 0 {
+						server.refuse = true
+					}
+				}
+				p.onResume = func() bool { return true }
+				if mode == "unconfirmed" {
+					p.resumeFailure = func(ctx context.Context) error {
+						server.mu.Lock()
+						server.refuse = true
+						server.mu.Unlock()
+						<-ctx.Done()
+						return agent.ErrDeliveryUnknown
+					}
+				}
+				res, err := l.run(t)
+				if !errors.Is(err, heartbeat.ErrLostOwnership) || res.FailureMode != FailureLostOwnership || len(p.resumed) != 1 {
+					t.Fatalf("failure=%s err=%v attempts=%d", res.FailureMode, err, len(p.resumed))
+				}
+				assertOutcomes(t, server)
+				server.mu.Lock()
+				server.refuse, server.refresh, server.loseAcks = false, nil, 0
+				server.mu.Unlock()
+
+				again, next := newMessageLaunch(t, server)
+				again.h.runner.messageLedgerDir = l.h.runner.messageLedgerDir
+				next.caps.SupportsMessageInjection = inject
+				again.mustRun(t)
+				want := 1
+				if mode == "single" {
+					want = 0
+				}
+				if len(next.resumed) != want {
+					t.Errorf("successor turns = %d, want %d", len(next.resumed), want)
+				}
+				assertOutcomes(t, server, "m1:delivered")
+			})
+		}
+	}
+}
+
+func TestListedOfferAcrossEmptyRefresh(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		empty func(int) bool
+	}{
+		{"after", func(n int) bool { return n >= 2 }},
+		{"before", func(n int) bool { return n == 1 }},
+		{"relisted", func(n int) bool { return n == 2 }},
+	} {
+		for _, inject := range []bool{true, false} {
+			for _, fail := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/inject=%t/error=%t", tc.name, inject, fail), func(t *testing.T) {
+					t.Parallel()
+					server := newMessageServer(t, message("m1"))
+					server.lists = true
+					server.refresh = func() { server.beats++; server.empty204 = tc.empty(server.beats) }
+					l, p := newMessageLaunch(t, server)
+					l.h.runner.hbInterval = time.Hour
+					p.caps.SupportsMessageInjection = inject
+					p.nextCost = &agent.CostData{}
+					want := "delivered"
+					if fail {
+						p.nextEnds = [][]agent.Event{{agent.SystemEvent{Subtype: agent.SystemSubtypeProviderError, Message: "server error"}, agent.ResultEvent{Success: true}}}
+						want = "turn_unfinished"
+					}
+					_, _ = l.run(t)
+					server.mu.Lock()
+					defer server.mu.Unlock()
+					if len(p.resumed) != 1 || !slices.Equal(server.started, []string{"m1"}) || server.settled["m1"] != want {
+						t.Fatalf("beats=%d prompts=%d starts=%v reports=%v want %s", server.beats, len(p.resumed), server.started, server.settled, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestInjectableMemoryThenUser(t *testing.T) {
+	t.Parallel()
+	memory := message("note")
+	memory.Kind = "memory"
+	server := newMessageServer(t, memory, message("user"))
+	server.lists = true
+	l, p := newMessageLaunch(t, server)
+	p.caps.SupportsMessageInjection = true
+	p.nextCost = &agent.CostData{}
+	l.mustRun(t)
+	assertOutcomes(t, server, "note:delivered", "user:delivered")
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	var ids []string
+	for _, notice := range server.notices {
+		if notice["code"] == agent.UserTurnNoticeCode {
+			ids = append(ids, notice["deliveryId"])
+		}
+	}
+	if !slices.Equal(ids, []string{"user"}) {
+		t.Fatalf("user turn notices for %q", ids)
+	}
+}
+
+func TestMixedOfferSettlement(t *testing.T) {
+	t.Parallel()
+	server := newMessageServer(t, message("listed"))
+	server.lists = true
+	server.refresh = func() {
+		server.beats++
+		if server.beats == 2 {
+			server.lists = false
+			server.queue = []heartbeat.InjectPayload{message("single")}
+		}
+	}
+	l, p := newMessageLaunch(t, server)
+	l.h.runner.hbInterval = time.Hour
+	p.nextEnds = [][]agent.Event{{agent.SystemEvent{Subtype: agent.SystemSubtypeProviderError, Message: "server error"}, agent.ResultEvent{Success: true}}}
+	_, _ = l.run(t)
+	assertMessages(t, p, "listed single")
+	assertOutcomes(t, server, "listed:turn_unfinished", "single:delivered")
 }

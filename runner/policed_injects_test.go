@@ -18,7 +18,7 @@ func wakePolicy(value string) json.RawMessage {
 }
 
 // TestARefusedMessageIsNotAcknowledged covers a harness that takes messages
-// while it runs: its session acknowledges a message as soon as it holds it. One
+// while it runs. One
 // that the policy refuses must be reported instead, like for any other harness.
 func TestARefusedMessageIsNotAcknowledged(t *testing.T) {
 	t.Parallel()
@@ -42,6 +42,10 @@ func TestARefusedMessageIsNotAcknowledged(t *testing.T) {
 			l.work.ResolvedProfile.AuthMode = agent.AuthBYOK
 			l.work.ProviderPolicy = tc.policy
 			p.beforeEnd = func() {
+				if tc.turns > 0 {
+					assertOutcomes(t, server)
+					return
+				}
 				waitFor(t, 10*time.Second, "the server to settle every message", func() bool { return len(server.outcomes()) == len(tc.outcomes) })
 			}
 			res, err := l.run(t)

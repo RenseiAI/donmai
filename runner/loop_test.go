@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1209,16 +1208,7 @@ func TestRun_EarlierUnrelatedInjectCannotHideLaterSessionPR(t *testing.T) {
 	platform := newRecordingPlatformServer(t)
 	platform.queueInject(heartbeat.InjectPayload{DeliveryID: "dlv-1", Text: "recall: first memory block"})
 	platform.queueInject(heartbeat.InjectPayload{DeliveryID: "dlv-2", Text: "recall: second memory block"})
-	secondBuffered := func() {
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			if acks, _ := platform.injectReports(); slices.Contains(acks, "dlv-2") {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		t.Errorf("second inject was never buffered")
-	}
+	secondBuffered := waitForSecondOffer(t, platform)
 	unrelated := "https://github.com/example/repo/pull/99"
 	var chatter []agent.Event
 	for _, n := range []int{101, 102, 103, 104, 105, 106, 107, 108} {

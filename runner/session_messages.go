@@ -20,22 +20,21 @@ import (
 	"github.com/RenseiAI/donmai/runtime/statehome"
 )
 
-// Messages for a headless session whose harness takes none while it runs.
-//
-// Such a harness (Codex) can only be told something in a new turn, so a message
-// waits here until the running turn has ended and then starts one, through
-// stop-and-resume. It is acknowledged after that, never before: once the turn
-// has ended, or, for a server that offers one message at a time, once it runs. A
+// Headless messages wait for a turn boundary. Injectable harnesses take one
+// payload per turn. Resume-only harnesses get a batch as a new user turn.
+// Servers listing messages get an acknowledgement after the turn ends.
+// Servers offering one at a time get it when the turn starts. A
 // message that cannot be delivered is reported back with a reason. Until one of
 // the two has happened the server offers the same message again and holds the
 // next one back, so every message must come to one of them.
 //
 // A server that does not learn of a delivery offers the message again, also to
 // a later run of the same session. messageLedger remembers across runs what
-// happened to it.
+// happened to it. The ledger assumes one local writer per session.
+// WorkerSpawner.AcceptWork refuses a second active or reserved session ID.
 
 const (
-	// defaultMessageWait is how long a message may wait for the running turn
+	// defaultMessageWait is how long a resume-only message may wait
 	// when the server offers one message at a time: everything behind the
 	// waiting one is held up then, also what the operator sends. When the server
 	// lists its messages there is no limit here. They wait until the turn or the
@@ -75,9 +74,16 @@ type messageReporter interface {
 type sessionMessage struct {
 	heartbeat.InjectPayload
 	// mayRepeat is set when an earlier attempt was sent without an answer.
+	listed    bool // The offer determines settlement, even after an empty refresh.
 	mayRepeat bool
 	acked     bool
 	expiry    *time.Timer
+}
+
+func (msg *sessionMessage) stopExpiry() {
+	if msg.expiry != nil {
+		msg.expiry.Stop()
+	}
 }
 
 func (msg *sessionMessage) fromOperator() bool {
@@ -95,7 +101,8 @@ func (msg *sessionMessage) undelivered() agent.MessageDeliveryOutcome {
 // sessionMessages holds the messages of one headless session.
 type sessionMessages struct {
 	sessionID   string
-	deliverable bool // The harness can resume a session.
+	deliverable bool // The harness can inject or resume.
+	inject      bool // Deliver one payload at a time through injectOrWake.
 	wait        time.Duration
 	ledger      *messageLedger
 	logger      *slog.Logger
@@ -149,6 +156,7 @@ func (m *sessionMessages) offer(p heartbeat.InjectPayload) bool {
 	if m.closed || m.taken[p.DeliveryID] {
 		return false
 	}
+	listed := m.report != nil && m.report.InjectsListed()
 	past := m.ledger.get(p.DeliveryID)
 	switch {
 	case past.State == messageDelivered:
@@ -160,33 +168,32 @@ func (m *sessionMessages) offer(p heartbeat.InjectPayload) bool {
 	case strings.TrimSpace(p.Text) == "":
 		m.giveUpLocked(&sessionMessage{InjectPayload: p}, messageEmpty)
 		return false
-	case !m.deliverable, p.Kind != injectKindUser && !m.listedLocked():
-		// A memory block starts no turn, so nothing is lost by giving it up at
-		// once, and waiting would hold back the message behind it.
+	case !m.deliverable, !m.inject && p.Kind != injectKindUser && !listed:
+		// A memory block cannot start a resume-only turn. Waiting for
+		// another message would hold up a single-offer server.
 		m.giveUpLocked(&sessionMessage{InjectPayload: p}, wakeNoPath)
 		return false
 	case len(m.waiting) >= maxWaitingMessages:
 		m.logger.Warn("too many waiting session messages; leaving this one with the server", "sessionId", m.sessionID, "deliveryId", p.DeliveryID)
 		return false
 	}
-	msg := &sessionMessage{InjectPayload: p, mayRepeat: past.State == messageSending || p.Started}
-	msg.expiry = time.AfterFunc(m.wait, func() { m.expire(msg) })
+	msg := &sessionMessage{InjectPayload: p, listed: listed, mayRepeat: past.State == messageSending || p.Started}
+	// Injectable harnesses wait through provisioning and long turns until
+	// handover, server expiry or session close.
+	if !m.inject && !msg.listed {
+		msg.expiry = time.AfterFunc(m.wait, func() { m.expire(msg) })
+	}
 	m.waiting = append(m.waiting, msg)
 	m.taken[p.DeliveryID] = true
 	return false
 }
 
-// expire gives a message up when it holds back others. The server can stop
-// listing its messages at any time, so that is asked again after every wait.
+// expire releases a single offer that holds back other messages.
 func (m *sessionMessages) expire(msg *sessionMessage) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i, waiting := range m.waiting {
 		if waiting == msg {
-			if m.listedLocked() {
-				msg.expiry.Reset(m.wait)
-				return
-			}
 			m.waiting = append(m.waiting[:i:i], m.waiting[i+1:]...)
 			m.giveUpLocked(msg, messageWaitedTooLong)
 			return
@@ -203,37 +210,38 @@ func (m *sessionMessages) drop(ids []string) {
 		if !slices.Contains(ids, msg.DeliveryID) {
 			return false
 		}
-		msg.expiry.Stop()
+		msg.stopExpiry()
 		delete(m.taken, msg.DeliveryID)
 		m.logger.Warn("session message expired on the server while it waited", "sessionId", m.sessionID, "deliveryId", msg.DeliveryID)
 		return true
 	})
 }
 
-func (m *sessionMessages) listedLocked() bool {
-	return m.report != nil && m.report.InjectsListed()
-}
-
-// any reports whether a message waits. A memory block alone starts no turn: it
-// goes out with the next message.
+// A memory block alone can start a turn only on an injectable harness.
 func (m *sessionMessages) any() bool {
 	if m == nil {
 		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.inject {
+		return len(m.waiting) > 0
+	}
 	return slices.ContainsFunc(m.waiting, func(msg *sessionMessage) bool { return msg.Kind == injectKindUser })
 }
 
-// take hands over every waiting message: the operator's first, then the others,
-// each in the order they arrived. The caller settles them.
+// Inject one payload in arrival order, or resume with a batch, operator first.
 func (m *sessionMessages) take() []*sessionMessage {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	batch := m.waiting
+	if m.inject && len(batch) > 0 {
+		m.waiting = batch[1:]
+		return batch[:1:1]
+	}
 	m.waiting = nil
 	for _, msg := range batch {
-		msg.expiry.Stop()
+		msg.stopExpiry()
 	}
 	slices.SortStableFunc(batch, func(a, b *sessionMessage) int {
 		switch {
@@ -253,18 +261,20 @@ func (m *sessionMessages) sending(batch []*sessionMessage) {
 	m.ledger.set(batch, messageRecord{State: messageSending})
 }
 
-// started records a turn with the messages. turn is its number among the turns
-// that messages started. The agent may still lose them with the whole run, so
-// they are settled only when the turn ends. A server that offers one message at
-// a time gets its acknowledgement now: everything else waits behind it. One that
-// lists them is told that the turn has begun, so that they do not expire in it.
+// started records a confirmed handover. A single-offer server needs the
+// acknowledgement now to release the next message. Persist delivery first
+// so a successor can repeat a lost acknowledgement without waking the agent.
+// Listed messages stay unsettled until a turn ends well.
 func (m *sessionMessages) started(ctx context.Context, batch []*sessionMessage, turn int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.running = append(m.running, batch...)
 	for _, msg := range batch {
-		m.record(ctx, msg, agent.MessageDelivered, turn)
-		if !m.listedLocked() {
+		if !m.inject || msg.Kind == injectKindUser {
+			m.record(ctx, msg, agent.MessageDelivered, turn)
+		}
+		if !msg.listed {
+			m.ledger.set([]*sessionMessage{msg}, messageRecord{State: messageDelivered})
 			m.ackLocked(msg)
 		} else {
 			m.report.InjectStarted(msg.DeliveryID)
@@ -341,6 +351,10 @@ func textDigest(text string) string {
 // giveUpLocked ends a message without a delivery, for good. One that may have
 // arrived in an earlier attempt is reported as unconfirmed, whatever stops it now.
 func (m *sessionMessages) giveUpLocked(msg *sessionMessage, reason string) {
+	m.rejectLocked(msg, reason, nil)
+}
+
+func (m *sessionMessages) rejectLocked(msg *sessionMessage, reason string, err error) {
 	id := msg.DeliveryID
 	if msg.mayRepeat {
 		reason = deliveryUnconfirmed
@@ -348,8 +362,13 @@ func (m *sessionMessages) giveUpLocked(msg *sessionMessage, reason string) {
 	m.ledger.set([]*sessionMessage{msg}, messageRecord{State: messageNotDelivered, Reason: reason})
 	delete(m.taken, id)
 	m.logger.Warn("session message not delivered", "sessionId", m.sessionID, "deliveryId", id, "reason", reason)
-	if m.sink != nil {
-		m.sink.Send(context.Background(), agent.MessageDeliveryNotice(msg.undelivered(), reason, id))
+	// A policy refusal already emitted its own notice.
+	if m.sink != nil && !errors.Is(err, errPolicyRefused) {
+		notice := agent.MessageDeliveryNotice(msg.undelivered(), reason, id)
+		if denial, channel, ok := deliveryDenial(err); ok && !msg.mayRepeat {
+			notice = agent.MessageDeliveryDeniedNotice(reason, id, denial, channel)
+		}
+		m.sink.Send(context.Background(), notice)
 	}
 	m.reportLocked(id, reason)
 }
@@ -367,16 +386,15 @@ func (m *sessionMessages) close(continues bool) {
 	if m == nil {
 		return
 	}
-	batch := m.take()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	batch = append(batch, m.waiting...)
+	batch := m.waiting
 	m.closed, m.waiting = true, nil
 	if !continues {
 		m.unfinishedLocked()
 	}
 	for _, msg := range batch {
-		msg.expiry.Stop()
+		msg.stopExpiry()
 		if !continues {
 			m.giveUpLocked(msg, messageSessionEnded)
 		}
@@ -421,7 +439,11 @@ func waitsForQuota(upstream *agent.UpstreamError) bool {
 // takenOver reports whether the session belongs to another run now. An operator's
 // stop also closes LostOwnership, but there the session ends.
 func takenOver(p *heartbeat.Pulser) bool {
-	if p == nil || p.StopRequested() {
+	return ownershipLost(p) && !p.StopRequested()
+}
+
+func ownershipLost(p *heartbeat.Pulser) bool {
+	if p == nil {
 		return false
 	}
 	select {
@@ -432,13 +454,49 @@ func takenOver(p *heartbeat.Pulser) bool {
 	}
 }
 
-// deliverSessionMessages starts a turn with every waiting message. It returns
-// the handle to keep draining and whether the turn runs. A message that is not
-// in it has been reported to its sender. A turn that runs is counted on res.
-func (r *Runner) deliverSessionMessages(ctx context.Context, provider agent.Provider, handle agent.Handle, spec agent.Spec, qw QueuedWork, res *Result, messages *sessionMessages) (agent.Handle, bool) {
+// deliverSessionMessages starts the next waiting turn. It returns
+// the handle to keep draining and whether the turn runs. A failed handover
+// settles only the messages taken for that turn.
+func (r *Runner) deliverSessionMessages(ctx context.Context, provider agent.Provider, handle agent.Handle, spec agent.Spec, qw QueuedWork, res *Result, messages *sessionMessages, pulser *heartbeat.Pulser) (agent.Handle, bool) {
 	batch := messages.take()
 	if len(batch) == 0 {
 		return handle, false
+	}
+	started := func() {
+		messages.started(ctx, batch, res.MessageTurns)
+		if ctx.Err() == nil && slices.ContainsFunc(batch, func(msg *sessionMessage) bool { return msg.listed }) {
+			go pulser.Sync(ctx) // Report the start while the turn is running.
+		}
+	}
+	if messages.inject {
+		msg := batch[0]
+		messages.sending(batch)
+		next, err := r.injectOrWake(ctx, qw, handle, msg.Text, r.newIdleWaker(provider, &handle, spec, qw))
+		if err != nil {
+			// A successor may receive the same offer. Leave the ledger at
+			// sending so it can retry without claiming certainty about this wake.
+			if takenOver(pulser) {
+				return next, false
+			}
+			messages.mu.Lock()
+			defer messages.mu.Unlock()
+			if errors.Is(err, agent.ErrDeliveryUnknown) {
+				msg.mayRepeat = true
+			}
+			reason := injectFailureReason(err)
+			if ctx.Err() != nil || (pulser != nil && pulser.StopRequested()) {
+				// The session ended during handover. rejectLocked still
+				// reports uncertainty if the agent may have received it.
+				reason = messageSessionEnded
+			}
+			messages.rejectLocked(msg, reason, err)
+			return next, false
+		}
+		if msg.Kind == injectKindUser {
+			res.MessageTurns++
+		}
+		started()
+		return next, true
 	}
 	if !qw.allow(ctx, agent.SwitchWakeInject) {
 		messages.failed(ctx, batch, noticeDeadPolicyRefused, false)
@@ -450,13 +508,17 @@ func (r *Runner) deliverSessionMessages(ctx context.Context, provider agent.Prov
 	}
 	reason := wakeResumeFailed
 	for attempt := 1; attempt <= messageAttempts; attempt++ {
+		// Ownership can change before cancellation reaches the resume context.
+		if ownershipLost(pulser) || ctx.Err() != nil {
+			break
+		}
 		turn := spec
 		turn.UserTurn = &agent.UserTurn{Kind: agent.UserTurnSessionMessage, Text: sessionMessageText(batch)}
 		messages.sending(batch)
 		next, resumed, err := r.resumeSession(ctx, provider, handle, turn, qw, nil)
 		if err == nil && resumed {
 			res.MessageTurns++
-			messages.started(ctx, batch, res.MessageTurns)
+			started()
 			return next, true
 		}
 		handle = next
@@ -471,9 +533,16 @@ func (r *Runner) deliverSessionMessages(ctx context.Context, provider agent.Prov
 				msg.mayRepeat = true
 			}
 		}
-		if ctx.Err() != nil || errors.Is(err, agent.ErrSessionNotFound) {
+		if errors.Is(err, agent.ErrSessionNotFound) {
 			break
 		}
+	}
+	if takenOver(pulser) {
+		// Leave the batch at sending for the next owner.
+		return handle, false
+	}
+	if ctx.Err() != nil || (pulser != nil && pulser.StopRequested()) {
+		reason = messageSessionEnded
 	}
 	messages.failed(ctx, batch, reason, true)
 	return handle, false

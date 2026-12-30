@@ -701,6 +701,8 @@ type Runner struct {
 	// providerRetryBackoff spaces provider-error retries; nil uses
 	// defaultProviderRetryBackoff. Tests substitute a zero wait.
 	providerRetryBackoff func(attempt int) time.Duration
+	// observeStream lets tests synchronize a takeover with the stage deadline.
+	observeStream func(context.Context, *heartbeat.Pulser)
 	// pullRequestLookup reads refs from the session checkout's origin for
 	// the session pull request verifier. Nil uses `git ls-remote origin`;
 	// tests wrap it to observe lookups.

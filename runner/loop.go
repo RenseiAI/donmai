@@ -368,13 +368,8 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// later per-session rails: a construction or start error is logged and
 	// the run continues without liveness.
 	//
-	// OnInject is wired here rather than at the post-spawn pulse site
-	// because the pulser is constructed once: the inject rail needs the
-	// channel + dedup set owned by this Run, so they are created up front
-	// and shared with the post-spawn consumer below.
-	injectCh := make(chan heartbeat.InjectPayload, 8)
-	seenInject := map[string]struct{}{}
-	runtimeInjectEnabled := caps.SupportsMessageInjection || qw.isInteractive()
+	// Set up delivery before the first heartbeat, including during provisioning.
+	var injectCh chan heartbeat.InjectPayload
 	var hbCredentialProvider heartbeat.CredentialProvider
 	if r.credentialProvider != nil {
 		hbCredentialProvider = func(ctx context.Context) (heartbeat.RuntimeCredentials, error) {
@@ -385,26 +380,21 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 			}, err
 		}
 	}
-	// Wave 3 runtime memory-inject: wire OnInject only when a consumer exists.
-	// See newInjectAcceptor for the dedup + ack-or-requeue contract, and for
-	// why the interactive mode acks on DELIVERY rather than on buffer.
 	var onInject func(heartbeat.InjectPayload) bool
-	// messages holds what arrives for a headless session whose harness takes
-	// nothing while it runs (session_messages.go). Nil for every other session.
 	var messages *sessionMessages
-	// policed stands before a buffer that acknowledges what it takes.
 	var policed *policedInjects
-	if !runtimeInjectEnabled && !qw.isInterview() {
-		messages = r.newSessionMessages(qw.SessionID, caps.SupportsSessionResume)
+	switch {
+	case qw.isInteractive(), qw.isInterview() && caps.SupportsMessageInjection:
+		injectCh = make(chan heartbeat.InjectPayload, 8)
+		onInject = newInjectAcceptor(injectCh, map[string]struct{}{}, r.logger, qw.SessionID, !qw.isInteractive())
+	case !qw.isInterview():
+		messages = r.newSessionMessages(qw.SessionID, caps.SupportsSessionResume || caps.SupportsMessageInjection)
+		messages.inject = caps.SupportsMessageInjection
 		onInject = messages.offer
-	} else if runtimeInjectEnabled {
-		onInject = newInjectAcceptor(
-			injectCh, seenInject, r.logger, qw.SessionID, !qw.isInteractive(),
-		)
-		if !qw.isInteractive() { // Its consumer checks the policy and reports itself.
-			policed = &policedInjects{qw: qw, accept: onInject}
-			onInject = policed.offer
-		}
+	}
+	if caps.SupportsMessageInjection && !qw.isInteractive() {
+		policed = &policedInjects{qw: qw, accept: onInject}
+		onInject = policed.offer
 	}
 	// The heartbeats and the ownership watch live until this function returns,
 	// not until the session's time is over: the final push can still run then,
@@ -1608,11 +1598,6 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	}
 	defer closeBeacons()
 
-	// The inject channel, dedup set and OnInject consumer above (step 1b)
-	// are shared with the pre-provisioning pulser, which owns them for the
-	// life of this Run. The pulser keeps beating with that wiring; nothing
-	// is rebuilt here.
-
 	// 9b. Start the activity poster (mirrors the heartbeat pulser's
 	// per-session lifecycle). Pushes every runner-observed agent.Event
 	// to /api/sessions/<id>/activity asynchronously so the platform
@@ -1859,6 +1844,9 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		}()
 	}
 
+	if r.observeStream != nil {
+		r.observeStream(streamCtx, pulser)
+	}
 	stallFollowUps := r.newTurnFollowUps()
 	stallFollowUps.limit = r.stallRetryLimit()
 	if qw.Retry != nil {
@@ -1951,13 +1939,6 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		)
 	}
 
-	// 10b. Wave 3 runtime memory-inject drain (v2). At the post-terminal
-	// seam — the turn has drained to a ResultEvent — deliver any memory
-	// blocks the heartbeat transport buffered during the turn, then
-	// re-consume the resume turn's events. Gated on the feature flag +
-	// provider capability; a no-op when nothing was buffered. Runs BEFORE
-	// steering so a memory-driven follow-up turn can itself produce the PR
-	// that makes steering unnecessary.
 	// 11·M (per follow-up turn). After EACH follow-up turn (memory inject,
 	// then steering) re-resolve the turn verdict against it: the agent may
 	// write its manifest during the follow-up, the follow-up's terminal
@@ -1980,38 +1961,46 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// observation (a memory inject, the pull request nudge, a
 	// continuation or a retry) rather than the first turn's.
 	lastTurnFollowUp := false
-	if runtimeInjectEnabled && !streamRes.blocked && budgetStop == nil {
-		injRes := r.drainMemoryInjects(ctx, handle, runnerStatePath, qw, res, enforcer, sink, traceProcessor, injectCh, beacons, r.newIdleWaker(provider, &handle, spec, qw))
-		injRes.applyTo(res, provider.Name())
-		if injRes.terminalEvent != nil || injRes.lastAssistantText != "" {
-			applyFollowUp(injRes)
-		}
-		if injRes.terminalEvent != nil {
-			lastTurn = injRes
-			lastTurnFollowUp = true
-		}
-		budgetStop = r.stopAtBudget(qw, handle, enforcer, nil)
-	}
 	// deliverMessages gives the session what arrived for it during the last
 	// turn, as a turn of its own, until nothing waits. Like every follow-up it
 	// starts no turn once a budget cap or the agent's refusal ended the work,
 	// and a turn it starts is held to the same caps. stopped means the session
 	// is over and the run returns.
 	deliverMessages := func() (stopped bool, err error) {
-		if messages != nil {
-			// The session may end before the next tick, and a server may offer
-			// one message at a time. Ask now, here and after every delivery.
-			pulser.Sync(ctx)
-		}
-		for messages.any() && !streamRes.blocked && budgetStop == nil && streamCtx.Err() == nil &&
-			!quotaUsedUp(lastTurn.upstream) {
-			next, running := r.deliverSessionMessages(ctx, provider, handle, spec, qw, res, messages)
+		var injected streamObservation
+		for messages != nil {
+			// A server may offer one message at a time. Refresh before the
+			// first delivery and after every attempt, including the last ack.
+			if ctx.Err() == nil {
+				pulser.Sync(ctx)
+			}
+			// The cancellation goroutine can lag behind the refresh. Check
+			// ownership even if there is no next turn to classify the stop.
+			if ownershipLost(pulser) {
+				stampLostOwnership(res, pulser)
+				res.Cost = enforcer.cost()
+				return true, heartbeat.ErrLostOwnership
+			}
+			if !messages.any() || streamRes.blocked || budgetStop != nil || streamCtx.Err() != nil ||
+				quotaUsedUp(lastTurn.upstream) {
+				break
+			}
+			next, running := r.deliverSessionMessages(streamCtx, provider, handle, spec, qw, res, messages, pulser)
 			handle = next
 			if !running {
+				// A wake can outlast the stream. No turn will consume the
+				// cancellation, so classify it here, preserving the last
+				// turn for the delivered-work check at a budget stop.
+				if wakeErr := streamCtx.Err(); wakeErr != nil {
+					stopped, budget, stopErr := r.classifyStreamStop(qw, res, handle, enforcer, pulser, lostOwnership, streamObservation{}, wakeErr)
+					if stopped {
+						res.Cost = enforcer.cost()
+						return true, stopErr
+					}
+					budgetStop = budget
+					break
+				}
 				continue
-			}
-			if pulser.InjectsListed() {
-				go pulser.Sync(streamCtx) // Says that the turn has begun.
 			}
 			turn, turnErr := r.consumeEventsWithoutStallDetector(streamCtx, handle, runnerStatePath, qw, res, enforcer, sink, traceProcessor, beacons)
 			if turn.endedWell() {
@@ -2022,6 +2011,10 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 				res.Cost = enforcer.cost()
 				return true, stopErr
 			}
+			if messages.inject {
+				injected = mergeInjectObservation(injected, turn)
+				turn = injected
+			}
 			turn.applyTo(res, provider.Name())
 			applyFollowUp(turn)
 			lastTurn, lastTurnFollowUp = turn, true
@@ -2030,7 +2023,6 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 				res.Error, res.Upstream = terminalProviderErrorMessage(turn.terminalEvent), turn.upstream
 			}
 			budgetStop = budget
-			pulser.Sync(ctx)
 		}
 		return false, nil
 	}
@@ -2101,6 +2093,21 @@ tailRecovery:
 			}
 		}
 		step := followUps.next(ending, lastTurn.toolCalls > 0, continuable, !publicationComplete && shouldSteerFor(steerView, caps, qw.requiresPR()))
+		// The deadline can pass between two turns. Another turn is due, so the
+		// budget ends the session here. A run that owes nothing more keeps
+		// the result of its last turn.
+		if deadlineErr := streamCtx.Err(); deadlineErr != nil && step != tailDone && step != tailExhausted {
+			// Ownership can be lost while the pull request is read again.
+			if ownershipLostNow(pulser, lostOwnership) {
+				stampLostOwnership(res, pulser)
+				res.TurnContinuations = followUps.report()
+				res.Cost = enforcer.cost()
+				return res, heartbeat.ErrLostOwnership
+			}
+			if budgetStop = r.stopAtBudget(qw, handle, enforcer, deadlineErr); budgetStop != nil {
+				break
+			}
+		}
 		// Narration-only stop: a development turn that ended on a
 		// narration-only assistant message with no new commit and no
 		// delivering pull request gets the narration wording on its next
@@ -3135,23 +3142,8 @@ func (r *Runner) protectedRuntimeMCPV2Applies(qw QueuedWork, selection harnessSe
 //     it on a later refresh. The DeliveryID is deliberately NOT marked seen,
 //     so the re-delivery is accepted once capacity frees up.
 //
-// # ackOnBuffer: where the ack belongs
-//
-// Consumers differ by run mode: headless drains at the post-terminal seam,
-// interview parks on the channel per turn, interactive writes each payload
-// into the live PTY as a notice. The first two consume the buffer within the
-// same Run, at a seam the runner itself reaches — buffering there is a good
-// proxy for delivery, so they pass ackOnBuffer=true.
-//
-// The interactive consumer is different in kind: its write is gated on the
-// human at the terminal (a notice is refused while they are mid-composition)
-// and the session can end at any moment. Acking at buffer time stamped up to
-// nine payloads delivered, the session ended, they were logged as a count and
-// dropped, and the platform never re-offered them because acked_at was set.
-// So interactive passes ackOnBuffer=false: the acceptor takes custody without
-// claiming delivery, and the consumer calls [heartbeat.Pulser.AckInject] once
-// the bytes are actually on the PTY. Until then the payload stays unacked and
-// requeueable — ack-or-requeue rather than ack-and-hope.
+// Interviews acknowledge on buffer. Interactive sessions acknowledge after
+// writing to the PTY. Headless runs use sessionMessages instead.
 func newInjectAcceptor(
 	injectCh chan<- heartbeat.InjectPayload,
 	seenInject map[string]struct{},
@@ -3208,113 +3200,6 @@ func mergeInjectObservation(merged, turn streamObservation) streamObservation {
 	merged.toolOutputLimit = truncLimit
 	merged.toolOutputBytes = truncBytes
 	return merged
-}
-
-// drainMemoryInjects delivers every memory block the heartbeat transport
-// buffered onto injectCh during the just-completed turn, then re-consumes
-// the resume turn's events. It is invoked at the post-terminal seam (the
-// turn has reached a ResultEvent) on the single runner goroutine, so all
-// handle.Inject calls remain serialised (claude is single-in-flight).
-//
-// For each buffered block: inject via the shared injectDirective helper
-// (non-fatal on ErrUnsupported / ErrSessionNotReady / ErrInjectInFlight),
-// then drain the events the inject produced via consumeEvents. The returned
-// observation merges all resume turns; the caller applies it onto the
-// Result so a memory-driven follow-up turn's PR/cost/summary lands.
-//
-// Liveness guard: a cancelled ctx aborts the drain (the events emitted
-// after Stop / ctx-cancel are silently dropped by the provider, so there is
-// no point injecting into a dead handle). Empty-text blocks are skipped.
-func (r *Runner) drainMemoryInjects(
-	ctx context.Context,
-	handle agent.Handle,
-	worktreePath string,
-	qw QueuedWork,
-	res *Result,
-	enforcer *BudgetEnforcer,
-	sink activitySink,
-	traceProcessor spanEventProcessor,
-	injectCh <-chan heartbeat.InjectPayload,
-	beacons *statusBeaconReporter,
-	wake idleWaker,
-) streamObservation {
-	var merged streamObservation
-	for {
-		select {
-		case <-ctx.Done():
-			// Handle is being torn down — do not inject into a dead session.
-			return merged
-		case p := <-injectCh:
-			if strings.TrimSpace(p.Text) == "" {
-				r.logger.Debug("memory inject: skipping empty block",
-					"sessionId", qw.SessionID, "deliveryId", p.DeliveryID)
-				continue
-			}
-			r.logger.Info("memory inject: delivering block",
-				"sessionId", qw.SessionID,
-				"deliveryId", p.DeliveryID,
-				"len", len(p.Text),
-			)
-			next, err := r.injectOrWake(ctx, qw, handle, p.Text, wake)
-			handle = next
-			if err != nil {
-				if errors.Is(err, errPolicyRefused) {
-					// Refused by policy: this block is not delivered and
-					// no turn follows; keep draining the rest. policedInjects
-					// has kept such a block out of the buffer already.
-					continue
-				}
-				if notice, ok := undeliveredNotice(err, p.DeliveryID); ok {
-					// Not delivered (an idle session that could not be
-					// woken) or delivered unconfirmed (final, never sent
-					// again): the sender holds an acknowledgement, so the
-					// outcome goes to it as a notice. Keep draining.
-					r.logger.Warn("memory inject: not confirmed as delivered",
-						"sessionId", qw.SessionID,
-						"deliveryId", p.DeliveryID,
-						"err", err,
-					)
-					if sink != nil {
-						sink.Send(ctx, notice)
-					}
-					continue
-				}
-				// Non-benign inject failure — log and stop draining; the
-				// remaining blocks ride the next heartbeat re-delivery.
-				r.logger.Warn("memory inject: delivery failed",
-					"sessionId", qw.SessionID,
-					"deliveryId", p.DeliveryID,
-					"err", err,
-				)
-				return merged
-			}
-			if p.Kind == injectKindUser {
-				res.MessageTurns++
-				if sink != nil {
-					sink.Send(ctx, userTurnNotice(&sessionMessage{InjectPayload: p}, agent.MessageDelivered, res.MessageTurns))
-				}
-			}
-			// Re-consume the resume turn's events so the follow-up work
-			// (commit/PR/cost) is observed + mirrored. Each turn is applied
-			// as it ends so an earlier turn's pull request, verdict or error
-			// still reaches the envelope when a later turn carries none;
-			// consumeEvents already counted the turn's tool calls.
-			// The stall detector stays disarmed here: tail recovery owns
-			// follow-up liveness through its continuation bound, and a
-			// post-tool silence on a follow-up turn is an unfinished
-			// turn — never a provider error to retry outside that bound.
-			injRes, _ := r.consumeEventsWithoutStallDetector(ctx, handle, worktreePath, qw, res, enforcer, sink, traceProcessor, beacons)
-			injRes.applyTo(res, res.ProviderName)
-			merged = mergeInjectObservation(merged, injRes)
-			if enforcer != nil && enforcer.breached() != nil {
-				// A budget cap ended the turn: deliver nothing more.
-				return merged
-			}
-		default:
-			// No more buffered injects.
-			return merged
-		}
-	}
 }
 
 // streamObservation captures the per-event-stream observations

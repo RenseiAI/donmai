@@ -88,10 +88,7 @@ func (r *Runner) newIdleWaker(provider agent.Provider, handle *agent.Handle, spe
 // injectOrWake delivers one platform-originated message: into the session, and,
 // only when the handle reports that it never sent it (agent.ErrNoTurnRunning, or
 // agent.ErrUnsupported from a handle that takes none now), by waking the session
-// with wake. It returns the handle to keep draining. Whatever keeps the message
-// from being delivered is an error, because the sender holds an acknowledgement:
-// one that wraps errNotWoken when nothing was delivered, or, untouched,
-// agent.ErrDeliveryUnknown when the message reached the agent unconfirmed.
+// with wake. It returns the handle to keep draining.
 func (r *Runner) injectOrWake(ctx context.Context, qw QueuedWork, handle agent.Handle, text string, wake idleWaker) (agent.Handle, error) {
 	err := r.sendDirective(ctx, qw, handle, text, injectFromPlatform)
 	switch {
@@ -110,21 +107,16 @@ func (r *Runner) injectOrWake(ctx context.Context, qw QueuedWork, handle agent.H
 	}
 }
 
-// undeliveredNotice is the sender's notice for an injectOrWake error that
-// leaves a message undelivered or unconfirmed, or false for any other. A
-// wake refused by a typed capability denial (deliveryDenial) also names
-// the denial and its channel.
-func undeliveredNotice(err error, deliveryID string) (agent.NoticeEvent, bool) {
+// injectFailureReason classifies a failed attempt. rejectLocked handles
+// uncertainty across all attempts before recording and reporting the reason.
+func injectFailureReason(err error) string {
 	var nw *notWokenError
 	switch {
-	case errors.Is(err, agent.ErrDeliveryUnknown):
-		return agent.MessageDeliveryNotice(agent.MessageDeliveryUnknown, deliveryUnconfirmed, deliveryID), true
+	case errors.Is(err, errPolicyRefused):
+		return noticeDeadPolicyRefused
 	case errors.As(err, &nw):
-		if denial, channel, ok := deliveryDenial(nw.err); ok {
-			return agent.MessageDeliveryDeniedNotice(nw.reason, deliveryID, denial, channel), true
-		}
-		return agent.MessageDeliveryNotice(agent.MessageNotDelivered, nw.reason, deliveryID), true
+		return nw.reason
 	default:
-		return agent.NoticeEvent{}, false
+		return "inject_failed"
 	}
 }

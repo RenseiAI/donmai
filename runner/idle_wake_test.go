@@ -94,15 +94,13 @@ func (p *wakeProvider) calls() ([]string, []string) {
 
 func drainWithWaker(t *testing.T, r *Runner, qw QueuedWork, p *wakeProvider, handle *agent.Handle, sink *recordingSink, msgs ...string) streamObservation {
 	t.Helper()
-	ch := make(chan heartbeat.InjectPayload, len(msgs))
+	payloads := make([]heartbeat.InjectPayload, len(msgs))
 	for i, m := range msgs {
-		ch <- heartbeat.InjectPayload{DeliveryID: fmt.Sprintf("d%d", i), Text: m, Kind: injectKindUser}
+		payloads[i] = heartbeat.InjectPayload{DeliveryID: fmt.Sprintf("d%d", i), Text: m, Kind: injectKindUser}
 	}
-	res := &Result{SessionID: qw.SessionID}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return r.drainMemoryInjects(ctx, *handle, t.TempDir(), qw, res, NewBudgetEnforcer(nil, time.Now()),
-		sink, nil, ch, nil, r.newIdleWaker(p, handle, agent.Spec{Prompt: "first"}, qw))
+	return drainTestMessages(ctx, t, r, p, handle, qw, sink, payloads...)
 }
 
 // deliveryNotices returns the message-delivery notices sent to sink.
@@ -157,8 +155,7 @@ func TestIdleWake_ChatMessageWakesAnIdleSession(t *testing.T) {
 }
 
 // TestIdleWake_MessageAHandleCannotTakeWakesTheSession: a harness that takes
-// messages only in some states answers ErrUnsupported in the others. The sender
-// already holds an acknowledgement, so the message must not be dropped.
+// messages only in some states answers ErrUnsupported in the others. The message should wake the session.
 func TestIdleWake_MessageAHandleCannotTakeWakesTheSession(t *testing.T) {
 	t.Parallel()
 	r := minimalRunner(t)
@@ -194,8 +191,8 @@ func TestIdleWake_WakeInjectOffNeverWakes(t *testing.T) {
 	wantRefusalNotice(t, sink, "wake_inject")
 }
 
-// TestIdleWake_UndeliveredIsReportedToTheSender: a message the sender holds
-// an acknowledgement for, and that was not delivered or whose delivery is
+// TestIdleWake_UndeliveredIsReportedToTheSender: a message that was
+// not delivered or whose delivery is
 // unknown, reaches the sender as a typed notice naming the outcome, not
 // only a host log line. A message whose delivery is unknown is never
 // delivered again: no wake and no second inject.
@@ -328,10 +325,8 @@ func TestIdleWake_UndeliveredIsReportedToTheSender(t *testing.T) {
 		t.Parallel()
 		r := minimalRunner(t)
 		_, err := r.injectOrWake(context.Background(), QueuedWork{QueuedWork: queuedWorkBase("NOPATH")}, newIdleHandle(), "m", nil)
-		n, ok := undeliveredNotice(err, "d9")
-		raw, _ := n.Raw.(map[string]string)
-		if !errors.Is(err, errNotWoken) || !ok || raw["reason"] != wakeNoPath {
-			t.Fatalf("injectOrWake without a waker = %v, notice %v", err, raw)
+		if !errors.Is(err, errNotWoken) || injectFailureReason(err) != wakeNoPath {
+			t.Fatalf("injectOrWake without a waker = %v, reason %q", err, injectFailureReason(err))
 		}
 	})
 }
