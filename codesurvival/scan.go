@@ -4,14 +4,14 @@ import (
 	"context"
 	"os/exec"
 	"strings"
+	"time"
 
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 )
 
 // gitRunner abstracts `git` invocation so tests can substitute a fixture
 // without spawning child processes. repoPath is the cwd; args are passed to git
-// verbatim. Mirrors the GitRunner dependency injection in
-// platform/src/lib/factory/code-survival.ts.
+// verbatim.
 type gitRunner interface {
 	run(ctx context.Context, repoPath string, args ...string) (string, error)
 }
@@ -24,6 +24,8 @@ func (execGitRunner) run(ctx context.Context, repoPath string, args ...string) (
 	//nolint:gosec // G204: name is the hard-coded "git" binary; args are
 	// constructed from validated batch-work fields at the call sites below.
 	cmd := exec.CommandContext(ctx, "git", args...)
+	isolateGit(cmd)
+	cmd.WaitDelay = time.Second
 	cmd.Dir = repoPath
 	cmd.Env = runtimeenv.FilterRunnerOnly(cmd.Environ())
 	out, err := cmd.CombinedOutput()
@@ -51,9 +53,7 @@ type scanPrSurvivalResult struct {
 }
 
 // scanPrSurvival drives `git diff-tree` + `git blame --line-porcelain` for one
-// merged PR and yields the survival counts. It is a port of scanPrSurvival in
-// platform/src/lib/factory/code-survival.ts:181-288, with the git runner
-// injected.
+// merged PR and yields the survival counts using the injected git runner.
 //
 //  1. `git diff-tree --no-commit-id --name-only -r --diff-filter=AM <mergeSha>`
 //     lists the files the merge added/modified.
