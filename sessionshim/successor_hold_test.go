@@ -62,7 +62,7 @@ func holdOnce(t *testing.T, reg *Registry, id Identity, holder string, generatio
 	if err != nil {
 		t.Fatalf("registry get: %v", err)
 	}
-	opts := HoldOptions{HolderID: holder, HolderGeneration: generation}
+	opts := HoldOptions{HolderID: holder, HolderGeneration: generation, KeepAliveOptions: KeepAliveOptions{Timeout: healthyTimeout}}
 	if cancel {
 		return CancelHeldOrphan(context.Background(), rec, opts)
 	}
@@ -84,6 +84,18 @@ func harnessReaped(s *Shim) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// awaitReap waits until the shim has recorded the end of its harness. The record is
+// synced to disk, which can take most of a minute on a busy machine, so the limit is
+// only a guard against a hang.
+func awaitReap(t *testing.T, shim *Shim, failure string) {
+	t.Helper()
+	select {
+	case <-shim.TerminalDone():
+	case <-time.After(healthyTimeout):
+		t.Fatal(failure)
 	}
 }
 
@@ -128,11 +140,7 @@ func TestSuccessorHoldKeepsHarnessPastOrphanDeadline(t *testing.T) {
 			// The successor stops renewing: the hold lapses one deadline
 			// after its last renewal and the ordinary reap runs.
 			clock.Advance(incidentOrphanDeadline)
-			select {
-			case <-shim.TerminalDone():
-			case <-time.After(5 * time.Second):
-				t.Fatal("an unrenewed hold did not lapse into the ordinary reap")
-			}
+			awaitReap(t, shim, "an unrenewed hold did not lapse into the ordinary reap")
 		})
 	}
 }
@@ -179,7 +187,7 @@ func TestSuccessorHoldSerializesExpiryRenewalAndAdoption(t *testing.T) {
 				shim.mu.Lock()
 				stale := shim.orphanEpisode
 				shim.mu.Unlock()
-				result, err := Adopt(context.Background(), AdoptOptions{Registry: reg, ControllerID: "successor-a"})
+				result, err := Adopt(context.Background(), AdoptOptions{Registry: reg, ControllerID: "successor-a", DialTimeout: healthyTimeout})
 				if err != nil || len(result.Adopted) != 1 {
 					t.Fatalf("Adopt = %+v, %v", result, err)
 				}
@@ -243,11 +251,7 @@ func TestSuccessorHoldCompetingSuccessorsAndCancel(t *testing.T) {
 	if err != nil || !result.Cancelled {
 		t.Fatalf("local cancel during hold = %+v, %v", result, err)
 	}
-	select {
-	case <-shim.TerminalDone():
-	case <-time.After(5 * time.Second):
-		t.Fatal("cancel during hold did not reap the harness")
-	}
+	awaitReap(t, shim, "cancel during hold did not reap the harness")
 	if _, err := reg.GetTombstone(id); err != nil {
 		t.Fatalf("cancel left no terminal tombstone: %v", err)
 	}
@@ -326,7 +330,9 @@ func TestSuccessorHoldCeilingBoundsTheHarness(t *testing.T) {
 	}
 	const ceiling = 200 * time.Second
 	hold := func(holder string, generation uint64) (HoldResult, error) {
-		return HoldOrphan(context.Background(), rec, HoldOptions{HolderID: holder, HolderGeneration: generation, Ceiling: ceiling})
+		return HoldOrphan(context.Background(), rec, HoldOptions{
+			HolderID: holder, HolderGeneration: generation, Ceiling: ceiling, KeepAliveOptions: KeepAliveOptions{Timeout: healthyTimeout},
+		})
 	}
 	first, err := hold("successor", 0)
 	if err != nil {
@@ -351,11 +357,7 @@ func TestSuccessorHoldCeilingBoundsTheHarness(t *testing.T) {
 		t.Fatal("harness reaped before the last honoured hold lapsed")
 	}
 	clock.Advance(31 * time.Second) // 271 s: one deadline after the 180 s renewal
-	select {
-	case <-shim.TerminalDone():
-	case <-time.After(5 * time.Second):
-		t.Fatal("harness still running after the last hold before the ceiling lapsed")
-	}
+	awaitReap(t, shim, "harness still running after the last hold before the ceiling lapsed")
 }
 
 // TestAHoldEndsWithItsContext: a daemon that stops does not wait for the answer of
@@ -466,18 +468,14 @@ func TestHoldWriteFailure(t *testing.T) {
 	if err := os.Mkdir(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := HoldOrphan(t.Context(), rec, HoldOptions{HolderID: "a"}); !errors.Is(err, ErrKeepAliveRefused) {
+	if _, err := HoldOrphan(t.Context(), rec, HoldOptions{HolderID: "a", KeepAliveOptions: KeepAliveOptions{Timeout: healthyTimeout}}); !errors.Is(err, ErrKeepAliveRefused) {
 		t.Fatal("unpublished hold was not refused")
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	clock.Advance(incidentOrphanDeadline - time.Second)
-	select {
-	case <-shim.TerminalDone():
-	case <-time.After(3 * time.Second):
-		t.Fatal("failed hold extended timer")
-	}
+	awaitReap(t, shim, "failed hold extended timer")
 }
 
 func TestHoldSurvivesFailedFlush(t *testing.T) {

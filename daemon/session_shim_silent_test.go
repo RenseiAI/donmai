@@ -128,6 +128,21 @@ func (h *setupHost) record(id sessionshim.Identity) (*sessionshim.Registry, sess
 	return registry, rec
 }
 
+// requireTouched changes the record of a shim that is still running and requires that
+// rec's session then counts as touched. The shim answers a hold first and writes its
+// record a moment later. Until then the deadline it answered counts, whatever the
+// record says, and the write undoes an earlier change. So the change is made again
+// until hold sees it. A hold that ignores the change never does.
+func requireTouched(t *testing.T, hold *sessionShimSuccessorHold, rec sessionshim.Record, what string, change func() error) {
+	t.Helper()
+	waitFor(t, readoptionGuard, what+" to count as touched", func() bool {
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		return !hold.untouched(rec)
+	})
+}
+
 // takeTurn gives the turn to another session until the returned func is called.
 func (s *setupDaemon) takeTurn() (leave func()) {
 	s.t.Helper()
@@ -614,9 +629,7 @@ func TestALateSessionWaitsForItsTurn(t *testing.T) {
 				defer began()
 			case noDeadline:
 				rec.OrphanDeadlineUnixNano = 0
-				if err := registry.Put(rec); err != nil {
-					t.Fatal(err)
-				}
+				requireTouched(t, hold, rec, "a record without a deadline", func() error { return registry.Put(rec) })
 			case held:
 				newer.HolderGeneration = placeHold(t, rec, newer).Generation
 			case adopted:
@@ -639,7 +652,7 @@ func TestALateSessionWaitsForItsTurn(t *testing.T) {
 					}
 				}()
 			}
-			if test != undisturbed && hold.untouched(rec) {
+			if (test == held || test == adopted) && hold.untouched(rec) {
 				t.Error("the session still counts as untouched")
 			}
 			leave()
@@ -688,18 +701,10 @@ func TestUntouchedNeedsTheRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, whole[:len(whole)/2], sessionshim.RecordFileMode); err != nil { //nolint:gosec // G703: the test's own registry.
-		t.Fatal(err)
-	}
-	if hold.untouched(rec) {
-		t.Error("half a record counts")
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if hold.untouched(rec) {
-		t.Error("a missing record counts")
-	}
+	requireTouched(t, hold, rec, "half a record", func() error {
+		return os.WriteFile(path, whole[:len(whole)/2], sessionshim.RecordFileMode) //nolint:gosec // G703: the test's own registry.
+	})
+	requireTouched(t, hold, rec, "a missing record", func() error { return registry.Remove(id) })
 	if err := registry.Put(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -953,11 +958,15 @@ func TestALateSessionCanEnd(t *testing.T) {
 		end      func(h *setupHost, s *setupDaemon, late sessionshim.Identity)
 	}{
 		{name: "the daemon stops", deadline: readoptionGuard, end: func(_ *setupHost, s *setupDaemon, _ sessionshim.Identity) { s.stop() }},
-		{name: "its shim is gone", deadline: readoptionGuard, end: func(h *setupHost, _ *setupDaemon, late sessionshim.Identity) {
+		{name: "its shim is gone", deadline: readoptionGuard, end: func(h *setupHost, s *setupDaemon, late sessionshim.Identity) {
 			registry, rec := h.record(late)
-			if err := registry.RemoveIncarnation(late, rec.ShimID, rec.ProcessEpoch); err != nil {
-				h.t.Error(err)
-			}
+			// The shim still runs, and may write its record once more after a hold.
+			waitFor(h.t, readoptionGuard, "the daemon to see that the record is gone", func() bool {
+				if err := registry.RemoveIncarnation(late, rec.ShimID, rec.ProcessEpoch); err != nil {
+					h.t.Error(err)
+				}
+				return s.daemon.currentSessionShimHold() == nil
+			})
 		}},
 		{name: "its deadline passes", deadline: setupDeadline, end: func(*setupHost, *setupDaemon, sessionshim.Identity) {}},
 	} {

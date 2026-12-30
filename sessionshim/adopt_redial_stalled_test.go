@@ -424,6 +424,9 @@ func TestAnUnpreparedShimCostsOnlyItself(t *testing.T) {
 	}
 	ids := []Identity{{OrgID: "org", SessionID: "a"}, {OrgID: "org", SessionID: "b"}, {OrgID: "org", SessionID: "c"}}
 	refusal := errors.New("no answer from the control plane")
+	// hangingPreparation is how long a preparation hangs, once in the walk and once
+	// after it. The shim still has to say its Hello within that time.
+	const hangingPreparation = 10 * time.Second
 	tests := []struct {
 		name string
 		// failing maps a session to how many of its preparations fail.
@@ -455,9 +458,13 @@ func TestAnUnpreparedShimCostsOnlyItself(t *testing.T) {
 				startInProcessShim(t, reg, dir, id, 1)
 			}
 			failing := maps.Clone(test.failing)
+			dialTimeout := healthyTimeout
+			if test.hang {
+				dialTimeout = hangingPreparation
+			}
 			result, err := Adopt(context.Background(), AdoptOptions{
 				Registry: reg, ControllerID: "controller-unprepared",
-				DialTimeout: 2 * time.Second, RedialStalledLast: !test.off,
+				DialTimeout: dialTimeout, retryDialTimeout: healthyRetries(0), RedialStalledLast: !test.off,
 				Prepare: func(ctx context.Context, evidence AdoptionPreparation) (PreparedAdoption, error) {
 					if failing[evidence.Identity.SessionID] == 0 {
 						return PreparedAdoption{}, nil
