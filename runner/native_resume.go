@@ -304,7 +304,8 @@ func NewDaemonConversationReporter(client *http.Client, daemonURL, token string,
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		// Keep the original shutdown budget. Reuse the same capture (including
+		// Let each request use the remaining budget so a slow forwarder
+		// can finish. Retry early failures with the same capture (including
 		// its account) even if the first write succeeded but its reply was lost.
 		budget, cancel := context.WithTimeout(context.WithoutCancel(ctx), conversationReportTimeout)
 		defer cancel()
@@ -332,8 +333,6 @@ func NewDaemonConversationReporter(client *http.Client, daemonURL, token string,
 // Return only safe diagnostics. Neither transport errors nor daemon response
 // bodies are suitable for logging.
 func postConversation(ctx context.Context, client *http.Client, url, token string, body []byte) (int, string) {
-	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return 0, "invalid capture request"

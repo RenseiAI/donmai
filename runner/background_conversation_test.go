@@ -2,7 +2,6 @@ package runner
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -52,14 +51,33 @@ func TestBackgroundConversation(t *testing.T) {
 			qw := QueuedWork{}
 			qw.SessionID = "background"
 			spec := agent.Spec{Env: map[string]string{tc.key: t.Name()}}
+			// A forwarder may need more than 1.5 seconds to dispatch and
+			// drop the request if its client disconnects in the meantime.
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != "/api/daemon/sessions/background/conversation" {
+					t.Error("wrong capture endpoint")
+				}
+				calls.Add(1)
+				var c conversation.Capture
+				if err := json.NewDecoder(req.Body).Decode(&c); err != nil {
+					t.Error(err)
+					return
+				}
+				select {
+				case <-req.Context().Done():
+					return
+				case <-time.After(1700 * time.Millisecond):
+				}
+				if _, err := store.Capture("background", c, time.Now()); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer srv.Close()
 			r := &Runner{
-				logger:      slog.Default(),
-				loginLookup: codexLoginAt(home),
-				conversationReporter: func(_ context.Context, id string, c conversation.Capture) {
-					if _, err := store.Capture(id, c, time.Now()); err != nil {
-						t.Error(err)
-					}
-				},
+				logger:               slog.Default(),
+				loginLookup:          codexLoginAt(home),
+				conversationReporter: NewDaemonConversationReporter(srv.Client(), srv.URL, "", nil),
 			}
 			h, err := r.spawnWithRetry(t.Context(), provider, spec, qw)
 			if err != nil {
@@ -73,8 +91,8 @@ func TestBackgroundConversation(t *testing.T) {
 			}
 			r.finishConversationCapture(qw.SessionID)
 			rec, found, err := store.Finalize(qw.SessionID, conversation.EndStatusEnded, "", time.Now(), time.Hour)
-			if !found || err != nil {
-				t.Fatalf("ended without conversation record (found=%v, err=%v)", found, err)
+			if !found || err != nil || calls.Load() != 1 {
+				t.Fatalf("expected one successful capture (found=%v, err=%v, attempts=%d)", found, err, calls.Load())
 			}
 			want := conversation.CredentialFor(string(tc.harness), spec.Env, nil, home)
 			if !want.Known() || rec.Credential != want || rec.ConversationID != conversationID {
@@ -120,19 +138,27 @@ func TestConversationReportWarning(t *testing.T) {
 }
 
 func TestConversationReportTimeout(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var buf bytes.Buffer
-		calls := 0
-		client := &http.Client{Transport: deliveryTransport(func(req *http.Request) (*http.Response, error) {
-			calls++
-			<-req.Context().Done()
-			return nil, req.Context().Err()
-		})}
-		report := NewDaemonConversationReporter(client, "http://example.invalid", "", slog.New(slog.NewTextHandler(&buf, nil)))
-		start := time.Now()
-		report(t.Context(), "background", conversation.Capture{})
-		if calls != 3 || time.Since(start) > conversationReportTimeout || !strings.Contains(buf.String(), "request timed out") {
-			t.Fatalf("unexpected timeout handling after %d calls in %s", calls, time.Since(start))
-		}
-	})
+	for _, tc := range []struct {
+		clientTimeout time.Duration
+		wantCalls     int
+	}{
+		{0, 1},
+		{1500 * time.Millisecond, 3},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			var buf bytes.Buffer
+			calls := 0
+			client := &http.Client{Timeout: tc.clientTimeout, Transport: deliveryTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			})}
+			report := NewDaemonConversationReporter(client, "http://example.invalid", "", slog.New(slog.NewTextHandler(&buf, nil)))
+			start := time.Now()
+			report(t.Context(), "background", conversation.Capture{})
+			if calls != tc.wantCalls || time.Since(start) > conversationReportTimeout || !strings.Contains(buf.String(), "request timed out") {
+				t.Fatalf("unexpected timeout handling after %d calls in %s", calls, time.Since(start))
+			}
+		})
+	}
 }
