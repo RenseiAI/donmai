@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
@@ -306,6 +307,46 @@ func TestReportConversationWaitsForALateConversation(t *testing.T) {
 	defer mu.Unlock()
 	if len(captured) != 1 || captured[0].ConversationID != "thread-late" || captured[0].StatePath == "" {
 		t.Fatalf("captures = %+v, want one capture of thread-late", captured)
+	}
+}
+
+func TestLateConversationKeepsLaunchLogin(t *testing.T) {
+	t.Parallel()
+	inner, err := stub.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	host := filepath.Join(home, ".codex")
+	if err := os.Mkdir(host, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestCodexLogin(t, host, "acct-launch")
+	want := conversation.LoginFileCredential(conversation.HarnessCodex, filepath.Join(host, "auth.json"))
+	captured := make(chan conversation.Credential, 1)
+	r := &Runner{
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		loginLookup: func() (func(string) string, string) {
+			return func(string) string { return "" }, home
+		},
+		conversationReporter: func(_ context.Context, _ string, c conversation.Capture) {
+			captured <- c.Credential
+		},
+	}
+	h := &lateHandle{}
+	qw := QueuedWork{}
+	qw.SessionID = "late-login"
+	r.reportConversation(t.Context(), &resumeFakeProvider{Provider: inner}, agent.Spec{}, qw, h, 0, nil)
+	writeTestCodexLogin(t, host, "acct-switched")
+	h.learn("thread-late")
+	r.finishConversationCapture(qw.SessionID)
+	select {
+	case got := <-captured:
+		if !want.Known() || got != want {
+			t.Fatalf("captured %v, want launch login %v", got, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing conversation capture")
 	}
 }
 

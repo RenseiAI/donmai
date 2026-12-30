@@ -399,6 +399,8 @@ func TestLaunchReceiptSecurityAndErrors(t *testing.T) {
 			receipt LaunchReceipt
 		}{
 			{name: "missing harness", receipt: LaunchReceipt{SessionID: "s1", LaunchedAt: now}},
+			{name: "invalid predecessor", receipt: LaunchReceipt{SessionID: "s1", Harness: HarnessCodex, PredecessorSessionID: "a/b", LaunchedAt: now}},
+			{name: "double dot predecessor", receipt: LaunchReceipt{SessionID: "s1", Harness: HarnessCodex, PredecessorSessionID: "a..b", LaunchedAt: now}},
 			{name: "unsupported version", receipt: LaunchReceipt{Version: 2, SessionID: "s1", Harness: HarnessCodex, LaunchedAt: now}},
 			{name: "relative cwd", receipt: LaunchReceipt{SessionID: "s1", Harness: HarnessCodex, Cwd: "rel/dir", LaunchedAt: now}},
 			{name: "relative codexHome", receipt: LaunchReceipt{SessionID: "s1", Harness: HarnessCodex, Locator: LaunchLocator{CodexHome: "rel/home"}, LaunchedAt: now}},

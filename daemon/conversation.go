@@ -117,6 +117,18 @@ func containsSessionID(ids []string, target string) bool {
 	return false
 }
 
+// conversationOrgID leaves the scope unknown when a legacy session has
+// neither live detail nor a launch receipt.
+func (d *Daemon) conversationOrgID(store *conversation.Store, id string) string {
+	if detail, ok := d.SessionDetail(id); ok && detail.OrganizationID != "" {
+		return detail.OrganizationID
+	}
+	if receipt, ok, _ := store.GetLaunchReceipt(id); ok {
+		return receipt.OrganizationID
+	}
+	return ""
+}
+
 // effectiveConversationSource walks backward from sessionID across spawn-failed
 // native successors that are no longer running and never created a conversation
 // record of their own, returning the owning predecessor session id, whether
@@ -130,12 +142,12 @@ func (d *Daemon) effectiveConversationSource(store *conversation.Store, sessionI
 	}
 	cur := start
 	seen := map[string]struct{}{}
-	for len(chain) < maxConversationInheritanceDepth {
-		if d.sessionRunningHere(cur) || d.liveShimRecordAlive(cur, orgID) {
-			break
-		}
+	for {
 		_, found, err := store.Get(cur)
 		if found || err != nil {
+			return cur, cur != start, chain
+		}
+		if len(chain) == maxConversationInheritanceDepth || d.sessionRunningHere(cur) || d.liveShimRecordAlive(cur, orgID) {
 			break
 		}
 		out, ok := store.ResumeOutcomeOf(cur)
@@ -147,13 +159,20 @@ func (d *Daemon) effectiveConversationSource(store *conversation.Store, sessionI
 			break
 		}
 		if _, visited := seen[pred]; visited {
-			break
+			return start, false, nil
 		}
 		seen[cur] = struct{}{}
 		chain = append(chain, cur)
 		cur = pred
 	}
-	return cur, cur != start, chain
+	// A bounded walk can stop on an empty successor. Only a launch
+	// receipt can supply inherited metadata without a conversation record.
+	if cur != start {
+		if _, found, err := store.GetLaunchReceipt(cur); err == nil && found {
+			return cur, true, chain
+		}
+	}
+	return start, false, nil
 }
 
 // finalizeConversation closes id's record at its end: retain the
@@ -181,7 +200,8 @@ func (d *Daemon) finalizeConversation(id, status, reason string) {
 		if out, ok := store.ResumeOutcomeOf(id); ok && out.Mode == conversation.ModeNative {
 			if predID := strings.TrimSpace(out.PredecessorSessionID); predID != "" {
 				store.ReleaseSuccessor(predID, id)
-				if ancestorID, inherited, _ := d.effectiveConversationSource(store, predID, ""); inherited && ancestorID != predID {
+				orgID := d.conversationOrgID(store, predID)
+				if ancestorID, inherited, _ := d.effectiveConversationSource(store, predID, orgID); inherited && ancestorID != predID {
 					store.ReleaseSuccessor(ancestorID, id)
 				}
 			}
@@ -461,26 +481,12 @@ func (s *Server) handleConversationCapture(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	if !capture.Credential.Known() {
-		switch {
-		case func() bool {
-			receipt, ok, err := store.GetLaunchReceipt(id)
-			if err == nil && ok && receipt.Credential.Known() {
-				capture.Credential = receipt.Credential
-				return true
-			}
-			return false
-		}():
-		case func() bool {
-			if cred := conversation.StateCredential(capture); cred.Known() {
-				capture.Credential = cred
-				return true
-			}
-			return false
-		}():
-		default:
-			if cred := s.daemon.hostCredential(capture.Harness, nil); cred.Known() {
-				capture.Credential = cred
-			}
+		if cred := conversation.StateCredential(capture); cred.Known() {
+			capture.Credential = cred
+		} else if receipt, ok, err := store.GetLaunchReceipt(id); err == nil && ok && receipt.Credential.Known() {
+			capture.Credential = receipt.Credential
+		} else if cred := s.daemon.hostCredential(capture.Harness, nil); cred.Known() {
+			capture.Credential = cred
 		}
 	}
 	rec, err := store.Capture(id, capture, s.daemon.conversationNow())
@@ -507,7 +513,8 @@ func (s *Server) handleConversationRecord(w http.ResponseWriter, _ *http.Request
 		http.Error(w, ownErr.Error(), http.StatusInternalServerError)
 		return
 	}
-	sourceID, inherited, chain := s.daemon.effectiveConversationSource(store, id, "")
+	orgID := s.daemon.conversationOrgID(store, id)
+	sourceID, inherited, chain := s.daemon.effectiveConversationSource(store, id, orgID)
 	rec, found := ownRec, ownFound
 	if inherited {
 		var err error
@@ -538,7 +545,7 @@ func (s *Server) handleConversationRecord(w http.ResponseWriter, _ *http.Request
 		view.Record = rec
 		view.SessionID = id
 		view.RetainedReadable = store.RetainedReadable(sourceID)
-		view.SavedStateAvailable = rec.Retained && view.RetainedReadable
+		view.SavedStateAvailable = rec.Retained && view.RetainedReadable && !rec.Expired(s.daemon.conversationNow())
 	case hasReceipt:
 		view.Record = conversation.Record{
 			SessionID: id,
@@ -597,7 +604,7 @@ type ConversationView struct {
 	// "different", or "unknown".
 	LoginStatus string `json:"loginStatus,omitempty"`
 	// SavedStateAvailable reports whether retained conversation state is
-	// currently available and readable on this host.
+	// unexpired and readable on this host.
 	SavedStateAvailable bool `json:"savedStateAvailable"`
 	// RetainedReadable reports whether the retained copy is on disk now.
 	RetainedReadable bool `json:"retainedReadable"`
@@ -739,7 +746,7 @@ type ResumeResponse struct {
 	// "match", "different", or "unknown".
 	LoginStatus string `json:"loginStatus,omitempty"`
 	// SavedStateAvailable reports whether retained conversation state is
-	// currently available and readable on this host.
+	// unexpired and readable on this host.
 	SavedStateAvailable bool `json:"savedStateAvailable"`
 	// ResumedBy names the successor that already resumed the predecessor.
 	ResumedBy string `json:"resumedBy,omitempty"`

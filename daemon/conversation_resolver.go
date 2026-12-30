@@ -289,8 +289,8 @@ func (d *Daemon) shimReapedTombstone(sessionID, organizationID string) (sessions
 	return tomb, true
 }
 
-// liveShimRecordAlive reports whether a live shim record exists for the
-// exact (orgID, sessionID) whose process is not proven dead.
+// liveShimRecordAlive checks only the specified org when known. Without
+// one, any matching live process blocks inheritance. No record is returned.
 func (d *Daemon) liveShimRecordAlive(sessionID, organizationID string) bool {
 	if sessionID == "" {
 		return false
@@ -299,15 +299,23 @@ func (d *Daemon) liveShimRecordAlive(sessionID, organizationID string) bool {
 	if err != nil {
 		return false
 	}
-	orgID := d.effectiveShimOrgID(organizationID)
-	rec, err := registry.Get(sessionshim.Identity{OrgID: orgID, SessionID: sessionID})
+	alive := func(rec sessionshim.Record) bool {
+		return rec.PID <= 0 || d.ownerProcessAlive(rec.PID, rec.ProcessStartedAt, rec.ProcessStartTicks, rec.BootID)
+	}
+	if orgID := strings.TrimSpace(organizationID); orgID != "" {
+		rec, err := registry.Get(sessionshim.Identity{OrgID: orgID, SessionID: sessionID})
+		return err == nil && alive(rec)
+	}
+	entries, err := registry.Scan()
 	if err != nil {
 		return false
 	}
-	if rec.PID <= 0 {
-		return true
+	for _, entry := range entries {
+		if entry.Err == nil && entry.Record.SessionID == sessionID && alive(entry.Record) {
+			return true
+		}
 	}
-	return d.ownerProcessAlive(rec.PID, rec.ProcessStartedAt, rec.ProcessStartTicks, rec.BootID)
+	return false
 }
 
 // resolvedCandidate is an unpersisted candidate discovered via explicit
@@ -352,6 +360,21 @@ type resumeResolution struct {
 	now                     time.Time
 }
 
+// Each launch receipt can establish ownership even when a failed spawn
+// left no conversation record. Check the successor chain and its source.
+func inheritanceReceiptsMatchOrg(store *conversation.Store, orgID, source string, chain []string) bool {
+	if orgID == "" {
+		return true
+	}
+	for _, id := range append(chain, source) {
+		receipt, found, err := store.GetLaunchReceipt(id)
+		if err != nil || (found && receipt.OrganizationID != "" && receipt.OrganizationID != orgID) {
+			return false
+		}
+	}
+	return true
+}
+
 // resolveResume runs the single read-only resolution pipeline shared by
 // preview (ResumeSession), diagnostics (DiagnoseConversation), and claim
 // (admitResume). Resolution order:
@@ -375,7 +398,7 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 
 	effectiveID := in.predecessorID
 	if store != nil {
-		if srcID, inherited, chain := d.effectiveConversationSource(store, in.predecessorID, orgID); inherited {
+		if srcID, inherited, chain := d.effectiveConversationSource(store, in.predecessorID, orgID); inherited && inheritanceReceiptsMatchOrg(store, orgID, srcID, chain) {
 			effectiveID = srcID
 			res.inheritedFrom = srcID
 			res.inheritedChain = chain
@@ -393,6 +416,9 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 			if got.OrganizationID != "" && orgID != "" && got.OrganizationID != orgID {
 				res.recordState = conversation.RecordStateAbsent
 				res.recordErr = nil
+				res.inheritedFrom = ""
+				res.inheritedChain = nil
+				effectiveID = in.predecessorID
 			} else {
 				if !got.Credential.Known() {
 					if receipt, hasReceipt, rerr := store.GetLaunchReceipt(effectiveID); rerr == nil && hasReceipt && receipt.Credential.Known() &&

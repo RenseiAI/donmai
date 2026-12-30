@@ -135,6 +135,23 @@ func claudeFixture(t *testing.T) Capture {
 	return Capture{Harness: HarnessClaude, ConversationID: "conv-1", StateKind: StateKindClaudeConfig, StatePath: cfg, Cwd: "/old/cwd"}
 }
 
+func TestRecapturePreservesKnownCredential(t *testing.T) {
+	t.Parallel()
+	store := NewStore(t.TempDir())
+	c := codexFixture(t)
+	want := Credential{Kind: CredentialKindHostLogin, Fingerprint: "login-a"}
+	c.Credential = want
+	now := time.Now()
+	if _, err := store.Capture("s1", c, now); err != nil {
+		t.Fatal(err)
+	}
+	c.Credential = Credential{}
+	rec, err := store.Capture("s1", c, now.Add(time.Minute))
+	if err != nil || rec.Credential != want {
+		t.Fatalf("refresh credential = %v, err = %v, want %v", rec.Credential, err, want)
+	}
+}
+
 func TestFinalizeRetainsConversationAndDeletesCredentials(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)

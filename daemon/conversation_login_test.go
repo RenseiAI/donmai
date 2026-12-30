@@ -691,3 +691,91 @@ func TestConversationLoginUnknownVersusDifferent(t *testing.T) {
 		})
 	}
 }
+
+func TestConversationAvailabilityBeforeExpirySweep(t *testing.T) {
+	t.Parallel()
+	d := newConversationDaemon(t)
+	store := d.conversationStore()
+	now := time.Now()
+	if _, err := store.Capture("pred", codexConversationFixture(t), now); err != nil {
+		t.Fatal(err)
+	}
+	rec, _, err := store.Finalize("pred", conversation.EndStatusEnded, "done", now, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.opts.conversationNow = func() time.Time { return rec.RetainUntil.Add(time.Second) }
+	srv := newQuotaTestServer(t, d)
+	url := srv.URL + "/api/daemon/sessions/pred"
+	resp, err := http.Get(url + "/conversation") //nolint:noctx // test server URL
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var view ConversationView
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || !view.Retained || !view.RetainedReadable {
+		t.Fatalf("expected readable state before sweep, got %d %+v", resp.StatusCode, view)
+	}
+	post, body := postJSON(t, url+"/resume", ResumeRequest{Mode: "native", DryRun: true})
+	var preview ResumeResponse
+	if err := json.Unmarshal(body, &preview); err != nil {
+		t.Fatal(err)
+	}
+	if !preview.Refused || view.SavedStateAvailable || preview.SavedStateAvailable {
+		t.Fatalf("expired state available on GET=%v or POST=%v (status %d, refused=%v)", view.SavedStateAvailable, preview.SavedStateAvailable, post.StatusCode, preview.Refused)
+	}
+}
+
+func TestConversationOrgIsolation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, recordOrg, receiptID string
+	}{
+		{"foreign record", "org-a", ""},
+		{"foreign receipt only", "", "pred"},
+		{"foreign successor receipt", "org-b", "succ"},
+		{"foreign credential fallback", "org-b", "pred"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := newConversationDaemon(t)
+			store := d.conversationStore()
+			now := time.Now()
+			if tc.recordOrg != "" {
+				c := codexConversationFixture(t)
+				c.OrganizationID = tc.recordOrg
+				if tc.receiptID == "pred" {
+					c.Credential = conversation.Credential{}
+				}
+				if _, err := store.Capture("pred", c, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.receiptID != "" {
+				if err := store.WriteLaunchReceipt(conversation.LaunchReceipt{
+					Version: conversation.LaunchReceiptVersion, SessionID: tc.receiptID, OrganizationID: "org-a",
+					Harness: conversation.HarnessCodex, Credential: hostCodexCredential(), LaunchedAt: now,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.PutResumeOutcome("succ", conversation.ResumeOutcome{
+				PredecessorSessionID: "pred", Mode: conversation.ModeNative, RequestedMode: conversation.ModeNative, Harness: conversation.HarnessCodex,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			id := "succ"
+			if tc.recordOrg == "org-b" && tc.receiptID == "pred" {
+				id = "pred"
+			}
+			r, status := d.ResumeSession(id, ResumeRequest{Mode: "native", DryRun: true, OrganizationID: "org-b"})
+			diag, ds := d.DiagnoseConversation(id, ConversationDiagnoseRequest{Mode: "native", OrganizationID: "org-b"})
+			if status == http.StatusBadRequest || ds != http.StatusOK || r.InheritedFrom != "" || diag.InheritedFrom != "" || r.ConversationLogin != nil {
+				t.Fatalf("resume %d inherited %q login %+v, diagnose %d inherited %q", status, r.InheritedFrom, r.ConversationLogin, ds, diag.InheritedFrom)
+			}
+		})
+	}
+}

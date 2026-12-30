@@ -216,10 +216,13 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 		// file (a private codex home's auth.json), else the host login
 		// captured at launch (falling back to the current host login if
 		// launch-time resolution was unavailable).
-		getenv, home := r.loginSource()
-		c.Credential = conversation.SessionCredential(c, spec.Env, getenv, home)
-		if !c.Credential.Known() && launchHostCred.Known() {
+		c.Credential = conversation.StateCredential(c)
+		if !c.Credential.Known() {
 			c.Credential = launchHostCred
+		}
+		if !c.Credential.Known() {
+			getenv, home := r.loginSource()
+			c.Credential = conversation.SessionCredential(c, spec.Env, getenv, home)
 		}
 		if nr := qw.NativeResume; nr != nil {
 			c.ResumedFrom, c.ResumeReasons = resumeOutcome(*nr, id, resumeErr)
