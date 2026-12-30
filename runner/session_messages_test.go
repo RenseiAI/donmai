@@ -1424,6 +1424,7 @@ func TestMessageRefreshDeadline(t *testing.T) {
 		name, workType, turn                                 string
 		delivered, takeover, blocked, hostStop, sessionLimit bool
 		afterFollowUp, continued, takeoverAtDraft            bool
+		openBudget, ready, expireDuringLookup                bool
 	}{
 		{name: "missing pull request"},
 		{name: "host stop after delivery", delivered: true, hostStop: true},
@@ -1439,6 +1440,9 @@ func TestMessageRefreshDeadline(t *testing.T) {
 		{name: "already delivered", delivered: true},
 		{name: "takeover", takeover: true},
 		{name: "takeover during draft check after deadline", takeoverAtDraft: true},
+		{name: "takeover during draft check before continuation", takeoverAtDraft: true, openBudget: true},
+		{name: "takeover during ready check before completion", takeoverAtDraft: true, openBudget: true, ready: true},
+		{name: "takeover during draft check as budget expires", takeoverAtDraft: true, expireDuringLookup: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := newMessageServer(t)
@@ -1487,6 +1491,16 @@ func TestMessageRefreshDeadline(t *testing.T) {
 				return start.Add(clock.now)
 			}
 			if tc.takeoverAtDraft {
+				if tc.openBudget {
+					l.h.runner.pullRequestLookup = func(_ context.Context, _ string, refs ...string) (map[string]string, error) {
+						found := make(map[string]string)
+						for _, ref := range refs {
+							found[ref] = continueFixtureSHA()
+						}
+						return found, nil
+					}
+				}
+				p.firstCost = &agent.CostData{InputTokens: 100}
 				p.firstTurn = followUpPR // Only the pull request determines delivery.
 				var stream context.Context
 				var pulse *heartbeat.Pulser
@@ -1494,21 +1508,37 @@ func TestMessageRefreshDeadline(t *testing.T) {
 					stream, pulse = ctx, p
 				}
 				l.h.runner.pullRequestDraftLookup = func(context.Context, string, string) (bool, error) {
-					// The refresh passed ownership and expired the clock. Wait for
-					// the deadline to propagate before the takeover cancels the stream.
-					select {
-					case <-stream.Done():
-						if !errors.Is(stream.Err(), context.DeadlineExceeded) {
-							t.Fatalf("stream ended with %v", stream.Err())
+					if tc.expireDuringLookup {
+						clock.advance(limit)
+					}
+					if tc.openBudget {
+						if err := stream.Err(); err != nil {
+							t.Fatalf("stream ended before takeover: %v", err)
 						}
-					case <-time.After(5 * time.Second):
-						t.Fatal("stage deadline did not reach the stream")
+					} else {
+						// Wait for the deadline before the takeover cancels the stream.
+						select {
+						case <-stream.Done():
+							if !errors.Is(stream.Err(), context.DeadlineExceeded) {
+								t.Fatalf("stream ended with %v", stream.Err())
+							}
+						case <-time.After(5 * time.Second):
+							t.Fatal("stage deadline did not reach the stream")
+						}
 					}
 					server.mu.Lock()
 					server.refuse = true
 					server.mu.Unlock()
-					pulse.Sync(t.Context())
-					return true, nil // A draft still needs another turn.
+					if tc.openBudget {
+						// A draft also reads its head. Keep that read local so the
+						// pulser can signal loss before stream cancellation catches up.
+						if err := pulse.ConfirmOwnership(t.Context()); !errors.Is(err, heartbeat.ErrLostOwnership) {
+							t.Fatalf("confirm ownership = %v", err)
+						}
+					} else {
+						pulse.Sync(t.Context())
+					}
+					return !tc.ready, nil // A draft still needs another turn.
 				}
 			}
 			atRefresh := func() {
@@ -1535,12 +1565,20 @@ func TestMessageRefreshDeadline(t *testing.T) {
 			if tc.afterFollowUp {
 				followUps = 1
 				p.onResume = func() bool { atRefresh(); return false }
-			} else {
+			} else if !tc.openBudget && !tc.expireDuringLookup {
 				p.beforeEnd = atRefresh
 			}
 			res, err := l.h.runner.Run(ctx, l.work)
 			if len(p.resumed) != followUps {
 				t.Errorf("follow-up turns = %d, want %d", len(p.resumed), followUps)
+			}
+			if tc.takeoverAtDraft {
+				if res.Status != "failed" || res.SteeringTriggered || res.TurnContinuations != nil {
+					t.Errorf("status=%s steering=%t continuations=%+v", res.Status, res.SteeringTriggered, res.TurnContinuations)
+				}
+				if res.Cost == nil || res.Cost.InputTokens != 100 {
+					t.Errorf("cost=%+v, want 100 input tokens", res.Cost)
+				}
 			}
 			if tc.takeover || tc.takeoverAtDraft {
 				if !errors.Is(err, heartbeat.ErrLostOwnership) || res.FailureMode != FailureLostOwnership || res.BudgetBreach != nil {

@@ -2083,6 +2083,13 @@ tailRecovery:
 			// only when it delivers the work (not a draft; on a rework, a
 			// new commit since the run started).
 			undelivered, moved, readErr := prVerifier.undelivered(verifyCtx)
+			// Ownership can be lost while the pull request is read again.
+			if ownershipLostNow(pulser, lostOwnership) {
+				stampLostOwnership(res, pulser)
+				res.TurnContinuations = followUps.report()
+				res.Cost = enforcer.cost()
+				return res, heartbeat.ErrLostOwnership
+			}
 			if readErr != nil {
 				r.logger.Warn("could not fully re-read the session's pull request; an unread part counts as delivered",
 					"sessionId", qw.SessionID, "url", res.PullRequestURL, "err", readErr)
@@ -2097,7 +2104,6 @@ tailRecovery:
 		// budget ends the session here. A run that owes nothing more keeps
 		// the result of its last turn.
 		if deadlineErr := streamCtx.Err(); deadlineErr != nil && step != tailDone && step != tailExhausted {
-			// Ownership can be lost while the pull request is read again.
 			if ownershipLostNow(pulser, lostOwnership) {
 				stampLostOwnership(res, pulser)
 				res.TurnContinuations = followUps.report()
