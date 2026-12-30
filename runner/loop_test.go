@@ -189,6 +189,49 @@ func TestLoop_TimeoutCancelsStream(t *testing.T) {
 	}
 }
 
+func TestClassifyStreamStopOwnership(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, reply, wantMode string
+		wantErr               error
+	}{
+		{"taken over", `{"refreshed":false}`, FailureLostOwnership, heartbeat.ErrLostOwnership},
+		{"operator stop", `{"refreshed":true,"stop":true}`, FailureOperatorCancelled, heartbeat.ErrLostOwnership},
+		{"still owned", `{"refreshed":true}`, "", nil},
+		{"no heartbeat", "", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var pulser *heartbeat.Pulser
+			if tc.reply != "" {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = io.WriteString(w, tc.reply)
+				}))
+				t.Cleanup(srv.Close)
+				var err error
+				pulser, err = heartbeat.New(heartbeat.Config{
+					SessionID: "s", WorkerID: "w", IssueID: "i", BaseURL: srv.URL, AuthToken: "t",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := pulser.ConfirmOwnership(t.Context()); !errors.Is(err, tc.wantErr) {
+					t.Fatalf("ConfirmOwnership = %v, want %v", err, tc.wantErr)
+				}
+			}
+
+			// The stream closed cleanly before runLoop copied the heartbeat signal.
+			copied := make(chan struct{})
+			res := &Result{}
+			stopped, budget, err := (&Runner{}).classifyStreamStop(
+				QueuedWork{}, res, &idleHandle{}, &BudgetEnforcer{}, pulser, copied, streamObservation{}, nil)
+			if stopped != (tc.wantErr != nil) || budget != nil || !errors.Is(err, tc.wantErr) || res.FailureMode != tc.wantMode {
+				t.Fatalf("stopped=%v budget=%v err=%v mode=%q, want err=%v mode=%q", stopped, budget, err, res.FailureMode, tc.wantErr, tc.wantMode)
+			}
+		})
+	}
+}
+
 // TestLoop_HeartbeatLostOwnership simulates a platform that always
 // rejects /lock-refresh; after 3 strikes the pulser closes its
 // LostOwnership channel and the runner cancels the stream with
