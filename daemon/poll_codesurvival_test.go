@@ -104,7 +104,7 @@ func TestScanPollDeadlineIncludesQueue(t *testing.T) {
 			deadline, _ := ctx.Deadline()
 			started <- deadline
 			<-ctx.Done()
-			return nil
+			return ctx.Err()
 		}
 		p := NewPollService(opts)
 		received := time.Now()
@@ -175,5 +175,45 @@ exec sleep 30
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("clone still present after stop: %v", err)
+	}
+}
+
+func TestScanCompletedDuringStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	opts := scanPollOptions("")
+	opts.OnCodeSurvival = func(context.Context, worker.BatchWorkItem) error { cancel(); return nil }
+	opts.LogWarn = func(string, ...any) { t.Error("completed scan logged as incomplete") }
+	p := NewPollService(opts)
+	p.dispatchCodeSurvival(ctx, worker.BatchWorkItem{BatchJobID: "done"}, time.Now().Add(codeSurvivalTimeout))
+	p.scanWG.Wait()
+	if ctx.Err() == nil {
+		t.Error("handler never ran")
+	}
+}
+
+func TestScanUnwiredPaddedTag(t *testing.T) {
+	for _, tag := range effectiveRegistrationCapabilities([]string{" code-survival-scan "}, codesurvival.Lane{}) {
+		if strings.TrimSpace(tag) == codesurvival.WorkTypeCodeSurvivalScan {
+			t.Error("unwired scan advertised")
+		}
+	}
+}
+
+// Model a parent whose earlier deadline has elapsed but whose timer callback is delayed.
+type delayedScanTimer struct{ context.Context }
+
+func (delayedScanTimer) Deadline() (time.Time, bool) { return time.Unix(0, 0), true }
+
+func TestScanSlotPastDeadline(t *testing.T) {
+	opts := scanPollOptions("")
+	opts.OnCodeSurvival = func(context.Context, worker.BatchWorkItem) error { t.Error("started expired scan"); return nil }
+	var warning string
+	opts.LogWarn = func(format string, args ...any) { warning = fmt.Sprintf(format, args...) }
+	p := NewPollService(opts)
+	p.dispatchCodeSurvival(delayedScanTimer{t.Context()}, worker.BatchWorkItem{BatchJobID: "late"}, time.Now())
+	p.scanWG.Wait()
+	if !strings.Contains(warning, "late") || !strings.Contains(warning, context.DeadlineExceeded.Error()) {
+		t.Error("missing deadline warning")
 	}
 }
