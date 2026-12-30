@@ -16,8 +16,7 @@ import (
 	"github.com/RenseiAI/donmai/tempown"
 )
 
-// resultPostTimeout bounds the result POST. Mirrors the detached-timeout
-// pattern in runner/routing_feedback.go.
+// resultPostTimeout bounds the result POST within the scan deadline.
 const resultPostTimeout = 30 * time.Second
 
 // Workarea is an acquired, isolated clone destination on the box's filesystem.
@@ -125,9 +124,7 @@ func NewExecutor(opts Options) *Executor {
 	if e.httpClient == nil {
 		e.httpClient = http.DefaultClient
 	}
-	if opts.CallerLogsFailures {
-		e.logger = slog.New(slog.DiscardHandler)
-	} else if e.logger == nil {
+	if e.logger == nil {
 		e.logger = slog.Default()
 	}
 	if e.workerVersion == "" {
@@ -152,7 +149,15 @@ func NewExecutor(opts Options) *Executor {
 // failures and returns nil after attempting to post the result. When
 // CallerLogsFailures is set, the caller receives the error for logging.
 func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) error {
-	log := e.logger.With(
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// In caller-logged mode emit only the final outcome, after delivery.
+	log := e.logger
+	if e.returnErrors {
+		log = slog.New(slog.DiscardHandler)
+	}
+	log = log.With(
 		"batchJobId", item.BatchJobID,
 		"workType", item.WorkType,
 		"attributionId", item.AttributionID,
@@ -179,26 +184,42 @@ func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) error {
 
 	res := e.scan(ctx, log, item)
 
-	// (e) POST the result. Best-effort — a POST failure does not crash the loop.
+	// Cancellation can interrupt any stage, including workarea cleanup.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := e.postResult(ctx, log, item, res); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Transport errors can include the result address.
 		if e.returnErrors {
-			// Transport errors may include the result URL.
+			if res.SkipReason != nil {
+				return fmt.Errorf("codesurvival: result POST failed (scan skipped: %s)", *res.SkipReason)
+			}
 			return errors.New("codesurvival: result POST failed")
 		}
-		log.Warn("code-survival: result POST failed (non-fatal)", "err", err)
+		log.Warn("code-survival: result POST failed (non-fatal)")
 	}
-	if e.returnErrors && (res.Status == StatusSkipped || res.Status == StatusFailed) {
-		return fmt.Errorf("codesurvival: scan %s", res.Status)
+	if e.returnErrors {
+		if res.SkipReason != nil {
+			return fmt.Errorf("codesurvival: scan skipped: %s", *res.SkipReason)
+		}
+		if res.Status == StatusSkipped || res.Status == StatusFailed {
+			return fmt.Errorf("codesurvival: scan %s", res.Status)
+		}
+		e.logger.Info("code-survival: scan complete", "batchJobId", item.BatchJobID, "status", res.Status)
 	}
 	return nil
 }
 
-// scan acquires a workarea, clones to the merge SHA, runs the survival blame
-// pass, and builds the result. It never returns an error — any failure is
-// folded into a status:"failed"/"skipped" result so the caller can always POST
-// something. The credential is scrubbed via the workarea Release defer.
+// scan folds ordinary failures into the result. Handle discards interrupted
+// results after the workarea has been released.
 func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkItem) CodeSurvivalScanResult {
 	base := e.baseResult(ctx, item)
+	if ctx.Err() != nil {
+		return base
+	}
 
 	// (b) Acquire workarea + clone the repo deep enough to reach mergeSha.
 	wa, err := e.workareas()
@@ -218,6 +239,9 @@ func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkIte
 	}
 
 	if err := e.clone(ctx, wa.Path, item.GitCredential.CloneURL); err != nil {
+		if ctx.Err() != nil {
+			return base
+		}
 		// Clone failure: repo deleted / access revoked / token expired.
 		log.Warn("code-survival: clone failed; skipping", "skipReason", SkipRepoGone, "err", scrub(err.Error(), item.GitCredential))
 		base.Status = StatusSkipped
@@ -229,11 +253,14 @@ func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkIte
 	// for the duration of the (potentially slow) blame pass. The injected token
 	// lives in the remote URL written by `git clone`; rewrite it to the bare
 	// HTTPS URL. Best-effort — Release() still rm -rf's the whole tree.
-	e.scrubRemoteCredential(ctx, wa.Path, item.PRRepo)
+	e.scrubRemoteCredential(ctx, log, wa.Path, item.PRRepo)
 
 	// Verify the clone can actually reach mergeSha. A force-push / rewrite /
 	// too-shallow clone trips shallow_history.
 	if _, err := e.git.run(ctx, wa.Path, "cat-file", "-e", item.MergeSha+"^{commit}"); err != nil {
+		if ctx.Err() != nil {
+			return base
+		}
 		log.Warn("code-survival: merge sha unreachable; skipping",
 			"skipReason", SkipShallowHistory, "mergeSha", item.MergeSha)
 		base.Status = StatusSkipped
@@ -248,6 +275,9 @@ func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkIte
 
 	// (c) diff-tree + blame survival pass.
 	scan := scanPrSurvival(ctx, e.git, wa.Path, item.MergeSha)
+	if ctx.Err() != nil {
+		return base
+	}
 	if scan.diffTreeFailed {
 		// diff-tree could not list the merge's files even though cat-file said
 		// the commit exists — treat as shallow/rewritten history.
@@ -274,6 +304,9 @@ func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkIte
 	// SAME clone. NEVER hard-fails survival: any degradation collapses to
 	// status:partial + hotWeighted=null with survival preserved intact.
 	e.applyReachability(ctx, log, &base, wa.Path, scan.survivingByFile)
+	if ctx.Err() != nil {
+		return base
+	}
 
 	log.Info("code-survival: scan complete",
 		"status", base.Status,
@@ -399,19 +432,18 @@ func (e *Executor) clone(ctx context.Context, dst, cloneURL string) error {
 // scrubRemoteCredential rewrites the origin remote URL to the credential-free
 // HTTPS form so the injected token does not linger in .git/config during the
 // blame pass. Best-effort — the workarea Release() rm -rf is the hard scrub.
-func (e *Executor) scrubRemoteCredential(ctx context.Context, repoPath, prRepo string) {
+func (e *Executor) scrubRemoteCredential(ctx context.Context, log *slog.Logger, repoPath, prRepo string) {
 	if prRepo == "" {
 		return
 	}
 	bare := "https://github.com/" + prRepo + ".git"
 	if _, err := e.git.run(ctx, repoPath, "remote", "set-url", "origin", bare); err != nil {
-		e.logger.Debug("code-survival: remote credential scrub failed (non-fatal)", "err", err)
+		log.Debug("code-survival: remote credential scrub failed (non-fatal)")
 	}
 }
 
 // postResult POSTs the CodeSurvivalScanResult to item.ResultEndpoint with
-// item.ResultAuth as the bearer token. Mirrors the detached-timeout, best-effort
-// POST in runner/routing_feedback.go.
+// item.ResultAuth as the bearer token.
 func (e *Executor) postResult(parentCtx context.Context, log *slog.Logger, item BatchWorkItem, res CodeSurvivalScanResult) error {
 	if item.ResultEndpoint == "" {
 		return errors.New("codesurvival: no result endpoint")
@@ -421,15 +453,8 @@ func (e *Executor) postResult(parentCtx context.Context, log *slog.Logger, item 
 		return fmt.Errorf("marshal result: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), resultPostTimeout)
+	ctx, cancel := context.WithTimeout(parentCtx, resultPostTimeout)
 	defer cancel()
-	go func() {
-		select {
-		case <-parentCtx.Done():
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, item.ResultEndpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -447,7 +472,7 @@ func (e *Executor) postResult(parentCtx context.Context, log *slog.Logger, item 
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("non-2xx: %d", resp.StatusCode)
 	}
-	log.Debug("code-survival: result posted", "status", string(res.Status), "endpoint", item.ResultEndpoint)
+	log.Debug("code-survival: result posted", "status", string(res.Status))
 	return nil
 }
 

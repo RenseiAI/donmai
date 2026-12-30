@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/codesurvival"
@@ -65,7 +66,7 @@ func effectiveRegistrationCapabilities(embedder []string, scan codesurvival.Lane
 		caps = worker.MergeCapabilities(caps, scan.Capability)
 	} else {
 		// An embedder cannot enable claims without an executor.
-		caps = slices.DeleteFunc(caps, func(tag string) bool { return tag == codesurvival.WorkTypeCodeSurvivalScan })
+		caps = slices.DeleteFunc(caps, func(tag string) bool { return strings.TrimSpace(tag) == codesurvival.WorkTypeCodeSurvivalScan })
 	}
 	return worker.MergeCapabilities(caps, producerCapabilities...)
 }

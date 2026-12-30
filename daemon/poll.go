@@ -1062,7 +1062,7 @@ func (p *PollService) dispatchCodeSurvival(parent context.Context, item worker.B
 		}
 		if err == nil {
 			err = p.opts.OnCodeSurvival(ctx, item)
-			if ctx.Err() != nil {
+			if err != nil && ctx.Err() != nil {
 				err = ctx.Err()
 			}
 		}

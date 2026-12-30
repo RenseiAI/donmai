@@ -55,7 +55,7 @@ func TestCodeSurvivalLaneReturnsIncompleteResults(t *testing.T) {
 	srv := captureServer(t, &hits, &auth, &result)
 	defer srv.Close()
 	lane := NewLane(Options{GitRunner: newStubGit(), CallerLogsFailures: true})
-	for _, tc := range []struct{ endpoint, want string }{{srv.URL, "codesurvival: scan skipped"}, {"", "codesurvival: result POST failed"}} {
+	for _, tc := range []struct{ endpoint, want string }{{srv.URL, "codesurvival: scan skipped: repo_gone"}, {"", "codesurvival: result POST failed (scan skipped: repo_gone)"}} {
 		item := fixtureItem(tc.endpoint)
 		item.GitCredential.CloneURL = ""
 		raw, err := json.Marshal(item)
