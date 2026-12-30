@@ -38,8 +38,10 @@ test:
 # test-podman runs the suite in a Linux podman container, the way CI runs it.
 # On a macOS host with a live daemon, prefer it to `make test`: the daemon
 # install/uninstall tests cannot reach the host's launchd service there.
+# The largest packages can need more than Go's default of 10 minutes under
+# -race, so the limit is 20, as in the test gate of `make ship`.
 test-podman:
-	./scripts/podman-go-test.sh -race ./...
+	./scripts/podman-go-test.sh -race -timeout 20m ./...
 
 # ship and release are the fast lane (RELEASING.md "Fast lane"); both refuse
 # unless the organization FAST_LANE variable is on. ship lands this worktree's

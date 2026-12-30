@@ -63,12 +63,13 @@ PODMAN
 chmod +x "${fixture_dir}/bin/podman"
 export PATH="${fixture_dir}/bin:${PATH}"
 
+go_test_args=(-race ./daemon -run '^TestArchive$' -count=1)
 run_case() {
   local name=$1 expected=$2 status=0
   shift 2
   export PODMAN_FIXTURE="${fixture_dir}/${name}"
   mkdir -p "${PODMAN_FIXTURE}"
-  (cd "${fixture_dir}/repo" && env "$@" bash "${subject}" -race ./daemon -run '^TestArchive$' -count=1) >"${PODMAN_FIXTURE}/output" 2>&1 || status=$?
+  (cd "${fixture_dir}/repo" && env "$@" bash "${subject}" ${go_test_args[@]+"${go_test_args[@]}"}) >"${PODMAN_FIXTURE}/output" 2>&1 || status=$?
   if [[ "${status}" -ne "${expected}" ]]; then
     cat "${PODMAN_FIXTURE}/output" >&2
     printf 'FAIL: %s exit %s, expected %s\n' "${name}" "${status}" "${expected}" >&2
@@ -90,6 +91,8 @@ run_case killed-test 137 PODMAN_TEST_EXIT=137
 run_case create-failure 125 PODMAN_NO_CREATE=1
 run_case cleanup-failure 1 PODMAN_CLEANUP_EXIT=17
 run_case both-failures 23 PODMAN_TEST_EXIT=23 PODMAN_CLEANUP_EXIT=17
+go_test_args=()
+run_case default-arguments 0
 for name in cleanup-failure both-failures; do
   grep -q 'cleanup failed for container' "${fixture_dir}/${name}/output" || { printf 'FAIL: cleanup failure was hidden\n' >&2; exit 1; }
 done
@@ -131,7 +134,7 @@ import json
 import pathlib
 import sys
 root = pathlib.Path(sys.argv[1])
-for name in ["success", "test-failure", "killed-test", "create-failure", "cleanup-failure", "both-failures", "signal", "early-signal"]:
+for name in ["success", "default-arguments", "test-failure", "killed-test", "create-failure", "cleanup-failure", "both-failures", "signal", "early-signal"]:
     calls = [json.loads(line) for line in (root / name / "calls").read_text().splitlines()]
     run = next(call for call in calls if call[0] == "create")
     assert "--rm" not in run, f"{name}: --rm makes the test filesystem volatile"
@@ -151,5 +154,7 @@ for name in ["success", "test-failure", "killed-test", "create-failure", "cleanu
         assert removal == [["rm", "--force", "a" * 64]], f"{name}: cleanup did not target only the owned ID: {removal}"
     if name == "success":
         assert run[-6:] == ["go-test", "-race", "./daemon", "-run", "^TestArchive$", "-count=1"], "Go test arguments changed"
-print("podman test runner contracts: PASS (8 cases)")
+    if name == "default-arguments":
+        assert run[-5:] == ["go-test", "-race", "-timeout", "20m", "./..."], f"default Go test arguments: {run[-5:]}"
+print("podman test runner contracts: PASS (9 cases)")
 PY
