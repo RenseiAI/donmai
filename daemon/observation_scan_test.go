@@ -29,7 +29,7 @@ func codexFeed(id string, block bool) quotaProbeFunc {
 }
 
 func claudeFeed(_ context.Context, q *quotaState) {
-	q.noteClaudeProbe("", agent.MakeUsageLimits(agent.ISOTime(time.Now()), []agent.UsageWindow{
+	q.noteClaudeProbe("opaque-claude", agent.MakeUsageLimits(agent.ISOTime(time.Now()), []agent.UsageWindow{
 		{ID: "five_hour", Kind: agent.UsageWindowSession, UsedPercent: 5},
 	}), time.Now())
 }
@@ -51,7 +51,7 @@ func marksByKey(r *ObservationScanResult) map[string]ObservationMark {
 
 var (
 	codexKey  = observation.SubscriptionLoginItemKey(observation.ProviderOpenAIChatGPT, "acct-a", "")
-	claudeKey = observation.HostScopedItemKey(observation.KindSubscriptionLogin, "claude", observation.DefaultSlot)
+	claudeKey = observation.StableSubscriptionLoginItemKey(observation.ProviderAnthropicClaude, "opaque-claude", "")
 )
 
 func TestScanObservations_NewMarksAndRateLimit(t *testing.T) {
@@ -363,10 +363,12 @@ type scanBatch struct {
 }
 
 // drainOneScanBatch drains the oldest completed scan batch through the
-// production heartbeat handoff.
+// production heartbeat handoff. A scan runs real child processes, one per probed
+// slot, so the limit is generous; it stays under the scan's own limit, so a scan
+// that only timed out is never taken for one that finished.
 func drainOneScanBatch(t *testing.T, d *Daemon) scanBatch {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(observationScanKindTimeout - 5*time.Second)
 	for time.Now().Before(deadline) {
 		applied, failures, report := d.drainDeferredScanAcks()
 		if len(applied) == 0 && len(failures) == 0 {

@@ -35,17 +35,31 @@ import (
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
-// adoptionTestDialTimeout is the per-attempt dial budget the interposer tests
-// configure. It bounds one HEALTHY handshake: a real in-process shim reached
-// through an interposer, under -race, on a loaded host, including the shim's
-// fsync-backed record publication when Welcome commits. Every deliberate stall
-// in these tests ends on the controller's own timeout or hangup rather than on
-// a test timer, so this value never decides whether a stall is long enough;
-// it only has to leave a healthy handshake room to finish. 300 ms, and even
-// 1 s, did not on a heavily loaded host: a healthy retry timed out reading
-// Adopted while the shim committed, and the lineage was quarantined. It equals
-// adoptionRetryDialTimeout, the largest budget a retry gets in production.
-const adoptionTestDialTimeout = adoptionRetryDialTimeout
+// The interposer tests give an attempt one of two dial budgets.
+//
+// adoptionTestDialTimeout is for an attempt the interposer stalls on purpose. The
+// attempt only ends when it runs out, so it is short.
+//
+// healthyTimeout is for an attempt that has to succeed: a real shim
+// reached through an interposer, under -race, on a loaded host, including the
+// shim's fsync-backed record publication when Welcome commits. It is only a guard
+// against a hang. The production cap for a retry, two seconds, was not enough on a
+// busy host: the last attempt ran out of time and the lineage was quarantined.
+const (
+	adoptionTestDialTimeout = adoptionRetryDialTimeout
+	healthyTimeout          = time.Minute
+)
+
+// healthyRetries gives every retry the healthy budget, except the one attempt that
+// the interposer stalls, or none for zero. That one keeps its production budget.
+func healthyRetries(stalled int) func(attempt int) time.Duration {
+	return func(attempt int) time.Duration {
+		if attempt == stalled {
+			return 0
+		}
+		return healthyTimeout
+	}
+}
 
 // stallingProxy fronts a real shim socket. It holds the FIRST connection open
 // without forwarding a byte — the shape of a shim that has accepted but is not
@@ -596,10 +610,10 @@ func TestAdoptionRetriesAStalledShimInsteadOfCallingItUnreachable(t *testing.T) 
 	// exactly what the live shim published, so the only thing this test changes
 	// is how long the first connection takes to answer.
 	proxyPath := dir + "/stall.sock"
-	proxy := startStallingProxy(t, proxyPath, record.SocketPath, 20*time.Second)
+	proxy := startStallingProxy(t, proxyPath, record.SocketPath, 3*healthyTimeout)
 	repointRecordAtSocket(t, reg, id, proxyPath)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*healthyTimeout)
 	defer cancel()
 	result, err := Adopt(ctx, AdoptOptions{
 		Registry:     reg,
@@ -607,7 +621,8 @@ func TestAdoptionRetriesAStalledShimInsteadOfCallingItUnreachable(t *testing.T) 
 		Filter:       func(candidate Identity) bool { return candidate == id },
 		// The stalled connection fails when this budget expires; the stall
 		// itself outlives the whole pass.
-		DialTimeout: adoptionTestDialTimeout,
+		DialTimeout:      adoptionTestDialTimeout,
+		retryDialTimeout: healthyRetries(0),
 	})
 	if err != nil {
 		t.Fatalf("Adopt: %v", err)
@@ -758,13 +773,14 @@ func TestTransientDialRetryDoesNotReprepareTheCandidate(t *testing.T) {
 		prepareMu sync.Mutex
 		prepares  int
 	)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*healthyTimeout)
 	defer cancel()
 	result, err := Adopt(ctx, AdoptOptions{
-		Registry:     reg,
-		ControllerID: "controller-reprepare",
-		Filter:       func(candidate Identity) bool { return candidate == id },
-		DialTimeout:  adoptionTestDialTimeout,
+		Registry:         reg,
+		ControllerID:     "controller-reprepare",
+		Filter:           func(candidate Identity) bool { return candidate == id },
+		DialTimeout:      adoptionTestDialTimeout,
+		retryDialTimeout: healthyRetries(0),
 		Prepare: func(context.Context, AdoptionPreparation) (PreparedAdoption, error) {
 			prepareMu.Lock()
 			defer prepareMu.Unlock()
@@ -805,7 +821,7 @@ func TestPostWelcomeTransientRetryRepreparesAgainstAdvancedGeneration(t *testing
 	if !peerCredSupported() {
 		t.Skip("session shim adoption is unsupported on this platform")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*healthyTimeout)
 	defer cancel()
 	dir := shortTempDir(t)
 	reg, err := NewRegistry(dir)
@@ -835,10 +851,11 @@ func TestPostWelcomeTransientRetryRepreparesAgainstAdvancedGeneration(t *testing
 		floors    []shimwire.Generation
 	)
 	result, err := Adopt(ctx, AdoptOptions{
-		Registry:     reg,
-		ControllerID: "controller-post-welcome-loss",
-		Filter:       func(candidate Identity) bool { return candidate == id },
-		DialTimeout:  adoptionTestDialTimeout,
+		Registry:         reg,
+		ControllerID:     "controller-post-welcome-loss",
+		Filter:           func(candidate Identity) bool { return candidate == id },
+		DialTimeout:      healthyTimeout,
+		retryDialTimeout: healthyRetries(0),
 		Prepare: func(_ context.Context, evidence AdoptionPreparation) (PreparedAdoption, error) {
 			prepareMu.Lock()
 			defer prepareMu.Unlock()
@@ -912,7 +929,7 @@ func TestPostWelcomeStalledRetryIsAbandonedAndServedAgain(t *testing.T) {
 	if !peerCredSupported() {
 		t.Skip("session shim adoption is unsupported on this platform")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*healthyTimeout)
 	defer cancel()
 	dir := shortTempDir(t)
 	reg, err := NewRegistry(dir)
@@ -944,11 +961,13 @@ func TestPostWelcomeStalledRetryIsAbandonedAndServedAgain(t *testing.T) {
 		prepareMu sync.Mutex
 		floors    []shimwire.Generation
 	)
+	began := time.Now()
 	result, err := Adopt(ctx, AdoptOptions{
-		Registry:     reg,
-		ControllerID: "controller-post-welcome-stall",
-		Filter:       func(candidate Identity) bool { return candidate == id },
-		DialTimeout:  adoptionTestDialTimeout,
+		Registry:         reg,
+		ControllerID:     "controller-post-welcome-stall",
+		Filter:           func(candidate Identity) bool { return candidate == id },
+		DialTimeout:      healthyTimeout,
+		retryDialTimeout: healthyRetries(2),
 		Prepare: func(_ context.Context, evidence AdoptionPreparation) (PreparedAdoption, error) {
 			prepareMu.Lock()
 			defer prepareMu.Unlock()
@@ -972,6 +991,9 @@ func TestPostWelcomeStalledRetryIsAbandonedAndServedAgain(t *testing.T) {
 	}
 	if !proxy.stalledRetryAbandoned.Load() {
 		t.Fatal("the stalled retry was not abandoned by the controller before it saw a Hello")
+	}
+	if took := time.Since(began); took >= healthyTimeout {
+		t.Fatalf("the pass took %s: the stalled retry had the configured dial timeout, not the shorter cap", took)
 	}
 	exchanges, proxyErr := proxy.observations()
 	if proxyErr != nil {

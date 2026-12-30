@@ -3,6 +3,7 @@ package agent
 import (
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Bounds for the structured upstream error a harness captures from a model
@@ -14,7 +15,7 @@ const (
 	MaxUpstreamProviderCodeLen = 128
 	// MaxUpstreamProviderMessageLen bounds the provider's error text.
 	MaxUpstreamProviderMessageLen = 512
-	// MaxUpstreamResetAtLen bounds the reset-time representation.
+	// MaxUpstreamResetAtLen bounds the reported reset time that is read.
 	MaxUpstreamResetAtLen = 64
 )
 
@@ -32,9 +33,9 @@ type UpstreamError struct {
 	// ProviderMessage is the endpoint's error text, truncated to
 	// MaxUpstreamProviderMessageLen.
 	ProviderMessage string `json:"providerMessage,omitempty"`
-	// ResetAt is the endpoint's reset time as reported: a decimal unix
-	// timestamp or an opaque timestamp string, truncated to
-	// MaxUpstreamResetAtLen. Empty when the endpoint named none.
+	// ResetAt is the time from which the endpoint accepts requests again, in
+	// RFC 3339 and UTC. Empty when the endpoint named none, or none that can
+	// be read.
 	ResetAt string `json:"resetAt,omitempty"`
 }
 
@@ -63,7 +64,7 @@ func NormalizeUpstreamError(status int, code, message, resetAt string) *Upstream
 	}
 	code = truncateUpstream(strings.TrimSpace(code), MaxUpstreamProviderCodeLen)
 	message = truncateUpstream(strings.TrimSpace(message), MaxUpstreamProviderMessageLen)
-	resetAt = truncateUpstream(strings.TrimSpace(resetAt), MaxUpstreamResetAtLen)
+	resetAt = upstreamResetTime(strings.TrimSpace(resetAt))
 	if status == 0 && code == "" && resetAt == "" {
 		return nil
 	}
@@ -73,6 +74,30 @@ func NormalizeUpstreamError(status int, code, message, resetAt string) *Upstream
 		ProviderMessage: message,
 		ResetAt:         resetAt,
 	}
+}
+
+// upstreamResetTime returns the reported reset time in RFC 3339 and UTC. It
+// reads an RFC 3339 time and a unix timestamp in seconds or milliseconds. A
+// smaller number is a delay, not a time, and gives nothing.
+func upstreamResetTime(reported string) string {
+	const earliest, latest = 1e9, 1e11 // Seconds: the years 2001 and 5138.
+	if len(reported) > MaxUpstreamResetAtLen {
+		return ""
+	}
+	if at, err := time.Parse(time.RFC3339, reported); err == nil {
+		return at.UTC().Format(time.RFC3339)
+	}
+	seconds, err := strconv.ParseFloat(reported, 64)
+	if err != nil {
+		return ""
+	}
+	if seconds >= latest {
+		seconds /= 1000
+	}
+	if seconds < earliest || seconds >= latest {
+		return ""
+	}
+	return ISOFromEpochSeconds(seconds)
 }
 
 func truncateUpstream(s string, limit int) string {
@@ -99,9 +124,9 @@ var (
 	upstreamResetKeys = []string{
 		"resetsAt", "resets_at", "resetAt", "reset_at", "reset",
 		"resetTime", "reset_time", "retryAfter", "retry_after",
-		"retryAfterSeconds", "retry_after_seconds",
 	}
-	upstreamMessageKeys = []string{"errorMessage", "message"}
+	upstreamWaitSecondsKeys = []string{"retryAfterSeconds", "retry_after_seconds"}
+	upstreamMessageKeys     = []string{"errorMessage", "message"}
 )
 
 // ParseUpstreamError reads the structured endpoint error out of a decoded
@@ -128,8 +153,9 @@ func ParseUpstreamError(m map[string]any) *UpstreamError {
 		}
 	}
 	var reset string
+	at := time.Now()
 	for _, cand := range maps {
-		if r := upstreamResetValue(cand); r != "" {
+		if r := upstreamResetValue(cand, at); r != "" {
 			reset = r
 			break
 		}
@@ -198,27 +224,33 @@ func upstreamNumber(m map[string]any, keys ...string) (int, bool) {
 	return 0, false
 }
 
-// upstreamResetValue reads a reset time as its opaque representation: a
-// string verbatim, or a number rendered as decimal digits (a unix
-// timestamp). Anything else is not a reset time.
-func upstreamResetValue(m map[string]any) string {
+// upstreamResetValue returns the first reset time that can be read, in RFC 3339
+// and UTC. at is when the error was seen: a field that is defined as a number of
+// seconds to wait counts from it. A wait in an unnamed unit is not read.
+func upstreamResetValue(m map[string]any, at time.Time) string {
 	for _, k := range upstreamResetKeys {
+		var reported string
 		switch v := m[k].(type) {
 		case string:
-			if strings.TrimSpace(v) != "" {
-				return v
-			}
+			reported = v
 		case float64:
-			return strconv.FormatFloat(v, 'f', -1, 64)
+			reported = strconv.FormatFloat(v, 'f', -1, 64)
 		case float32:
-			return strconv.FormatFloat(float64(v), 'f', -1, 32)
+			reported = strconv.FormatFloat(float64(v), 'f', -1, 32)
 		case int:
-			return strconv.Itoa(v)
+			reported = strconv.Itoa(v)
 		case int64:
-			return strconv.FormatInt(v, 10)
+			reported = strconv.FormatInt(v, 10)
 		case int32:
-			return strconv.FormatInt(int64(v), 10)
+			reported = strconv.FormatInt(int64(v), 10)
 		}
+		if reset := upstreamResetTime(strings.TrimSpace(reported)); reset != "" {
+			return reset
+		}
+	}
+	const longest = 31 * 24 * 60 * 60 // No quota window is longer.
+	if wait, ok := upstreamNumber(m, upstreamWaitSecondsKeys...); ok && wait > 0 && wait <= longest {
+		return at.Add(time.Duration(wait) * time.Second).UTC().Format(time.RFC3339)
 	}
 	return ""
 }

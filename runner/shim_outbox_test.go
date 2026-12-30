@@ -125,7 +125,7 @@ func TestShimSeatPersistsTerminalBodyBeforeFirstSend(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(srv.Close)
-	poster, err := result.NewPoster(result.Options{PlatformURL: srv.URL, WorkerID: "worker", HTTPClient: srv.Client(), BaseDelay: 0})
+	poster, err := result.NewPoster(result.Options{PlatformURL: srv.URL, WorkerID: "worker", HTTPClient: srv.Client(), MaxAttempts: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func TestShimSeatKilledAfterPersistReplaysExactBytesOnce(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(dead.Close)
-	poster, err := result.NewPoster(result.Options{PlatformURL: dead.URL, WorkerID: "worker", HTTPClient: dead.Client(), BaseDelay: 0})
+	poster, err := result.NewPoster(result.Options{PlatformURL: dead.URL, WorkerID: "worker", HTTPClient: dead.Client(), MaxAttempts: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +338,7 @@ func TestShimSeatPersistsFailedTerminalStatus(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(srv.Close)
-	poster, err := result.NewPoster(result.Options{PlatformURL: srv.URL, WorkerID: "worker", HTTPClient: srv.Client(), BaseDelay: 0})
+	poster, err := result.NewPoster(result.Options{PlatformURL: srv.URL, WorkerID: "worker", HTTPClient: srv.Client(), MaxAttempts: 3})
 	if err != nil {
 		t.Fatal(err)
 	}

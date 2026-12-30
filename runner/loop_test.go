@@ -209,6 +209,7 @@ func TestLoop_HeartbeatLostOwnership(t *testing.T) {
 		wantStatus string
 	}{
 		{name: "gone keeps legacy tolerance", status: http.StatusGone},
+		{name: "configured outage deadline", status: http.StatusServiceUnavailable, wantStatus: "last lock-refresh status 503"},
 		{name: "auth rejection names the status", status: http.StatusUnauthorized, wantStatus: "last lock-refresh status 401"},
 	}
 	for _, tc := range tests {
@@ -263,11 +264,16 @@ func testLoopHeartbeatLostOwnership(t *testing.T, status int, wantStatus string)
 	reg := NewRegistry()
 	p, _ := stub.New()
 	_ = reg.Register(p)
+	var contactTimeout time.Duration
+	if status == http.StatusServiceUnavailable {
+		contactTimeout = 500 * time.Millisecond
+	}
 	r, err := New(Options{
 		Registry:          reg,
 		WorktreeManager:   wtm,
 		Poster:            poster,
 		HTTPClient:        srv.Client(),
+		ContactTimeout:    contactTimeout,
 		HeartbeatInterval: 50 * time.Millisecond,
 		SkipBackstop:      true,
 		SkipSteering:      true,
@@ -295,6 +301,9 @@ func testLoopHeartbeatLostOwnership(t *testing.T, status int, wantStatus string)
 	defer cancel()
 	res, _ := r.Run(ctx, qw)
 
+	if status == http.StatusServiceUnavailable && refreshes.Load() > 2 {
+		t.Fatalf("deadline exceeded: %d requests", refreshes.Load())
+	}
 	if wantStatus != "" {
 		// The 401 path is deterministic: every lock-refresh tick answers
 		// 401, so the fuse trips on the recorded status and the terminal

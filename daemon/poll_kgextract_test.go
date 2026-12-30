@@ -151,6 +151,7 @@ func TestNewPollService_FillsKgExecutorWhenUnwired(t *testing.T) {
 // only path that claims agent sessions and routes inbox messages. A kg item must
 // therefore never run ON the poll goroutine.
 func TestPollService_KgExtractRunsOffPollGoroutine(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	srv := kgPollServer(t, kgTestItem(), []PollWorkItem{{SessionID: "sess-after-kg"}})
 

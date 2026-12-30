@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1200,12 +1201,19 @@ func TestPosterPost_StatusTurnContinuationsSerialized(t *testing.T) {
 			p := newPoster(t, srv.URL, 0)
 			r := goodResult()
 			r.TurnContinuations = tc.in
+			if tc.in != nil {
+				r.MessageTurns = tc.in.Continued + 1
+			}
 			if err := p.Post(context.Background(), "sess-tc", r); err != nil {
 				t.Fatalf("Post: %v", err)
 			}
 			var body map[string]json.RawMessage
 			if err := json.Unmarshal(statusBody, &body); err != nil {
 				t.Fatalf("status body not JSON: %v (raw %q)", err, statusBody)
+			}
+			// Turns that messages started are a count of their own.
+			if turns, sent := body["messageTurns"]; sent != (tc.in != nil) || sent && string(turns) != strconv.Itoa(tc.in.Continued+1) {
+				t.Errorf("messageTurns = %s (present: %v)", turns, sent)
 			}
 			got, present := body["turnContinuations"]
 			if present != (tc.want != "") {
@@ -1604,7 +1612,7 @@ func TestPosterPost_StatusUpstreamErrorSerialized(t *testing.T) {
 		{
 			name: "429 with code and reset",
 			in:   &agent.UpstreamError{HTTPStatus: 429, ProviderCode: "usage_limit", ProviderMessage: "Rate limited: quota exhausted", ResetAt: "1777673400"},
-			want: `{"httpStatus":429,"providerCode":"usage_limit","providerMessage":"Rate limited: quota exhausted","resetAt":"1777673400"}`,
+			want: `{"httpStatus":429,"providerCode":"usage_limit","providerMessage":"Rate limited: quota exhausted","resetAt":"2026-05-01T22:10:00Z"}`,
 		},
 		{
 			name: "status only",
@@ -1802,9 +1810,9 @@ func TestPosterPost_StatusBaseSHASerialized(t *testing.T) {
 	}
 }
 
-// TestPosterPost_StatusHeadlessFailureEvidenceSerialized pins the four
+// TestPosterPost_StatusHeadlessFailureEvidenceSerialized pins the five
 // headless failure keys on the terminal status body: a failed run with an
-// exit code, a bounded tail and a phase/decider posts all four keys, and a
+// exit code, a bounded tail and a phase/decider/code posts all five keys, and a
 // run without them omits every one. Dropping any buildStatusRequest
 // forwarding line fails the populated row.
 func TestPosterPost_StatusHeadlessFailureEvidenceSerialized(t *testing.T) {
@@ -1818,23 +1826,25 @@ func TestPosterPost_StatusHeadlessFailureEvidenceSerialized(t *testing.T) {
 	populated.OutputTail = "redacted tail"
 	populated.FailurePhase = "stream"
 	populated.FailureDecidedBy = "runner"
+	populated.FailureCode = "a-code"
 	cases := []struct {
 		name   string
 		result agent.Result
 		want   map[string]string
 	}{
 		{
-			name:   "failed run posts all four keys",
+			name:   "failed run posts all five keys",
 			result: populated,
 			want: map[string]string{
 				"exitCode":         `3`,
 				"outputTail":       `"redacted tail"`,
 				"failurePhase":     `"stream"`,
 				"failureDecidedBy": `"runner"`,
+				"failureCode":      `"a-code"`,
 			},
 		},
 		{
-			name:   "run without evidence omits all four keys",
+			name:   "run without evidence omits all five keys",
 			result: goodResult(),
 			want:   map[string]string{},
 		},
@@ -1859,7 +1869,7 @@ func TestPosterPost_StatusHeadlessFailureEvidenceSerialized(t *testing.T) {
 			if err := json.Unmarshal(statusBody, &body); err != nil {
 				t.Fatalf("status body not JSON: %v (raw %q)", err, statusBody)
 			}
-			for _, key := range []string{"exitCode", "outputTail", "failurePhase", "failureDecidedBy"} {
+			for _, key := range []string{"exitCode", "outputTail", "failurePhase", "failureDecidedBy", "failureCode"} {
 				got, present := body[key]
 				want, wantPresent := tc.want[key]
 				if present != wantPresent {

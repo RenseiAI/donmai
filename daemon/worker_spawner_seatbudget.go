@@ -205,20 +205,28 @@ func sessionSeatBudgetReportForGOOS(b seatbudget.Budget, ok bool, placement seat
 // seatBudgetShimCommandForLaunch), just without limit properties. d may be
 // nil in tests that construct a spawner without a daemon.
 func (d *Daemon) shimSeatBudget() (seatbudget.Budget, bool) {
-	if d == nil || d.spawner == nil {
+	if d == nil {
 		return seatbudget.Budget{}, false
 	}
-	return d.spawner.seatBudgetForSpawn()
+	spawner := d.Spawner()
+	if spawner == nil {
+		return seatbudget.Budget{}, false
+	}
+	return spawner.seatBudgetForSpawn()
 }
 
 // seatQoSForShimSpawn resolves the scheduling class one shim launch
 // applies: the spawner's configured class. Nil-safe for tests that
 // construct a daemon without a spawner — they get default (no wrapper).
 func (d *Daemon) seatQoSForShimSpawn() seatqos.Class {
-	if d == nil || d.spawner == nil {
+	if d == nil {
 		return seatqos.Default
 	}
-	return d.spawner.seatQoSForSpawn()
+	spawner := d.Spawner()
+	if spawner == nil {
+		return seatqos.Default
+	}
+	return spawner.seatQoSForSpawn()
 }
 
 // seatBudgetShimScopeName derives the transient scope unit name for one shim

@@ -23,8 +23,13 @@ const observationsScanOp = "observations.scan"
 // per kind after which the kind reports readiness unknown.
 const (
 	observationScanMinInterval = time.Minute
-	observationScanKindTimeout = quotaProbeTimeout + 5*time.Second
+	observationScanKindTimeout = observationScanCheckTimeout + 5*time.Second
 )
+
+// observationScanCheckTimeout bounds one login check a scan runs. It is
+// shorter than a periodic check's limit (quotaProbeTimeout) because the
+// local rescan answers inside the control server's 30 s write limit.
+const observationScanCheckTimeout = 20 * time.Second
 
 // Typed reasons a scan is refused.
 const (
@@ -299,7 +304,6 @@ func (d *Daemon) scanObservationsProduction(ctx context.Context, timeout time.Du
 	}
 	plan := buildCodexScanPlan(extras)
 	generic := d.defaultQuotaProbes()
-	delete(generic, agent.UsageHarnessCodex)
 	var mu sync.Mutex
 	completed := map[string]bool{}
 	mark := func(k string) { mu.Lock(); completed[k] = true; mu.Unlock() }
@@ -320,11 +324,7 @@ func (d *Daemon) scanObservationsProduction(ctx context.Context, timeout time.Du
 			if scanCtx.Err() != nil {
 				return
 			}
-			slotCtx, slotCancel := context.WithTimeout(scanCtx, quotaProbeTimeout)
-			at := time.Now()
-			res := probeCodexSlot(slotCtx, codexBin, true, slot.dir)
-			slotCancel()
-			d.quota.recordCodexSlotAttempt(slot.key, res.AccountID, res.Plan, res.Limits, res.Programs, at, slot.isDefault)
+			d.quota.checkCodexSlot(scanCtx, codexLoginReader(codexBin), slot, scanLoginCheck)
 			if scanCtx.Err() == nil {
 				mark(key)
 			}

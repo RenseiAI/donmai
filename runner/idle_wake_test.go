@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/provider/harness/clijsonl"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 )
 
@@ -54,13 +55,14 @@ func (h *idleHandle) injectCount() int {
 type wakeProvider struct {
 	mu        sync.Mutex
 	resumeErr error
+	noResume  bool
 	resumed   []string
 	ids       []string
 }
 
 func (*wakeProvider) Name() agent.ProviderName { return "fake-protocol" }
-func (*wakeProvider) Capabilities() agent.Capabilities {
-	return agent.Capabilities{SupportsMessageInjection: true, SupportsSessionResume: true}
+func (p *wakeProvider) Capabilities() agent.Capabilities {
+	return agent.Capabilities{SupportsMessageInjection: true, SupportsSessionResume: !p.noResume}
 }
 
 func (*wakeProvider) Spawn(context.Context, agent.Spec) (agent.Handle, error) {
@@ -94,7 +96,7 @@ func drainWithWaker(t *testing.T, r *Runner, qw QueuedWork, p *wakeProvider, han
 	t.Helper()
 	ch := make(chan heartbeat.InjectPayload, len(msgs))
 	for i, m := range msgs {
-		ch <- heartbeat.InjectPayload{DeliveryID: fmt.Sprintf("d%d", i), Text: m}
+		ch <- heartbeat.InjectPayload{DeliveryID: fmt.Sprintf("d%d", i), Text: m, Kind: injectKindUser}
 	}
 	res := &Result{SessionID: qw.SessionID}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -142,6 +144,36 @@ func TestIdleWake_ChatMessageWakesAnIdleSession(t *testing.T) {
 	if n := deliveryNotices(sink); len(n) != 0 {
 		t.Fatalf("a delivered message sent notices %v", n)
 	}
+	// The turn is recorded as one that a message started.
+	started := 0
+	for _, ev := range sink.events {
+		if n, ok := ev.(agent.NoticeEvent); ok && n.Code == agent.UserTurnNoticeCode && n.Raw.(map[string]string)["messageTurn"] == "1" {
+			started++
+		}
+	}
+	if started != 1 {
+		t.Fatalf("recorded message turns = %d, want 1", started)
+	}
+}
+
+// TestIdleWake_MessageAHandleCannotTakeWakesTheSession: a harness that takes
+// messages only in some states answers ErrUnsupported in the others. The sender
+// already holds an acknowledgement, so the message must not be dropped.
+func TestIdleWake_MessageAHandleCannotTakeWakesTheSession(t *testing.T) {
+	t.Parallel()
+	r := minimalRunner(t)
+	p := &wakeProvider{}
+	ended := newIdleHandle()
+	ended.err = fmt.Errorf("fake: no turn running: %w", agent.ErrUnsupported)
+	var handle agent.Handle = ended
+	sink := &recordingSink{}
+	drainWithWaker(t, r, QueuedWork{QueuedWork: queuedWorkBase("ENDED")}, p, &handle, sink, "hello from chat")
+	if _, prompts := p.calls(); len(prompts) != 1 || prompts[0] != "hello from chat" {
+		t.Fatalf("resumes = %v, want one with the message", prompts)
+	}
+	if n := deliveryNotices(sink); len(n) != 0 {
+		t.Fatalf("a delivered message sent notices %v", n)
+	}
 }
 
 // TestIdleWake_WakeInjectOffNeverWakes: with wake_inject off the message
@@ -185,6 +217,32 @@ func TestIdleWake_UndeliveredIsReportedToTheSender(t *testing.T) {
 			handle:      newIdleHandle,
 			provider:    &wakeProvider{resumeErr: fmt.Errorf("fake: %w", agent.ErrUnsupported)},
 			wantOutcome: agent.MessageNotDelivered, wantReason: wakeResumeNotStarted, wantResumes: 1,
+		},
+		{
+			name: "the session is not ready for a message",
+			handle: func() *idleHandle {
+				h := newIdleHandle()
+				h.err = fmt.Errorf("fake: %w", clijsonl.ErrSessionNotReady)
+				return h
+			},
+			provider:    &wakeProvider{},
+			wantOutcome: agent.MessageNotDelivered, wantReason: sessionNotReady,
+		},
+		{
+			name: "an earlier message is still being delivered",
+			handle: func() *idleHandle {
+				h := newIdleHandle()
+				h.err = fmt.Errorf("fake: %w", clijsonl.ErrInjectInFlight)
+				return h
+			},
+			provider:    &wakeProvider{},
+			wantOutcome: agent.MessageNotDelivered, wantReason: injectInFlight,
+		},
+		{
+			name:        "the harness resumes no session",
+			handle:      newIdleHandle,
+			provider:    &wakeProvider{noResume: true},
+			wantOutcome: agent.MessageNotDelivered, wantReason: wakeResumeNotStarted,
 		},
 		{
 			name:        "resume fails",

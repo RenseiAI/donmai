@@ -42,12 +42,12 @@ func TestSeedTrustFile_RecordsLedgerRows(t *testing.T) {
 		"/operator/flipped": map[string]any{claudeTrustAcceptedKey: false, "history": []any{"h"}},
 		"/operator/kept":    map[string]any{claudeTrustAcceptedKey: true},
 	})
-	seed := seedTrustFile(path, []string{"/operator/flipped", "/operator/kept", "/session/new"})
+	seed := seedTrustForTest(t, path, []string{"/operator/flipped", "/operator/kept", "/session/new"})
 	if seed == nil {
 		t.Fatal("seed wrote nothing")
 	}
 	seed.session = "session:test-ledger"
-	recordSeededTrustLedger(seed)
+	recordSeededTrustLedger(t.Context(), seed)
 
 	entries := readLedgerEntries(t, path)
 	if len(entries) != 2 {
@@ -83,8 +83,8 @@ func TestRemoveSeededTrust_ForgetsLedgerRows(t *testing.T) {
 	})
 	mine := &seededTrust{path: path, dirs: []string{"/shared/dir"}, session: "session:mine"}
 	theirs := &seededTrust{path: path, dirs: []string{"/shared/dir"}, session: "session:theirs"}
-	recordSeededTrustLedger(mine)
-	recordSeededTrustLedger(theirs)
+	recordSeededTrustLedger(t.Context(), mine)
+	recordSeededTrustLedger(t.Context(), theirs)
 	if entries := readLedgerEntries(t, path); len(entries) != 2 {
 		t.Fatalf("ledger rows = %v, want both sessions recorded", entries)
 	}
@@ -124,24 +124,24 @@ func TestSweepTrustLedger_UndoesDeadSessionsKeepsLiveOnes(t *testing.T) {
 	// Land the rows by hand: seedTrustFile would refuse to flip an entry
 	// that is already trusted, and the point here is the sweep, not the
 	// seed. The record itself is seeded the same way.
-	deadSeed := seedTrustFile(path, []string{"/dead/created"})
+	deadSeed := seedTrustForTest(t, path, []string{"/dead/created"})
 	if deadSeed == nil {
 		t.Fatal("seed wrote nothing")
 	}
 	deadSeed.session = dead.session
-	recordSeededTrustLedger(deadSeed)
-	liveSeed := seedTrustFile(path, []string{"/live/created"})
+	recordSeededTrustLedger(t.Context(), deadSeed)
+	liveSeed := seedTrustForTest(t, path, []string{"/live/created"})
 	if liveSeed == nil {
 		t.Fatal("seed wrote nothing")
 	}
 	liveSeed.session = live.session
-	recordSeededTrustLedger(liveSeed)
-	flippedSeed := seedTrustFile(path, []string{"/operator/flipped"})
+	recordSeededTrustLedger(t.Context(), liveSeed)
+	flippedSeed := seedTrustForTest(t, path, []string{"/operator/flipped"})
 	if flippedSeed == nil {
 		t.Fatal("flip wrote nothing")
 	}
 	flippedSeed.session = dead.session
-	recordSeededTrustLedger(flippedSeed)
+	recordSeededTrustLedger(t.Context(), flippedSeed)
 
 	dropped := sweepTrustLedger(SweepTrustLedgerOptions{
 		TrustRecordPath: path,
@@ -194,7 +194,7 @@ func TestSweepTrustLedger_NeverRewritesAForeignRecord(t *testing.T) {
 				t.Fatal(err)
 			}
 			seed := &seededTrust{path: path, dirs: []string{"/dead/created"}, session: "session:dead"}
-			recordSeededTrustLedger(seed)
+			recordSeededTrustLedger(t.Context(), seed)
 
 			if dropped := sweepTrustLedger(SweepTrustLedgerOptions{TrustRecordPath: path, Live: liveNone}); dropped != 0 {
 				t.Errorf("sweep dropped %d rows against a foreign record, want 0 — the rows stay for retry", dropped)
@@ -301,12 +301,12 @@ func TestSweepSeededTrustForConfigHome_SweepsOnlyTheLedger(t *testing.T) {
 	writeTrustRecord(t, path, map[string]any{
 		"/operator/keep": map[string]any{claudeTrustAcceptedKey: true},
 	})
-	seed := seedTrustFile(path, []string{"/dead/created"})
+	seed := seedTrustForTest(t, path, []string{"/dead/created"})
 	if seed == nil {
 		t.Fatal("seed wrote nothing")
 	}
 	seed.session = "session:dead"
-	recordSeededTrustLedger(seed)
+	recordSeededTrustLedger(t.Context(), seed)
 
 	if dropped := SweepSeededTrustForConfigHome(home, liveNone); dropped != 1 {
 		t.Errorf("config-home sweep dropped %d rows, want 1", dropped)
@@ -337,7 +337,7 @@ func TestLedgerConfigHomes_TakesTheTrustLockForDiscovery(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), claudeTrustFileName)
 	seed := &seededTrust{path: path, dirs: []string{"/dead/created"}, session: "session:dead"}
-	recordSeededTrustLedger(seed)
+	recordSeededTrustLedger(t.Context(), seed)
 	entries, ok := readTrustLedger(path)
 	if !ok || len(entries) != 1 {
 		t.Fatalf("ledger rows = %v, want the one recorded row", entries)
@@ -370,7 +370,7 @@ func TestLedgerConfigHomes_NamesSessionScopedOverrideHomes(t *testing.T) {
 		dirs:    []string{"/dead/created"},
 		session: "session:dead",
 	}
-	recordSeededTrustLedger(seed)
+	recordSeededTrustLedger(t.Context(), seed)
 	// Rewrite the row with an explicit override home, as a seed under a
 	// session-scoped CLAUDE_CONFIG_DIR would have recorded it.
 	entries, ok := readTrustLedger(path)
@@ -393,7 +393,7 @@ func TestLedgerConfigHomes_NamesSessionScopedOverrideHomes(t *testing.T) {
 	// Rows without a home — or with a relative one — list nothing.
 	bare := filepath.Join(t.TempDir(), claudeTrustFileName)
 	bareSeed := &seededTrust{path: bare, dirs: []string{"/dead/created"}, session: "session:dead"}
-	recordSeededTrustLedger(bareSeed)
+	recordSeededTrustLedger(t.Context(), bareSeed)
 	bareEntries, ok := readTrustLedger(bare)
 	if !ok || len(bareEntries) != 1 {
 		t.Fatalf("bare ledger rows = %v, want one", bareEntries)
@@ -490,7 +490,7 @@ func TestSeedWorkspaceTrust_LeavesADiscoveryLinkBehindTheProcessHome(t *testing.
 		t.Error("process-home forget drained the override home's ledger; homes must forget independently")
 	}
 	liveSecond := t.TempDir()
-	live := seedWorkspaceTrust(agent.Spec{
+	live := seedWorkspaceTrustForTest(t, agent.Spec{
 		SessionID: "uuid-link-live",
 		Cwd:       liveSecond,
 		Env:       map[string]string{claudeConfigDirEnv: overrideHome},
@@ -515,7 +515,7 @@ func TestSeedWorkspaceTrust_SameHomeSeedLeavesNoDiscoveryLink(t *testing.T) {
 	t.Setenv("HOME", processHome)
 	workdir := t.TempDir()
 
-	seed := seedWorkspaceTrust(agent.Spec{SessionID: "uuid-same-home", Cwd: workdir})
+	seed := seedWorkspaceTrustForTest(t, agent.Spec{SessionID: "uuid-same-home", Cwd: workdir})
 	if seed == nil {
 		t.Fatal("same-home seed wrote nothing")
 	}
@@ -595,7 +595,7 @@ func TestSeedWorkspaceTrust_RecordsLedgerWithOwningSession(t *testing.T) {
 	t.Setenv(claudeConfigDirEnv, cfgHome)
 	t.Setenv("HOME", t.TempDir())
 
-	seed := seedWorkspaceTrust(agent.Spec{
+	seed := seedWorkspaceTrustForTest(t, agent.Spec{
 		SessionID:   "uuid-ledger-owner-prod",
 		Cwd:         workdir,
 		SessionName: "ledger-owner-prod",
@@ -632,7 +632,7 @@ func TestSweepTrustLedger_AbsentRecordDrainsRows(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), ".claude.json")
 	seed := &seededTrust{path: path, dirs: []string{"/dead/created"}, session: "session:dead"}
-	recordSeededTrustLedger(seed)
+	recordSeededTrustLedger(t.Context(), seed)
 
 	if dropped := sweepTrustLedger(SweepTrustLedgerOptions{TrustRecordPath: path, Live: liveNone}); dropped != 1 {
 		t.Errorf("sweep against an absent record dropped %d rows, want 1", dropped)

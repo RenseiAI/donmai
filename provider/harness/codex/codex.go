@@ -637,8 +637,9 @@ func (p *Provider) Resume(ctx context.Context, sessionID string, spec agent.Spec
 		// spawn-failed wrap: the restore machine (agent.DecideRestore)
 		// admits fresh_primed on errors.Is(err,
 		// agent.ErrSessionNotFound), and a %v-flattened chain would
-		// misroute it to attention_required.
-		if errors.Is(err, agent.ErrSessionNotFound) {
+		// misroute it to attention_required. A turn that got no answer stays
+		// typed too: it may be running.
+		if errors.Is(err, agent.ErrSessionNotFound) || errors.Is(err, agent.ErrDeliveryUnknown) {
 			return nil, errors.Join(fmt.Errorf("%w: codex resume %q: %w", agent.ErrSpawnFailed, sessionID, err), cleanupErr)
 		}
 		return nil, errors.Join(fmt.Errorf("%w: %v", agent.ErrSpawnFailed, err), cleanupErr)

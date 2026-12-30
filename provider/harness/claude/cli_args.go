@@ -2,11 +2,13 @@ package claude
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/provider/harness/clijsonl"
 )
 
 // linearMCPDisallowList mirrors the legacy TS provider's hard block on
@@ -117,7 +119,8 @@ var linearMCPDisallowList = []string{
 //
 // The mcpConfigPath argument is the path to the per-session
 // `--mcp-config` JSON tmpfile prepared by writeMCPConfig (see mcp.go).
-// When empty (no MCP servers configured) the flag is omitted.
+// When empty (no MCP servers configured) the flag is omitted, unless the
+// session has tool limits (see toolLimitArgs).
 func buildArgs(spec agent.Spec, mcpConfigPath, resumeSessionID, ownedSessionID string) (argv []string, stdinPrompt string) {
 	return buildArgsWithSkills(spec, mcpConfigPath, resumeSessionID, ownedSessionID, nil)
 }
@@ -158,10 +161,7 @@ func buildArgsWithSkills(spec agent.Spec, mcpConfigPath, resumeSessionID, ownedS
 	// path is appended after, deduplicated case-sensitively against it.
 	// Read-only declaration paths are never granted here: without a proven
 	// executor boundary they must not enter the write scope.
-	addDirs := additionalWorkdirs(spec)
-	for _, dir := range addDirs {
-		argv = append(argv, "--add-dir", dir)
-	}
+	argv = append(argv, addDirArgs(spec)...)
 	argv = append(argv, skillArgs...)
 
 	if resumeSessionID != "" {
@@ -170,30 +170,7 @@ func buildArgsWithSkills(spec agent.Spec, mcpConfigPath, resumeSessionID, ownedS
 		argv = append(argv, "--session-id", ownedSessionID)
 	}
 
-	// The interactive spawn mode applies the SAME mapping — see
-	// interactive.go's interactiveArgsWith; the two must not diverge.
-	if spec.Model != "" {
-		argv = append(argv, "--model", spec.Model)
-	}
-
-	if spec.MaxTurns != nil && *spec.MaxTurns > 0 {
-		argv = append(argv, "--max-turns", strconv.Itoa(*spec.MaxTurns))
-	}
-
-	// Effort is emitted only when it is a level Claude recognises: an
-	// unrecognised stored value (e.g. another harness's "none" or
-	// "minimal") would be silently ignored by the CLI, which then falls
-	// back to the operator's saved level while the session records a
-	// different one. Omitting the flag leaves the operator's saved level in
-	// place — except on stamped headless sessions, where the forced effort
-	// env var (effort.go) carries the model default instead.
-	if spec.Effort.Known() {
-		argv = append(argv, "--effort", string(spec.Effort))
-	}
-
-	if spec.SystemPromptAppend != "" {
-		argv = append(argv, "--append-system-prompt", spec.SystemPromptAppend)
-	}
+	argv = append(argv, modelAndPromptArgs(spec)...)
 
 	// Permission mode: autonomous sessions get bypassPermissions so
 	// the CLI does not stall waiting for prompts when running in a
@@ -204,40 +181,112 @@ func buildArgsWithSkills(spec agent.Spec, mcpConfigPath, resumeSessionID, ownedS
 		argv = append(argv, "--permission-mode", "bypassPermissions")
 	}
 
-	// Allowed tools = Spec.AllowedTools ∪ Spec.MCPToolNames. The
-	// MCPToolNames merge mirrors the legacy provider so headless
-	// agents can call MCP tools without explicit allowlisting.
-	// No capacity hint: summed len()s as an allocation size is the exact
-	// shape a static scanner (go/allocation-size-overflow) flags as a
-	// potential overflow; append grows the slice on demand just fine.
-	allowed := make([]string, 0)
-	allowed = append(allowed, spec.AllowedTools...)
-	allowed = append(allowed, spec.MCPToolNames...)
-	allowed = dedupAndSort(allowed)
-	if len(allowed) > 0 {
-		argv = append(argv, "--allowedTools", strings.Join(allowed, ","))
-	}
-
-	// Disallowed tools always include the Linear MCP block list when
-	// the session is autonomous (matches the legacy provider).
-	disallowed := append([]string(nil), spec.DisallowedTools...)
-	if spec.Autonomous {
-		disallowed = append(disallowed, linearMCPDisallowList...)
-	}
-	disallowed = dedupAndSort(disallowed)
-	if len(disallowed) > 0 {
-		argv = append(argv, "--disallowedTools", strings.Join(disallowed, ","))
-	}
-
-	if mcpConfigPath != "" {
-		argv = append(argv, "--mcp-config", mcpConfigPath, "--strict-mcp-config")
-	}
+	argv = append(argv, toolLimitArgs(spec, mcpConfigPath)...)
 
 	// Prompt is delivered via stdin to avoid argv-length limits and
 	// to keep large prompts off the process listing. Callers wire
 	// this into cmd.Stdin in handle.go.
 	stdinPrompt = spec.Prompt
 	return argv, stdinPrompt
+}
+
+// addDirArgs renders the session's working directories.
+func addDirArgs(spec agent.Spec) []string {
+	var args []string
+	for _, dir := range additionalWorkdirs(spec) {
+		args = append(args, "--add-dir", dir)
+	}
+	return args
+}
+
+// modelAndPromptArgs renders the session's model, turn cap, effort and
+// appended instructions. The interactive spawn mode applies the same mapping
+// for all but the turn cap — see interactive.go's interactiveArgsWith; the
+// two must not diverge.
+//
+// Effort is emitted only when it is a level Claude recognises: an
+// unrecognised stored value (e.g. another harness's "none" or "minimal")
+// would be silently ignored by the CLI, which then falls back to the
+// operator's saved level while the session records a different one. Omitting
+// the flag leaves the operator's saved level in place — except on stamped
+// headless sessions, where the forced effort env var (effort.go) carries the
+// model default instead.
+func modelAndPromptArgs(spec agent.Spec) []string {
+	var args []string
+	if spec.Model != "" {
+		args = append(args, "--model", spec.Model)
+	}
+	if spec.MaxTurns != nil && *spec.MaxTurns > 0 {
+		args = append(args, "--max-turns", strconv.Itoa(*spec.MaxTurns))
+	}
+	if spec.Effort.Known() {
+		args = append(args, "--effort", string(spec.Effort))
+	}
+	if spec.SystemPromptAppend != "" {
+		args = append(args, "--append-system-prompt", spec.SystemPromptAppend)
+	}
+	return args
+}
+
+// toolLimitArgs renders everything that decides which tools the session may
+// use. The headless lane, the interactive lane and the follow-up turns all
+// call it, so they cannot differ.
+//
+// Allowed tools are Spec.AllowedTools and Spec.MCPToolNames, so agents can
+// call the named MCP tools without explicit allowlisting. Disallowed tools
+// include the Linear MCP block list when the session is autonomous (matches
+// the legacy provider).
+//
+// Without --strict-mcp-config the CLI also starts the MCP servers of the
+// host user's and the repository's own settings, whose tools the session's
+// limits do not name. So a session with tool limits is always strict, with
+// an empty configuration when it has no server of its own; one without
+// limits and without servers gets no MCP flag.
+func toolLimitArgs(spec agent.Spec, mcpConfigPath string) []string {
+	var args []string
+	if allowed := dedupAndSort(slices.Concat(spec.AllowedTools, spec.MCPToolNames)); len(allowed) > 0 {
+		args = append(args, "--allowedTools", strings.Join(allowed, ","))
+	}
+	denied := slices.Clone(spec.DisallowedTools)
+	if spec.Autonomous {
+		denied = append(denied, linearMCPDisallowList...)
+	}
+	if denied = dedupAndSort(denied); len(denied) > 0 {
+		args = append(args, "--disallowedTools", strings.Join(denied, ","))
+	}
+	if mcpConfigPath == "" && hasToolLimits(spec) {
+		mcpConfigPath = clijsonl.EmptyMCPConfig
+	}
+	if mcpConfigPath != "" {
+		args = append(args, "--mcp-config", mcpConfigPath, "--strict-mcp-config")
+	}
+	return args
+}
+
+// followUpArgs renders what every --resume process Inject starts must repeat
+// from the start of the session: everything but the flags that name the
+// session. Each process reads them from its own arguments; nothing is left to
+// what the CLI may restore. It keeps the model and the appended instructions
+// only until it compacts the conversation, and never the effort, the
+// directories or the tool limits.
+func followUpArgs(spec agent.Spec, skillArgs []string, mcpConfigPath string) []string {
+	return slices.Concat(resumePinArgs(spec), addDirArgs(spec), skillArgs, modelAndPromptArgs(spec), toolLimitArgs(spec, mcpConfigPath))
+}
+
+// hasToolLimits reports whether the session declares an allow or deny list.
+// The runner denies AskUserQuestion and the hosted Linear tools in every
+// headless session; on that lane these names alone are no declared limit.
+func hasToolLimits(spec agent.Spec) bool {
+	if len(dedupAndSort(spec.AllowedTools)) > 0 {
+		return true
+	}
+	for _, tool := range dedupAndSort(spec.DisallowedTools) {
+		always := tool == "AskUserQuestion" || strings.HasPrefix(tool, "mcp__claude_ai_Linear__")
+		if spec.Interactive != nil || !always {
+			return true
+		}
+	}
+	return false
 }
 
 // resumePinArgs renders the session's --settings string as the --resume

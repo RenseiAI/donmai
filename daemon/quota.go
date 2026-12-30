@@ -9,9 +9,10 @@ import (
 	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 )
 
-// quotaState is the daemon's quota-snapshot cache. Each provider probe
-// fires at most every 5 minutes; a failed probe keeps the last good
-// windows while an unsupported reading clears them.
+// quotaState is the daemon's quota-snapshot cache. An answered provider
+// probe is followed by the next one 5 minutes later, an unanswered one
+// sooner (see loginClock); a failed probe keeps the last good windows
+// while an unsupported reading clears them.
 //
 // Each probe also records the login-check outcome it implies. The
 // outcome rides on the account entry as its authCheck: it is stamped
@@ -22,9 +23,6 @@ type quotaState struct {
 	codex      *agent.UsageLimits
 	claude     *agent.UsageLimits
 	muse       *agent.UsageLimits
-	codexAt    time.Time
-	claudeAt   time.Time
-	museAt     time.Time
 	codexPlan  string
 	codexID    string
 	claudeID   string
@@ -37,6 +35,11 @@ type quotaState struct {
 	// read that publishes fresh windows clears it.
 	codexFailure *agent.UsageUnavailable
 	museAuth     *agent.UsageAuthCheck
+
+	// logins is when each login was last checked and checking holds the
+	// checks running now (login_check.go).
+	logins   map[loginKey]loginClock
+	checking map[loginKey]chan struct{}
 
 	claudeAttempts map[string]claudeSlotAttempt
 	codexAttempts  map[string]codexSlotAttempt
@@ -192,9 +195,9 @@ func copyAuthCheck(check *agent.UsageAuthCheck) *agent.UsageAuthCheck {
 
 // noteCodexProbe records one codex quota probe outcome for the default
 // login under the rules of applyCodexDefaultProbe. Every attempt
-// advances the probe clock, so retries stay inside the 5-minute cadence
-// even when the read fails. It carries no catalog evidence, so it clears
-// the default program groups alongside the quota projection.
+// advances the login's clock, which sets when the next one is due. It
+// carries no catalog evidence, so it clears the default program groups
+// alongside the quota projection.
 func (q *quotaState) noteCodexProbe(accountID, plan string, probed agent.UsageLimits, at time.Time) {
 	if q == nil {
 		return
@@ -234,7 +237,7 @@ const (
 // provider answered successfully stays ok=true even when its payload is
 // unusable.
 func (q *quotaState) applyCodexDefaultProbe(accountID, plan string, probed agent.UsageLimits, at time.Time) {
-	q.codexAt = at
+	q.noteLoginCheck(loginKey{harness: agent.UsageHarnessCodex}, &probed, at)
 	if check := agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at); check != nil {
 		q.codexAuth = check
 	}
@@ -283,24 +286,24 @@ func (q *quotaState) codexPublishedLimits() agent.UsageLimits {
 	return out
 }
 
-// noteClaudeProbe records one claude usage-read outcome under the same
-// rules, login check included.
-func (q *quotaState) noteClaudeProbe(accountID string, probed agent.UsageLimits, at time.Time) {
-	if q == nil {
-		return
+// claudeSlotLimits is what a read says about one login slot. A usage read
+// without an attributable login is an unanswered one: its windows cannot be
+// attributed to any account, so it carries no windows and no verdict.
+func claudeSlotLimits(accountID string, probed agent.UsageLimits, at time.Time) agent.UsageLimits {
+	if probed.Unavailable != nil || accountID != "" {
+		return probed
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.claude = agent.ResolveUsageLimitsAfterProbe(q.claude, &probed)
-	q.claudeAt = at
-	if check := agent.UsageAuthCheckAfterProbe(agent.UsageHarnessClaude, &probed, at); check != nil {
-		q.claudeAuth = check
+	checkedAt := probed.CheckedAt
+	if checkedAt == "" {
+		checkedAt = agent.ISOTime(at)
 	}
-	if q.claude != nil && q.claude.Unavailable == nil {
-		q.claudeID = accountID
-	}
+	return agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, "Claude did not answer the identity request.")
 }
 
+// recordClaudeSlotAttempt records what a check found for one login. The default
+// login's published usage always belongs to the published account id: a check
+// that names no account changes neither, because the login may be another one
+// now.
 func (q *quotaState) recordClaudeSlotAttempt(home, accountID string, probed agent.UsageLimits, at time.Time, isDefault bool) {
 	if q == nil {
 		return
@@ -315,30 +318,22 @@ func (q *quotaState) recordClaudeSlotAttempt(home, accountID string, probed agen
 	if existing, ok := q.claudeAttempts[home]; ok && existing.at.After(at) {
 		return
 	}
-	// A usage read without an attributable login is unknown, even when the
-	// slot previously verified: the windows cannot be attributed to any
-	// account, so the local attempt carries no windows and no verdict.
-	slotLimits := probed
-	slotAccountID := accountID
-	if probed.Unavailable == nil && accountID == "" {
-		checkedAt := probed.CheckedAt
-		if checkedAt == "" {
-			checkedAt = agent.ISOTime(at)
-		}
-		slotLimits = agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, "Claude did not answer the identity request.")
-		slotAccountID = ""
-	}
-	q.claudeAttempts[home] = claudeSlotAttempt{at: at, accountID: slotAccountID, limits: slotLimits, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessClaude, &slotLimits, at)}
+	slotLimits := claudeSlotLimits(accountID, probed, at)
+	q.claudeAttempts[home] = claudeSlotAttempt{at: at, accountID: accountID, limits: slotLimits, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessClaude, &slotLimits, at)}
 	if !isDefault {
+		q.noteLoginCheck(loginKey{agent.UsageHarnessClaude, home}, &slotLimits, at)
 		return
 	}
-	q.claude = agent.ResolveUsageLimitsAfterProbe(q.claude, &probed)
-	q.claudeAt = at
-	if check := agent.UsageAuthCheckAfterProbe(agent.UsageHarnessClaude, &probed, at); check != nil {
+	q.claude = agent.ResolveUsageLimitsAfterProbe(q.claude, &slotLimits)
+	q.noteLoginCheck(loginKey{harness: agent.UsageHarnessClaude}, &slotLimits, at)
+	if check := q.claudeAttempts[home].auth; check != nil {
 		q.claudeAuth = check
 	}
-	if q.claude != nil && q.claude.Unavailable == nil {
+	switch {
+	case slotLimits.Unavailable == nil:
 		q.claudeID = accountID
+	case q.claude.Unavailable != nil: // Nothing is published any more.
+		q.claudeID = ""
 	}
 }
 
@@ -425,12 +420,13 @@ func (q *quotaState) recordCodexSlotAttempt(home, accountID, plan string, probed
 	}
 	q.codexAttempts[home] = codexSlotAttempt{at: at, accountID: accountID, plan: slotPlan, limits: slotLimits, auth: agent.UsageAuthCheckAfterProbe(agent.UsageHarnessCodex, &probed, at), programs: mapped}
 	if !isDefault {
+		q.noteLoginCheck(loginKey{agent.UsageHarnessCodex, home}, &probed, at)
 		return
 	}
 	// Stale default completion: the default already moved forward on a
 	// newer attempt start, so keep the paired identity, quota and
 	// programs instead of republishing the older login alongside them.
-	if !q.codexAt.IsZero() && q.codexAt.After(at) {
+	if q.logins[loginKey{harness: agent.UsageHarnessCodex}].at.After(at) {
 		return
 	}
 	q.applyCodexDefaultProbe(accountID, plan, probed, at)
@@ -474,15 +470,15 @@ func (q *quotaState) noteClaudeUpdate(update agent.UsageLimitsUpdate, at time.Ti
 // muse entry always carries an empty window set beside its verdict.
 // A verdict — ok or refused — publishes the entry outright; only a
 // read that never reached the CLI leaves the previous entry
-// untouched. Every attempt advances the probe clock, so retries stay
-// inside the 5-minute cadence even when the read fails.
+// untouched. Every attempt advances the login's clock, which sets when
+// the next one is due.
 func (q *quotaState) noteMuseProbe(accountID string, probed agent.UsageLimits, at time.Time) {
 	if q == nil {
 		return
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.museAt = at
+	q.noteLoginCheck(loginKey{harness: agent.UsageHarnessMuse}, &probed, at)
 	if check := agent.UsageAuthCheckAfterProbe(agent.UsageHarnessMuse, &probed, at); check != nil {
 		q.museAuth = check
 		q.museID = accountID
@@ -768,34 +764,4 @@ func (d *Daemon) quotaSuspendsClaiming(now time.Time) (bool, string) {
 	accounts := d.QuotaSnapshot()
 	served := quotaServedClaimLanesForSnapshot(accounts, d.opts.QuotaProbeBinaries, d.opts.ProviderRegistry)
 	return quotaExhaustionSuspendsClaiming(accounts, served, now)
-}
-
-// museProbeDue reports whether the muse login check may fire now.
-func (q *quotaState) museProbeDue(now time.Time) bool {
-	if q == nil {
-		return false
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return agent.UsageProbeAllowed(q.museAt, now, providercodex.RateLimitsProbeInterval)
-}
-
-// codexProbeDue reports whether the codex quota probe may fire now.
-func (q *quotaState) codexProbeDue(now time.Time) bool {
-	if q == nil {
-		return false
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return agent.UsageProbeAllowed(q.codexAt, now, providercodex.RateLimitsProbeInterval)
-}
-
-// claudeProbeDue reports whether the claude usage read may fire now.
-func (q *quotaState) claudeProbeDue(now time.Time) bool {
-	if q == nil {
-		return false
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return agent.UsageProbeAllowed(q.claudeAt, now, providercodex.RateLimitsProbeInterval)
 }

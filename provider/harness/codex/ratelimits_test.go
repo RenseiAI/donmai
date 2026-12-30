@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -336,6 +337,49 @@ func TestRateLimitsProbe_ReadAgainstFakeServer(t *testing.T) {
 	}
 }
 
+// TestRequestRateLimits_UsesTheTimeLeft: the read of a probe that owns its
+// app-server waits as long as the attempt has time left, and has a limit of
+// its own only when the attempt has none.
+func TestRequestRateLimits_UsesTheTimeLeft(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		attempt, answerAfter, wantAfter time.Duration
+		answered                        bool
+	}{
+		"slow answer in time":  {attempt: 10 * time.Second, answerAfter: 9 * time.Second, wantAfter: 9 * time.Second, answered: true},
+		"answer after the end": {attempt: 10 * time.Second, answerAfter: 11 * time.Second, wantAfter: 10 * time.Second},
+		"no deadline":          {answerAfter: 11 * time.Second, wantAfter: RateLimitsProbeTimeout},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fake := newFakeStdio()
+				client := NewClient(fake.clientWriter, fake.serverReader)
+				ctx, cancel := t.Context(), context.CancelFunc(func() {})
+				if tc.attempt > 0 {
+					ctx, cancel = context.WithTimeout(ctx, tc.attempt)
+				}
+				defer cancel()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					req := fake.readClientLine(t)
+					id, _ := req["id"].(float64)
+					time.Sleep(tc.answerAfter)
+					fake.writeServerLine(t, map[string]any{"jsonrpc": "2.0", "id": int(id), "result": map[string]any{}})
+				}()
+				start := time.Now()
+				_, err := requestRateLimits(ctx, client)
+				if (err == nil) != tc.answered || time.Since(start) != tc.wantAfter {
+					t.Errorf("read ended after %v with %v, want answered %v after %v", time.Since(start), err, tc.answered, tc.wantAfter)
+				}
+				<-done
+				client.Stop(nil)
+				fake.close()
+			})
+		})
+	}
+}
+
 func TestSubscribeRateLimits_PartialUpdateMerges(t *testing.T) {
 	t.Parallel()
 	fake := newFakeStdio()
@@ -591,5 +635,59 @@ func TestSubscribeRateLimits_PartialNotificationKeepsPlan(t *testing.T) {
 	got := wait()
 	if len(got.Windows) != 1 || got.Windows[0].Kind != agent.UsageWindowMonthly || got.Windows[0].UsedPercent != 85 {
 		t.Fatalf("windows = %+v, want the monthly window at 85", got.Windows)
+	}
+}
+
+// TestAUsedUpQuotaNamesItsReset: the turn that Codex refuses for the account's
+// quota carries the time from which the account can be used again.
+func TestAUsedUpQuotaNamesItsReset(t *testing.T) {
+	soon, later := time.Now().Add(time.Hour).Unix(), time.Now().Add(72*time.Hour).Unix()
+	window := func(used int, resetsAt int64) map[string]any {
+		return map[string]any{"usedPercent": used, "resetsAt": resetsAt}
+	}
+	for _, tc := range []struct {
+		name    string
+		updates []map[string]any
+		cause   string
+		reset   int64 // 0: none.
+	}{
+		{"one window", []map[string]any{{"primary": window(100, soon), "secondary": window(40, later)}}, usageLimitExceeded, soon},
+		{"both windows", []map[string]any{{"primary": window(100, soon), "secondary": window(100, later)}}, usageLimitExceeded, later},
+		{"windows in two updates", []map[string]any{{"secondary": window(100, later)}, {"primary": window(100, soon)}}, usageLimitExceeded, later},
+		{"no window reported", nil, usageLimitExceeded, 0},
+		{"no window used up", []map[string]any{{"primary": window(99, soon)}}, usageLimitExceeded, 0},
+		{"no reset time", []map[string]any{{"primary": window(100, soon), "secondary": map[string]any{"usedPercent": 100}}}, usageLimitExceeded, 0},
+		{"reset time in the past", []map[string]any{{"primary": window(100, time.Now().Add(-time.Hour).Unix())}}, usageLimitExceeded, 0},
+		{"a limit of one model", []map[string]any{{"limitId": "one-model", "primary": window(100, soon)}}, usageLimitExceeded, 0},
+		{"another cause", []map[string]any{{"primary": window(100, soon)}}, "serverOverloaded", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &mapperState{}
+			for _, update := range tc.updates {
+				params, _ := json.Marshal(map[string]any{"rateLimits": update})
+				mapNotification("account/rateLimits/updated", params, state, nil)
+			}
+			params, _ := json.Marshal(map[string]any{"turn": map[string]any{
+				"id": "t1", "status": "failed", "error": map[string]any{"message": "You've hit your usage limit.", "codexErrorInfo": tc.cause},
+			}})
+			events := mapNotification("turn/completed", params, state, nil)
+			result, ok := events[len(events)-1].(agent.ResultEvent)
+			if !ok {
+				t.Fatalf("events = %+v", events)
+			}
+			if tc.reset < 0 {
+				if result.Upstream != nil {
+					t.Fatalf("upstream = %+v, want none", result.Upstream)
+				}
+				return
+			}
+			want := agent.UpstreamError{HTTPStatus: 429, ProviderCode: usageLimitExceeded, ProviderMessage: "You've hit your usage limit."}
+			if tc.reset > 0 {
+				want.ResetAt = time.Unix(tc.reset, 0).UTC().Format(time.RFC3339)
+			}
+			if result.Upstream == nil || *result.Upstream != want {
+				t.Fatalf("upstream = %+v, want %+v", result.Upstream, want)
+			}
+		})
 	}
 }

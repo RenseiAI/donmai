@@ -8,10 +8,10 @@ import (
 // macOS is best effort: there is no core affinity on Apple Silicon, so no
 // OS primitive can pin a seat to a set of cores. The seat instead gets the
 // cooperative worker caps (WorkerCapEnv) composed with the installed service
-// process-priority mode: the service installer already demotes the daemon
-// and every child it spawns (background band via launchd ProcessType or
-// taskpolicy/nice), and the caps keep each tool's own fan-out at the seat
-// share.
+// process-priority mode: except in the interactive mode, launchd runs the
+// daemon and every child it spawns at a reduced priority (the background band
+// in the background mode, utility otherwise), and the caps keep each tool's own
+// fan-out at the seat share.
 //
 // The caps ride the seat as environment, so they cross the daemon -> worker
 // -> harness -> tool chain without any new IPC: every process in the seat

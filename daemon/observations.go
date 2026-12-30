@@ -67,7 +67,9 @@ func (d *Daemon) observationSlots() []quotaSlot {
 			LimitID: providercodex.CodexMainLimitID, Limits: q.codexPublishedLimits(), AuthCheck: copyAuthCheck(q.codexAuth),
 		})
 	}
-	if q.claude != nil && q.claude.Unavailable == nil {
+	// A host-scoped item would take the place of the account's own item until
+	// the account is known, so an unknown Claude account has none.
+	if q.claude != nil && q.claude.Unavailable == nil && q.claudeID != "" {
 		accounts = append(accounts, agent.UsageAccount{
 			ID: q.claudeID, Provider: agent.UsageHarnessClaude,
 			Limits: copyUsageLimits(q.claude), AuthCheck: copyAuthCheck(q.claudeAuth),
@@ -180,6 +182,9 @@ func subscriptionLoginItem(configHome string, account agent.UsageAccount, progra
 	if account.ID != "" && harness != agent.UsageHarnessMuse {
 		header.Identity = observation.IdentityAccount
 		header.ItemKey = observation.SubscriptionLoginItemKey(provider, account.ID, "")
+		if harness == agent.UsageHarnessClaude {
+			header.ItemKey = observation.StableSubscriptionLoginItemKey(provider, account.ID, "")
+		}
 	}
 	if check := account.AuthCheck; check != nil {
 		header.Readiness = observation.Readiness{State: observation.ReadinessReady, CheckedAt: check.CheckedAt}

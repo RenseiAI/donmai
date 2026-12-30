@@ -580,10 +580,12 @@ credentials, or opaque composing receipts are exposed.
 
 Both also carry an additive `processPriority` object (omitted by a daemon that
 predates it, and on an OS that cannot observe it): `mode` is what the running
-process observably has (`default` or `background`; `unknown` when the
-observation failed), `configuredMode` is the mode saved by the last explicit
+process observably has (`default`, `interactive` or `background`; `unknown`
+when the observation failed; on Linux `default` and `interactive` are the same
+priority, so the configured one of the two is reported), `configuredMode` is the mode saved by the last explicit
 `host install --process-priority`, and `warning` says so when the two disagree,
-for example after a reinstall that has not restarted the daemon. The
+for example after a reinstall that has not restarted the daemon, or when the
+daemon was started from a terminal, which does not use the saved mode. The
 observation is taken once at start, off the request path, and cached.
 
 Both also carry an additive `seatBudget` object (omitted by a daemon that

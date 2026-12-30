@@ -643,7 +643,7 @@ func TestReleaseShimIfLiveConsumesTerminalProofBeforePublishing(t *testing.T) {
 		_ = shim.Terminate(ctx)
 	})
 	adoption, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "controller-release-order",
+		Registry: registry, ControllerID: "controller-release-order", DialTimeout: readoptionGuard,
 	})
 	if err != nil || len(adoption.Adopted) != 1 {
 		t.Fatalf("Adopt = %+v, %v", adoption, err)

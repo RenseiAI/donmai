@@ -35,6 +35,10 @@ var (
 	// The outcome is final: never deliver the message again automatically
 	// (no wake, no retry with the same text); report it to its sender as
 	// delivery unknown.
+	//
+	// Provider.Resume returns it for a Spec.UserTurn that was sent and got no
+	// answer. There the caller may send the turn once more, if the text then
+	// says that it may be a repeat.
 	ErrDeliveryUnknown = errors.New("agent: the message was sent but its delivery is unknown; the agent may have run it")
 
 	// ErrNoProvider is returned when the runner cannot resolve a
@@ -85,6 +89,14 @@ var (
 	// lacks access). Wrapped alongside ErrSpawnFailed like
 	// ErrNotAuthenticated.
 	ErrModelNotEntitled = errors.New("agent: model not entitled for this account")
+
+	// ErrWorkspaceTrustNotRecorded classifies a spawn failure where the
+	// provider could not record that a headless or unattended session may
+	// work in its directory. The session is not started, because nobody
+	// could answer the CLI's trust question. It is retryable: the usual cause is a
+	// lock that other starting sessions keep busy. Wrapped alongside
+	// ErrSpawnFailed.
+	ErrWorkspaceTrustNotRecorded = errors.New("agent: workspace trust not recorded")
 
 	// ErrPolicyExtensionSlowStart classifies a spawn failure where a
 	// healthy policy extension started too slowly to complete its

@@ -57,7 +57,7 @@ func TestLocalSourceReplacementDrainsOldOperationBeforeClose(t *testing.T) {
 			return next, nil
 		}
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), localFixtureGuard)
 	defer cancel()
 	requested := LocalIntakeRequest{RepositoryID: 42, OwnerRepo: "example/project", IssueNumber: 19, IssueURL: "https://github.com/example/project/issues/19", Title: "Held source call", Body: "Implement the authored change."}
 	intake := make(chan error, 1)

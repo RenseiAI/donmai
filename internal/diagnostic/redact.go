@@ -25,7 +25,7 @@ var diagnosticRedactions = []diagnosticRedaction{
 		"${1}[REDACTED]",
 	},
 	{
-		regexp.MustCompile(`(?i)((?:api[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?|auth[_-]?tokens?|\bauth\b|client[_-]?secrets?|private[_-]?keys?|secrets?|tokens?|passwords?|passwds?|credentials?|cookies?|sessions?)["']?\s*[:=]\s*)` + diagnosticValuePattern),
+		regexp.MustCompile(`(?i)((?:api[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?|auth[_-]?tokens?|\bauth\b|client[_-]?secrets?|secret[_-]?(?:access[_-]?)?keys?|private[_-]?keys?|secrets?|tokens?|passwords?|passwds?|credentials?|cookies?|sessions?)["']?\s*[:=]\s*)` + diagnosticValuePattern),
 		"${1}[REDACTED]",
 	},
 	{
@@ -36,14 +36,7 @@ var diagnosticRedactions = []diagnosticRedaction{
 		regexp.MustCompile(`(://)[^/\s:@'"]+(@)`),
 		"${1}[REDACTED]${2}",
 	},
-	{
-		regexp.MustCompile(`\b(?:sk|pk|gh[oprsu]|xox[baprs])[-_][A-Za-z0-9](?:[A-Za-z0-9-]{8,})[A-Za-z0-9]\b`),
-		"[REDACTED]",
-	},
-	{
-		regexp.MustCompile(`\bdmk_[0-9a-f]{16,}\b`),
-		"[REDACTED]",
-	},
+	{maskedToken, "[REDACTED]"},
 }
 
 // Redact masks secret-shaped values before diagnostics are truncated or logged.

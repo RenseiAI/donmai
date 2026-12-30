@@ -240,18 +240,20 @@ type SeatBudgetStatus struct {
 
 // DaemonProcessPriorityStatus is the daemon's self-observed process-priority
 // state. It is additive and secret-free so status/doctor readers can show
-// whether the running daemon is demoted, and whether that matches what was
+// which priority the running daemon has, and whether that matches what was
 // installed.
 type DaemonProcessPriorityStatus struct {
 	// Mode is the effective mode, derived from what the running process
 	// observably has rather than from what was configured: "default",
-	// "background", or "unknown" when the observation failed (see Warning).
+	// "interactive", "background", or "unknown" when the observation failed (see
+	// Warning). On Linux default and interactive are the same priority; the
+	// daemon reports the configured one of the two, or "default".
 	Mode string `json:"mode"`
 	// ConfiguredMode is the mode saved by the last explicit install. Empty when
 	// none was saved.
 	ConfiguredMode string `json:"configuredMode,omitempty"`
-	// Evidence is the raw observation behind Mode, for example "ps PRI=4" on
-	// macOS or "SCHED_IDLE, nice 19" on Linux.
+	// Evidence is the raw observation behind Mode, for example "ps PRI=4 (12 of
+	// 12 threads)" on macOS or "SCHED_IDLE, nice 19" on Linux.
 	Evidence string `json:"evidence,omitempty"`
 	// Warning is a bounded note: the observation failed, or ConfiguredMode and
 	// Mode disagree (for example the service was reinstalled but not restarted).
@@ -353,6 +355,23 @@ type DaemonSessionShimStatus struct {
 	// to the process log — which is on the host whose durable sessions are
 	// already gone.
 	DurabilityRefusal *DaemonSessionShimDurabilityRefusal `json:"durabilityRefusal,omitempty"`
+	// SetupFailure is the last error of a session setup that failed for every
+	// session. It stays while the setup is tried again and is empty once one
+	// succeeded.
+	SetupFailure string `json:"setupFailure,omitempty"`
+	// Ended lists the sessions this host ended while they waited to be
+	// reconnected, newest first, each with the reason.
+	Ended []DaemonSessionShimEnded `json:"ended,omitempty"`
+}
+
+// DaemonSessionShimEnded is one session a host ended while it waited to be
+// reconnected.
+type DaemonSessionShimEnded struct {
+	OrgID     string `json:"orgId"`
+	SessionID string `json:"sessionId"`
+	// Reason is a sentence for the person whose session it was.
+	Reason  string `json:"reason"`
+	EndedAt string `json:"endedAt"`
 }
 
 // DaemonSessionShimDurabilityRefusal is the retained, non-secret reason a boot
@@ -524,6 +543,9 @@ const (
 	DaemonRestartCauseValidatePreparedAuthorizationAfterPersistence    = "validate_prepared_authorization_after_persistence"
 	DaemonRestartCauseRegistryCoverage                                 = "registry_coverage"
 	DaemonRestartCauseMintPreparationIdentity                          = "mint_preparation_identity"
+	// DaemonRestartCauseDaemonStopping: a stop has begun, which is final. The
+	// refusal comes at once, not when the stop has ended.
+	DaemonRestartCauseDaemonStopping = "daemon_stopping"
 )
 
 // DaemonRestartPreflightRefusalError preserves the typed refusal for callers

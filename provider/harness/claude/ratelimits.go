@@ -36,11 +36,10 @@ const (
 )
 
 // UsageProbeTimeout bounds one claude usage read: the short-lived CLI
-// session it spawns must never outlive the daemon probe tick that
-// started it. It stays below the shared 20s probe-attempt ceiling so
-// a stuck child cannot hold the quota loop past its per-harness
-// budget.
-const UsageProbeTimeout = 15 * time.Second
+// session it spawns must never outlive the daemon check that started it,
+// so it stays below the daemon's per-check limit. Nearly all of it is for
+// the CLI to start, which takes far longer on a busy machine.
+const UsageProbeTimeout = 30 * time.Second
 
 // claudeWindowMeta is the fixed metadata for one account-wide window.
 type claudeWindowMeta struct {

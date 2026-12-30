@@ -24,9 +24,44 @@ import (
 
 // relayRestartFixtureWindow is the drain window every fixture in this file
 // composes with. At 1.2s it buys a 300ms per-wait ceiling (a quarter of the
-// window) and a 2.4s pass budget, which is what makes the dial counts below
-// exact arithmetic rather than a race with the clock.
+// window) and a 2.4s pass budget. It is spent on relayRestartClock, which is
+// what makes the dial counts below exact arithmetic rather than a race with a
+// busy machine.
 const relayRestartFixtureWindow = 1200 * time.Millisecond
+
+// relayRestartClock is the time these fixtures spend their drain windows on. It
+// moves only when the pass waits, by exactly the wait the pass asked for, so how
+// long a dial really took cannot use up a window.
+type relayRestartClock struct {
+	mu  sync.Mutex
+	at  time.Time
+	sum time.Duration
+}
+
+func newRelayRestartClock() *relayRestartClock {
+	return &relayRestartClock{at: time.Unix(1_700_000_000, 0)}
+}
+
+func (c *relayRestartClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.at
+}
+
+func (c *relayRestartClock) wait(ctx context.Context, delay time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.at = c.at.Add(delay)
+	c.sum += delay
+	return ctx.Err()
+}
+
+// waited is how long the pass has waited altogether.
+func (c *relayRestartClock) waited() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sum
+}
 
 // drainingRelay is a fake relay in its planned-restart drain: it answers every
 // attach dial with 503 + Retry-After until the replacement is up. It is a real
@@ -96,6 +131,9 @@ func (r *drainingRelay) dialCount() int {
 // dials the draining relay each time it is asked.
 type restartingAdoption struct {
 	relay *drainingRelay
+	// clock is the time the pass waits on and every refusal interval below is
+	// measured on. newRestartRedialDaemon installs it.
+	clock *relayRestartClock
 	// refuseEachLineageFor, when positive, makes the relay refuse every lineage
 	// for that long from its FIRST dial and admit it after — a relay that flaps
 	// rather than one that drains once. It is an interval and not a dial count
@@ -135,7 +173,7 @@ func (a *restartingAdoption) adopt(_ context.Context, evidence SessionShimAdopti
 		first, seen := a.perShim[evidence.Identity]
 		outage := a.refuseEachLineageFor
 		if !seen {
-			first = time.Now()
+			first = a.clock.now()
 			a.perShim[evidence.Identity] = first
 			if len(a.perShim) == 1 && a.refuseFirstLineageFor > 0 {
 				a.firstLineage = evidence.Identity
@@ -145,7 +183,7 @@ func (a *restartingAdoption) adopt(_ context.Context, evidence SessionShimAdopti
 			outage = a.refuseFirstLineageFor
 		}
 		path = "/admit"
-		if time.Since(first) < outage {
+		if a.clock.now().Sub(first) < outage {
 			path = "/refuse"
 		}
 	}
@@ -179,10 +217,9 @@ func newRestartRedialDaemon(
 			OrgID:           orgID,
 			PrepareAdoption: adoption.prepare,
 			OnAdoption:      adoption.adopt,
-			// A 1.5s window against the relay fixtures' 1s announced floor buys
-			// two waits — one full floor, then the remainder of the window — so
-			// every dial count below is exact arithmetic rather than a race with
-			// the clock. The ladder comes from the re-adoption policy; the
+			// The relay fixtures announce a 1s floor, which the per-wait ceiling
+			// cuts to 300ms, so this window buys exactly four waits. The ladder
+			// comes from the re-adoption policy; the
 			// window is its own knob, because how long a relay restart takes is
 			// not a fact about this daemon's re-adoption appetite.
 			StartupRelayDrainWindow: relayRestartFixtureWindow,
@@ -199,6 +236,10 @@ func newRestartRedialDaemon(
 			},
 		},
 	})
+	adoption.clock = newRelayRestartClock()
+	d.shims.mu.Lock()
+	d.shims.relayDrainClock = &sessionShimRelayDrainClock{now: adoption.clock.now, wait: adoption.clock.wait}
+	d.shims.mu.Unlock()
 	t.Cleanup(d.ReleaseAdoptedSessionShims)
 	return d
 }
@@ -289,8 +330,8 @@ func TestStartupCompositionQuarantinesOnlyAfterTheRedialBudget(t *testing.T) {
 		t.Fatalf("one lineage's refusal failed the whole composition: %v", err)
 	}
 
-	// The refusal that opens the window, plus every re-dial the 1.5s window
-	// pays for at the 375ms per-wait ceiling.
+	// The refusal that opens the window, plus every re-dial the 1.2s window
+	// pays for at the 300ms per-wait ceiling.
 	if _, dials := adoption.snapshot(); dials != 5 {
 		t.Fatalf("durable adoption dials = %d, want 5 — the first, plus the four the pass's window paid for", dials)
 	}
@@ -622,6 +663,27 @@ func TestTheShippedDefaultOutlastsARelayRestart(t *testing.T) {
 	}
 }
 
+// TestTheRelayDrainClockIsRealTimeByDefault pins the clock every test above
+// replaces: without the seam a wait takes at least as long as it was asked for,
+// and ends with its context.
+func TestTheRelayDrainClockIsRealTimeByDefault(t *testing.T) {
+	t.Parallel()
+	clock := New(Options{SkipRegistration: true}).sessionShimRelayDrainClock()
+	const delay = 20 * time.Millisecond
+	started, before := time.Now(), clock.now()
+	if err := clock.wait(context.Background(), delay); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	if took, read := time.Since(started), clock.now().Sub(before); took < delay || read < delay {
+		t.Fatalf("a %s wait took %s and moved the clock by %s", delay, took, read)
+	}
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := clock.wait(ended, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("wait on an ended context = %v, want %v", err, context.Canceled)
+	}
+}
+
 // TestRelayDrainDelayHonoursTheRelaysFloor pins the schedule exactly, rather
 // than inferring it from a clock: the relay's own floor is a MINIMUM the local
 // backoff cannot undercut, the local schedule still doubles when the relay
@@ -702,13 +764,7 @@ func TestRelayDrainDelayHonoursTheRelaysFloor(t *testing.T) {
 // the same instant lands inside the refusal and fails, while one spaced by the
 // announced floor lands after it and is admitted.
 func TestAFlappingRelayCannotSpendOneWindowPerLineage(t *testing.T) {
-	// The pass below deliberately spends seconds, so the launching fixture's
-	// two-second orphan deadline would reap the shims it is composing — they
-	// would be tombstoned rather than adopted, and this test would be measuring
-	// the fixture instead of the budget.
-	f := newShimSpawnFixture(t, func(cfg *SessionShimConfig) {
-		cfg.Orphan.Deadline = 5 * time.Minute
-	})
+	f := newShimSpawnFixture(t)
 	const orgID = "org-flapping-relay"
 	specs := make([]SessionSpec, 0, 8)
 	for i := range 8 {
@@ -729,11 +785,10 @@ func TestAFlappingRelayCannotSpendOneWindowPerLineage(t *testing.T) {
 	}
 	replacement := newRestartRedialDaemon(t, f.registry, orgID, adoption, &batches, &batchMu)
 
-	started := time.Now()
 	if err := replacement.adoptSessionShims(context.Background()); err != nil {
 		t.Fatalf("a flapping relay failed the whole composition: %v", err)
 	}
-	elapsed := time.Since(started)
+	elapsed := adoption.clock.waited()
 
 	bound := replacement.sessionShimRelayDrainBound()
 	adopted := 0
@@ -751,7 +806,7 @@ func TestAFlappingRelayCannotSpendOneWindowPerLineage(t *testing.T) {
 	// floor-spaced dial per lineage once it is spent. An unbounded pass would
 	// spend one whole window per lineage — eight of them.
 	worstCase := bound.passTotal + time.Duration(len(specs))*bound.ceiling
-	if elapsed > worstCase+2*time.Second {
+	if elapsed > worstCase {
 		t.Fatalf("the composition blocked for %s against a %s budget and a %s per-wait ceiling "+
 			"(worst case %s) — the pass-total budget did not hold",
 			elapsed, bound.passTotal, bound.ceiling, worstCase)
@@ -760,6 +815,38 @@ func TestAFlappingRelayCannotSpendOneWindowPerLineage(t *testing.T) {
 		t.Fatalf("the composition blocked for %s, which is one whole %s window per lineage — "+
 			"a flapping relay bought a fresh window each time", elapsed, bound.window)
 	}
+}
+
+// TestAnAdmittedDialDoesNotRefundThePassBudget pins the ceiling itself, which
+// the composition above cannot see: a lineage that meets a spent budget still
+// waits one floor-spaced dial, so the pass blocks for as long either way.
+func TestAnAdmittedDialDoesNotRefundThePassBudget(t *testing.T) {
+	t.Parallel()
+	bound := sessionShimRelayDrainBound{
+		base: 100 * time.Millisecond, ceiling: 300 * time.Millisecond,
+		window: 1200 * time.Millisecond, passTotal: 2400 * time.Millisecond,
+	}
+	var (
+		barrier sessionShimRelayDrainBarrier
+		waited  time.Duration
+	)
+	now := time.Unix(1_700_000_000, 0)
+	for range 100 {
+		wait, stop := barrier.reserve(time.Second, bound, now)
+		if stop == sessionShimDrainPassBudgetSpent {
+			if waited != bound.passTotal {
+				t.Fatalf("the pass stopped waiting after %s, want its whole %s budget", waited, bound.passTotal)
+			}
+			return
+		}
+		if stop != sessionShimDrainLive {
+			t.Fatalf("stop = %v after %s, want waiting until the pass budget is spent", stop, waited)
+		}
+		waited += wait
+		now = now.Add(wait)
+		barrier.admitted()
+	}
+	t.Fatalf("a relay that admits every other dial was waited on for %s and counting, against a %s budget", waited, bound.passTotal)
 }
 
 // TestAdoptionHooksDocumentTheWrappingContract is a doc-line control for the

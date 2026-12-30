@@ -262,13 +262,13 @@ func newWakeFixture(t *testing.T, harness string) *wakeFixture {
 	})
 
 	adoption, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "wake-controller",
+		Registry: registry, ControllerID: "wake-controller", DialTimeout: readoptionGuard,
 	})
 	if err != nil {
 		t.Fatalf("adopt: %v", err)
 	}
 	if len(adoption.Adopted) != 1 {
-		t.Fatalf("adopted %d shims, want 1", len(adoption.Adopted))
+		t.Fatalf("adopted %d shims, want 1; quarantined %+v", len(adoption.Adopted), adoption.Quarantined)
 	}
 	ctrl := adoption.Adopted[0]
 	t.Cleanup(adoption.Close)
@@ -299,7 +299,7 @@ func newWakeFixture(t *testing.T, harness string) *wakeFixture {
 	// acknowledgement. The frozen fixture never reads, so it announces its
 	// completed setup on the output side instead.
 	if harness == wakeFixtureFrozenHarness {
-		if !awaitWakeMarker(output, wakeFixtureFrozenReady, 10*time.Second) {
+		if !awaitWakeMarker(output, wakeFixtureFrozenReady, readoptionGuard) {
 			t.Fatal("frozen fixture never announced its completed terminal setup")
 		}
 	} else {
@@ -311,7 +311,7 @@ func newWakeFixture(t *testing.T, harness string) *wakeFixture {
 		// (`...0a`), in raw mode as the lone carriage return the test
 		// wrote (`...0d`). Either proves the mode setup completed and
 		// the read loop is answering.
-		if got, ok := awaitWakeLine(output, 10*time.Second); !ok || (got != hex.EncodeToString([]byte(wakeFixtureReadyProbe+"\n")) && got != hex.EncodeToString([]byte(wakeFixtureReadyProbe+"\r"))) {
+		if got, ok := awaitWakeLine(output, readoptionGuard); !ok || (got != hex.EncodeToString([]byte(wakeFixtureReadyProbe+"\n")) && got != hex.EncodeToString([]byte(wakeFixtureReadyProbe+"\r"))) {
 			t.Fatalf("fixture raw-mode readiness acknowledgement=%q (ok=%v), want %q or %q", got, ok, hex.EncodeToString([]byte(wakeFixtureReadyProbe+"\n")), hex.EncodeToString([]byte(wakeFixtureReadyProbe+"\r")))
 		}
 	}
@@ -409,7 +409,8 @@ func (f *wakeFixture) primeWakeLedger(t *testing.T) {
 // alone preserves the post-Exit final-screen service and is not this fault.
 func (f *wakeFixture) closeShimHost(t *testing.T) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Every step below waits for its own signal; the limit only ends a hang.
+	ctx, cancel := context.WithTimeout(context.Background(), readoptionGuard)
 	defer cancel()
 	if err := f.shim.Terminate(ctx); err != nil {
 		t.Fatalf("terminate shim: %v", err)
@@ -607,6 +608,7 @@ func TestResolveWakeControllerUnknownSession(t *testing.T) {
 // therefore observable — which is the only reason rung 2's distinguishing
 // mechanism can be pinned at all.
 func TestSessionWakeVerbsDeliverTheirOwnByteSequence(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		op      string
@@ -654,6 +656,7 @@ func TestSessionWakeVerbsDeliverTheirOwnByteSequence(t *testing.T) {
 // half-typed line. Both rungs therefore clear the line editor first; this
 // plants a real draft as ordinary input and proves it is never read back.
 func TestSessionWakeVerbsNeverSubmitAnUnsentDraft(t *testing.T) {
+	t.Parallel()
 	for _, op := range []string{"session.wake", "session.restart-harness"} {
 		t.Run(op, func(t *testing.T) {
 			f := newWakeFixture(t, wakeFixtureHarness)
@@ -694,6 +697,7 @@ func TestSessionWakeVerbsNeverSubmitAnUnsentDraft(t *testing.T) {
 // why the control-plane predicate keys on output progress and why this handler
 // returning nil is a receipt for delivery and nothing more.
 func TestSessionWakeVerbsDeliverToAFrozenHarnessWithoutRecovery(t *testing.T) {
+	t.Parallel()
 	for _, op := range []string{"session.wake", "session.restart-harness"} {
 		t.Run(op, func(t *testing.T) {
 			f := newWakeFixture(t, wakeFixtureFrozenHarness)
@@ -727,6 +731,7 @@ func TestSessionWakeVerbsDeliverToAFrozenHarnessWithoutRecovery(t *testing.T) {
 // first contact is the escalation the ladder exists to prevent. The ordering
 // is therefore enforced where the write happens, not only where it is decided.
 func TestSessionRestartHarnessRefusesBeforeAWake(t *testing.T) {
+	t.Parallel()
 	f := newWakeFixture(t, wakeFixtureRawHarness)
 	m := wakeMutation(t, "session.restart-harness", "m-1", sessionWakeParams{
 		SessionID: f.id.SessionID, OrgID: f.id.OrgID,
@@ -768,6 +773,7 @@ func TestSessionRestartHarnessRefusesBeforeAWake(t *testing.T) {
 // one lands on a seat that may by then have recovered and started a real turn.
 // A redelivery must therefore be a successful no-op, not a second write.
 func TestSessionWakeVerbsAreIdempotentUnderRedelivery(t *testing.T) {
+	t.Parallel()
 	f := newWakeFixture(t, wakeFixtureRawHarness)
 
 	wake := wakeMutation(t, "session.wake", "m-wake", sessionWakeParams{
@@ -900,6 +906,7 @@ func TestWakeFixtureCanonicalModeConsumesCtrlU(t *testing.T) {
 }
 
 func TestWakeFixtureReadinessHandshakePrecedesControlBytes(t *testing.T) {
+	t.Parallel()
 	f := newWakeFixture(t, wakeFixtureTransitionHarness)
 	m := wakeMutation(t, "session.wake", "m-transition", sessionWakeParams{
 		SessionID: f.id.SessionID, OrgID: f.id.OrgID,
@@ -980,6 +987,7 @@ func TestOrderingGuardRefusesAnEntryThatWasNeverWoken(t *testing.T) {
 // identity worth keeping, and the whole point of putting these rungs BELOW the
 // stop rail is that they are recoverable attempts, not terminations.
 func TestSessionWakeVerbsRetainTheShim(t *testing.T) {
+	t.Parallel()
 	for _, op := range []string{"session.wake", "session.restart-harness"} {
 		t.Run(op, func(t *testing.T) {
 			f := newWakeFixture(t, wakeFixtureHarness)

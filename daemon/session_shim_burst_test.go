@@ -91,6 +91,7 @@ func newReadoptedBurstFixtureWithDropBound(
 	// anything, exactly as a service-manager restart does.
 	first, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{
 		Registry: registry, ControllerID: "first-controller", RequireFullHostFrames: true,
+		DialTimeout: readoptionGuard,
 	})
 	if err != nil || len(first.Adopted) != 1 {
 		t.Fatalf("first adoption = %+v err=%v", first, err)
@@ -307,6 +308,7 @@ func TestStartupReadoptedSessionDrainsAheadOfItsDurableCursor(t *testing.T) {
 // through the same seam, so the test does not wait out the production ten
 // minutes.
 func TestBacklogBudgetOverrunFailsClosedHonestly(t *testing.T) {
+	t.Parallel()
 	var holding atomic.Bool
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -502,6 +504,7 @@ func TestConsumerDropReleasesShimOwnershipInsteadOfStrandingIt(t *testing.T) {
 // first assertion: the session is gone from the adopted set and sitting in
 // quarantine.
 func TestSlowDurableConsumerKeepsItsCarrierAndIsPublishedDegraded(t *testing.T) {
+	t.Parallel()
 	var holding atomic.Bool
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -610,6 +613,7 @@ func TestSlowDurableConsumerKeepsItsCarrierAndIsPublishedDegraded(t *testing.T) 
 // twice over: the reason becomes `socket_unreachable` and the detail becomes the
 // plain controller-lost one, because no re-adoption was ever attempted.
 func TestDropBoundReadoptsAndNeverPublishesSocketUnreachable(t *testing.T) {
+	t.Parallel()
 	var holding atomic.Bool
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -644,6 +648,19 @@ func TestDropBoundReadoptsAndNeverPublishesSocketUnreachable(t *testing.T) {
 			}
 		}
 	}()
+
+	entry, err := daemon.adoptedShimEntry(id.OrgID, id.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entry.controller.Done():
+	case <-time.After(60 * time.Second):
+		t.Fatal("the stalled consumer never cost the session its controller")
+	}
+	if holding.Load() && reportedBound(t, daemon, id) {
+		t.Fatal("the dropped controller is still reported as a bound carrier while its consumer is stalled")
+	}
 
 	waitFor(t, 180*time.Second, "the drop bound to run the re-adoption path out", func() bool {
 		return len(daemon.QuarantinedSessions()) == 1

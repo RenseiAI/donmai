@@ -361,10 +361,7 @@ func TestRebindTreatsAnUnreadableRegistryRecordAsLive(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "re-adoption") {
 		t.Fatalf("RebindAdoptedSessionShim = %s, %v, want the adoption pass to report what it found for the corrupted identity", result, err)
 	}
-	f.daemon.shims.mu.RLock()
-	rebinding := f.daemon.shims.adopted[f.id].rebinding
-	f.daemon.shims.mu.RUnlock()
-	if rebinding {
+	if runningRecovery(f.daemon, f.id) != nil {
 		t.Fatal("the rebind left the in-flight claim held after its adoption attempt failed")
 	}
 	if adoptions, _ := f.snapshot(); adoptions != 0 {

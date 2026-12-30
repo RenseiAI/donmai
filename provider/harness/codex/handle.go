@@ -387,8 +387,16 @@ func (h *Handle) start(ctx context.Context, plan SpawnPlan, resumeThreadID strin
 	turnParams := plan.TurnStart
 	turnParams["threadId"] = h.SessionID()
 	h.state.launchParams = summarizeLaunchParams(threadMethod, threadParams, turnParams)
-	if _, err := h.client.RequestWithRetry(ctx, "turn/start", turnParams, h.rpcTimeout); err != nil {
-		return annotateLaunchRPCError("turn/start", threadParams, turnParams, err)
+	request := h.client.RequestWithRetry
+	if h.spec.UserTurn != nil {
+		request = h.client.requestRetryingAnswers
+	}
+	if _, err := request(ctx, "turn/start", turnParams, h.rpcTimeout); err != nil {
+		annotated := annotateLaunchRPCError("turn/start", threadParams, turnParams, err)
+		if h.spec.UserTurn != nil && !isAnswer(err) {
+			return fmt.Errorf("%w: %w", agent.ErrDeliveryUnknown, annotated)
+		}
+		return annotated
 	}
 
 	// Context-notice tail: the thread's rollout file carries the token_count

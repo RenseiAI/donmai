@@ -9,6 +9,7 @@ package agent
 // never data. Adding a code or a key here changes the wire contract.
 var wireNoticeKeys = map[string][]string{
 	MessageDeliveryNoticeCode: {"outcome", "reason", "deliveryId", "denial", "channel"},
+	UserTurnNoticeCode:        {"kind", "deliveryId", "textSha256", "outcome", "mayRepeat", "messageTurn"},
 }
 
 // WireNoticeKeys returns a copy of the closed list: each notice code an

@@ -121,6 +121,7 @@ func TestShimLaunchProcessAliveReapsAnExitedChild(t *testing.T) {
 // errno: a refusal whose child turns out to be reaped is a SUCCESS, and a
 // refusal whose child is still running is still a failure.
 func TestShimLaunchProcessStopAndReapClassifiesARefusedSignal(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		// killDuringSignal reproduces the race: the real group dies while the
@@ -220,6 +221,7 @@ func TestShimLaunchProcessStopAndReapRefusesAnUnpinnedUnprobeableLaunch(t *testi
 // reaped, the stop returns only once the whole group is gone, and a second stop
 // of an already-gone process is not an error.
 func TestShimLaunchProcessStopAndReapEndsTheGroup(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		// script runs as /bin/sh -c script sh <ready>; it creates <ready> once

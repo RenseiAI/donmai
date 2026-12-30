@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -299,7 +300,7 @@ func (f *successorFixture) exchanging() bool {
 		}
 	}
 	for _, d := range f.daemons {
-		if d.shims.holdExchanges.Load() > 0 || d.shims.adoptingHeld.Load() {
+		if d.shims.holdExchanges.Load() > 0 || d.shims.adoptingHeld.Load() || d.shims.readinessAttempts.Load() > 0 {
 			return true
 		}
 	}
@@ -341,8 +342,14 @@ func (f *successorFixture) drive(stop <-chan struct{}) <-chan struct{} {
 				if f.exchanging() {
 					continue
 				}
-				before := f.clock.Pending()
-				if f.clock.Advance(f.nextStep()) > 0 {
+				before, step := f.clock.Pending(), f.nextStep()
+				// An exchange may have started since, and a step that ends at
+				// the deadline it armed would expire it before it reached the
+				// wire. It counts itself first, so look again.
+				if f.exchanging() {
+					continue
+				}
+				if f.clock.Advance(step) > 0 {
 					// A timer just fired: the goroutine it woke (a renewal,
 					// a retry) acts before simulated time moves on.
 					f.settle(before)
@@ -451,9 +458,14 @@ func pendingCount(d *Daemon) int {
 func (f *successorFixture) assertServingAdopted(d *Daemon, live []int) {
 	t := f.t
 	t.Helper()
-	if got := adoptedCount(d); got != len(live) {
-		t.Fatalf("adopted sessions = %d, want %d", got, len(live))
-	}
+	// A session whose shim was slow to answer follows after the start.
+	waitForSuccessor(t, fmt.Sprintf("%d adopted sessions", len(live)), func() bool {
+		return adoptedCount(d) == len(live) && pendingCount(d) == 0 &&
+			!slices.ContainsFunc(live, func(i int) bool {
+				_, ok := d.sessionDetails.Get(f.ids[i].SessionID)
+				return !ok
+			})
+	})
 	if got := d.claimGateOccupancy(); got != len(live) {
 		t.Fatalf("capacity occupancy = %d, want %d (a held session must not be charged twice)", got, len(live))
 	}
@@ -692,7 +704,7 @@ func newRetryPolicyDaemon(t *testing.T, clock *fakeclock.Clock, resolve func() (
 	}})
 	d.shims.setSessionShimClock(clock.Now, clock.After)
 	d.shims.readinessJitter = func(delay time.Duration) time.Duration { return delay }
-	h := newSessionShimSuccessorHold(d, nil)
+	h := newSessionShimSuccessorHold(d, nil, d.sessionShimConfig())
 	close(h.done)
 	d.shims.mu.Lock()
 	d.shims.pendingHolds[sessionshim.Identity{OrgID: successorOrg, SessionID: "held"}] = sessionShimPendingHold{
@@ -870,6 +882,9 @@ func TestStartupReadinessRetryPolicy(t *testing.T) {
 				}
 			}
 			d, h := newRetryPolicyDaemon(t, e.clock, resolve)
+			if !tc.hangs {
+				f.daemons = append(f.daemons, d)
+			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			stop := make(chan struct{})

@@ -287,9 +287,11 @@ func TestConsumedAdoptedCandidateRecoveryCompletesPublicationAndActivationWithou
 		},
 	}})
 	enableHostedFullHostFramesForTest(t, consuming, id.OrgID)
-	if err := consuming.adoptSessionShims(context.Background()); err == nil ||
-		!strings.Contains(err.Error(), "simulated controller loss") {
-		t.Fatalf("consuming adoption = %v, want post-consume activation loss", err)
+	if err := consuming.adoptSessionShims(context.Background()); err != nil {
+		t.Fatalf("consuming adoption = %v, want the activation loss kept to its session", err)
+	}
+	if entry, err := consuming.adoptedShimEntry(id.OrgID, id.SessionID); err != nil || entry.carrierHeld() || entry.carrierActivationResolved {
+		t.Fatalf("session after its activation was lost = %+v (%v), want adopted without a carrier", entry, err)
 	}
 	if staged.Seq == 0 || staged.RequestID == 0 || len(staged.FrameBytes) == 0 {
 		t.Fatalf("original staged Snapshot = %+v", staged)
@@ -379,7 +381,8 @@ func TestConsumedAdoptedCandidateRecoveryCompletesPublicationAndActivationWithou
 	if mismatchErr == nil || !strings.Contains(mismatchErr.Error(), "PTY epoch") {
 		t.Fatalf("cross-PTY recovery = %v, want pre-Welcome PTY epoch refusal", mismatchErr)
 	}
-	if mismatchPrepareCalls != 1 || mismatchAdoptionCalls != 0 || mismatchBatchCalls != 0 ||
+	// A startup pass asks once more before it gives a session up.
+	if mismatchPrepareCalls != 2 || mismatchAdoptionCalls != 0 || mismatchBatchCalls != 0 ||
 		mismatchActivationCalls != 0 || mismatchDurableFrames != 0 {
 		t.Fatalf("cross-PTY recovery crossed prepare: prepare/adoption/batch/activation/frames = %d/%d/%d/%d/%d",
 			mismatchPrepareCalls, mismatchAdoptionCalls, mismatchBatchCalls, mismatchActivationCalls, mismatchDurableFrames)
@@ -531,7 +534,7 @@ func TestConsumedRecoveryHeartbeatReleasesBlockedV3ProgressAfterCarrierActive(t 
 		t.Fatal(err)
 	}
 	first, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "consuming-controller", RequireFullHostFrames: true,
+		Registry: registry, ControllerID: "consuming-controller", DialTimeout: readoptionGuard, RequireFullHostFrames: true,
 	})
 	if err != nil || len(first.Adopted) != 1 {
 		t.Fatalf("first adoption = %+v err=%v", first, err)
@@ -880,17 +883,17 @@ const envDaemonShimHelperNeverPublishMS = "DONMAI_TEST_SHIM_HELPER_NEVER_PUBLISH
 
 // envDaemonShimHelperPrepMode is a TEST-ONLY seam that scripts workspace-prep
 // sidecar updates before sessionshim.StartFromEnv in the real helper process:
-//   - "slow_clone": emits real progress chunks every 40ms for PREP_DURATION_MS
-//     (outliving liveBound), then calls Complete() and starts the shim.
+//   - "slow_clone": reports one real progress chunk each time the test releases
+//     the next step through PREP_GATE_DIR, then completes and starts the shim.
 //   - "hung_clone": emits Begin("clone") once and then blocks silently with zero
 //     further progress until killed.
-//   - "post_prep_hang": emits Begin + progress + Complete(), then hangs forever
-//     without publishing a discovery record.
+//   - "post_prep_hang": as slow_clone, but hangs after completing instead of
+//     publishing a discovery record.
 //   - "die_mid_prep": emits Begin("clone"), writes an error line to stderr, and
 //     exits non-zero immediately.
 const (
-	envDaemonShimHelperPrepMode       = "DONMAI_TEST_SHIM_HELPER_PREP_MODE"
-	envDaemonShimHelperPrepDurationMS = "DONMAI_TEST_SHIM_HELPER_PREP_DURATION_MS"
+	envDaemonShimHelperPrepMode    = "DONMAI_TEST_SHIM_HELPER_PREP_MODE"
+	envDaemonShimHelperPrepGateDir = "DONMAI_TEST_SHIM_HELPER_PREP_GATE_DIR"
 )
 
 // Linux installs a failure-only numeric snapshot; other platforms do nothing.
@@ -1139,10 +1142,14 @@ func enableHostedFullHostFramesForTest(t *testing.T, d *Daemon, scopes ...string
 
 // newShimSpawnFixture builds the shared launch fixture. The variadic mutators
 // run over the launching daemon's session-shim config before it is built, which
-// is how a test whose adoption pass deliberately spends seconds keeps its shims
-// alive long enough to be adopted: the default orphan deadline here is two
-// seconds, and a shim reaped before the pass reaches it is tombstoned rather
-// than adopted or quarantined.
+// is how a test about a shim reaping itself asks for a short orphan deadline.
+//
+// The default deadline here outlasts any run. A released shim starts it at once,
+// and a test that launches several sessions in turn, or stands a second daemon
+// up over them, spends seconds on a busy machine before it adopts them; a shim
+// reaped by then is tombstoned rather than adopted or quarantined. Production
+// has fifteen minutes and a successor hold for the same step. No shim is left
+// behind for that long: the fixture ends the ones it launched.
 //
 // The fixture's daemon runs under hermeticShimScope: on Linux every shim
 // launch wraps in a scope (budget or not), so without it a systemd host would
@@ -1172,7 +1179,7 @@ func newShimSpawnFixture(t *testing.T, mutators ...func(*SessionShimConfig)) *sh
 			return nil
 		},
 		Orphan: sessionshim.OrphanPolicy{
-			Deadline:          2 * time.Second,
+			Deadline:          5 * time.Minute,
 			TerminationGrace:  500 * time.Millisecond,
 			PropagationMargin: 0,
 		},
@@ -1199,8 +1206,16 @@ func newShimSpawnFixture(t *testing.T, mutators ...func(*SessionShimConfig)) *sh
 			"GOMAXPROCS": "2",
 		},
 	})
-	d.spawner.opts.ShimSpawn = d.launchSessionShim
+	launched := &launchedShims{registry: shimCfg.RegistryDir}
+	d.spawner.opts.ShimSpawn = func(spec SessionSpec, project ProjectConfig, env []string) (*SessionHandle, error) {
+		handle, err := d.launchSessionShim(spec, project, env)
+		launched.note(sessionshim.Identity{OrgID: d.sessionShimConfig().orgIDForSession(spec), SessionID: spec.SessionID})
+		return handle, err
+	}
 	d.spawner.Resume()
+	// Registered first, so it runs after every daemon a test stood up over
+	// these shims has released them, and before the registry is removed.
+	t.Cleanup(func() { launched.end(t) })
 
 	f := &shimSpawnFixture{daemon: d, registry: dir + "/registry", workareaParent: dir, orgID: "test-org", events: events}
 	t.Cleanup(func() {
@@ -1210,6 +1225,49 @@ func newShimSpawnFixture(t *testing.T, mutators ...func(*SessionShimConfig)) *sh
 		d.ReleaseAdoptedSessionShims()
 	})
 	return f
+}
+
+// launchedShims remembers the exact worker processes one fixture launched, so
+// it can end those a test released and left running.
+type launchedShims struct {
+	registry string
+
+	mu        sync.Mutex
+	processes []sessionshim.ProcessIdentity
+}
+
+// note records the worker id's discovery record names, if it published one.
+func (l *launchedShims) note(id sessionshim.Identity) {
+	registry, err := sessionshim.NewRegistry(l.registry)
+	if err != nil {
+		return
+	}
+	record, err := registry.Get(id)
+	if err != nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.processes = append(l.processes, sessionshim.ProcessIdentity{
+		PID: record.PID, StartedAt: record.ProcessStartedAt,
+		StartTicks: record.ProcessStartTicks, BootID: record.BootID,
+	})
+}
+
+// end kills each recorded worker that is still the same live process. Its echo
+// harness ends with the terminal the worker held.
+func (l *launchedShims) end(t *testing.T) {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, launched := range l.processes {
+		if alive, err := launched.Alive(); err != nil || !alive || launched.PID == os.Getpid() {
+			continue
+		}
+		if process, err := os.FindProcess(launched.PID); err == nil {
+			_ = process.Kill()
+		}
+	}
 }
 
 // hermeticShimScope is the shim scope probe for a test that launches real
@@ -1275,6 +1333,7 @@ func configureDynamicPublicationProbe(t *testing.T, d *Daemon, probe *dynamicPub
 	d.opts.SessionShim.CallbackTimeout = 5 * time.Second
 	d.opts.SessionShim.PrepareAdoption = func(_ context.Context, preparation SessionShimAdoptionPreparation) (sessionshim.PreparedAdoption, error) {
 		if probe.prepareBarrier != nil {
+			letNextSessionGoAhead(d)
 			probe.prepareBarrier.Done()
 			probe.prepareBarrier.Wait()
 		}
@@ -1544,6 +1603,17 @@ func TestQueuedDynamicPublicationStopsAfterPriorActivationFailure(t *testing.T) 
 	probe := &dynamicPublicationProbe{prepareBarrier: barrier}
 	probe.carrierEpoch.Store(90)
 	configureDynamicPublicationProbe(t, d, probe)
+	// Only the two queued launches are under test. The failed session's own
+	// re-adoption may proceed, so refuse its preparations: it would otherwise
+	// re-enter the two-party barrier and race the assertions below.
+	prepare := d.opts.SessionShim.PrepareAdoption
+	var prepares atomic.Int64
+	d.opts.SessionShim.PrepareAdoption = func(ctx context.Context, p SessionShimAdoptionPreparation) (sessionshim.PreparedAdoption, error) {
+		if prepares.Add(1) > 2 {
+			return sessionshim.PreparedAdoption{}, errors.New("repair is held for this test")
+		}
+		return prepare(ctx, p)
+	}
 	d.opts.SessionShim.OnAdoptionPublished = func(_ context.Context, publication SessionShimAdoptionPublication) ([]SessionShimCarrierActivationReceipt, error) {
 		probe.recordPublication(publication)
 		return nil, errors.New("first serialized activation refused")
@@ -1588,6 +1658,9 @@ func TestFailedDynamicActivationRetiresOnlyAfterExactTerminalProof(t *testing.T)
 	var terminals []SessionShimTerminalEvidence
 	f := newShimSpawnFixture(t, func(cfg *SessionShimConfig) {
 		cfg.Readoption = SessionShimReadoptionPolicy{Disabled: true}
+		// Short, because this test waits for the shim to end itself, but long
+		// enough to look at the quarantine first.
+		cfg.Orphan.Deadline = 5 * time.Second
 		cfg.OnTerminalEvidence = func(_ context.Context, evidence SessionShimTerminalEvidence) error {
 			terminalMu.Lock()
 			defer terminalMu.Unlock()
@@ -1657,7 +1730,7 @@ func TestFailedDynamicActivationRetiresOnlyAfterExactTerminalProof(t *testing.T)
 	}
 
 	var exact sessionshim.Tombstone
-	waitFor(t, 10*time.Second, "the failed shim's exact group-reaped tombstone", func() bool {
+	waitFor(t, time.Minute, "the failed shim's exact group-reaped tombstone", func() bool {
 		var getErr error
 		exact, getErr = registry.GetTombstoneIncarnation(id, quarantined.ShimID, quarantined.ProcessEpoch)
 		return getErr == nil && exact.GroupReaped
@@ -2459,7 +2532,12 @@ func TestShimLaunchLifecycleTransfersPreSpawnCleanupExactlyOnce(t *testing.T) {
 }
 
 func TestShimControllerDisconnectDoesNotEmitTerminalLifecycle(t *testing.T) {
-	f := newShimSpawnFixture(t)
+	// Short, because this test waits for the shim to end itself, but long enough
+	// to look at the controller gap first.
+	f := newShimSpawnFixture(t, func(cfg *SessionShimConfig) {
+		cfg.Orphan.Deadline = 5 * time.Second
+		cfg.Readoption.Disabled = true // or the live shim would be taken back
+	})
 	d := f.daemon
 	d.spawner.opts.ShimOwns = d.shimOwnsSession
 
@@ -2527,12 +2605,12 @@ func TestShimControllerDisconnectDoesNotEmitTerminalLifecycle(t *testing.T) {
 		t.Fatalf("NewRegistry: %v", err)
 	}
 	var tombstone sessionshim.Tombstone
-	waitFor(t, 10*time.Second, "orphan tombstone after controller gap", func() bool {
+	waitFor(t, time.Minute, "orphan tombstone after controller gap", func() bool {
 		var err error
 		tombstone, err = registry.GetTombstone(id)
 		return err == nil
 	})
-	waitFor(t, 5*time.Second, "orphan tombstone publication to withdraw the live record", func() bool {
+	waitFor(t, time.Minute, "orphan tombstone publication to withdraw the live record", func() bool {
 		_, err := registry.Get(id)
 		return err != nil
 	})

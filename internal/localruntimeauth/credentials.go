@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/RenseiAI/donmai/internal/diagnostic"
 	"github.com/RenseiAI/donmai/internal/localqueue"
 )
 
@@ -56,12 +57,8 @@ func validHandle(handle string) bool {
 	if !handlePattern.MatchString(handle) {
 		return false
 	}
-	for _, prefix := range []string{"rsp_", "rsk_", "ghp_", "github_pat_", operatorTokenPrefix, attemptTokenPrefix} {
-		if strings.HasPrefix(handle, prefix) {
-			return false
-		}
-	}
-	return true
+	return !diagnostic.HasTokenPrefix(handle) &&
+		!strings.HasPrefix(handle, operatorTokenPrefix) && !strings.HasPrefix(handle, attemptTokenPrefix)
 }
 
 func (s *Store) validRef(ref localqueue.AttemptRef) bool {

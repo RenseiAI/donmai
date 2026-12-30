@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -362,10 +363,15 @@ func mapTurnCompleted(params json.RawMessage, state *mapperState, raw any) []age
 		if subtype == "" {
 			subtype = "turn_failed"
 		}
+		var upstream *agent.UpstreamError
+		if subtype == usageLimitExceeded {
+			upstream = agent.NormalizeUpstreamError(http.StatusTooManyRequests, subtype, p.Turn.Error.Message, quotaResetAt(state.rateLimits, ended))
+		}
 		return []agent.Event{llm, agent.ResultEvent{
 			Success:       false,
 			Errors:        []string{errMsg},
 			ErrorSubtype:  subtype,
+			Upstream:      upstream,
 			Cost:          cost,
 			ObservedTurns: &completedTurns,
 			Raw:           raw,

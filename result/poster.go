@@ -58,7 +58,8 @@ type Poster struct {
 	httpClient *http.Client
 
 	// maxAttempts caps the retry count for transient failures.
-	maxAttempts int
+	maxAttempts   int
+	explicitLimit bool
 
 	// baseDelay is the base delay for exponential backoff.
 	baseDelay time.Duration
@@ -166,6 +167,7 @@ func NewPoster(opts Options) (*Poster, error) {
 		credentialProvider: opts.CredentialProvider,
 		httpClient:         hc,
 		maxAttempts:        maxAttempts,
+		explicitLimit:      opts.MaxAttempts > 0,
 		baseDelay:          delay,
 		now:                now,
 		receiverKey:        receiverKey,
@@ -353,6 +355,11 @@ type statusRequest struct {
 	// many were used. Additive; omitted when none was needed.
 	TurnContinuations *agent.TurnContinuations `json:"turnContinuations,omitempty"`
 
+	// MessageTurns counts the turns that messages for the session started in
+	// this run. Additive; omitted when there was none — old platforms ignore
+	// it.
+	MessageTurns int `json:"messageTurns,omitempty"`
+
 	// PreparationSeconds is how long the session spent preparing before
 	// the agent started: workarea provisioning, dependency installs and
 	// prompt assembly, in whole seconds. Additive; omitted when the
@@ -438,6 +445,11 @@ type statusRequest struct {
 	// "runner"). Additive; omitted when empty — old platforms ignore
 	// it.
 	FailureDecidedBy string `json:"failureDecidedBy,omitempty"`
+
+	// FailureCode is a short stable code for the cause within failureMode
+	// (for example "policy-extension-slow-start"). Additive; omitted when
+	// empty — old platforms ignore it.
+	FailureCode string `json:"failureCode,omitempty"`
 
 	// SeatState is the seat's final three-axis report: session presence,
 	// activity with its decided-by rung, resumability, plus the
@@ -843,7 +855,7 @@ func buildStatusRequest(creds RuntimeCredentials, r agent.Result, opts PostOptio
 		TerminalWorkareaLease:    projection,
 		TerminalArchiveReference: archiveReference,
 		ContextPack:              opts.ContextPack,
-		ExecutionSecurityRefusal: r.ExecutionSecurityRefusal, TurnContinuations: r.TurnContinuations,
+		ExecutionSecurityRefusal: r.ExecutionSecurityRefusal, TurnContinuations: r.TurnContinuations, MessageTurns: r.MessageTurns,
 		PreparationSeconds: r.PreparationSeconds, DependencyPreparation: r.DependencyPreparation,
 		BudgetBreach: r.BudgetBreach, Resumable: r.Resumable, ResumeCheckpoint: r.ResumeCheckpoint, WIPRef: r.WIPRef,
 		PostSessionWarnings: r.PostSessionWarnings,
@@ -852,7 +864,7 @@ func buildStatusRequest(creds RuntimeCredentials, r agent.Result, opts PostOptio
 		SeatState: summarizeSeatState(r), SeatSummary: summarizeSeatSummary(r),
 		GenerationIDs: r.GenerationIDs,
 		ExitCode:      r.ExitCode, OutputTail: r.OutputTail,
-		FailurePhase: r.FailurePhase, FailureDecidedBy: r.FailureDecidedBy,
+		FailurePhase: r.FailurePhase, FailureDecidedBy: r.FailureDecidedBy, FailureCode: r.FailureCode,
 	}
 	if r.Cost != nil {
 		body.TotalCostUsd = r.Cost.TotalCostUsd
@@ -870,83 +882,64 @@ func buildStatusRequest(creds RuntimeCredentials, r agent.Result, opts PostOptio
 	return body
 }
 
-// doRetried executes a POST against path with a per-attempt body, retrying
-// transient failures up to p.maxAttempts. The buildBody callback is
-// invoked once per attempt with the freshest [RuntimeCredentials] so a
-// runtime-JWT refresh between attempts (e.g. after a 401 from an expired
-// token) propagates into both the Authorization header and the request
-// body's workerId field. Permanent (4xx) responses short-circuit the loop
-// so we don't waste time pretending a misconfigured request will succeed
-// on the next try.
-func (p *Poster) doRetried(ctx context.Context, path string, buildBody func(RuntimeCredentials) any) error {
-	endpoint := p.urlFor(path)
+type deliveryKey struct{}
 
-	var lastErr error
-	for attempt := 1; attempt <= p.maxAttempts; attempt++ {
-		// Re-resolve credentials before every attempt so a daemon-side
-		// runtime-token refresh between retries propagates here. This is
-		// the stale-JWT fix: long-running sessions whose initial JWT
-		// expires mid-run would otherwise loop on a cached, dead token.
+// WithDeliveryTimeout gives completion and terminal status one shared retry
+// window. Explicit attempt caps and permanent responses still win.
+func WithDeliveryTimeout(ctx context.Context, window time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithValue(ctx, deliveryKey{}, true), window)
+}
+
+// Rebuild dynamic bodies with fresh credentials, but replay prepared bytes verbatim.
+func (p *Poster) doRetried(ctx context.Context, path string, buildBody func(RuntimeCredentials) any) error {
+	return p.send(ctx, path, func(c RuntimeCredentials) ([]byte, error) { return json.Marshal(buildBody(c)) })
+}
+
+func (p *Poster) doRetriedBytes(ctx context.Context, path string, payload []byte) error {
+	return p.send(ctx, path, func(RuntimeCredentials) ([]byte, error) { return payload, nil })
+}
+
+func (p *Poster) send(ctx context.Context, path string, body func(RuntimeCredentials) ([]byte, error)) error {
+	endpoint := p.urlFor(path)
+	_, bounded := ctx.Deadline()
+	extended := bounded && ctx.Value(deliveryKey{}) == true && !p.explicitLimit
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		creds := p.credentials(ctx)
-		body := buildBody(creds)
-		payload, err := json.Marshal(body)
+		payload, err := body(creds)
 		if err != nil {
 			return fmt.Errorf("marshal body: %w", err)
 		}
 		err = p.doOnce(ctx, endpoint, payload, creds.AuthToken)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-
 		var perm *PermanentError
-		if errors.As(err, &perm) {
+		if err == nil || errors.As(err, &perm) {
 			return err
 		}
-		// Caller-cancelled context aborts immediately. We deliberately
-		// do NOT short-circuit on http.Client.Timeout (which surfaces
-		// as context.DeadlineExceeded too) — that's a per-attempt
-		// timeout we DO want to retry. Distinguish via ctx.Err().
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if attempt < p.maxAttempts {
-			if waitErr := p.sleep(ctx, attempt); waitErr != nil {
-				return waitErr
+		var network *url.Error
+		var server *serverError
+		if !extended || (!errors.As(err, &network) && !errors.As(err, &server)) {
+			if attempt >= p.maxAttempts {
+				return &TransientError{Attempts: attempt, Last: err}
 			}
-		}
-	}
-	return &TransientError{
-		Attempts: p.maxAttempts,
-		Last:     lastErr,
-	}
-}
-
-func (p *Poster) doRetriedBytes(ctx context.Context, path string, payload []byte) error {
-	endpoint := p.urlFor(path)
-	var lastErr error
-	for attempt := 1; attempt <= p.maxAttempts; attempt++ {
-		creds := p.credentials(ctx)
-		err := p.doOnce(ctx, endpoint, payload, creds.AuthToken)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		var permanent *PermanentError
-		if errors.As(err, &permanent) {
-			return err
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if attempt < p.maxAttempts {
 			if err := p.sleep(ctx, attempt); err != nil {
 				return err
 			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return &TransientError{Attempts: attempt, Last: ctx.Err()}
+		case <-time.After(min(DefaultBaseDelay<<min(attempt-1, 5), 30*time.Second)):
 		}
 	}
-	return &TransientError{Attempts: p.maxAttempts, Last: lastErr}
 }
+
+type serverError struct{ error }
 
 // doOnce performs a single POST against endpoint with payload. Returns
 // a [PermanentError] for 4xx responses and a transient error for 5xx /
@@ -990,7 +983,11 @@ func (p *Poster) doOnce(ctx context.Context, endpoint string, payload []byte, au
 			Body:       bodyText,
 		}
 	}
-	return fmt.Errorf("http %d: %s", resp.StatusCode, bodyText)
+	err = fmt.Errorf("http %d: %s", resp.StatusCode, bodyText)
+	if resp.StatusCode >= 500 && resp.StatusCode < 600 {
+		return &serverError{err}
+	}
+	return err
 }
 
 // sleep waits the backoff duration before attempt n+1 (1-indexed). It

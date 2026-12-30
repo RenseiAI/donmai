@@ -305,6 +305,7 @@ func (d *Daemon) completeSessionShimAdoptionWithBoundedRedial(
 	id := ctrl.Identity()
 	bound := d.sessionShimRelayDrainBound()
 	drain := &preparations.relayDrain
+	clock := d.sessionShimRelayDrainClock()
 	evidence, preparation, receipt, err := d.completeSessionShimAdoptionRepreparingDrift(
 		ctx, ctrl, preparations, hostID, evidence, preparation, gate,
 	)
@@ -319,7 +320,7 @@ func (d *Daemon) completeSessionShimAdoptionWithBoundedRedial(
 		if !unavailable {
 			return evidence, preparation, receipt, err
 		}
-		wait, stop := drain.reserve(hint, bound, time.Now())
+		wait, stop := drain.reserve(hint, bound, clock.now())
 		if stop != sessionShimDrainLive {
 			lastStop = stop
 			if redials > 0 {
@@ -355,7 +356,7 @@ func (d *Daemon) completeSessionShimAdoptionWithBoundedRedial(
 		// its Snapshot authority are re-presented unchanged: the relay never
 		// looked at them, so there is nothing about them to repair.
 		d.cancelStagedSessionShimSnapshot(id)
-		if waitErr := waitSessionShimRetryDelay(ctx, wait); waitErr != nil {
+		if waitErr := clock.wait(ctx, wait); waitErr != nil {
 			return evidence, preparation, SessionShimAdoptionReceipt{},
 				fmt.Errorf("%w; re-dial %d abandoned: %v", err, redials, waitErr)
 		}
@@ -370,6 +371,25 @@ func (d *Daemon) completeSessionShimAdoptionWithBoundedRedial(
 	err = fmt.Errorf("%w; the relay was still unavailable after %d re-dial(s), and the composition stopped waiting on %s",
 		err, redials, lastStop.describe(bound))
 	return evidence, preparation, receipt, err
+}
+
+// sessionShimRelayDrainClock is the time the pass's relay re-dials are bounded
+// and spaced on. The two halves travel together because a bound read from one
+// clock and a wait spent on another would mean different things.
+type sessionShimRelayDrainClock struct {
+	now  func() time.Time
+	wait func(context.Context, time.Duration) error
+}
+
+// sessionShimRelayDrainClock resolves that clock, honouring the test seam when
+// one is installed.
+func (d *Daemon) sessionShimRelayDrainClock() sessionShimRelayDrainClock {
+	d.shims.mu.RLock()
+	defer d.shims.mu.RUnlock()
+	if d.shims.relayDrainClock != nil {
+		return *d.shims.relayDrainClock
+	}
+	return sessionShimRelayDrainClock{now: time.Now, wait: waitSessionShimRetryDelay}
 }
 
 // sessionShimRelayDrainBarrier is one composition pass's shared view of ONE

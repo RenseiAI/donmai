@@ -110,6 +110,7 @@ func fetchDetailAs(t *testing.T, base, sessionID, bearer string) (int, SessionDe
 // worker token, and every lock refresh was refused until the session was
 // orphaned.
 func TestAdoptedSessionKeepsFreshCredentialsAcrossDaemonRestart(t *testing.T) {
+	t.Parallel()
 	const (
 		orgID         = "org-restart-credentials"
 		oldWorker     = "worker-before-restart"

@@ -14,6 +14,7 @@ import (
 // hold its synchronous listener precisely while the terminal entry is retained.
 // A retained snapshot transport must not admit another wake mutation.
 func TestWakeRefusesTerminalTargetWhileListenerRetainsController(t *testing.T) {
+	t.Parallel()
 	for _, op := range []string{"session.wake", "session.restart-harness"} {
 		for _, scoped := range []bool{true, false} {
 			name := op + "/scoped"
@@ -41,7 +42,7 @@ func TestWakeRefusesTerminalTargetWhileListenerRetainsController(t *testing.T) {
 						<-release
 					}
 				})
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), readoptionGuard)
 				defer cancel()
 				if err := f.shim.Terminate(ctx); err != nil {
 					t.Fatal(err)
@@ -56,7 +57,7 @@ func TestWakeRefusesTerminalTargetWhileListenerRetainsController(t *testing.T) {
 					unblock()
 					select {
 					case <-finished:
-					case <-time.After(5 * time.Second):
+					case <-time.After(readoptionGuard):
 						t.Error("terminal listener cleanup did not finish")
 					}
 				})

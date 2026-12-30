@@ -161,7 +161,7 @@ func TestAcceptanceSeamEvictsTheRingAndRecoversThroughAGap(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "ring-miss-controller",
+		Registry: registry, ControllerID: "ring-miss-controller", DialTimeout: readoptionGuard,
 		// The smallest position that is a real applied-position request: the ring
 		// defines "from oldest" (afterSeq 0) as an unconditional hit, so a resume
 		// from sequence 1 can never miss no matter how much was evicted.
@@ -253,7 +253,7 @@ func TestAcceptanceRingReachesARealLaunchedShim(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "launched-ring-miss",
+		Registry: registry, ControllerID: "launched-ring-miss", DialTimeout: readoptionGuard,
 		ResumeFrom: func(sessionshim.Identity) uint64 { return 2 },
 	})
 	if err != nil || len(result.Adopted) != 1 {

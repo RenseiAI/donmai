@@ -120,6 +120,9 @@ func TestSpecFieldCoverage(t *testing.T) {
 		// NewSpawnPlan's own translation table is correctly untouched by
 		// Interactive; the field just never reaches it.
 		"Interactive",
+		// Attendance decides only what a provider does when a terminal
+		// session would stop at a question; it is not a thread/start param.
+		"Attendance",
 		// RequiresLiveNotice (the notice-delivery axis) is an ADMISSION input,
 		// not a translation input: agent.ValidateSpecCapabilities refuses the
 		// Spec before Spawn when the selected harness declares no way to be
@@ -179,6 +182,14 @@ func TestSpecFieldCoverage(t *testing.T) {
 		// retained rollout into the private CODEX_HOME before thread/resume
 		// (native_resume.go); no JSON-RPC param carries it.
 		"NativeResume",
+		// ResumeFallbackPrompt and ResumeFallback are consumed by
+		// agent.PrepareHarness, which puts the approved text in the prompt's
+		// place before NewSpawnPlan runs.
+		"ResumeFallbackPrompt",
+		"ResumeFallback",
+		// UserTurn is consumed by agent.PrepareHarness, which puts its text in
+		// Prompt's place. start reads only whether it is set.
+		"UserTurn",
 	}
 	all := append([]string{}, translatedFields...)
 	all = append(all, ignoredFields...)

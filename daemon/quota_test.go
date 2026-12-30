@@ -26,49 +26,71 @@ func quotaTestRefusedProbe(at time.Time) agent.UsageLimits {
 	return out
 }
 
+// noteClaudeProbe records a check of the default Claude login.
+func (q *quotaState) noteClaudeProbe(accountID string, probed agent.UsageLimits, at time.Time) {
+	q.recordClaudeSlotAttempt("", accountID, probed, at, true)
+}
+
 func TestQuotaState_ProbeDueFiveMinutes(t *testing.T) {
 	t.Parallel()
 	q := &quotaState{}
 	base := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
-	if !q.codexProbeDue(base) || !q.claudeProbeDue(base) || !q.museProbeDue(base) {
+	if !q.quotaProbeDueAt(agent.UsageHarnessCodex, base).IsZero() || !q.quotaProbeDueAt(agent.UsageHarnessClaude, base).IsZero() || !q.quotaProbeDueAt(agent.UsageHarnessMuse, base).IsZero() {
 		t.Fatal("first probe must be due")
 	}
 	q.noteCodexProbe("opaque-1", "promax", agent.MakeUsageLimits(agent.ISOTime(base), quotaTestWindows()), base)
-	if q.codexProbeDue(base.Add(4 * time.Minute)) {
+	if q.quotaProbeDueAt(agent.UsageHarnessCodex, base.Add(4*time.Minute)).IsZero() {
 		t.Error("codex probe inside the interval must not be due")
 	}
-	if !q.codexProbeDue(base.Add(5 * time.Minute)) {
+	if !q.quotaProbeDueAt(agent.UsageHarnessCodex, base.Add(5*time.Minute)).IsZero() {
 		t.Error("codex probe at the interval must be due")
 	}
 }
 
-// A failed probe advances the probe clock like a successful one: the
-// next read stays on the 5-minute cadence instead of firing again
-// immediately, while the last good windows stay published.
-func TestQuotaState_FailedProbeAdvancesProbeClock(t *testing.T) {
+// An unanswered probe is due again after a minute: at most loginRetryLimit
+// times in a row and then at the normal interval while the last verdict is
+// not a good one, and without that limit after a good one.
+func TestQuotaState_UnansweredProbeRetriesSooner(t *testing.T) {
 	t.Parallel()
 	base := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
-	attempt := base.Add(time.Minute)
-	failed := agent.MakeUnavailableUsageLimits(agent.ISOTime(attempt), agent.UsageUnavailableProbeFailed, "unreachable")
-	for name, note := range map[string]func(q *quotaState){
-		"codex":  func(q *quotaState) { q.noteCodexProbe("opaque-1", "promax", failed, attempt) },
-		"claude": func(q *quotaState) { q.noteClaudeProbe("opaque-2", failed, attempt) },
-		"muse":   func(q *quotaState) { q.noteMuseProbe("muse-host-session", failed, attempt) },
+	unanswered := agent.MakeUnavailableUsageLimits(agent.ISOTime(base), agent.UsageUnavailableProbeFailed, "unreachable")
+	good := agent.MakeUsageLimits(agent.ISOTime(base), quotaTestWindows())
+	for harness, note := range map[string]func(*quotaState, agent.UsageLimits, time.Time){
+		agent.UsageHarnessCodex: func(q *quotaState, l agent.UsageLimits, at time.Time) { q.noteCodexProbe("opaque-1", "promax", l, at) },
+		agent.UsageHarnessClaude: func(q *quotaState, l agent.UsageLimits, at time.Time) {
+			q.recordClaudeSlotAttempt("", "opaque-2", l, at, true)
+		},
+		agent.UsageHarnessMuse: func(q *quotaState, l agent.UsageLimits, at time.Time) { q.noteMuseProbe("muse-host-session", l, at) },
 	} {
 		q := &quotaState{}
-		note(q)
-		due := q.codexProbeDue
-		if name == "claude" {
-			due = q.claudeProbeDue
-		}
-		if name == "muse" {
-			due = q.museProbeDue
-		}
-		if due(attempt.Add(4 * time.Minute)) {
-			t.Errorf("%s probe inside the interval after a failed attempt must not be due", name)
-		}
-		if !due(attempt.Add(5 * time.Minute)) {
-			t.Errorf("%s probe at the interval after a failed attempt must be due", name)
+		at := base
+		for i, step := range []struct {
+			probed agent.UsageLimits
+			want   time.Duration
+		}{
+			{unanswered, time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, 5 * time.Minute},
+			{good, 5 * time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, time.Minute},
+			{quotaTestRefusedProbe(base), 5 * time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, time.Minute},
+			{unanswered, 5 * time.Minute},
+			{good, 5 * time.Minute},
+		} {
+			note(q, step.probed, at)
+			due := q.quotaProbeDueAt(harness, at)
+			if got := due.Sub(at); got != step.want {
+				t.Errorf("%s step %d: next probe after %v, want %v", harness, i, got, step.want)
+			}
+			at = at.Add(step.want)
 		}
 	}
 }
@@ -100,6 +122,55 @@ func TestQuotaState_FailedProbeKeepsLastWindows(t *testing.T) {
 	got := q.snapshot()
 	if len(got) != 1 || len(got[0].Limits.Windows) != 1 || got[0].Limits.Windows[0].UsedPercent != 1 {
 		t.Fatalf("snapshot = %+v, want the last good windows kept", got)
+	}
+}
+
+// TestQuotaState_ClaudeUsageStaysWithItsAccount: a check that fails, or that
+// reads the usage but no account, leaves the last usage with the last account.
+func TestQuotaState_ClaudeUsageStaysWithItsAccount(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	later := base.Add(time.Hour)
+	usage := func(used float64, at time.Time) agent.UsageLimits {
+		windows := quotaTestWindows()
+		windows[0].UsedPercent = used
+		return agent.MakeUsageLimits(agent.ISOTime(at), windows)
+	}
+	for name, failed := range map[string]agent.UsageLimits{
+		"no answer":  agent.MakeUnavailableUsageLimits(agent.ISOTime(later), agent.UsageUnavailableProbeFailed, "unreachable"),
+		"no account": usage(80, later),
+	} {
+		q := &quotaState{}
+		q.recordClaudeSlotAttempt("", "", failed, base, true)
+		if got := q.snapshot(); len(got) != 0 {
+			t.Fatalf("%s at the first check: published %+v", name, got)
+		}
+		q.recordClaudeSlotAttempt("", "opaque-1", usage(10, base), base, true)
+		q.recordClaudeSlotAttempt("", "", failed, later, true)
+		got := q.snapshot()
+		if len(got) != 1 || got[0].ID != "opaque-1" || got[0].Limits.Windows[0].UsedPercent != 10 {
+			t.Fatalf("%s: published %+v, want 10 percent of opaque-1", name, got)
+		}
+		if check := got[0].AuthCheck; check == nil || check.CheckedAt != agent.ISOTime(base) {
+			t.Errorf("%s: login check %+v, want the one of %v", name, check, base)
+		}
+		if due := q.quotaProbeDueAt(agent.UsageHarnessClaude, later); due.Sub(later) != loginRetryInterval {
+			t.Errorf("%s: next check after %v, want %v", name, due.Sub(later), loginRetryInterval)
+		}
+		q.recordClaudeSlotAttempt("", "opaque-2", usage(20, later), later.Add(time.Minute), true)
+		if got := q.snapshot(); len(got) != 1 || got[0].ID != "opaque-2" || got[0].Limits.Windows[0].UsedPercent != 20 {
+			t.Fatalf("%s: published %+v, want 20 percent of opaque-2", name, got)
+		}
+	}
+
+	// An account without such limits ends the pairing.
+	q := &quotaState{}
+	q.recordClaudeSlotAttempt("", "opaque-1", usage(10, base), base, true)
+	q.recordClaudeSlotAttempt("", "opaque-2", agent.MakeUnavailableUsageLimits(agent.ISOTime(later), agent.UsageUnavailableUnsupported, ""), later, true)
+	q.recordClaudeSlotAttempt("", "", agent.MakeUnavailableUsageLimits(agent.ISOTime(later), agent.UsageUnavailableProbeFailed, "unreachable"), later, true)
+	q.noteClaudeUpdate(agent.UsageLimitsUpdate{CheckedAt: agent.ISOTime(later), Windows: quotaTestWindows()}, later)
+	if got := q.snapshot(); len(got) != 1 || got[0].ID != "" {
+		t.Fatalf("published %+v, want usage without the previous account", got)
 	}
 }
 

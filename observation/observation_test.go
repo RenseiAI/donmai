@@ -90,6 +90,9 @@ func TestEncodeRefusesBadShapes(t *testing.T) {
 	}{
 		{name: "underscore ids", attrs: testKind{Name: "seven_day_opus"}, ok: true},
 		{name: "underscore definition", mutate: func(h *Header) { h.Definition = "anthropic-claude:max_20x" }, ok: true},
+		{name: "stable itemKey", mutate: func(h *Header) { h.ItemKey = "v2:" + h.ItemKey }, ok: true},
+		{name: "unknown itemKey version", mutate: func(h *Header) { h.ItemKey = "v3:" + h.ItemKey }},
+		{name: "itemKey with two versions", mutate: func(h *Header) { h.ItemKey = "v2:v2:" + h.ItemKey }},
 		{name: "uppercase itemKey", mutate: func(h *Header) { h.ItemKey = strings.ToUpper(h.ItemKey) }},
 		{name: "short itemKey", mutate: func(h *Header) { h.ItemKey = "abc" }},
 		{name: "raw path slot", mutate: func(h *Header) { h.Slot = "/home/u/.codex" }},

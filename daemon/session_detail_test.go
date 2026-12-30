@@ -350,6 +350,7 @@ func TestDaemon_AcceptWorkWithDetail_RejectsMismatchedSessionID(t *testing.T) {
 }
 
 func TestDaemon_AcceptWorkWithDetail_ActiveRetryPreservesOwner(t *testing.T) {
+	t.Parallel()
 	d := newSessionDetailLifecycleDaemon(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 1,

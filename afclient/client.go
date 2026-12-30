@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/diagnostic"
 )
 
 // DataSource is the interface both Client and MockClient implement.
@@ -562,12 +564,9 @@ func containsSecretMaterial(value any) bool {
 			}
 		}
 	case string:
-		lower := strings.ToLower(strings.TrimSpace(typed))
-		for _, prefix := range []string{"bearer ", "rsk_", "lin_api_", "ghp_", "sk-"} {
-			if strings.HasPrefix(lower, prefix) {
-				return true
-			}
-		}
+		trimmed := strings.TrimSpace(typed)
+		return strings.HasPrefix(strings.ToLower(trimmed), "bearer ") ||
+			diagnostic.HasTokenPrefix(trimmed) || diagnostic.HasToken(trimmed)
 	}
 	return false
 }

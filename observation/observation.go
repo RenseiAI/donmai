@@ -34,6 +34,10 @@ const (
 	ReportVersion = 1
 	DefaultSlot   = "default"
 
+	// StableItemKeyPrefix marks an itemKey whose account id stays the same
+	// when the login is renewed or its program is updated.
+	StableItemKeyPrefix = "v2:"
+
 	DisclosurePublic   Disclosure = "public"
 	DisclosureIdentity Disclosure = "identity"
 	DisclosureHashed   Disclosure = "hashed"
@@ -80,7 +84,7 @@ type Header struct {
 }
 
 var (
-	hex64Pattern      = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	itemKeyPattern    = regexp.MustCompile(`^(` + StableItemKeyPrefix + `)?[0-9a-f]{64}$`)
 	hex16Pattern      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	slugPattern       = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
 	reasonPattern     = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
@@ -113,8 +117,8 @@ func allMatch(re *regexp.Regexp, values []string) bool {
 
 func (h Header) normalize() (Header, error) {
 	switch {
-	case !hex64Pattern.MatchString(h.ItemKey):
-		return h, errors.New("itemKey is not 64 lowercase hex")
+	case !itemKeyPattern.MatchString(h.ItemKey):
+		return h, errors.New("itemKey is not 64 lowercase hex with an optional version prefix")
 	case h.Slot != DefaultSlot && !hex16Pattern.MatchString(h.Slot):
 		return h, errors.New(`slot is neither "default" nor 16 lowercase hex`)
 	case !oneOf(h.Identity, IdentityAccount, IdentityHostScoped):
@@ -238,6 +242,13 @@ func SubscriptionLoginItemKey(provider, accountID, userID string) string {
 		parts = append(parts, userID)
 	}
 	return hashHex(parts...)
+}
+
+// StableSubscriptionLoginItemKey is SubscriptionLoginItemKey for an account id
+// that used to change with the login. Its prefix tells a reader that another
+// key means another account.
+func StableSubscriptionLoginItemKey(provider, accountID, userID string) string {
+	return StableItemKeyPrefix + SubscriptionLoginItemKey(provider, accountID, userID)
 }
 
 // HostScopedItemKey derives the itemKey of an item with no stable account

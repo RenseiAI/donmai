@@ -450,8 +450,8 @@ func TestMapLine_ResultUpstreamError(t *testing.T) {
 	if r.Upstream.ProviderMessage != "Rate limited: quota exhausted" {
 		t.Errorf("Upstream.ProviderMessage = %q", r.Upstream.ProviderMessage)
 	}
-	if r.Upstream.ResetAt != "1777673400" {
-		t.Errorf("Upstream.ResetAt = %q, want 1777673400", r.Upstream.ResetAt)
+	if r.Upstream.ResetAt != "2026-05-01T22:10:00Z" {
+		t.Errorf("Upstream.ResetAt = %q, want 2026-05-01T22:10:00Z", r.Upstream.ResetAt)
 	}
 	// A success result carries no upstream error.
 	for _, ev := range mapLine(readFixture(t, "result_success.jsonl")) {

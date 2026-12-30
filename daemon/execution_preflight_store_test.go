@@ -43,6 +43,7 @@ func writeMarkerFile(t *testing.T, dir, name string) {
 // spawn (or start authority) consumed it. Every refusal wraps os.ErrExist and
 // leaves the stored bytes untouched.
 func TestFileExecutionPreflightStorePersistReplacesOnlyUnspawnedReceipt(t *testing.T) {
+	t.Parallel()
 	const sessionID = "session-redelivery"
 	tests := []struct {
 		name string

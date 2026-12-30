@@ -12,6 +12,15 @@ import (
 	"time"
 )
 
+// startupPollGuard ends a startup test that has hung: a real registration and
+// its setup can take many seconds on a busy machine. startupPollIntervalMS is far
+// longer, so a poll seen inside the guard is the immediate one and never the
+// next scheduled one.
+const (
+	startupPollGuard      = time.Minute
+	startupPollIntervalMS = 60 * 60 * 1000
+)
+
 // Hold the real Start's final readiness publication, not registration or an
 // invented polling mock. A non-shim daemon must not send its immediate first
 // claim request until that publication has completed.
@@ -31,7 +40,7 @@ func startupPollFixture(t *testing.T, prepare ...func(*Daemon)) (*Daemon, contex
 			// metadata publication, while allowing the HTTP reply and all setup.
 			daemon.lifecycleMu.Lock()
 			close(held)
-			_ = json.NewEncoder(w).Encode(map[string]any{"workerId": "startup-worker", "runtimeToken": "synthetic-runtime", "heartbeatInterval": 30000, "pollInterval": 30000})
+			_ = json.NewEncoder(w).Encode(map[string]any{"workerId": "startup-worker", "runtimeToken": "synthetic-runtime", "heartbeatInterval": startupPollIntervalMS, "pollInterval": startupPollIntervalMS})
 		case "/api/workers/startup-worker/heartbeat":
 			beatOnce.Do(func() { close(heartbeat) })
 			_ = json.NewEncoder(w).Encode(map[string]any{"acknowledged": true})
@@ -56,7 +65,7 @@ func startupPollFixture(t *testing.T, prepare ...func(*Daemon)) (*Daemon, contex
 	if len(prepare) > 0 {
 		prepare[0](daemon)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), startupPollGuard)
 	t.Cleanup(cancel)
 	started := make(chan error, 1)
 	go func() { started <- daemon.Start(ctx) }()
@@ -117,7 +126,7 @@ func TestCanceledStartupDoesNotStartPoller(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("Start error=%v, want canceled", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(startupPollGuard):
 		t.Fatal("canceled Start did not finish")
 	}
 	if d.poller == nil || d.poller.IsRunning() {

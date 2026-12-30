@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/executioncell"
+	"github.com/RenseiAI/donmai/internal/diagnostic"
 )
 
 var (
@@ -48,9 +49,7 @@ func validateSource(source GitHubSource) error {
 }
 
 func validateCredentialHandle(handle string) error {
-	if !credentialRefPattern.MatchString(handle) || strings.HasPrefix(handle, "rsp_") ||
-		strings.HasPrefix(handle, "rsk_") || strings.HasPrefix(handle, "ghp_") ||
-		strings.HasPrefix(handle, "github_pat_") {
+	if !credentialRefPattern.MatchString(handle) || diagnostic.HasTokenPrefix(handle) {
 		return fmt.Errorf("%w: credential handle must be an opaque local reference", ErrInvalidEnvelope)
 	}
 	return nil

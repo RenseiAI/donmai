@@ -52,13 +52,21 @@ func (b *boundedHostLoginOutput) Write(data []byte) (int, error) {
 // login is classified at the first turn instead. binary must be an
 // absolute path (callers resolve it through ResolveMuseBinary).
 func CheckHostSessionLogin(ctx context.Context, binary string) error {
+	return CheckHostSessionLoginWithin(ctx, binary, hostSessionLoginTimeout)
+}
+
+// CheckHostSessionLoginWithin is CheckHostSessionLogin with the caller's
+// limit on the version probe. A check that did not finish within limit or
+// before ctx ended also wraps agent.ErrProbeUnfinished: it says nothing
+// about the CLI.
+func CheckHostSessionLoginWithin(ctx context.Context, binary string, limit time.Duration) error {
 	if ctx == nil || !filepath.IsAbs(binary) {
 		return fmt.Errorf("%w: host login check needs an absolute CLI path and context", agent.ErrProviderUnavailable)
 	}
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("%w: host login check: %w", agent.ErrProviderUnavailable, err)
+		return fmt.Errorf("%w: %w: host login check: %w", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, err)
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, hostSessionLoginTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	// nolint:gosec // binary is the resolved CLI path the caller probed at construction.
 	command := exec.CommandContext(probeCtx, binary, "--version")
@@ -86,16 +94,17 @@ func CheckHostSessionLogin(ctx context.Context, binary string) error {
 		// outlive the timeout. The failure below reports the probe as
 		// failed either way.
 		signalProcessGroup(command, sigKILL())
-		<-done
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("%w: host login check: %w", agent.ErrProviderUnavailable, ctxErr)
-		}
-		return fmt.Errorf("%w: host login check timed out", agent.ErrProviderUnavailable)
+		waitErr = <-done
+	}
+	if errors.Is(waitErr, exec.ErrWaitDelay) {
+		signalProcessGroup(command, sigKILL())
+	}
+	// The context's own kill can end the child before the select above
+	// sees the expiry, so every failure after it is an unfinished check.
+	if ctxErr := probeCtx.Err(); ctxErr != nil && waitErr != nil {
+		return fmt.Errorf("%w: %w: host login check did not finish: %w", agent.ErrProviderUnavailable, agent.ErrProbeUnfinished, ctxErr)
 	}
 	if waitErr != nil {
-		if errors.Is(waitErr, exec.ErrWaitDelay) {
-			signalProcessGroup(command, sigKILL())
-		}
 		return fmt.Errorf("%w: host login check: %v", agent.ErrProviderUnavailable, waitErr)
 	}
 	if stderr.buffer.Len() != 0 {

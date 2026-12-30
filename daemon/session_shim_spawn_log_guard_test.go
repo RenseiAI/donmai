@@ -120,6 +120,10 @@ func TestRedactShimChildLogOpaqueRuns(t *testing.T) {
 		{"json value", `{"session":"` + b64url + `","ok":true}` + "\n", b64url},
 		{"file extension", "kept " + hex33 + ".log beside the record\n", hex33},
 
+		// Tokens of a known issuer are masked though they are short.
+		{"AWS access key id", "id " + "AK" + "IAFAKEFAKEFAKE2345 end\n", "AK" + "IAFAKEFAKEFAKE2345"},
+		{"short JSON web token", "t " + "eyJ" + "hbGciOiJ9.eyJzdWIiO.c2ln end\n", "eyJ" + "hbGciOiJ9.eyJzdWIiO.c2ln"},
+
 		// Neither exemption stretches to cover a token.
 		{"base64url segment in a path masks the whole path", "open /var/lib/donmai/" + b64url40 + "/state.json\n", "/var/lib/donmai/" + b64url40 + "/state"},
 		{"hex segment in a path masks the whole path", "/var/cache/donmai/" + hex40 + "/out.log\n", "/var/cache/donmai/" + hex40 + "/out"},

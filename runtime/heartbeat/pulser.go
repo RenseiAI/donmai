@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,7 +21,10 @@ import (
 // consistency in operator dashboards.
 const DefaultInterval = 30 * time.Second
 
-// DefaultStrikesUntilLost is the consecutive-failure threshold that
+// DefaultContactTimeout bounds headless execution without a successful refresh.
+const DefaultContactTimeout = 10 * time.Minute
+
+// DefaultStrikesUntilLost is the consecutive rejection threshold that
 // triggers a LostOwnership event. Mirrors MAX_HEARTBEAT_FAILURES from
 // the legacy TS worker-runner.ts. Interactive sessions are exempt from
 // the fuse entirely — see SessionClassInteractive.
@@ -146,11 +151,27 @@ type Config struct {
 	// path is in the wrong process).
 	OnInject func(InjectPayload) bool
 
+	// MaxInjects, when positive, tells the server that this session can hold
+	// that many messages at once and settle each on its own. A server that
+	// supports this answers with the list of all unsettled messages, and
+	// OnInject is called for each of them, in the list's order, on every
+	// refresh. Any other server ignores it and offers one message at a time.
+	// See [Pulser.InjectsListed].
+	MaxInjects int
+
+	// OnInjectsExpired is called with the deliveries the server has given up and
+	// told their senders about. A consumer that still holds one must drop it and
+	// report nothing. The server names each of them on several answers. Called
+	// before OnInject, on the same goroutine. Optional.
+	OnInjectsExpired func(deliveryIDs []string)
+
 	// Interval overrides DefaultInterval. Zero falls back to default.
 	Interval time.Duration
 	// StrikesUntilLost overrides DefaultStrikesUntilLost. Zero falls
 	// back to default.
 	StrikesUntilLost int
+	// ContactTimeout overrides DefaultContactTimeout for transport failures and 5xx.
+	ContactTimeout time.Duration
 	// MaxAttemptsPerTick overrides DefaultMaxAttemptsPerTick. Zero
 	// falls back to default.
 	MaxAttemptsPerTick int
@@ -208,6 +229,37 @@ type InjectPayload struct {
 	// TurnID is the turn correlation id for kind="user" injects.
 	// Empty for kind="memory".
 	TurnID string `json:"turnId,omitempty"`
+	// Sender says who the message is from. The server sets it from the caller
+	// it authenticated. Nil when the server does not say, and for memory.
+	Sender *InjectSender `json:"sender,omitempty"`
+	// Started is set in a list of messages when a turn with this one has begun
+	// before, in this run or an earlier one (see [Pulser.InjectStarted]).
+	Started bool `json:"started,omitempty"`
+}
+
+// InjectSenderKind is what the server knows about the sender of a message.
+type InjectSenderKind string
+
+const (
+	// InjectFromOperator is a person the server has proven for this message. It
+	// is the only kind that speaks for the operator.
+	InjectFromOperator InjectSenderKind = "operator"
+	// InjectFromAgent is another session.
+	InjectFromAgent InjectSenderKind = "agent"
+	// InjectFromPlatform is a notice of the control plane itself.
+	InjectFromPlatform InjectSenderKind = "platform"
+	// InjectFromUserToken came with a person's token: it is known whose access
+	// it was, not who wrote it.
+	InjectFromUserToken InjectSenderKind = "user_token"
+)
+
+// InjectSender names the sender of a message. A kind that is not listed above
+// counts as an unknown sender, never as the operator.
+type InjectSender struct {
+	Kind InjectSenderKind `json:"kind"`
+	ID   string           `json:"id,omitempty"`
+	// Name is for display only. It is untrusted text.
+	Name string `json:"name,omitempty"`
 }
 
 func (c Config) interval() time.Duration {
@@ -286,13 +338,15 @@ type Pulser struct {
 	cfg            Config
 	onHeartbeatAck func(int64)
 
-	mu       sync.Mutex
-	stopped  bool
-	stopCh   chan struct{}
-	doneCh   chan struct{}
-	lostCh   chan struct{}
-	strikes  atomic.Int64
-	lastTick atomic.Int64 // unix-millis
+	mu          sync.Mutex
+	stopped     bool
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+	lostCh      chan struct{}
+	strikes     atomic.Int64
+	lastContact atomic.Pointer[time.Time]
+	offline     bool         // owned by the tick loop
+	lastTick    atomic.Int64 // unix-millis
 	// lastFailureStatus is the HTTP status of the most recent failed
 	// lock-refresh tick (a 401/403 auth rejection, a 500, ...). Zero when
 	// the last failure carried no HTTP response (transport error, decode
@@ -326,27 +380,37 @@ type Pulser struct {
 	// after LostOwnership fires.
 	stopRequested atomic.Bool
 
-	// ackMu guards lastAckedInject / lastEchoedAck. They used to be
+	// ackMu guards pendingAcks and lastEchoedAck. They used to be
 	// heartbeat-goroutine-only, but [Pulser.AckInject] lets a CONSUMER
 	// goroutine record an ack at the moment it actually delivers a payload
 	// (see its doc), so the pair is now cross-goroutine state.
 	ackMu sync.Mutex
 
-	// lastAckedInject is the DeliveryID of the most recent inject known to
-	// have reached its destination — either because OnInject accepted it
-	// outright, or because the consumer later confirmed delivery through
-	// [Pulser.AckInject]. It is echoed back to the platform on every
-	// subsequent request via [refreshRequest.AckedInject] so the platform can
-	// mark the inject acked and stop re-sending it. Guarded by ackMu.
-	lastAckedInject string
+	// pendingAcks are the deliveries known to have reached their destination
+	// (OnInject accepted them outright, or the consumer confirmed them through
+	// [Pulser.AckInject]) and not yet carried on an accepted request, oldest
+	// first. A request has room for one ([refreshRequest.AckedInject]), so
+	// several deliveries between two ticks leave one request after the other.
+	// Guarded by ackMu.
+	pendingAcks []string
+
+	// startedInjects are the deliveries whose turn has begun and that no
+	// accepted report has settled. Guarded by ackMu.
+	startedInjects []string
+
+	// syncCh asks the loop for one refresh now (see Sync).
+	syncCh chan chan struct{}
+
+	// injectsListed is whether the latest accepted answer had the list of
+	// messages (see Config.MaxInjects).
+	injectsListed atomic.Bool
 
 	// lastEchoedAck is the AckedInject value most recently carried on a
-	// request the platform answered 2xx — i.e. the ack we KNOW landed.
-	// When Stop runs with lastAckedInject != lastEchoedAck the final ack
-	// never rode a tick (short sessions exit before the next heartbeat
-	// interval elapses) and flushPendingAck fires one best-effort
-	// ack-only request so the platform does not strand the inject
-	// delivered-but-unacked. Guarded by ackMu.
+	// request the platform answered 2xx — i.e. the ack we KNOW landed. It
+	// rides every further request until a newer one takes its place. What is
+	// still pending when Stop runs never rode a tick (short sessions exit
+	// before the next heartbeat interval elapses), and flushPendingAck sends
+	// it. Guarded by ackMu.
 	lastEchoedAck string
 
 	// deadLetters are the delivery reports queued by [Pulser.DeadLetterInject]
@@ -377,8 +441,78 @@ func (p *Pulser) AckInject(deliveryID string) {
 		return
 	}
 	p.ackMu.Lock()
-	p.lastAckedInject = deliveryID
-	p.ackMu.Unlock()
+	defer p.ackMu.Unlock()
+	// An acknowledgement the server has already accepted is sent again: it asks
+	// for one by offering the message once more.
+	if slices.Contains(p.pendingAcks, deliveryID) {
+		return
+	}
+	p.pendingAcks = append(p.pendingAcks, deliveryID)
+	p.deadLetters = slices.DeleteFunc(p.deadLetters, func(d DeadLetteredInject) bool { return d.DeliveryID == deliveryID })
+}
+
+// InjectStarted tells a server that lists its messages (InjectsListed) that a
+// turn with this one has begun, so that it does not let the message expire
+// during the turn. Every request repeats it until a report settles the message.
+func (p *Pulser) InjectStarted(deliveryID string) {
+	if p == nil || deliveryID == "" {
+		return
+	}
+	p.ackMu.Lock()
+	defer p.ackMu.Unlock()
+	if !slices.Contains(p.startedInjects, deliveryID) {
+		p.startedInjects = append(p.startedInjects, deliveryID)
+	}
+}
+
+func (p *Pulser) startedState() []string {
+	p.ackMu.Lock()
+	defer p.ackMu.Unlock()
+	return slices.Clone(p.startedInjects[:min(len(p.startedInjects), maxPendingDeadLetters)])
+}
+
+func (p *Pulser) forgetStartedLocked(deliveryID string) {
+	p.startedInjects = slices.DeleteFunc(p.startedInjects, func(id string) bool { return id == deliveryID })
+}
+
+// InjectsListed reports whether the server lists every unsettled message of the
+// session, as its latest answer did. One that does not holds the next message
+// back until the current one is settled, so a consumer must not hold a message
+// for long then. False on a nil Pulser.
+func (p *Pulser) InjectsListed() bool { return p != nil && p.injectsListed.Load() }
+
+// syncTimeout bounds how long a consumer waits in Sync for a slow server.
+const syncTimeout = 10 * time.Second
+
+// Sync refreshes now instead of at the next tick, and waits for the answer. A
+// consumer calls it after a delivery: the server learns of it, and offers the
+// next message, before the session goes on. It runs on the heartbeat goroutine,
+// like every refresh. A failure is not a strike; the next tick tries again.
+func (p *Pulser) Sync(ctx context.Context) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	ended := p.doneCh
+	p.mu.Unlock()
+	if ended == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, syncTimeout)
+	defer cancel()
+	done := make(chan struct{})
+	select {
+	case p.syncCh <- done:
+	case <-ended:
+		return
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-done:
+	case <-ended:
+	case <-ctx.Done():
+	}
 }
 
 // maxPendingDeadLetters bounds the dead-letter report buffer. One entry per
@@ -417,6 +551,10 @@ func (p *Pulser) DeadLetterInject(deliveryID, reason string) {
 	}
 	p.ackMu.Lock()
 	defer p.ackMu.Unlock()
+	// One request must not say both about a delivery. The acknowledgement wins.
+	if deliveryID == p.lastEchoedAck || slices.Contains(p.pendingAcks, deliveryID) {
+		return
+	}
 	for _, d := range p.deadLetters {
 		if d.DeliveryID == deliveryID {
 			return
@@ -434,31 +572,57 @@ func (p *Pulser) DeadLetterInject(deliveryID, reason string) {
 		"sessionId", p.cfg.SessionID, "deliveryId", deliveryID, "reason", reason)
 }
 
-// ackState snapshots the ack pair and the pending dead-letter reports under
-// ackMu.
-func (p *Pulser) ackState() (acked, echoed string, dead []DeadLetteredInject) {
+// ackState snapshots what the next request carries: the acknowledgements, the
+// oldest first, whether they are pending or only repeat the last one, and the
+// pending dead-letter reports. Without the list a request has room for one
+// acknowledgement.
+func (p *Pulser) ackState() (acked []string, pending bool, dead []DeadLetteredInject) {
 	p.ackMu.Lock()
 	defer p.ackMu.Unlock()
 	if len(p.deadLetters) > 0 {
 		dead = append([]DeadLetteredInject(nil), p.deadLetters...)
 	}
-	return p.lastAckedInject, p.lastEchoedAck, dead
+	switch {
+	case p.InjectsListed():
+		return slices.Clone(p.pendingAcks[:min(len(p.pendingAcks), maxPendingDeadLetters)]), len(p.pendingAcks) > 0, dead
+	case len(p.pendingAcks) > 0:
+		return []string{p.pendingAcks[0]}, true, dead
+	case p.lastEchoedAck != "":
+		return []string{p.lastEchoedAck}, false, dead
+	default:
+		return nil, false, dead
+	}
 }
 
-// noteAckEchoed records that ack — and the dead-letter reports that rode with
+// noteAckEchoed records that acks — and the dead-letter reports that rode with
 // it — reached a request the platform answered 2xx. Only the reports actually
 // sent are cleared, so one queued concurrently with the request survives to
 // ride the next one.
-func (p *Pulser) noteAckEchoed(ack string, sent []DeadLetteredInject) {
+func (p *Pulser) noteAckEchoed(acks []string, sent []DeadLetteredInject) {
 	p.ackMu.Lock()
 	defer p.ackMu.Unlock()
-	p.lastEchoedAck = ack
+	if len(acks) > 0 {
+		p.lastEchoedAck = acks[len(acks)-1]
+		p.forgetPendingAcksLocked(acks)
+	}
+	p.forgetDeadLettersLocked(sent)
+}
+
+func (p *Pulser) forgetPendingAcksLocked(acks []string) {
+	p.pendingAcks = slices.DeleteFunc(p.pendingAcks, func(id string) bool { return slices.Contains(acks, id) })
+	for _, id := range acks {
+		p.forgetStartedLocked(id)
+	}
+}
+
+func (p *Pulser) forgetDeadLettersLocked(sent []DeadLetteredInject) {
 	if len(sent) == 0 {
 		return
 	}
 	echoed := make(map[string]struct{}, len(sent))
 	for _, d := range sent {
 		echoed[d.DeliveryID] = struct{}{}
+		p.forgetStartedLocked(d.DeliveryID)
 	}
 	kept := p.deadLetters[:0]
 	for _, d := range p.deadLetters {
@@ -478,7 +642,7 @@ func New(cfg Config) (*Pulser, error) {
 	if cfg.BaseURL == "" {
 		return nil, errors.New("runtime/heartbeat: BaseURL required")
 	}
-	return &Pulser{cfg: cfg}, nil
+	return &Pulser{cfg: cfg, syncCh: make(chan chan struct{})}, nil
 }
 
 // NewWithAckObserver constructs a pulser that also reports successful session
@@ -555,10 +719,10 @@ func (p *Pulser) LastTick() int64 {
 	return p.lastTick.Load()
 }
 
-// Degraded reports whether an interactive pulser is in the non-fatal
+// Degraded reports whether a pulser is in the non-fatal
 // heartbeat-loss state (control plane unreachable / refresh refused past
-// the strike threshold, session deliberately kept alive). Always false
-// for non-interactive classes — they trip the fatal fuse instead. Clears
+// the strike threshold, session deliberately kept alive). Headless
+// sessions degrade during their bounded contact gap. Clears
 // automatically on the next successful tick.
 func (p *Pulser) Degraded() bool {
 	return p.degraded.Load()
@@ -579,6 +743,8 @@ func (p *Pulser) Start(ctx context.Context) error {
 	if p.lostCh == nil {
 		p.lostCh = make(chan struct{})
 	}
+	now := p.cfg.now()
+	p.lastContact.Store(&now)
 	p.stopCh = make(chan struct{})
 	p.doneCh = make(chan struct{})
 	p.mu.Unlock()
@@ -648,30 +814,36 @@ const finalAckFlushTimeout = 5 * time.Second
 // inject the platform might piggyback must stay unacked for the platform
 // to requeue elsewhere.
 func (p *Pulser) flushPendingAck() {
-	acked, echoed, dead := p.ackState()
-	ackPending := acked != "" && acked != echoed
-	if !ackPending && len(dead) == 0 {
-		return
-	}
-	if !ackPending {
-		// Nothing to ack — carry the reports without claiming a delivery.
-		acked = ""
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), finalAckFlushTimeout)
 	defer cancel()
-	if _, err := p.postRefresh(ctx, acked, dead); err != nil {
-		p.cfg.logger().Warn("final inject ack/dead-letter flush failed",
+	for {
+		acked, ackPending, dead := p.ackState()
+		if !ackPending && len(dead) == 0 {
+			return
+		}
+		if !ackPending {
+			// Nothing to ack — carry the reports without claiming a delivery.
+			acked = nil
+		}
+		_, err := p.postRefresh(ctx, acked, dead, 0)
+		if isReportConflict(err) {
+			err = p.reportOneByOne(ctx, acked, dead)
+		} else if err == nil {
+			p.noteAckEchoed(acked, dead)
+		}
+		if err != nil {
+			p.cfg.logger().Warn("final inject ack/dead-letter flush failed",
+				"sessionId", p.cfg.SessionID,
+				"deliveryIds", acked,
+				"deadLetters", len(dead),
+				"err", err)
+			return
+		}
+		p.cfg.logger().Debug("final inject ack/dead-letter flushed",
 			"sessionId", p.cfg.SessionID,
-			"deliveryId", acked,
-			"deadLetters", len(dead),
-			"err", err)
-		return
+			"deliveryIds", acked,
+			"deadLetters", len(dead))
 	}
-	p.noteAckEchoed(acked, dead)
-	p.cfg.logger().Debug("final inject ack/dead-letter flushed",
-		"sessionId", p.cfg.SessionID,
-		"deliveryId", acked,
-		"deadLetters", len(dead))
 }
 
 // run is the inner loop driving subsequent ticks.
@@ -688,12 +860,28 @@ func (p *Pulser) run(ctx context.Context) {
 	ticker := time.NewTicker(p.cfg.interval())
 	defer ticker.Stop()
 
-	for {
+	for !p.ownershipLost() {
+		var expiry <-chan time.Time
+		if p.offline {
+			expiry = time.After(p.remainingContactTime())
+		}
 		select {
+		case <-expiry:
+			if p.tripped() {
+				return
+			}
 		case <-ctx.Done():
 			return
 		case <-p.stopChannel():
 			return
+		case done := <-p.syncCh:
+			if err := p.doRefresh(ctx); err != nil {
+				p.cfg.logger().Debug("heartbeat: refresh between ticks failed", "sessionId", p.cfg.SessionID, "err", err)
+			}
+			close(done)
+			if p.ownershipLost() {
+				return
+			}
 		case <-ticker.C:
 			p.tick(ctx)
 			// Exit on either the 3-strike fuse (tripped) or the fast
@@ -741,8 +929,8 @@ func (p *Pulser) ownershipLost() bool {
 	}
 }
 
-// tripped reports whether the strike counter has reached the lost
-// threshold. The first transition closes the LostOwnership channel.
+// tripped checks the contact deadline during outages and the strike
+// threshold for rejections. The first transition closes the LostOwnership channel.
 // Interactive sessions have no fuse: heartbeat loss degrades (see
 // SessionClassInteractive / Degraded) instead of closing LostOwnership,
 // so for them tripped always reports false regardless of strikes.
@@ -750,7 +938,11 @@ func (p *Pulser) tripped() bool {
 	if p.cfg.interactiveClass() {
 		return false
 	}
-	if int(p.strikes.Load()) < p.cfg.strikesUntilLost() {
+	if p.offline {
+		if p.remainingContactTime() > 0 {
+			return false
+		}
+	} else if int(p.strikes.Load()) < p.cfg.strikesUntilLost() {
 		return false
 	}
 	p.mu.Lock()
@@ -766,6 +958,78 @@ func (p *Pulser) tripped() bool {
 		}
 	}
 	return true
+}
+
+// ConfirmOwnership asks the platform now, outside the regular cadence, whether
+// this session still holds its claim. A caller uses it right before a step it
+// cannot take back. It returns ErrLostOwnership when the platform asks the
+// session to stop or says that the claim is gone, and closes LostOwnership as
+// a regular tick would.
+//
+// A refusal by status (401, 403, 404, 409, 410) can pass, for instance while
+// the worker registers again or its credential rotates. So it asks again until
+// the answer changes, the regular ticks give up, or the deadline of ctx is
+// over; only then the refusal counts. The deadline should leave the platform
+// as much time as the strikes of the regular ticks do.
+//
+// No answer is no refusal: it returns nil, and the strike counter of the
+// regular ticks decides whether an outage has lasted too long.
+//
+// The request carries no acknowledgement, and an inject in its answer is left
+// alone, so that the platform sends it again.
+func (p *Pulser) ConfirmOwnership(ctx context.Context) error {
+	refusal, misses := 0, 0
+	for wait := time.Second; ; wait = min(2*wait, 10*time.Second) {
+		if p.ownershipLost() {
+			return ErrLostOwnership
+		}
+		out, err := p.postRefresh(ctx, nil, nil, 0)
+		if err == nil {
+			switch {
+			case out != nil && out.Stop:
+				p.stopRequested.Store(true)
+			case out == nil || out.Refreshed || p.cfg.interactiveClass():
+				return nil
+			}
+			p.lastFailureStatus.Store(0)
+			p.loseOwnershipNow()
+			return ErrLostOwnership
+		}
+		var statusErr *lockRefreshStatusError
+		switch {
+		case ctx.Err() != nil: // this request had no chance; the answer before it counts
+		case !p.cfg.interactiveClass() && errors.As(err, &statusErr) && refusesClaim(statusErr.status):
+			refusal, misses = statusErr.status, 0
+		default:
+			refusal = 0
+			misses++
+		}
+		if misses < p.cfg.maxAttempts() && ctx.Err() == nil {
+			if p.cfg.Sleep != nil {
+				p.cfg.Sleep(wait)
+				continue
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(wait):
+			}
+			continue
+		}
+		if refusal != 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			p.lastFailureStatus.Store(int64(refusal))
+			p.loseOwnershipNow()
+			return ErrLostOwnership
+		}
+		p.cfg.logger().Warn("heartbeat: the platform did not answer whether the session still holds its claim; going on",
+			"sessionId", p.cfg.SessionID, "err", err)
+		return nil
+	}
+}
+
+// refusesClaim reports whether a lock-refresh status is an answer about this
+// session's claim rather than a failure of the platform.
+func refusesClaim(status int) bool {
+	return isCredentialRejection(status) || status == http.StatusConflict || status == http.StatusGone
 }
 
 // loseOwnershipNow closes the LostOwnership channel immediately, bypassing
@@ -810,15 +1074,39 @@ func (p *Pulser) ackObserver() func(int64) {
 	return p.onHeartbeatAck
 }
 
+func (p *Pulser) remainingContactTime() time.Duration {
+	limit := p.cfg.ContactTimeout
+	if limit <= 0 {
+		limit = DefaultContactTimeout
+	}
+	return limit - p.cfg.now().Sub(*p.lastContact.Load())
+}
+
 // tick performs one heartbeat attempt — including up to maxAttempts
 // inner HTTP retries — and updates the strike counter. Returns no
 // error: state is observed via Strikes / LostOwnership.
 func (p *Pulser) tick(ctx context.Context) {
+	if !p.cfg.interactiveClass() {
+		remaining := p.remainingContactTime()
+		if p.offline && remaining <= 0 {
+			return
+		}
+		if remaining > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, remaining)
+			defer cancel()
+		}
+	}
 	attempts := p.cfg.maxAttempts()
 	var lastErr error
+attemptLoop:
 	for n := 1; n <= attempts; n++ {
+		if deadline, ok := ctx.Deadline(); n > 1 && (ctx.Err() != nil || ok && !time.Now().Before(deadline)) {
+			break
+		}
 		err := p.doRefresh(ctx)
 		if err == nil {
+			p.offline = false
 			prev := p.strikes.Swap(0)
 			// A recovered tick clears the retained failure status so a
 			// later, unrelated ownership loss (hand-off, stop) does not
@@ -847,6 +1135,9 @@ func (p *Pulser) tick(ctx context.Context) {
 			return
 		}
 		lastErr = err
+		if p.ownershipLost() {
+			return
+		}
 		if n < attempts {
 			backoff := time.Duration(1<<(n-1)) * time.Second
 			if p.cfg.Sleep != nil {
@@ -854,7 +1145,7 @@ func (p *Pulser) tick(ctx context.Context) {
 			} else {
 				select {
 				case <-ctx.Done():
-					return
+					break attemptLoop
 				case <-time.After(backoff):
 				}
 			}
@@ -872,6 +1163,17 @@ func (p *Pulser) tick(ctx context.Context) {
 		p.lastFailureStatus.Store(0)
 	}
 	strike := p.strikes.Add(1)
+	var transport *url.Error
+	unanswered := errors.As(lastErr, &transport) || errors.Is(lastErr, context.DeadlineExceeded)
+	serverFailure := statusErr != nil && statusErr.status >= 500 && statusErr.status < 600
+	if !p.cfg.interactiveClass() && (unanswered || serverFailure) {
+		p.offline = true
+		if p.degraded.CompareAndSwap(false, true) {
+			p.cfg.logger().Warn("heartbeat: continuing without contact", "sessionId", p.cfg.SessionID, "err", lastErr)
+		}
+		return
+	}
+	p.offline = false
 	p.cfg.logger().Warn("heartbeat tick failed",
 		"sessionId", p.cfg.SessionID,
 		"strike", strike,
@@ -920,6 +1222,15 @@ type refreshRequest struct {
 	// applied so the platform can mark it delivered and stop re-sending it.
 	// Empty until the first inject is received. Wave 3 runtime memory-inject.
 	AckedInject string `json:"ackedInject,omitempty"`
+	// AckedInjects replaces AckedInject once the server has answered with
+	// Injects: every delivery to acknowledge, not only one.
+	AckedInjects []string `json:"ackedInjects,omitempty"`
+	// StartedInjects are unsettled deliveries whose turn has begun. Only sent
+	// once the server has answered with Injects.
+	StartedInjects []string `json:"startedInjects,omitempty"`
+	// MaxInjects asks for the answer to list all unsettled messages
+	// (Config.MaxInjects), up to this many.
+	MaxInjects int `json:"maxInjects,omitempty"`
 	// DeadLetteredInjects reports deliveries this session established it will
 	// never place, with a reason each. Distinct from AckedInject in kind: an
 	// ack says "delivered", a dead letter says "not delivered, and not by me
@@ -957,6 +1268,13 @@ type refreshResponse struct {
 	// inject on a refused refresh is ignored — ownership was lost). Wave 3
 	// runtime memory-inject.
 	Inject *InjectPayload `json:"inject,omitempty"`
+	// Injects answers MaxInjects: every message of the session that is not
+	// settled, in the order to deliver them. Present even when empty; nil means
+	// that the server does not support it. Inject is ignored when it is there.
+	Injects *[]InjectPayload `json:"injects,omitempty"`
+	// ExpiredInjects are deliveries the server has given up. A message that is
+	// only missing from Injects is not one of them.
+	ExpiredInjects []string `json:"expiredInjects,omitempty"`
 }
 
 // lockRefreshStatusError carries the HTTP status of a failed lock-refresh
@@ -971,19 +1289,31 @@ type lockRefreshStatusError struct {
 func (e *lockRefreshStatusError) Error() string { return e.msg }
 
 // postRefresh issues one POST to /api/sessions/<id>/lock-refresh carrying
-// the given AckedInject echo and returns the decoded response. A nil
+// the given acknowledgements and returns the decoded response. maxInjects is 0
+// when no message can be taken any more. A nil
 // response with a nil error means the platform answered 2xx with an empty
 // body (some operator-mode deployments respond 204) — the request landed
 // but there is nothing to decode.
-func (p *Pulser) postRefresh(ctx context.Context, ack string, dead []DeadLetteredInject) (*refreshResponse, error) {
+func (p *Pulser) postRefresh(ctx context.Context, acks []string, dead []DeadLetteredInject, maxInjects int) (*refreshResponse, error) {
+	if !p.cfg.interactiveClass() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultInterval)
+		defer cancel()
+	}
 	creds := p.cfg.credentials(ctx)
-	body, err := json.Marshal(refreshRequest{
+	request := refreshRequest{
 		WorkerID:            creds.WorkerID,
 		IssueID:             p.cfg.IssueID,
-		AckedInject:         ack,
+		MaxInjects:          maxInjects,
 		DeadLetteredInjects: dead,
 		SessionClass:        p.cfg.SessionClass,
-	})
+	}
+	if p.InjectsListed() {
+		request.AckedInjects, request.StartedInjects = acks, p.startedState()
+	} else if len(acks) > 0 {
+		request.AckedInject = acks[0]
+	}
+	body, err := json.Marshal(request)
 	if err != nil {
 		return nil, fmt.Errorf("marshal: %w", err)
 	}
@@ -1008,6 +1338,9 @@ func (p *Pulser) postRefresh(ctx context.Context, ack string, dead []DeadLettere
 	}
 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode < 500 {
+			p.recordContact(false)
+		}
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			// Auth-shaped failure: the credentials this tick presented were
 			// rejected — almost always a worker runtime token that expired
@@ -1029,26 +1362,95 @@ func (p *Pulser) postRefresh(ctx context.Context, ack string, dead []DeadLettere
 	var out refreshResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		if errors.Is(err, io.EOF) {
+			p.recordContact(true)
 			return nil, nil
 		}
 		return nil, fmt.Errorf("decode: %w", err)
 	}
+	p.recordContact(out.Refreshed && !out.Stop)
 	return &out, nil
+}
+
+func (p *Pulser) recordContact(accepted bool) {
+	now := p.cfg.now()
+	prev := p.lastContact.Load()
+	if accepted {
+		p.lastContact.Store(&now)
+	}
+	if prev != nil && !p.cfg.interactiveClass() && p.degraded.CompareAndSwap(true, false) {
+		p.cfg.logger().Warn("heartbeat: contact restored", "sessionId", p.cfg.SessionID, "gap", now.Sub(*prev))
+	}
+}
+
+// isReportConflict reports whether the server refused a refresh because of a
+// delivery report it carried.
+func isReportConflict(err error) bool {
+	var status *lockRefreshStatusError
+	return errors.As(err, &status) && status.status == http.StatusConflict
+}
+
+// reportOneByOne sends each delivery report of a refused refresh on its own and
+// drops the ones the server refuses again. What the answers offer is left for
+// the refresh that follows.
+func (p *Pulser) reportOneByOne(ctx context.Context, acks []string, dead []DeadLetteredInject) error {
+	report := func(id string, acks []string, dead []DeadLetteredInject) error {
+		_, err := p.postRefresh(ctx, acks, dead, 0)
+		switch {
+		case err == nil:
+			p.noteAckEchoed(acks, dead)
+			return nil
+		case isReportConflict(err):
+			p.cfg.logger().Warn("the server has already settled this delivery another way; dropping the report",
+				"sessionId", p.cfg.SessionID, "deliveryId", id, "acknowledged", len(acks) > 0)
+			p.ackMu.Lock()
+			p.forgetPendingAcksLocked(acks)
+			if slices.Contains(acks, p.lastEchoedAck) {
+				p.lastEchoedAck = ""
+			}
+			p.forgetDeadLettersLocked(dead)
+			p.ackMu.Unlock()
+			return nil
+		default:
+			return err
+		}
+	}
+	for _, ack := range acks {
+		if err := report(ack, []string{ack}, nil); err != nil {
+			return err
+		}
+	}
+	for _, letter := range dead {
+		if err := report(letter.DeliveryID, nil, []DeadLetteredInject{letter}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // doRefresh issues one POST to /api/sessions/<id>/lock-refresh and
 // returns nil only when the platform reports the lock was extended.
 func (p *Pulser) doRefresh(ctx context.Context) error {
-	ack, _, dead := p.ackState()
-	out, err := p.postRefresh(ctx, ack, dead)
+	acks, _, dead := p.ackState()
+	out, err := p.postRefresh(ctx, acks, dead, p.cfg.MaxInjects)
+	if (len(acks) > 0 || len(dead) > 0) && isReportConflict(err) {
+		// The server has settled one of these deliveries another way, for
+		// example because it expired. The same report would be refused on every
+		// tick and end a healthy session as lost.
+		if err := p.reportOneByOne(ctx, acks, dead); err != nil {
+			return err
+		}
+		acks, dead = nil, nil
+		out, err = p.postRefresh(ctx, nil, nil, p.cfg.MaxInjects)
+	}
 	if err != nil {
 		return err
 	}
 	// The request landed (2xx) — the ack echo and the dead-letter reports it
 	// carried are now known to the platform, regardless of the refresh verdict
 	// below.
-	p.noteAckEchoed(ack, dead)
+	p.noteAckEchoed(acks, dead)
 	if out == nil {
+		p.injectsListed.Store(false)
 		// Empty-body 204-style response: accepted, nothing to decode.
 		return nil
 	}
@@ -1098,35 +1500,54 @@ func (p *Pulser) doRefresh(ctx context.Context) error {
 		p.loseOwnershipNow()
 		return errors.New("lock-refresh: platform refused (refreshed=false)")
 	}
-	// Wave 3 runtime memory-inject: the platform piggybacks at most one
-	// pending inject per successful refresh. Deliver it to OnInject (the
+	// Wave 3 runtime memory-inject: the platform piggybacks one pending inject,
+	// or the list of them, on a successful refresh. Deliver it to OnInject (the
 	// runner's non-blocking channel send) and record its DeliveryID so the
 	// next request acks it and the platform stops re-sending. A rejected
 	// delivery (consumer buffer full) stays unacked so the platform
 	// re-delivers on a later refresh — ack-or-requeue, never ack-and-drop.
-	if out.Inject != nil {
-		switch {
-		case p.cfg.OnInject == nil:
-			// NO CONSUMER. This used to ack unconditionally, which destroyed
-			// the payload silently and told the platform it had been
-			// delivered. A pulser with no consumer cannot deliver anything,
-			// so it must not claim to: leave it unacked (the platform
-			// requeues it) and say so loudly, because a session reaching
-			// this branch is misconfigured — the runner wires OnInject for
-			// every run mode that has a reader.
-			p.cfg.logger().Error("runtime inject arrived with no consumer wired; leaving unacked for requeue",
-				"sessionId", p.cfg.SessionID,
-				"deliveryId", out.Inject.DeliveryID)
-		case p.cfg.OnInject(*out.Inject):
-			p.AckInject(out.Inject.DeliveryID)
-		default:
-			// Either the consumer's buffer is full, or the consumer acks on
-			// DELIVERY rather than on buffer and will call AckInject itself
-			// once the payload lands. Both mean: do not ack here.
-			p.cfg.logger().Debug("memory inject not acked by consumer; leaving unacked for re-delivery",
-				"sessionId", p.cfg.SessionID,
-				"deliveryId", out.Inject.DeliveryID)
+	offers := []InjectPayload{}
+	listed := p.cfg.MaxInjects > 0 && out.Injects != nil
+	p.injectsListed.Store(listed)
+	switch {
+	case listed:
+		offers = *out.Injects
+	case out.Inject != nil:
+		offers = append(offers, *out.Inject)
+	}
+	if len(out.ExpiredInjects) > 0 && p.cfg.OnInjectsExpired != nil {
+		p.cfg.OnInjectsExpired(out.ExpiredInjects)
+	}
+	for _, offer := range offers {
+		if !slices.Contains(out.ExpiredInjects, offer.DeliveryID) {
+			p.offer(offer)
 		}
 	}
 	return nil
+}
+
+// offer hands one message to the consumer.
+func (p *Pulser) offer(offer InjectPayload) {
+	switch {
+	case p.cfg.OnInject == nil:
+		// NO CONSUMER. This used to ack unconditionally, which destroyed
+		// the payload silently and told the platform it had been
+		// delivered. A pulser with no consumer cannot deliver anything,
+		// so it must not claim to: leave it unacked (the platform
+		// requeues it) and say so loudly, because a session reaching
+		// this branch is misconfigured — the runner wires OnInject for
+		// every run mode that has a reader.
+		p.cfg.logger().Error("runtime inject arrived with no consumer wired; leaving unacked for requeue",
+			"sessionId", p.cfg.SessionID,
+			"deliveryId", offer.DeliveryID)
+	case p.cfg.OnInject(offer):
+		p.AckInject(offer.DeliveryID)
+	default:
+		// Either the consumer's buffer is full, or the consumer acks on
+		// DELIVERY rather than on buffer and will call AckInject itself
+		// once the payload lands. Both mean: do not ack here.
+		p.cfg.logger().Debug("memory inject not acked by consumer; leaving unacked for re-delivery",
+			"sessionId", p.cfg.SessionID,
+			"deliveryId", offer.DeliveryID)
+	}
 }

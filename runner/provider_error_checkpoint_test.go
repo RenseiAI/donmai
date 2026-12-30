@@ -226,9 +226,7 @@ func TestCheckpointProviderError_OwnsOnlyTheRemoteWIPBranch(t *testing.T) {
 }
 
 func TestCheckpointProviderError_BoundedWhenTheTransportHangs(t *testing.T) {
-	restore := providerErrorCheckpointTimeout
-	providerErrorCheckpointTimeout = time.Second
-	t.Cleanup(func() { providerErrorCheckpointTimeout = restore })
+	setDuration(t, &checkpointPushTimeout, time.Second)
 
 	_, wt, res := checkpointCheckout(t)
 	// A transport child that outlives the killed git and holds its output.
@@ -239,10 +237,13 @@ func TestCheckpointProviderError_BoundedWhenTheTransportHangs(t *testing.T) {
 	qw := QueuedWork{QueuedWork: queuedWorkBase("WIP-HANG")}
 	start := time.Now()
 	(&Runner{logger: noopLogger()}).checkpointProviderError(qw, res)
-	if elapsed := time.Since(start); elapsed > providerErrorCheckpointTimeout+providerErrorCheckpointWaitDelay+5*time.Second {
-		t.Fatalf("checkpoint took %s past its %s bound", elapsed, providerErrorCheckpointTimeout)
+	if elapsed := time.Since(start); elapsed > checkpointPushTimeout+7*time.Second {
+		t.Fatalf("checkpoint took %s past its %s bound", elapsed, checkpointPushTimeout)
 	}
 	if res.Resumable || len(res.PostSessionWarnings) != 1 {
 		t.Fatalf("Resumable=%v warnings=%v; want one checkpoint warning", res.Resumable, res.PostSessionWarnings)
+	}
+	if want := "the upload of the WIP checkpoint did not finish within its limit of 1s"; !strings.Contains(res.PostSessionWarnings[0], want) {
+		t.Fatalf("warning = %q; want %q", res.PostSessionWarnings[0], want)
 	}
 }

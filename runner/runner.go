@@ -18,6 +18,7 @@ import (
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runtime/env"
+	"github.com/RenseiAI/donmai/runtime/heartbeat"
 	"github.com/RenseiAI/donmai/runtime/mcp"
 	spanruntime "github.com/RenseiAI/donmai/runtime/span"
 	"github.com/RenseiAI/donmai/runtime/state"
@@ -378,6 +379,8 @@ type Options struct {
 	// HeartbeatInterval overrides the per-session heartbeat cadence.
 	// Zero falls back to runtime/heartbeat.DefaultInterval.
 	HeartbeatInterval time.Duration
+	// ContactTimeout bounds both headless heartbeat gaps and terminal delivery.
+	ContactTimeout time.Duration
 
 	// StatusBeaconInterval bounds the runner's current-step beacon posts
 	// to the session progress endpoint: at most one beacon POST per
@@ -655,6 +658,9 @@ type Runner struct {
 	skipSteering                      bool
 	skipPostSession                   bool
 	hbInterval                        time.Duration
+	contactTimeout                    time.Duration
+	messageWait                       time.Duration // Zero: defaultMessageWait.
+	messageLedgerDir                  string        // Empty: the state directory.
 	stepHeartbeatInterval             time.Duration
 	statusBeaconInterval              time.Duration
 	spanEmissionEnabled               bool
@@ -843,6 +849,7 @@ func New(opts Options) (*Runner, error) {
 		skipSteering:                      opts.SkipSteering,
 		skipPostSession:                   opts.SkipPostSession,
 		hbInterval:                        opts.HeartbeatInterval,
+		contactTimeout:                    opts.ContactTimeout,
 		statusBeaconInterval:              opts.StatusBeaconInterval,
 		stepHeartbeatInterval:             opts.StepHeartbeatInterval,
 		spanEmissionEnabled:               opts.SpanEmissionEnabled,
@@ -937,6 +944,22 @@ func terminalResultPostContext(parent context.Context) (context.Context, context
 	return context.WithTimeout(context.WithoutCancel(parent), terminalResultPostTimeout)
 }
 
+// A live headless caller can interrupt delivery even after the run budget
+// expired. Already stopped sessions still get their bounded final report.
+func (r *Runner) deliveryContext(ctx context.Context, qw QueuedWork) (context.Context, context.CancelFunc) {
+	if qw.isInteractive() {
+		return terminalResultPostContext(ctx)
+	}
+	if ctx.Err() != nil {
+		return context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	}
+	window := r.contactTimeout
+	if window <= 0 {
+		window = heartbeat.DefaultContactTimeout
+	}
+	return result.WithDeliveryTimeout(ctx, window)
+}
+
 // Run orchestrates one session end-to-end. It does not return until
 // the session has reached a terminal state (success, failure, or
 // cancellation) and the result has been posted.
@@ -998,7 +1021,7 @@ func (r *Runner) run(ctx context.Context, qw QueuedWork, admission *HarnessAdmis
 	runCtx := ctx
 	var runCancel context.CancelFunc
 	if r.maxDuration > 0 {
-		runCtx, runCancel = context.WithTimeout(ctx, r.maxDuration)
+		runCtx, runCancel = withLimit(withCallerContext(ctx), r.maxDuration)
 		defer runCancel()
 	}
 
@@ -1016,7 +1039,7 @@ func (r *Runner) run(ctx context.Context, qw QueuedWork, admission *HarnessAdmis
 		// Best-effort post; ignore errors on the failure path. Validation may
 		// observe an already-cancelled caller, so terminal delivery gets the same
 		// detached, bounded cleanup context as the normal post-run path.
-		postCtx, postCancel := terminalResultPostContext(runCtx)
+		postCtx, postCancel := r.deliveryContext(ctx, qw)
 		_ = r.poster.Post(postCtx, qw.SessionID, res.Result)
 		postCancel()
 		return res, fmt.Errorf("runner: invalid QueuedWork: %w", err)
@@ -1265,9 +1288,9 @@ func (r *Runner) run(ctx context.Context, qw QueuedWork, admission *HarnessAdmis
 		}
 	}
 
-	// Terminal delivery must outlive run cancellation but remain bounded, including
+	// Terminal delivery may outlive the run budget but remains bounded, including
 	// prepared leased statuses whose immutable outbox body may need replay.
-	postCtx, postCancel := terminalResultPostContext(runCtx)
+	postCtx, postCancel := r.deliveryContext(ctx, qw)
 	var postOutcome result.PostOutcome
 	if leasePrepared || standalonePrepared {
 		postOutcome = r.poster.PostPreparedOutcome(postCtx, qw.SessionID, res.Result, preparedStatusBody)

@@ -60,6 +60,7 @@ func TestRunPersistsExactProjectionAndReleasesAfterAcknowledgement(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	var attempts atomic.Int32
 	var terminalBody []byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if strings.HasSuffix(req.URL.Path, "/status") {
@@ -72,6 +73,10 @@ func TestRunPersistsExactProjectionAndReleasesAfterAcknowledgement(t *testing.T)
 				t.Error(err)
 			}
 			if envelope["status"] == "completed" {
+				if attempts.Add(1) <= 3 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
 				terminalBody = append([]byte(nil), body...)
 				projection, ok := envelope["terminalWorkareaLease"].(map[string]any)
 				if !ok || len(projection) != 4 || projection["leaseId"] == nil || projection["workareaId"] == nil || projection["terminalResultId"] == nil || projection["expiresAt"] == nil {
@@ -166,7 +171,7 @@ func TestRunOutboxReplaysByteIdenticallyAfterManagerRestart(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(srv.Close)
-	poster, err := result.NewPoster(result.Options{PlatformURL: srv.URL, WorkerID: "worker", HTTPClient: srv.Client(), BaseDelay: 0})
+	poster, err := result.NewPoster(result.Options{PlatformURL: srv.URL, WorkerID: "worker", HTTPClient: srv.Client(), MaxAttempts: 3})
 	if err != nil {
 		t.Fatal(err)
 	}

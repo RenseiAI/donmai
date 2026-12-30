@@ -158,6 +158,14 @@ func shimKeysIn(t *testing.T, raw []byte) map[string]any {
 func newCompositionHarness(t *testing.T) *compositionHarness {
 	t.Helper()
 	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
+	return newParallelCompositionHarness(t)
+}
+
+// newParallelCompositionHarness is newCompositionHarness without its change to
+// the environment, which a parallel test may not make. Real registration is the
+// default, so nothing else differs.
+func newParallelCompositionHarness(t *testing.T) *compositionHarness {
+	t.Helper()
 	dir := t.TempDir()
 	h := &compositionHarness{
 		t:           t,

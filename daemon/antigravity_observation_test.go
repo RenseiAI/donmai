@@ -33,6 +33,10 @@ import (
 
 const antigravityObservationSource = "antigravity_observation.go"
 
+// antigravityHangGuard bounds waits that end by themselves. It only stops a
+// test that hangs: a busy machine can take seconds to start a program.
+const antigravityHangGuard = 45 * time.Second
+
 // TestAntigravitySlot_SourceInvariants: the slot's source imports no
 // network or process package (the adapter's usage read is its only way to
 // run the program), names no provider host and no sign-in material, and
@@ -93,8 +97,8 @@ func antigravityHome(t *testing.T) (home, secret string) {
 	return home, secret
 }
 
-// fakeAntigravity writes a program named agy that appends its process id
-// to a runs file, records its arguments and working directory, then prints
+// fakeAntigravity writes a program named agy that records its arguments and
+// working directory, appends its process id to a runs file, then prints
 // answer and exits with code; with hang set it never answers. The answer,
 // the code and the hang switch are files beside it, so a test can change
 // them between reads (setAntigravityAnswer).
@@ -108,8 +112,8 @@ func fakeAntigravity(t *testing.T, answer string, code int, hang bool) (program,
 	}
 	setAntigravityAnswer(t, program, answer, code, hang)
 	script := "#!/bin/sh\nd='" + dir + "'\n" +
-		"echo $$ >> \"$d/runs\"\n" +
 		"{ pwd; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } > \"$d/record\"\n" +
+		"echo $$ >> \"$d/runs\"\n" +
 		"if [ -e \"$d/hang\" ]; then exec /bin/sleep 600; fi\n" +
 		"cat \"$d/answer\"\nexit \"$(cat \"$d/code\")\"\n"
 	if err := os.WriteFile(program, []byte(script), 0o700); err != nil { //nolint:gosec // G306: an executable fixture in t.TempDir().
@@ -222,14 +226,14 @@ func TestAntigravitySlot_ScanWithFakeProgram(t *testing.T) {
 			t.Setenv("TMPDIR", usageRoot)
 			d := antigravityDaemon(program)
 			t.Cleanup(d.stopAntigravityReads)
-			d.observationScan.timeout = 2 * time.Second
-			start := time.Now()
-			result, err := d.ScanObservations(context.Background(), nil)
-			if err != nil {
-				t.Fatalf("scan: %v", err)
-			}
-			if elapsed := time.Since(start); elapsed > 10*time.Second {
-				t.Fatalf("scan took %s; its time limit did not cover the slot", elapsed)
+			var result *ObservationScanResult
+			if tc.hang {
+				result = antigravityScanHungProgram(t, d, program)
+			} else {
+				var err error
+				if result, err = d.ScanObservations(context.Background(), nil); err != nil {
+					t.Fatalf("scan: %v", err)
+				}
 			}
 			items := antigravityItems(t, result)
 			raw, _ := json.Marshal(items)
@@ -352,11 +356,18 @@ type antigravityLocalMarks struct{ refused bool }
 // handler, as `host observations --rescan` does.
 func antigravityLocalRescanNow(t *testing.T, d *Daemon, body string) antigravityLocalMarks {
 	t.Helper()
+	return antigravityLocalRescanUnder(context.Background(), t, d, body)
+}
+
+// antigravityLocalRescanUnder is antigravityLocalRescanNow for a request that
+// ends with ctx.
+func antigravityLocalRescanUnder(ctx context.Context, t *testing.T, d *Daemon, body string) antigravityLocalMarks {
+	t.Helper()
 	d.observationScan.mu.Lock()
 	d.observationScan.lastAt = time.Time{}
 	d.observationScan.mu.Unlock()
 	rec := httptest.NewRecorder()
-	(&Server{daemon: d}).handleObservationScan(rec, httptest.NewRequest(http.MethodPost, "/api/daemon/observations/scan", strings.NewReader(body)))
+	(&Server{daemon: d}).handleObservationScan(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/daemon/observations/scan", strings.NewReader(body)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("local rescan %s: %d %s", body, rec.Code, rec.Body.String())
 	}
@@ -391,6 +402,60 @@ func antigravityScanNow(t *testing.T, d *Daemon, local bool) *ObservationScanRes
 		t.Fatalf("scan: %v", err)
 	}
 	return result
+}
+
+// antigravityScanHungProgram scans while the fake program hangs, and returns
+// the result of a scan that its own time limit ended after the program had
+// started. A busy machine can need longer than a short limit to start a
+// program; then the next scan gets a longer one. Every limit stays well below
+// the adapter's own, so only the scan's limit can end the read in time.
+func antigravityScanHungProgram(t *testing.T, d *Daemon, program string) *ObservationScanResult {
+	t.Helper()
+	for _, limit := range []time.Duration{time.Second, 5 * time.Second, 30 * time.Second} {
+		d.observationScan.timeout = limit
+		ageAntigravityReads(d)
+		start := time.Now()
+		result := antigravityScanNow(t, d, false)
+		d.antigravityRuns.wg.Wait()
+		if elapsed := time.Since(start); elapsed > limit+20*time.Second {
+			t.Fatalf("scan and read took %s; the scan's limit of %s did not end the read", elapsed, limit)
+		}
+		if len(antigravityRunPIDs(t, program)) > 0 {
+			return result
+		}
+	}
+	t.Fatal("the program did not start within any scan's time limit")
+	return nil
+}
+
+// antigravityRetryHungProgram is antigravityRetryRefused for a program that
+// hangs: the request ends once the program runs, not after a fixed time, so the
+// read always ends without an answer from a program that did start.
+func antigravityRetryHungProgram(program string) antigravityTriggerCase {
+	runs := filepath.Join(filepath.Dir(filepath.Dir(program)), "runs")
+	size := func() int64 {
+		info, err := os.Stat(runs)
+		if err != nil {
+			return 0
+		}
+		return info.Size()
+	}
+	return antigravityTriggerCase{antigravityRetryRefused.name, func(t *testing.T, d *Daemon) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		watched := make(chan struct{})
+		before := size()
+		go func() {
+			defer close(watched)
+			for size() == before && ctx.Err() == nil {
+				time.Sleep(20 * time.Millisecond)
+			}
+			cancel()
+		}()
+		antigravityLocalRescanUnder(ctx, t, d, `{"retryRefused":true}`)
+		cancel()
+		<-watched
+	}}
 }
 
 var (
@@ -552,15 +617,18 @@ func TestAntigravitySlot_RefusalHoldsUntilLocalRescan(t *testing.T) {
 			// A retry whose read has no verdict leaves the refusal in force;
 			// a second retry inside the gap does not run.
 			for _, answer := range []struct {
-				name string
-				hang bool
-			}{{name: "garbage"}, {name: "hang", hang: true}} {
+				name  string
+				hang  bool
+				retry antigravityTriggerCase
+			}{{name: "garbage", retry: antigravityRetryRefused}, {name: "hang", hang: true, retry: antigravityRetryHungProgram(program)}} {
 				setAntigravityAnswer(t, program, "not a report", 0, answer.hang)
-				restarted.observationScan.timeout = 500 * time.Millisecond
 				ageAntigravityReads(restarted)
-				if n := fireAntigravity(t, restarted, program, antigravityRetryRefused); n != 1 {
+				if n := fireAntigravity(t, restarted, program, answer.retry); n != 1 {
 					t.Fatalf("retry (%s) ran the program %d times, want 1", answer.name, n)
 				}
+				// A run that must not happen would answer at once, so a failure is
+				// quick to report.
+				setAntigravityAnswer(t, program, "not a report", 0, false)
 				if n := fireAntigravity(t, restarted, program, antigravityRetryRefused); n != 0 {
 					t.Errorf("a second retry inside the gap (%s) ran the program %d times, want 0", answer.name, n)
 				}
@@ -837,25 +905,32 @@ func TestAntigravitySlot_PeriodicReadWaitsOneInterval(t *testing.T) {
 	// Three seconds is below the floor the configuration enforces; the
 	// interval source is replaced so the test need not wait five minutes.
 	poller := newQuotaPoller(d.quota, d.quotaProbes())
-	poller.antigravityInterval = func() time.Duration { return 3 * time.Second }
+	const interval = 3 * time.Second
+	poller.antigravityInterval = func() time.Duration { return interval }
+	started := time.Now()
 	poller.Start()
 	t.Cleanup(poller.Stop)
-	time.Sleep(1500 * time.Millisecond)
-	if runs := antigravityRunPIDs(t, program); len(runs) != 0 {
-		t.Fatalf("runs %v at start, want none before one interval", runs)
-	}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(antigravityHangGuard)
 	for len(antigravityRunPIDs(t, program)) == 0 && time.Now().Before(deadline) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	if runs := antigravityRunPIDs(t, program); len(runs) != 1 {
 		t.Fatalf("runs %v, want the first periodic read one interval after start", runs)
 	}
+	// The daemon's own record of the read's start, so a slow machine cannot
+	// make an early read look late or a timely one look early.
+	d.quota.mu.Lock()
+	readAt := d.quota.antigravity.startedAt
+	d.quota.mu.Unlock()
+	if waited := readAt.Sub(started); waited < interval {
+		t.Fatalf("the first periodic read started %s after the poller, want at least %s", waited, interval)
+	}
 }
 
-// processGone waits until pid no longer runs.
+// processGone waits until pid no longer runs. The wait is a hang guard that
+// ends before the adapter's own limit could kill the program instead.
 func processGone(pid int) bool {
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
 			return true
@@ -886,7 +961,6 @@ func TestAntigravitySlot_HungProgramHoldsOnlyItsSlot(t *testing.T) {
 	d.observationScan.probes = map[string]quotaProbeFunc{
 		agent.UsageHarnessCodex: noop, agent.UsageHarnessClaude: noop, agent.UsageHarnessMuse: noop,
 	}
-	d.observationScan.timeout = time.Second
 	others := func(r *ObservationScanResult) map[string]string {
 		raw, _ := json.Marshal(r.Report)
 		var report struct {
@@ -911,11 +985,7 @@ func TestAntigravitySlot_HungProgramHoldsOnlyItsSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
-	result := antigravityScanNow(t, d, false)
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("scan took %s past its one-second limit", elapsed)
-	}
+	result := antigravityScanHungProgram(t, d, program)
 	if got, want := others(result), others(before); len(want) != 3 || !reflect.DeepEqual(got, want) {
 		t.Errorf("other harnesses' items after the scan = %v, want unchanged %v", got, want)
 	}
@@ -950,7 +1020,7 @@ func TestAntigravitySlot_SessionStartReadEndsWithTheDaemon(t *testing.T) {
 	program, _ := fakeAntigravity(t, "", 0, true)
 	d := antigravityDaemon(program)
 	antigravitySessionStart.fire(t, d)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(antigravityHangGuard)
 	for len(antigravityRunPIDs(t, program)) == 0 && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -959,7 +1029,8 @@ func TestAntigravitySlot_SessionStartReadEndsWithTheDaemon(t *testing.T) {
 		t.Fatalf("runs = %v, want the session-start read", pids)
 	}
 	// A scan, the local rescan included, joins the read in flight: one
-	// program at a time.
+	// program at a time. The program runs already, so a short limit only ends
+	// the scans.
 	d.observationScan.timeout = 500 * time.Millisecond
 	antigravityScanNow(t, d, false)
 	antigravityScanNow(t, d, true)

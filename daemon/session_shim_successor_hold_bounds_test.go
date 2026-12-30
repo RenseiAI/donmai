@@ -19,6 +19,7 @@ import (
 
 	"github.com/RenseiAI/donmai/internal/fakeclock"
 	"github.com/RenseiAI/donmai/sessionshim"
+	"github.com/RenseiAI/donmai/shimwire"
 )
 
 const successorReleaseThreshold = 13 * time.Minute
@@ -205,7 +206,7 @@ func TestHoldCeilingByWorkload(t *testing.T) {
 					ExternalReleaseThreshold: tc.threshold,
 				},
 			}})
-			h := newSessionShimSuccessorHold(d, nil)
+			h := newSessionShimSuccessorHold(d, nil, d.sessionShimConfig())
 			rec := sessionshim.Record{OrgID: successorOrg, SessionID: "s", Workload: tc.workload}
 			want := tc.want(d.sessionShimConfig().Orphan)
 			if got := h.holdCeiling(rec); got != want {
@@ -266,6 +267,523 @@ func TestSuccessorHoldSurvivesAnUnreachableRenewal(t *testing.T) {
 	}
 	f.assertNoKills(nil)
 	f.assertServingAdopted(d, []int{0, 1, 2})
+}
+
+// holdAnswered asks for a hold until the shim answers, which on a busy machine can
+// take longer than one exchange may.
+func holdAnswered(t *testing.T, h *sessionShimSuccessorHold, rec sessionshim.Record, initial bool) {
+	t.Helper()
+	waitForSuccessor(t, "an answer to the hold", func() bool {
+		h.holdOne(rec, initial)
+		h.d.shims.mu.RLock()
+		defer h.d.shims.mu.RUnlock()
+		return !h.d.shims.pendingHolds[rec.Identity()].unanswered
+	})
+}
+
+// placeHold asks a shim for a hold until it answers. A request whose answer was
+// lost may have placed one, and the next then replaces it.
+func placeHold(t *testing.T, rec sessionshim.Record, opts sessionshim.HoldOptions) sessionshim.HoldResult {
+	t.Helper()
+	var result sessionshim.HoldResult
+	waitForSuccessor(t, "an answer to the hold of "+opts.HolderID, func() bool {
+		var err error
+		result, err = sessionshim.HoldOrphan(context.Background(), rec, opts)
+		if err != nil && !errors.Is(err, sessionshim.ErrKeepAliveUnobservable) {
+			t.Fatalf("hold of %s: %v", opts.HolderID, err)
+		}
+		return err == nil
+	})
+	return result
+}
+
+// TestALostHoldAnswerIsNotANewerDaemon: a controller ends a hold, and the answer
+// to the next one is lost. The daemon must recognize its own hold, and a newer
+// daemon's, although the shim numbers both the same.
+func TestALostHoldAnswerIsNotANewerDaemon(t *testing.T) {
+	t.Parallel()
+	for name, holder := range map[string]string{"own hold": "", "newer daemon": "controller-newer"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newSuccessorFixture(t, 1)
+			d := f.newDaemon("controller-successor")
+			registry, err := sessionshim.NewRegistry(f.registryDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := registry.Get(f.ids[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := newSessionShimSuccessorHold(d, registry, d.sessionShimConfig())
+			holdAnswered(t, h, rec, true)
+			first := h.options(rec)
+			if first.HolderGeneration == 0 {
+				t.Fatal("the session is not held")
+			}
+			result, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "controller-between", DialTimeout: readoptionGuard})
+			if err != nil || len(result.Adopted) != 1 {
+				t.Fatalf("adopt = %+v, %v", result, err)
+			}
+			result.Close()
+			unlearned := first
+			if holder != "" {
+				unlearned.HolderID, unlearned.HolderGeneration = holder, 0
+			}
+			var next sessionshim.HoldResult
+			waitForSuccessor(t, "the shim to be held again", func() bool {
+				next, err = sessionshim.HoldOrphan(context.Background(), rec, unlearned)
+				if err != nil && !errors.Is(err, sessionshim.ErrKeepAliveRefused) {
+					// The shim may have placed it and the answer been late.
+					unlearned.HolderGeneration = first.HolderGeneration + 1
+				}
+				return err == nil
+			})
+			if next.Generation != first.HolderGeneration+1 {
+				t.Fatalf("hold generation = %d after %d", next.Generation, first.HolderGeneration)
+			}
+			h.renewalFailed(rec, false, context.DeadlineExceeded)
+			holdAnswered(t, h, rec, false)
+			if holder == "" {
+				if got := h.options(rec).HolderGeneration; got != next.Generation || h.lostSession(f.ids[0]) {
+					t.Fatalf("generation = %d, lost = %v; want the own hold %d", got, h.lostSession(f.ids[0]), next.Generation)
+				}
+				return
+			}
+			if pendingCount(d) != 0 || !h.lostSession(f.ids[0]) {
+				t.Fatal("the newer daemon's session was not left to it")
+			}
+		})
+	}
+}
+
+// TestALostFirstHoldIsFoundAgain: a shim refuses a hold, then places one whose
+// answer is lost. That hold is this daemon's own.
+func TestALostFirstHoldIsFoundAgain(t *testing.T) {
+	t.Parallel()
+	f := newSuccessorFixture(t, 1)
+	d := f.newDaemon("controller-successor")
+	registry, err := sessionshim.NewRegistry(f.registryDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := registry.Get(f.ids[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An earlier hold, so that the shim numbers the lost one 2.
+	newSessionShimSuccessorHold(d, registry, d.sessionShimConfig()).holdOne(rec, true)
+	d.shims.mu.Lock()
+	clear(d.shims.pendingHolds)
+	d.shims.mu.Unlock()
+	attached, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "controller", DialTimeout: readoptionGuard})
+	if err != nil || len(attached.Adopted) != 1 {
+		t.Fatalf("adopt = %+v, %v", attached, err)
+	}
+	rec.OrphanDeadlineUnixNano = 0
+	h := newSessionShimSuccessorHold(d, registry, d.sessionShimConfig())
+	h.holdOne(rec, true)
+	unanswered := h.options(rec)
+	unanswered.HolderGeneration = 0
+	attached.Close()
+	waitForSuccessor(t, "the shim to place the hold", func() bool {
+		_, err := sessionshim.HoldOrphan(context.Background(), rec, unanswered)
+		return err == nil
+	})
+	h.renewalFailed(rec, true, context.DeadlineExceeded)
+	h.holdAll(h.takeUnplaced(false), true)
+	if pendingCount(d) != 1 || h.lostSession(f.ids[0]) {
+		t.Fatalf("held = %d, lost = %v; want the own hold", pendingCount(d), h.lostSession(f.ids[0]))
+	}
+}
+
+// TestALostAnswerDoesNotTakeASessionBack: the answer to this daemon's first hold is
+// lost, so it does not know whether the shim placed one. Asking as if for the first
+// time would take the session from a daemon that holds it meanwhile.
+func TestALostAnswerDoesNotTakeASessionBack(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		before, after string // The holders before and after the lost request.
+		lost          bool
+	}{
+		"newer daemon":                {after: "controller-newer", lost: true},
+		"newer daemon after own hold": {before: "controller-successor", after: "controller-newer", lost: true},
+		"own hold":                    {after: "controller-successor"},
+		"older daemon":                {before: "controller-older"},
+		"no hold":                     {},
+	} {
+		for _, deadlineKnown := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/deadline known %v", name, deadlineKnown), func(t *testing.T) {
+				t.Parallel()
+				f := newSuccessorFixture(t, 1)
+				d := f.newDaemon("controller-successor")
+				registry, err := sessionshim.NewRegistry(f.registryDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec, err := registry.Get(f.ids[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				hold := func(holder string) (generation uint64) {
+					if holder == "" {
+						return 0
+					}
+					return placeHold(t, rec, sessionshim.HoldOptions{HolderID: holder}).Generation
+				}
+				hold(test.before)
+				f.clock.Advance(time.Second)
+				h := newSessionShimSuccessorHold(d, registry, d.sessionShimConfig())
+				if !deadlineKnown {
+					rec.OrphanDeadlineUnixNano = 0
+				}
+				h.renewalFailed(rec, true, context.DeadlineExceeded)
+				generation := hold(test.after)
+				waitForSuccessor(t, "an answer to the lost request", func() bool {
+					h.holdAll(h.pendingRecords(), false)
+					h.holdAll(h.takeUnplaced(false), true)
+					d.shims.mu.RLock()
+					defer d.shims.mu.RUnlock()
+					// A session without an entry is lost, or is asked for again.
+					p, held := d.shims.pendingHolds[f.ids[0]]
+					return held && !p.unanswered || !held && len(h.unplaced) == 0
+				})
+				if lost := h.lostSession(f.ids[0]); lost != test.lost || (pendingCount(d) == 0) != test.lost {
+					t.Fatalf("lost = %v, held = %d", lost, pendingCount(d))
+				}
+				if !test.lost {
+					holdAnswered(t, h, rec, false)
+					if got := h.options(rec).HolderGeneration; got == 0 || h.lostSession(f.ids[0]) {
+						t.Fatalf("generation = %d after a renewal", got)
+					}
+					return
+				}
+				placeHold(t, rec, sessionshim.HoldOptions{HolderID: test.after, HolderGeneration: generation})
+			})
+		}
+	}
+}
+
+// TestAStalledShimIsAskedWhoHasIt covers the question before the extra dial of an
+// adoption pass. The last renewal may be old, so only the shim knows.
+func TestAStalledShimIsAskedWhoHasIt(t *testing.T) {
+	t.Parallel()
+	adopt := func(t *testing.T, registry *sessionshim.Registry, controller string) sessionshim.AdoptionResult {
+		result, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: controller, DialTimeout: readoptionGuard})
+		if err != nil || len(result.Adopted) != 1 {
+			t.Fatalf("adopt = %+v, %v", result, err)
+		}
+		t.Cleanup(result.Close)
+		return result
+	}
+	unreachable := func(t *testing.T, _ *sessionshim.Registry, rec sessionshim.Record) {
+		if err := os.Rename(rec.SocketPath, rec.SocketPath+".hidden"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, test := range map[string]struct {
+		meanwhile  func(*testing.T, *sessionshim.Registry, sessionshim.Record)
+		ours, lost bool
+		neverHeld  bool
+		wait       time.Duration
+		// known changes what this daemon knows before it asks.
+		known func(*sessionShimSuccessorHold, *sessionshim.Record)
+	}{
+		"still held": {ours: true},
+		"newer hold": {lost: true, meanwhile: func(t *testing.T, _ *sessionshim.Registry, rec sessionshim.Record) {
+			placeHold(t, rec, sessionshim.HoldOptions{HolderID: "controller-newer"})
+		}},
+		"newer controller": {lost: true, wait: 500 * time.Millisecond, meanwhile: func(t *testing.T, registry *sessionshim.Registry, _ sessionshim.Record) {
+			adopt(t, registry, "controller-newer")
+		}},
+		"newer controller, never held": {neverHeld: true, lost: true, wait: 500 * time.Millisecond, meanwhile: func(t *testing.T, registry *sessionshim.Registry, _ sessionshim.Record) {
+			adopt(t, registry, "controller-newer")
+		}},
+		"own dial without its answer": {ours: true, meanwhile: func(t *testing.T, registry *sessionshim.Registry, _ sessionshim.Record) {
+			result := adopt(t, registry, "controller-successor")
+			result.Close()
+		}},
+		"no answer": {meanwhile: unreachable},
+		"no answer from a shim that predates holds": {ours: true, meanwhile: unreachable, known: func(h *sessionShimSuccessorHold, rec *sessionshim.Record) {
+			h.store(rec.Identity(), false, func(p *sessionShimPendingHold) { p.legacy = true }, *rec)
+		}},
+		"held to its limit": {ours: true, known: func(h *sessionShimSuccessorHold, _ *sessionshim.Record) {
+			h.setupEnds, h.setupLimit = h.d.shimNow(), time.Second
+		}},
+		// This daemon cannot tell since when the shim has its controller.
+		"controller on record, never held": {neverHeld: true, ours: true, wait: 500 * time.Millisecond, meanwhile: func(t *testing.T, registry *sessionshim.Registry, _ sessionshim.Record) {
+			adopt(t, registry, "controller-other")
+		}, known: func(_ *sessionShimSuccessorHold, rec *sessionshim.Record) { rec.Phase = shimwire.PhaseRunning }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newSuccessorFixture(t, 1)
+			d := f.newDaemon("controller-successor")
+			registry, err := sessionshim.NewRegistry(f.registryDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := registry.Get(f.ids[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := newSessionShimSuccessorHold(d, registry, d.sessionShimConfig())
+			if !test.neverHeld {
+				holdAnswered(t, h, rec, true)
+			}
+			if test.meanwhile != nil {
+				test.meanwhile(t, registry, rec)
+			}
+			if test.known != nil {
+				f.clock.Advance(time.Second)
+				test.known(h, &rec)
+			}
+			if test.wait == 0 {
+				test.wait = readoptionGuard
+			}
+			var ours, lost bool
+			waitForSuccessor(t, "an answer", func() bool {
+				ctx, cancel := context.WithTimeout(context.Background(), test.wait)
+				defer cancel()
+				ours, lost = h.stillOurs(ctx, rec), h.lostSession(f.ids[0])
+				d.shims.mu.RLock()
+				defer d.shims.mu.RUnlock()
+				p, held := d.shims.pendingHolds[f.ids[0]]
+				// Only a question that got no answer is asked again.
+				return ours || lost || name == "no answer" || held && !p.unanswered
+			})
+			if ours != test.ours || lost != test.lost {
+				t.Fatalf("ours = %v, lost = %v; want %v, %v", ours, lost, test.ours, test.lost)
+			}
+			d.shims.mu.RLock()
+			defer d.shims.mu.RUnlock()
+			if p, held := d.shims.pendingHolds[f.ids[0]]; held && p.unanswered != (name == "no answer") {
+				t.Fatalf("unanswered = %v", p.unanswered)
+			}
+		})
+	}
+}
+
+// TestASetupTriedAgainAsksWhoHoldsASession: a newer daemon holds a released session
+// when this one places its hold anew after a failed setup. This daemon has no number
+// for the session, and must not ask as if for the first time.
+func TestASetupTriedAgainAsksWhoHoldsASession(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		refused bool          // The shim still had its controller when it was asked first.
+		setBack time.Duration // How far the clock was set back after that.
+	}{
+		"never held":                             {},
+		"refused before, and the clock set back": {refused: true, setBack: time.Hour},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newSuccessorFixture(t, 1)
+			d := f.newDaemon("controller-successor")
+			registry, err := sessionshim.NewRegistry(f.registryDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := registry.Get(f.ids[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			previous := newSessionShimSuccessorHold(d, registry, d.sessionShimConfig())
+			if test.refused {
+				previous.refuse(rec, true, 0, sessionshim.ErrKeepAliveRefused)
+				d.shims.mu.Lock()
+				d.shims.firstHoldScan = d.shims.firstHoldScan.Add(test.setBack)
+				d.shims.mu.Unlock()
+			} else {
+				previous = nil
+			}
+			newer := sessionshim.HoldOptions{HolderID: "controller-newer"}
+			newer.HolderGeneration = placeHold(t, rec, newer).Generation
+			h := d.placeSessionShimHold(d.sessionShimConfig(), registry, previous, nil, true)
+			if h != nil {
+				t.Cleanup(h.stopRenewing)
+				waitForSuccessor(t, "an answer", func() bool {
+					h.holdAll(h.takeUnplaced(false), true)
+					d.shims.mu.RLock()
+					defer d.shims.mu.RUnlock()
+					p, held := d.shims.pendingHolds[f.ids[0]]
+					return held && !p.unanswered || !held && len(h.unplaced) == 0
+				})
+			}
+			if !h.lostSession(f.ids[0]) {
+				t.Error("the newer daemon's session is not given up")
+			}
+			placeHold(t, rec, newer) // Fails when the newer daemon has lost its hold.
+		})
+	}
+}
+
+// TestTwoQuestionsAtOnceDoNotLoseTheSession: a dial of the pass got through and
+// ended the hold. A renewal and the question before the extra dial then ask at the
+// same time, and only one of them gets the new hold.
+func TestTwoQuestionsAtOnceDoNotLoseTheSession(t *testing.T) {
+	t.Parallel()
+	f := newSuccessorFixture(t, 1)
+	d := f.newDaemon("controller-successor")
+	registry, err := sessionshim.NewRegistry(f.registryDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := registry.Get(f.ids[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newSessionShimSuccessorHold(d, registry, d.sessionShimConfig())
+	holdAnswered(t, h, rec, true)
+	for round := range 20 {
+		dial, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "controller-successor", DialTimeout: readoptionGuard})
+		if err != nil || len(dial.Adopted) != 1 {
+			t.Fatalf("adopt = %+v, %v", dial, err)
+		}
+		dial.Close()
+		waitForSuccessor(t, "the shim to notice that the dial is gone", func() bool {
+			hello, err := sessionshim.Observe(context.Background(), rec, sessionshim.KeepAliveOptions{})
+			return err == nil && hello.Phase == shimwire.PhaseOrphaned
+		})
+		var asks sync.WaitGroup
+		asks.Go(func() { h.renewDuringAdoption(context.Background(), rec) })
+		asks.Go(func() { h.stillOurs(context.Background(), rec) })
+		asks.Wait()
+		if h.lostSession(f.ids[0]) {
+			t.Fatalf("the session was given up in round %d", round)
+		}
+	}
+}
+
+// TestRenewalsAfterTheLimitAreSpaced: what is still asked for after the announced
+// limit is asked for at the ordinary pace.
+func TestRenewalsAfterTheLimitAreSpaced(t *testing.T) {
+	t.Parallel()
+	f := newSuccessorFixture(t, 1)
+	d := f.newDaemon("controller-successor")
+	h := newSessionShimSuccessorHold(d, nil, d.sessionShimConfig())
+	h.setupLimit, h.setupEnds = time.Minute, d.shimNow().Add(-time.Second)
+	h.unplaced[f.ids[0]] = sessionShimUnplacedHold{}
+	if got := h.renewInterval(); got < h.renewMin() {
+		t.Fatalf("interval after the limit = %v, want at least %v", got, h.renewMin())
+	}
+	if h.limitOver() {
+		t.Fatal("gave up a session within one orphan deadline of the limit")
+	}
+	f.clock.Advance(h.cfg.Orphan.Deadline)
+	if !h.limitOver() {
+		t.Fatal("still asking one orphan deadline after the limit")
+	}
+}
+
+// TestASilentShimMayBelongToANewerDaemon: a shim does not answer the first hold
+// after a failed setup, and has a newer daemon's controller when it does. Whoever
+// asks it next must leave the session to that daemon.
+func TestASilentShimMayBelongToANewerDaemon(t *testing.T) {
+	t.Parallel()
+	for name, ask := range map[string]func(*testing.T, *sessionShimSuccessorHold, sessionshim.Identity){
+		"renewal": func(t *testing.T, h *sessionShimSuccessorHold, _ sessionshim.Identity) {
+			go h.renewLoop()
+			t.Cleanup(h.stopRenewing)
+		},
+		"before the adoption pass": func(t *testing.T, h *sessionShimSuccessorHold, id sessionshim.Identity) {
+			close(h.done) // No renewals run.
+			h.recheckBeforeAdoption()
+			t.Cleanup(h.stopRenewing)
+			if !h.lostSession(id) && !h.silent(id) {
+				t.Fatal("the pass would take the session back")
+			}
+			rec, err := h.registry.Get(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.adoptWhenAnswered(rec)
+			if !h.lostSession(id) {
+				t.Fatal("the late adoption would take the session back")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newSuccessorFixture(t, 1)
+			d := f.newDaemon("controller-successor")
+			d.shims.setSessionShimClock(time.Now, time.After)
+			registry, err := sessionshim.NewRegistry(f.registryDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := registry.Get(f.ids[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec.OrphanDeadlineUnixNano = 0
+			cfg := d.sessionShimConfig()
+			cfg.Orphan.Deadline = 300 * time.Millisecond
+			h := newSessionShimSuccessorHold(d, registry, cfg)
+			h.replaces, h.setupLimit, h.setupEnds = true, time.Hour, time.Now().Add(time.Hour)
+			h.renewalFailed(rec, true, context.DeadlineExceeded)
+			newer, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "controller-newer"})
+			if err != nil || len(newer.Adopted) != 1 {
+				t.Fatalf("adopt = %+v, %v", newer, err)
+			}
+			t.Cleanup(newer.Close)
+			ask(t, h, f.ids[0])
+			waitForSuccessor(t, "the session to be left to the newer daemon", func() bool { return h.lostSession(f.ids[0]) })
+		})
+	}
+}
+
+// TestASlowReleaseIsNotANewerDaemon: after a failed setup a shim still reports a
+// controller. If that is this daemon's own, the session is asked for again;
+// another one's is left alone.
+func TestASlowReleaseIsNotANewerDaemon(t *testing.T) {
+	t.Parallel()
+	for name, own := range map[string]bool{"own controller": true, "newer daemon": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newSuccessorFixture(t, 1)
+			d := f.newDaemon("controller-successor")
+			registry, err := sessionshim.NewRegistry(f.registryDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			adopt := func() sessionshim.AdoptionResult {
+				result, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: registry, ControllerID: "controller", DialTimeout: readoptionGuard})
+				if err != nil || len(result.Adopted) != 1 {
+					t.Fatalf("adopt = %+v, %v", result, err)
+				}
+				return result
+			}
+			attached := adopt()
+			d.rememberPassControllers(attached.Adopted)
+			if !own {
+				attached.Close()
+				attached = adopt()
+			}
+			t.Cleanup(attached.Close)
+			rec, err := registry.Get(f.ids[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := d.sessionShimConfig()
+			cfg.Orphan.Deadline = 300 * time.Millisecond
+			h := newSessionShimSuccessorHold(d, registry, cfg)
+			h.replaces = true
+			h.holdAll([]sessionshim.Record{rec}, true)
+			h.awaitReleased()
+			if lost := h.lostSession(f.ids[0]); lost == own {
+				t.Fatalf("lost = %v after the wait", lost)
+			}
+			if !own {
+				return
+			}
+			attached.Close()
+			waitForSuccessor(t, "the session to be held after its controller is gone", func() bool {
+				h.holdAll(h.takeUnplaced(false), true)
+				return pendingCount(d) == 1
+			})
+		})
+	}
 }
 
 // TestSuccessorHoldStopsAtOnceOnRefusedCredentials: a 401 from the control
@@ -415,7 +933,7 @@ func TestInteractiveLineageEndRequiresConfirmation(t *testing.T) {
 				},
 			}})
 			d.shims.setSessionShimClock(clock.Now, clock.After)
-			h := newSessionShimSuccessorHold(d, nil)
+			h := newSessionShimSuccessorHold(d, nil, d.sessionShimConfig())
 			rec := sessionshim.Record{OrgID: successorOrg, SessionID: "s"}
 			var got time.Duration
 			for i, a := range tc.answers {
@@ -516,7 +1034,7 @@ func TestLegacyShimCeilingSurvivesSuccessorRestarts(t *testing.T) {
 	start := f.clock.Now()
 	for n := 0; n < 4 && !reaped(f.shims[0]); n++ {
 		d := f.newDaemonWith(fmt.Sprintf("controller-%d", n), adjust)
-		h := newSessionShimSuccessorHold(d, reg)
+		h := newSessionShimSuccessorHold(d, reg, d.sessionShimConfig())
 		d.shims.mu.Lock()
 		d.shims.successorHold = h
 		d.shims.mu.Unlock()

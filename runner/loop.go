@@ -389,15 +389,45 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// See newInjectAcceptor for the dedup + ack-or-requeue contract, and for
 	// why the interactive mode acks on DELIVERY rather than on buffer.
 	var onInject func(heartbeat.InjectPayload) bool
-	if runtimeInjectEnabled {
+	// messages holds what arrives for a headless session whose harness takes
+	// nothing while it runs (session_messages.go). Nil for every other session.
+	var messages *sessionMessages
+	// policed stands before a buffer that acknowledges what it takes.
+	var policed *policedInjects
+	if !runtimeInjectEnabled && !qw.isInterview() {
+		messages = r.newSessionMessages(qw.SessionID, caps.SupportsSessionResume)
+		onInject = messages.offer
+	} else if runtimeInjectEnabled {
 		onInject = newInjectAcceptor(
 			injectCh, seenInject, r.logger, qw.SessionID, !qw.isInteractive(),
 		)
+		if !qw.isInteractive() { // Its consumer checks the policy and reports itself.
+			policed = &policedInjects{qw: qw, accept: onInject}
+			onInject = policed.offer
+		}
+	}
+	// The heartbeats and the ownership watch live until this function returns,
+	// not until the session's time is over: the final push can still run then,
+	// and a session that says nothing may be given to another worker, which
+	// this one would never learn.
+	livenessCtx, livenessCancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer livenessCancel()
+	endLiveness := func(stop func() error) {
+		if ctx.Err() != nil {
+			livenessCancel() // the session is over: do not wait for a request in flight
+		}
+		_ = stop()
+	}
+	maxInjects := 0
+	var onInjectsExpired func([]string)
+	if messages != nil {
+		maxInjects, onInjectsExpired = maxWaitingMessages, messages.drop
 	}
 	var pulser *heartbeat.Pulser
 	pulser, err = heartbeat.NewWithAckObserver(heartbeat.Config{
-		SessionID: qw.SessionID,
-		WorkerID:  qw.WorkerID,
+		SessionID:  qw.SessionID,
+		WorkerID:   qw.WorkerID,
+		MaxInjects: maxInjects, OnInjectsExpired: onInjectsExpired,
 		// IssueID is the Linear issue UUID — the platform's
 		// /lock-refresh handler keys the lock on issue:lock:{id}
 		// and rejects the request with 400 when this is empty.
@@ -426,23 +456,37 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		// The runner rebinds it via Pulser.SetAckObserver once the
 		// workarea exists, so a nil observer here is the normal
 		// pre-provision state, not a misconfiguration.
-		Interval:   r.hbInterval,
-		HTTPClient: r.httpClient,
-		Logger:     r.logger,
-		OnInject:   onInject,
+		Interval:       r.hbInterval,
+		ContactTimeout: r.contactTimeout,
+		HTTPClient:     r.httpClient,
+		Logger:         r.logger,
+		OnInject:       onInject,
 	}, nil)
 	if err != nil {
 		// Heartbeat is non-fatal at construction time only when
 		// PlatformURL is missing; that's caught by validateQueuedWork.
 		r.logger.Warn("heartbeat construct failed", "err", err)
 		pulser = nil
-	} else if startErr := pulser.Start(ctx); startErr != nil {
-		r.logger.Warn("heartbeat start failed", "err", startErr)
-		_ = pulser.Stop()
-		pulser = nil
 	} else {
-		defer func() { _ = pulser.Stop() }()
+		if messages != nil {
+			messages.reportTo(pulser)
+		}
+		if policed != nil {
+			policed.report = pulser // Before Start: offers come from its goroutine.
+		}
+		if startErr := pulser.Start(livenessCtx); startErr != nil {
+			r.logger.Warn("heartbeat start failed", "err", startErr)
+			_ = pulser.Stop()
+			pulser = nil
+		} else {
+			defer func() { endLiveness(pulser.Stop) }()
+		}
 	}
+	// Runs before the pulser stops, which then sends the last reports.
+	closeMessages := func() {
+		messages.close(takenOver(pulser) || reopensLater(res))
+	}
+	defer closeMessages()
 
 	// 2. Provision worktree. We clone at the remote default branch
 	// (typically main) and create the per-session work branch on
@@ -1174,6 +1218,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// Render source-addressed prompt authorities. The exact harness profile,
 	// not a coarse provider capability, decides whether memory/context rides a
 	// native system surface or the first turn.
+	qw = withBriefedStagePrompt(qw)
 	composition, err := promptBuilder.BuildComposition(qw.QueuedWork)
 	if err != nil {
 		res.Status = "failed"
@@ -1213,7 +1258,8 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		composition.HarnessProtocol = injectSignalGuardProtocolPartial(composition.HarnessProtocol)
 	}
 	systemPrompt := composition.SystemPrompt()
-	userPrompt := composition.UserPrompt
+	prompts := launchPromptsFor(qw, composition.UserPrompt, provider)
+	userPrompt := prompts.first
 	if qw.isInteractive() {
 		// Interactive rendering deliberately suppresses batch task scaffolding,
 		// but InitialPrompt is still the caller's required first user task. Put
@@ -1221,11 +1267,10 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		// must deliver or deny it and the receipt covers the real input. The
 		// provider owns native delivery; dispatchInteractive must never replay
 		// these bytes after spawn.
-		userPrompt = qw.InitialPrompt
-		if limit := interactiveInitialPromptLimitForProvider(provider); len(userPrompt) > limit {
+		if limit := interactiveInitialPromptLimitForProvider(provider); len(qw.InitialPrompt) > limit {
 			err = fmt.Errorf(
 				"interactive initial prompt is %d UTF-8 bytes; limit is %d bytes",
-				len(userPrompt),
+				len(qw.InitialPrompt),
 				limit,
 			)
 			res.Status = "failed"
@@ -1233,10 +1278,10 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 			res.Error = err.Error()
 			return res, err
 		}
-		if userPrompt == "" && qw.ResumeBriefing != "" {
+		if qw.InitialPrompt == "" {
 			// A lossy successor's briefing: never limited by the launch
 			// arguments, a large one is read from a file instead.
-			userPrompt = briefingSeed(wpath, qw.ResumeBriefing, interactiveInitialPromptLimitForProvider(provider))
+			r.deliverBriefing(qw.SessionID, wpath, qw.ResumeBriefing, provider)
 		}
 	}
 	promptPlan := &agent.PromptPlan{
@@ -1282,6 +1327,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		return res, err
 	}
 	spec.Skills = skills.delivery
+	spec.ResumeFallbackPrompt = prompts.fallback
 
 	// Interactive mode: request spawn-under-PTY with a live interactive
 	// session surface (interactive-attach-v1). Spec.Interactive is
@@ -1486,10 +1532,14 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	if r.prepObserver != nil {
 		_ = r.prepObserver.Complete()
 	}
-	handle, err := r.spawnWithRetry(ctx, provider, spec, qw)
+	handle, err := r.spawnWhileOwned(ctx, provider, spec, qw, pulser)
 	liveBearer := harnessKeptLiveMCPGatewayBearer(provider, effectiveMCPBearerFile.Path)
 	if err == nil && staticBearerAdvisory && !liveBearer {
 		logMCPGatewayBearerExpiry(r.logger, qw, mcpDefaults, time.Now())
+	}
+	if errors.Is(err, heartbeat.ErrLostOwnership) {
+		stampLostOwnership(res, pulser)
+		return res, heartbeat.ErrLostOwnership
 	}
 	if err != nil {
 		res.Status = "failed"
@@ -1497,6 +1547,9 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		// and no agent verdict is invented: phase/decider carry the
 		// spawn evidence instead.
 		stampHeadlessFailure(res, FailureSpawn, err.Error(), nil)
+		if errors.Is(err, agent.ErrPolicyExtensionSlowStart) {
+			res.FailureCode = FailureCodePolicyExtensionSlowStart
+		}
 		res.Error = res.OutputTail
 		if res.Error == "" {
 			res.Error = "provider spawn failed"
@@ -1601,6 +1654,11 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	// sent as they happen. Detached before the sinks close (LIFO).
 	gate.attach(ctx, sink)
 	defer gate.detach()
+	if messages != nil {
+		messages.showOn(sink)
+		// Before the sinks close, so that the notices still go out.
+		defer closeMessages()
+	}
 
 	// 9b.2 Drain the session's signal-guard refusal log into typed
 	// activity events on every terminal path below. The pkill/killall
@@ -1721,10 +1779,10 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	})
 	if stepErr != nil {
 		r.logger.Warn("step-heartbeat construct failed", "err", stepErr)
-	} else if startErr := stepEmitter.Start(ctx); startErr != nil {
+	} else if startErr := stepEmitter.Start(livenessCtx); startErr != nil {
 		r.logger.Warn("step-heartbeat start failed", "err", startErr)
 	} else {
-		defer func() { _ = stepEmitter.Stop() }()
+		defer func() { endLiveness(stepEmitter.Stop) }()
 	}
 
 	// 9e. Record the reasoning effort requested from the harness — once, on
@@ -1792,7 +1850,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	if pulser != nil {
 		go func() {
 			select {
-			case <-ctx.Done():
+			case <-livenessCtx.Done():
 				return
 			case <-pulser.LostOwnership():
 				close(lostOwnership)
@@ -1934,6 +1992,51 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		}
 		budgetStop = r.stopAtBudget(qw, handle, enforcer, nil)
 	}
+	// deliverMessages gives the session what arrived for it during the last
+	// turn, as a turn of its own, until nothing waits. Like every follow-up it
+	// starts no turn once a budget cap or the agent's refusal ended the work,
+	// and a turn it starts is held to the same caps. stopped means the session
+	// is over and the run returns.
+	deliverMessages := func() (stopped bool, err error) {
+		if messages != nil {
+			// The session may end before the next tick, and a server may offer
+			// one message at a time. Ask now, here and after every delivery.
+			pulser.Sync(ctx)
+		}
+		for messages.any() && !streamRes.blocked && budgetStop == nil && streamCtx.Err() == nil &&
+			!quotaUsedUp(lastTurn.upstream) {
+			next, running := r.deliverSessionMessages(ctx, provider, handle, spec, qw, res, messages)
+			handle = next
+			if !running {
+				continue
+			}
+			if pulser.InjectsListed() {
+				go pulser.Sync(streamCtx) // Says that the turn has begun.
+			}
+			turn, turnErr := r.consumeEventsWithoutStallDetector(streamCtx, handle, runnerStatePath, qw, res, enforcer, sink, traceProcessor, beacons)
+			if turn.endedWell() {
+				messages.finished()
+			}
+			stopped, budget, stopErr := r.classifyStreamStop(qw, res, handle, enforcer, pulser, lostOwnership, turn, turnErr)
+			if stopped {
+				res.Cost = enforcer.cost()
+				return true, stopErr
+			}
+			turn.applyTo(res, provider.Name())
+			applyFollowUp(turn)
+			lastTurn, lastTurnFollowUp = turn, true
+			if res.Status == "" && !turn.terminalSuccess && quotaUsedUp(turn.upstream) {
+				res.Status, res.FailureMode = "failed", FailureProviderError
+				res.Error, res.Upstream = terminalProviderErrorMessage(turn.terminalEvent), turn.upstream
+			}
+			budgetStop = budget
+			pulser.Sync(ctx)
+		}
+		return false, nil
+	}
+	if stopped, err := deliverMessages(); stopped {
+		return res, err
+	}
 
 	// 11. Tail recovery. Skipped entirely when the agent deliberately
 	// declined (FailureAgentBlocked): there is nothing to steer toward and
@@ -1971,6 +2074,13 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	narration := r.newNarrationNudgeState()
 tailRecovery:
 	for tailRecoverable && !r.skipSteering && !streamRes.blocked && budgetStop == nil {
+		if stopped, err := deliverMessages(); stopped {
+			res.TurnContinuations = followUps.report()
+			return res, err
+		}
+		if streamRes.blocked || budgetStop != nil {
+			break
+		}
 		steerView := streamRes
 		steerView.terminalSuccess = lastTurn.terminalSuccess
 		reportedPR := prVerifier.reportsOwnRepository(lastTurn)
@@ -2033,6 +2143,7 @@ tailRecovery:
 			newHandle, err := r.attemptSteering(ctx, provider, handle, spec, caps, qw, steerView, res)
 			if err != nil {
 				r.logger.Warn("steering failed", "sessionId", qw.SessionID, "err", err)
+				followUps.noteNotDelivered(err)
 				break tailRecovery
 			}
 			// attemptSteering returns the handle to keep draining: unchanged
@@ -2050,6 +2161,9 @@ tailRecovery:
 			applyFollowUp(tailRes)
 			lastTurn = tailRes
 			lastTurnFollowUp = true
+			if lastTurn.endedWell() {
+				messages.finished()
+			}
 			if budgetStop = r.stopAtBudget(qw, handle, enforcer, tailErr); budgetStop != nil {
 				break tailRecovery
 			}
@@ -2123,6 +2237,7 @@ tailRecovery:
 		if err != nil || !delivered {
 			r.logger.Warn("follow-up prompt not delivered; ending tail recovery",
 				"sessionId", qw.SessionID, "err", err)
+			followUps.noteNotDelivered(err)
 			break tailRecovery
 		}
 		if wrapUp {
@@ -2151,6 +2266,9 @@ tailRecovery:
 		applyFollowUp(tail)
 		lastTurn = tail
 		lastTurnFollowUp = true
+		if lastTurn.endedWell() {
+			messages.finished()
+		}
 		if budget != nil {
 			budgetStop = budget
 			break tailRecovery
@@ -2224,26 +2342,39 @@ tailRecovery:
 		probe.PullRequestURL = ""
 		backstopEligible = !repositoryFree && shouldBackstopFor(&probe, qw.requiresPR())
 	}
+	backstopStopped := false
 	if !r.skipBackstop && !publicationComplete && backstopEligible && budgetStop == nil {
 		beacons.Report(ctx, StatusBeaconBackstop)
+		bsCtx, bsCancel := backstopContext(ctx, lostOwnership)
+		if pulser != nil {
+			bsCtx = withOwnershipCheck(bsCtx, pulser.ConfirmOwnership)
+		}
 		switch {
 		// Continue+ref runs take the push lane below: the ref names the
 		// continued head branch, which IS the push target.
 		case trimRef(qw.Ref) != "" && qw.ContinuePullRequest == nil:
 			r.logger.Info("skipping backstop gh pr create on ref-bearing run", "branch", branch, "ref", qw.Ref)
 		case repositoryDeclaration != nil:
-			bsCtx, bsCancel := context.WithTimeout(context.Background(), 90*time.Second)
 			bsReport := r.runDeclaredBackstops(bsCtx, qw, branch, res, *repositoryDeclaration, declaredRepositoryPaths)
-			bsCancel()
 			res.BackstopReport = &bsReport
 		default:
-			bsCtx, bsCancel := context.WithTimeout(context.Background(), 90*time.Second)
 			bsReport := r.runBackstop(bsCtx, qw, branch, res, nil)
-			bsCancel()
 			res.BackstopReport = &bsReport
 			if bsReport.PRURL != "" && res.PullRequestURL == "" {
 				res.PullRequestURL = bsReport.PRURL
 			}
+		}
+		backstopStopped = errors.Is(context.Cause(bsCtx), errBackstopStopped)
+		bsCancel()
+	}
+
+	// The final push can take long enough for the session to be stopped or
+	// given to another worker meanwhile. Then it ends here with that reason,
+	// as in classifyStreamStop: everything below judges the delivery and moves
+	// the work item, which may no longer be this session's.
+	if res.BackstopReport != nil {
+		if stopErr := classifyBackstopStop(res, pulser, lostOwnership, backstopStopped); stopErr != nil {
+			return res, stopErr
 		}
 	}
 
@@ -2402,7 +2533,7 @@ tailRecovery:
 					// so the run stays failed whatever the verdict.
 					res.Status = "failed"
 					res.FailureMode = FailureBackstop
-					res.Error = fmt.Sprintf("continued pull request #%d has no new commit since dispatch", qw.ContinuePullRequest.Number)
+					res.Error = fmt.Sprintf("continued pull request #%d has no new commit since dispatch", qw.ContinuePullRequest.Number) + backstopReason(res)
 				case !inspection.deliversUnder(qw.Delivery):
 					if passed {
 						completeContinueNoOp(fmt.Sprintf("continued pull request #%d has no code change since dispatch (only merges or scratch files)", qw.ContinuePullRequest.Number))
@@ -2462,7 +2593,7 @@ tailRecovery:
 		} else {
 			res.Status = "failed"
 			res.FailureMode = FailureBackstop
-			res.Error = "completion contract missing pull requests for mutable repositories: " + strings.Join(missingPRs, ", ")
+			res.Error = "completion contract missing pull requests for mutable repositories: " + strings.Join(missingPRs, ", ") + backstopReason(res)
 		}
 	} else if res.BackstopReport != nil && res.PullRequestURL == "" && qw.requiresPR() {
 		res.Status = "failed"
@@ -2530,6 +2661,9 @@ tailRecovery:
 				} else {
 					res.FailureMode = FailureSilentExit
 				}
+			}
+			if res.FailureMode == FailureProviderError && res.Upstream == nil {
+				res.Upstream = agent.CanonicalUpstreamError(streamRes.upstream)
 			}
 		}
 	}
@@ -2768,6 +2902,28 @@ func stallProviderErrorText(timeout time.Duration) string {
 	return fmt.Sprintf("model request stalled: no provider response within %s and no tool call in flight", timeout)
 }
 
+// stampLostOwnership records why the session is no longer this run's.
+//
+// It distinguishes a deterministic operator cancel ({"stop": true} on the
+// lock-refresh, surfaced via Pulser.StopRequested) from the 3-strike heartbeat
+// fuse / hand-off. Operator cancel is an intentional terminal outcome the
+// platform MUST NOT blind-re-dispatch, so it gets its own FailureMode (mirroring
+// FailureAgentBlocked routing); the fuse stays FailureLostOwnership.
+func stampLostOwnership(res *Result, pulser *heartbeat.Pulser) {
+	res.Status = "failed"
+	if pulser != nil && pulser.StopRequested() {
+		res.FailureMode = FailureOperatorCancelled
+		if res.Error == "" {
+			res.Error = "operator cancelled session (lock-refresh stop=true)"
+		}
+		return
+	}
+	res.FailureMode = FailureLostOwnership
+	if res.Error == "" {
+		res.Error = heartbeat.LostOwnershipError(pulser)
+	}
+}
+
 // classifyStreamStop stamps the terminal failure of a turn whose stream
 // stopped on lost ownership (or an operator cancel), the idle watchdog or a
 // cancelled context, stops the provider where tokens could keep running, and
@@ -2792,24 +2948,7 @@ func (r *Runner) classifyStreamStop(
 	// classifying the failure mode.
 	select {
 	case <-lostOwnership:
-		res.Status = "failed"
-		// Distinguish a deterministic operator cancel ({"stop": true} on
-		// the lock-refresh, surfaced via Pulser.StopRequested) from the
-		// 3-strike heartbeat fuse / hand-off. Operator cancel is an
-		// intentional terminal outcome the platform MUST NOT
-		// blind-re-dispatch, so it gets its own FailureMode (mirroring
-		// FailureAgentBlocked routing); the fuse stays FailureLostOwnership.
-		if pulser != nil && pulser.StopRequested() {
-			res.FailureMode = FailureOperatorCancelled
-			if res.Error == "" {
-				res.Error = "operator cancelled session (lock-refresh stop=true)"
-			}
-		} else {
-			res.FailureMode = FailureLostOwnership
-			if res.Error == "" {
-				res.Error = heartbeat.LostOwnershipError(pulser)
-			}
-		}
+		stampLostOwnership(res, pulser)
 		// Best-effort stop the provider so it doesn't keep tokens
 		// running.
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2872,6 +3011,43 @@ func (r *Runner) classifyStreamStop(
 		return true, nil, streamErr
 	}
 	return false, nil, nil
+}
+
+// classifyBackstopStop records on res that the session was stopped while the
+// backstop ran, and returns the error that ends the run, or nil. A session
+// that has lost its ownership ends here even when the push got through before:
+// the work item may belong to another worker now. A session whose host stops
+// it ends as interrupted only when its work was not delivered.
+func classifyBackstopStop(res *Result, pulser *heartbeat.Pulser, lostOwnership <-chan struct{}, stopped bool) error {
+	lost := false
+	select {
+	case <-lostOwnership:
+		lost = true
+	default:
+		// The channel follows the pulser's own one a moment later.
+		if pulser != nil {
+			select {
+			case <-pulser.LostOwnership():
+				lost = true
+			default:
+			}
+		}
+	}
+	if lost {
+		stampLostOwnership(res, pulser)
+		return heartbeat.ErrLostOwnership
+	}
+	if report := res.BackstopReport; stopped && report.Diagnostics != "" && !report.NoChanges {
+		res.Status = "failed"
+		if res.FailureMode == "" {
+			res.FailureMode = FailureTimeout // the mode of every session its host stops
+		}
+		if res.Error == "" {
+			res.Error = "the session was stopped before its work was delivered"
+		}
+		return context.Canceled
+	}
+	return nil
 }
 
 // stopAtBudget reports the budget cap that ended the latest turn, if one
@@ -3084,7 +3260,8 @@ func (r *Runner) drainMemoryInjects(
 			if err != nil {
 				if errors.Is(err, errPolicyRefused) {
 					// Refused by policy: this block is not delivered and
-					// no turn follows; keep draining the rest.
+					// no turn follows; keep draining the rest. policedInjects
+					// has kept such a block out of the buffer already.
 					continue
 				}
 				if notice, ok := undeliveredNotice(err, p.DeliveryID); ok {
@@ -3110,6 +3287,12 @@ func (r *Runner) drainMemoryInjects(
 					"err", err,
 				)
 				return merged
+			}
+			if p.Kind == injectKindUser {
+				res.MessageTurns++
+				if sink != nil {
+					sink.Send(ctx, userTurnNotice(&sessionMessage{InjectPayload: p}, agent.MessageDelivered, res.MessageTurns))
+				}
 			}
 			// Re-consume the resume turn's events so the follow-up work
 			// (commit/PR/cost) is observed + mirrored. Each turn is applied
@@ -3298,6 +3481,12 @@ func (o streamObservation) verdict() string {
 		return "blocked"
 	}
 	return o.workResult
+}
+
+// endedWell reports whether the turn came to its end. Some harnesses report a
+// success although the provider's last answer was an error.
+func (o streamObservation) endedWell() bool {
+	return o.terminalSuccess && o.providerError == ""
 }
 
 // applyTo merges the observation into a Result envelope. Idempotent

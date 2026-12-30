@@ -423,9 +423,9 @@ func (d *Daemon) workareaArchiveRegistry() *WorkareaArchiveRegistry {
 		root = d.config.Workarea.ArchiveRoot
 	}
 	opts := WorkareaArchiveOptions{Root: root}
-	if d.spawner != nil {
-		opts.ActiveProvider = d.spawner
-		opts.WorktreeParent = d.spawner.opts.WorktreeParentDir
+	if spawner := d.Spawner(); spawner != nil {
+		opts.ActiveProvider = spawner
+		opts.WorktreeParent = spawner.opts.WorktreeParentDir
 	}
 	d.workareaArchive = NewWorkareaArchiveRegistry(opts)
 	return d.workareaArchive

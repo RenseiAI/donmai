@@ -400,6 +400,7 @@ func TestAdmitRejectsMutatedAuthorityAndDigests(t *testing.T) {
 		}},
 		{"noncanonical payload", func(e *AdmissionEnvelope) { e.OperationalPayload = append([]byte("  "), e.OperationalPayload...) }},
 		{"bearer instead of handle", func(e *AdmissionEnvelope) { e.CredentialHandle = "rsp_live_fake" }},
+		{"GitHub token instead of handle", func(e *AdmissionEnvelope) { e.CredentialHandle = "gh" + "s_fake" }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

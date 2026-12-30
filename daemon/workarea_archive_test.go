@@ -84,6 +84,7 @@ func TestWorkareaArchiveRegistry_List_EmptyRoot(t *testing.T) {
 }
 
 func TestWorkareaArchiveRegistry_ArchiveRootSecuresConfiguredRoot(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		mode os.FileMode
@@ -1191,6 +1192,7 @@ func writeFixtureFiles(t *testing.T, root string, files map[string]string) {
 }
 
 func TestWorkareaArchiveRegistryRestoreRejectsManifestRepositoryMetadataMismatch(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		mutate func(*archiveManifest)

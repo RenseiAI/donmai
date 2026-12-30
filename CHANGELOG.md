@@ -8,7 +8,110 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
-No unreleased changes.
+### Fixes
+
+- Publish a session's finished work also when the repository's pre-push hook is slow. The runner's own push at the end of a session now runs the hook first (`git push --dry-run`) and then uploads the commit that the hook accepted (`git push --no-verify`):
+  - Git asks for a credential before the hook and uses it after the hook, so a token that expired in between was refused with HTTP 401. The upload is now a command of its own and asks again after the hook. If the remote still refuses the credential, the push is repeated once after ten seconds
+  - The hook has its own limit of 30 minutes and the upload one of five. Before, 90 seconds covered everything, and a slower hook ended the push with `signal: killed`. The error now names the step whose limit ran out, and the end of a limit also ends the processes that the hook started, except those the hook moved to a process group of their own
+  - A session that is cancelled or loses its ownership while the hook runs is no longer pushed. It ends as `operator-cancelled` or `lost-ownership`, not as `backstop-failed`, so its work item is not moved. The heartbeats and the watch over the ownership go on until the final push is over, also when the session's time runs out before, and the runner asks for the ownership once more right before the upload. A platform that refuses the question for less than 90 seconds, as while the worker registers again, does not end the push
+  - Both steps name the same commit, and tags are not uploaded with it, also with `push.followTags` set. The hook now reads the commit id instead of `HEAD` as the local ref
+  - When the push fails for good, the session's error and warnings name the patch file on the host that holds the work. The error of a session with several repositories, or of one that continues a pull request, now includes the reason of the failed push
+  - A `git push` that the agent runs itself is still a single command. When its token expires during the hook, that push fails, and the runner's push at the end of the session delivers the work
+- Save the work of a failed session on the remote also in a checkout with many files on a busy machine. The backup push to `refs/wip/…` had 20 seconds for everything and often ended while it staged the files, so that the work stayed on the host as a patch file:
+  - Staging used an index without any record of the files, so git read every tracked file. It now starts from a copy of the checkout's index and reads only the files that changed. The local patch file is made the same way
+  - Saving the state and pushing it now have a limit of two minutes each, and the warning names the limit that ran out. A push refused for its credential is repeated once, as above
+- Commit a session's leftover work also when the repository's commit hooks are slow. The runner's own commit at the end of a session shared a limit of 90 seconds with other steps. It now has 30 minutes of its own, and a failure shows the end of the hook's output
+- Watch the config file without the library that, on macOS, could close a file descriptor twice when the daemon stopped while the config directory changed. The second close could hit an unrelated file or socket. An edit still takes effect within half a second, and now also when the config file is a symbolic link and its target is edited
+- End the start of a harness when the session is stopped or taken over meanwhile. The stop was noticed only after the start, which can take a minute or more, and a harness that did not come up made the session a failed start instead of a cancelled one
+- Keep the first reason for ending a held session when a later attempt to end it gets no answer, as happens once the session's shim is gone. The diagnostics showed the later reason
+- Do not ask the embedder to open a session's carrier a second time during startup when the first one is open and only the session's shim is slow to confirm it (`OnAdoptionPublished`)
+- Tell the sender when the provider policy (`wake_inject`) refuses a message to a session whose harness takes messages while it runs, such as Pi or Claude Code. Such a message was acknowledged when it arrived and dropped later, so it counted as delivered. It is now reported with the reason `provider-policy-refused`, as for other harnesses, and never acknowledged. The same holds for recalled memory blocks, also in an interview; what a person types there is not affected
+- Wait up to 60 seconds instead of 10 for the policy extension of a Pi session while its process runs and has reported no error, and log a warning after 10 seconds. On a busy machine a healthy session could fail to start. An extension that fails still ends the start at once, and `pi.handshakeTimeoutSeconds` still sets another limit
+- Name the cause in the status report when a Pi session does not start because its policy extension was too slow in every attempt: `failureCode` is `policy-extension-slow-start`, and `failureMode` stays `spawn-failed`. No agent has run then, so the work can be started again on another host. A broken extension has no code
+- Fix data races between the start of the daemon and the end of a session that it has just adopted: the spawner and the heartbeat were read while the start set them
+- Keep the account of the default Claude login when a check reads the usage but not the account, or fails altogether. The daemon published such usage without an account, so that a signed-in host looked as if it had no login, and logged nothing. Such a check now counts as unanswered: the last usage stays published with its account, the check is tried again after a minute, and the cause is logged
+- Give a Claude login one lasting account id. The id was a hash of the whole login status, which holds the expiry of the login and paths of the host, so that every new login and every other host looked like another account. It is now a hash of the organization and the address (`claude-v2-…`), and the `itemKey` of a Claude login starts with `v2:`. A login status without an organization or an address names no account, and a Claude login whose account is not known is not reported in the observations
+- Reconnect sessions that lost their carriers together one after another. They refused each other before, and each refusal cost a wait. A session whose shim does not answer does not hold up the others
+- Mask fine-grained GitHub tokens (`github_pat_`), AWS access key ids and JSON web tokens that stand alone in error output, and the whole of keys that contain an underscore. `SECRET_ACCESS_KEY=` and `SECRET_KEY=` lose their value too. All places that mask or refuse tokens now share one list of formats
+- Deliver a message to a headless session whose harness takes none while it runs, such as Codex. It waits for the end of the running turn and starts the next one, also in a session with a plan that the host has approved. Before, it was never delivered and its sender was not told:
+  - A delivered message that is offered again, also after a restart on the same host, starts no second turn. One whose turn was cut off is sent once more with a note that it may be a repeat
+  - One that is not delivered is reported with a reason (new reasons `session_ended`, `wait_limit` and `empty_message`). `turn_unfinished` means that the agent got it, but the session ended during its turn
+  - A server can list all waiting messages (`maxInjects` and `injects` of the heartbeat). They then wait as long as the turn runs. When it offers one at a time, a message waits three minutes at most, because it holds up the others
+  - The agent sees who a message is from, the operator's first. It counts as the operator's only when the server says so in the new optional field `sender`
+  - A recalled memory block goes along with the next message and starts no turn of its own
+  - `wake_inject` and the session's budget apply to such turns. The result counts them as `messageTurns`; the runner sets no limit for them
+- Do not end a session as lost when the server refuses a delivery report (HTTP 409), for example because the message has expired. The report is dropped, and the others are sent
+- Name the reason and the time when a Codex session ends because the account's quota is used up. The result's `upstreamError` now has HTTP status 429, the code `usageLimitExceeded`, and as `resetAt` the time at which the account can be used again. Before, there was only an error text
+- Give `upstreamError.resetAt` always as an RFC 3339 time in UTC. Some harnesses reported a unix timestamp in seconds or milliseconds; it is converted. A wait counts from the time of the error if its field says that it is in seconds. A value that cannot be read is left out
+- Start no turn for a waiting message after the model provider refused a request because of a quota, also when the refusal names no reset time. The session then ends as failed, and the sender hears that the message was not delivered
+- Start without waiting for a session whose shim does not answer. The other sessions waited for it for up to 30 seconds, and it was not reconnected when it answered later. It now shows as quarantined until its shim answers, and is then reconnected on its own
+
+## v0.73.41 — 2026-12-24
+
+### Fixes
+
+- On Linux, the service starts again after a self-update. The daemon asks for that with exit code 3, but the systemd unit counted it as a clean exit and left the service stopped. An installed service keeps its unit file: run `host install` again, with the same options as before, to get the change
+- Deliver the first message of a session that continues another one when the host approves the session's plan before launch:
+  - A native resume with a message no longer fails at launch with `materialized Spec differs from host adaptation authority (fields: prompt, promptPlan)`. The host now compiles the plan with that message
+  - When an automatic resume does not start, the fresh conversation starts from the briefing instead of being refused for the same reason. The plan covers both texts, and any other text is still refused
+  - A fresh conversation that starts from a briefing receives it. It was dropped without an error, so an interactive session started idle and a headless one started its original task again
+  - A briefing that is too long for the launch arguments is named by its path relative to the working directory. If its file cannot be written, the session starts with the briefing's opening and is told so
+  - Restart the daemon after the update. Until then, a session that continues another one can be refused with the same error: a daemon of an older version has approved its plan with a different first message
+- Deliver the next instruction of the runner, not the original task again, when it reaches the agent in a resumed session. This concerns harnesses that take no message while a session is live, such as Codex, in sessions without a plan that the host has approved. A session with an approved plan still refuses such an instruction. In both, the result now names a follow-up that did not arrive (`turnContinuations.notDelivered`)
+- Do not drop an acknowledged message for a headless session whose harness cannot take it at that moment. The message wakes the session if the harness can resume it; otherwise its sender is told that it was not delivered (`message_delivery` notice, new reasons `session_not_ready` and `inject_in_flight`)
+- Prove that the processes of a Claude or Codex login check have ended by reading their process group from the kernel instead of starting `ps`, which on a busy machine could take longer than the whole check. The same applies to stopping a Codex app server. A group that is still exiting when it refuses a signal gets two seconds to end; one that cannot be read is still never taken as ended
+- A work item can say with the optional field `attendance` whether a person can answer the session's terminal: `attended` or `unattended`. An unattended Claude session that would stop at the workspace trust question now fails to start with the reason instead of waiting there unnoticed, and the start is tried again under the work item's `retry` policy. A work item without the field, or with a value this version does not know, is attended and starts as before
+- An interactive Claude session no longer stops at the workspace trust question just because many sessions start at once. Each waits up to 20 seconds instead of one for its turn to write its trust entry, and a lock left by a process that has died is taken over at once. If the entry still cannot be written, a warning is logged and the session starts, so that a person can answer the question. A run that is marked as headless fails to start instead, with the reason (`agent.ErrWorkspaceTrustNotRecorded`)
+- Wait up to about 30 seconds at startup for held sessions whose shims do not answer, before any session is adopted, instead of quarantining them after a few seconds
+- Ask a session's shim who holds it before a starting daemon asks for it again after a lost answer, or dials it once more, so that a newer daemon keeps it
+
+## v0.73.40 — 2026-12-23
+
+### Features
+
+- Tell embedders when a prepared session adoption is abandoned before it commits, through the optional `SessionShimConfig.OnAdoptionPreparationAbandoned` hook
+- Let embedders choose how much of a re-adoption attempt is kept for that hook with `SessionShimReadoptionPolicy.AbandonedPreparationReserve`; leaving it zero keeps a quarter of the attempt, at most two seconds
+- Hold released sessions for a session setup that an embedder installs after the daemon has started. The embedder announces it with `Options.SessionShimPendingSetup` and calls `AbandonSessionShimSetup` when none will follow. The hold survives failed installs and has an upper limit, ten minutes by default
+- Say why a session ended that was only held: `SessionShimTerminalEvidence.EndReason` and the `ended` list in the session-shim diagnostics
+- Let embedders decide whether a failed install is tried again within the call with `SessionShimConfig.RetryInstallFailure`
+- `host install --process-priority interactive` runs the daemon and every process it spawns at the normal priority of an application. On macOS the launchd job gets `ProcessType=Interactive`; without it launchd runs the daemon and its sessions at utility CPU priority with throttled disk I/O. On Linux the default unit already has the normal priority, so the mode writes the same unit. `host status` recognizes the mode. The `default` service definition is unchanged; its help text now says that it is a reduced priority on macOS.
+
+### Fixes
+
+- Repeat a Claude session's model, effort, appended instructions and working directories in its follow-up turns. By itself the CLI drops the effort and the directories at once, and the model and the instructions after it compacts the conversation
+- Keep a Claude session's limits in its follow-up turns: its allowed and disallowed tools, turn cap and MCP configuration now go to every process of the session. A follow-up turn that cannot repeat them is refused
+- Keep the MCP servers of the host user's own Claude settings out of every Claude session that has tool limits, also when the session has no MCP server of its own
+- A session that its shim ended without the daemon seeing it, for example at the orphan deadline after a lost connection, can be resumed. The daemon kept counting it as running until its next restart and refused with `predecessor_running`. It now drops the session's detail and credentials, and keeps its conversation, once the end is proven
+- On macOS, `host install` says when it waits for the running daemon to stop. If it cannot load the new service definition, it says that the service is not loaded and prints the command to load it. It no longer reports success when launchd refuses because an operation is already in progress
+- `host status` reads the daemon's process priority on macOS in every locale
+- Keep one session's failed carrier activation from blocking every other session's re-adoption until a restart
+- Keep one session that fails during a daemon's startup from ending every other session on the machine: it is quarantined or reconnected on its own, and an error that concerns all sessions is retried while they are held
+- Renew the hold on released sessions while a slow startup pass is still adopting others
+- Space a held session's re-adoptions at least one backoff apart, however the previous one ended
+- Report a session's carrier as unbound from the moment its controller closes, and re-adopt a session whose committed adoption revision could not be retained
+- A slow receiver no longer ends a live session. A heartbeat that was sent again because its receipt came late is answered twice, and the second receipt was taken for a protocol violation: the daemon dropped its connection to the session. A repeated receipt is now ignored; one for a heartbeat that was never sent is still refused
+- Give each session one recovery owner: a failed rebind no longer leaves a session with nobody recovering it, and a successful one cancels a retry that was waiting. A rebind asked while an automatic attempt is running is now refused as in progress
+- Dial a live session that stalled during startup once more, after every other session is answered, before quarantining it
+- After losing the connection to a session's shim for any reason, the daemon connects again instead of leaving the session to end at its orphan deadline. It does not when the session has ended, when the shim's process is gone, or when another daemon has taken the session over
+- Reconnect every session after all of an organization's connections drop at once: a session whose adoption was committed keeps it when the batch that follows is refused, so later batches no longer name an adoption the receiver has replaced
+- Try a provider login check that got no answer again after a minute, up to three times in a row, instead of after five; a check that was answered, a rejected login included, keeps the five-minute interval
+- Give a login check's provider process 30 seconds to start and answer, so a busy machine no longer reads as a login that does not answer, and never publish a Muse check that timed out as a rejected login
+- Check each harness's logins independently, so a slow provider no longer delays the others, and never run two checks of one login at once
+- Log a login check that got no answer: the harness, how long the check waited, and when the next try is
+- Report a Codex login without a login file as not logged in and log it once until it changes, instead of warning about a missed answer at every check; a declared login home that does not exist is logged once too
+- Let an on-demand scan take the result of a check of the same login that is already running, and never let a scan's check that got no answer clear a result that is still fresh
+- Keep a declared login home's result while it is still fresh when a periodic check gets no answer, too
+- Try a login that was verified before again every minute for as long as its checks get no answer, instead of only three times, and let the Codex usage read use the time the check has left instead of 3 seconds, so a busy machine is less likely to make a working login look unverified
+- Name the cause when a login check gets no answer, as a fixed phrase without account data. A slow process listing no longer ends a Claude login or version check before its own limit, and a declared Claude login home keeps its result while it is still fresh when only the account name could not be read
+- A stop of the daemon ends before launchd kills it. It waits up to 45 seconds for the sessions the daemon runs directly, then sends SIGTERM, gives them up to 10 seconds to record their final state, force-ends the rest, and only then exits. The daemon's HTTP API stays up for them until then. Before, a stop used the whole 60 seconds that launchd allows, so whether the sessions were told to stop was chance. `host stop` uses the same times, and its help states them. Sessions in their own shim process keep running, as before. For a long wait, run `host drain` first
+- Several `launchd.Reload` or `host install` runs at the same time no longer wait a minute for each other's new job, or report that the service is not loaded although one of them has loaded it
+- The launchd service definition asks for an exit timeout of 60 seconds instead of 630, which launchd cut to 60 anyway. Installed services need no reinstall
+- A drain, an update or a restart preparation that arrives while the daemon stops is refused at once, and the answer says that the daemon is stopping (refusal cause `daemon_stopping` for the last two). Before, the request hung until the stop ended, and some callers only saw a dropped connection
+- A stop no longer waits without limit for a session event that is still being recorded, and no longer reports an error because a helper process kept a finished session's output open
+- Programs that embed the daemon can give `Server.StopDaemon` a deadline. The wait for running sessions is shortened to fit; the zero time keeps the usual times
+- A second `Server.StopDaemon` call with an earlier deadline shortens a stop that is still waiting for sessions. It used to give up at its deadline while the first call went on waiting, so a program that then exited left its sessions no time to record their final state
+- Programs that install a launchd service of their own can load it with `launchd.Reload`, which waits for the old job as `host install` does
+- `host install` on macOS reports success only when launchd lists the service, also when launchd answers that it is "already" loaded
 
 ## v0.73.39 — 2026-12-20
 

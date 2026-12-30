@@ -31,7 +31,8 @@ import (
 // windows: at most every 5 minutes.
 const RateLimitsProbeInterval = 5 * time.Minute
 
-// RateLimitsProbeTimeout bounds one quota read.
+// RateLimitsProbeTimeout bounds one quota read whose caller sets no
+// deadline of its own (requestRateLimits), and one access-program walk.
 const RateLimitsProbeTimeout = 3 * time.Second
 
 // CodexMainLimitID is the allowance bucket that counts as the main
@@ -335,6 +336,29 @@ func MergeRateLimits(previous, update *RateLimitSnapshot) *RateLimitSnapshot {
 	return &out
 }
 
+// usageLimitExceeded is the cause Codex gives when the account's quota is used up.
+const usageLimitExceeded = "usageLimitExceeded"
+
+// quotaResetAt returns when the account can be used again: the time at which the
+// last of its used-up windows resets. It is empty when no window is used up, or
+// when one of them names no time after now.
+func quotaResetAt(snapshot *RateLimitSnapshot, now time.Time) string {
+	if snapshot == nil {
+		return ""
+	}
+	var latest float64
+	for _, w := range []*RateLimitWindow{snapshot.Primary, snapshot.Secondary} {
+		if w == nil || w.UsedPercent < 100 {
+			continue
+		}
+		if w.ResetsAt == nil || *w.ResetsAt <= float64(now.Unix()) {
+			return ""
+		}
+		latest = max(latest, *w.ResetsAt)
+	}
+	return agent.ISOFromEpochSeconds(latest)
+}
+
 // RateLimitsFailureMessage renders a bounded, client-safe reason for a
 // failed quota read. The raw error is for the log; only the category
 // reaches the limits view.
@@ -552,7 +576,16 @@ type QuotaAndPrograms struct {
 	Plan      string
 	Limits    agent.UsageLimits
 	Programs  []AccessProgramGroup
+	// LoginMissing is true when the selected login has no login file, so
+	// no app-server was started. Limits then says not logged in, except
+	// for a selected home that does not exist at all: that is no verdict
+	// about its login, and Limits stays unanswered.
+	LoginMissing bool
 }
+
+// NotLoggedInMessage is the bounded reason a quota read reports for a
+// login without a login file.
+const NotLoggedInMessage = "Codex is not logged in; run codex login."
 
 // ProbeQuotaForLogin reads quota for exactly one login through a probe-owned
 // app-server, bound by the caller's deadline from construction through
@@ -593,6 +626,11 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 	fail := func() QuotaAndPrograms {
 		return QuotaAndPrograms{AccountID: "", Plan: "", Limits: agent.MakeUnavailableUsageLimits(agent.ISOTime(time.Now()), agent.UsageUnavailableProbeFailed, "Codex did not answer the usage request.")}
 	}
+	notLoggedIn := func() QuotaAndPrograms {
+		out := agent.MakeUnavailableUsageLimits(agent.ISOTime(time.Now()), agent.UsageUnavailableProbeFailed, NotLoggedInMessage)
+		out.Unavailable.Answered = true
+		return QuotaAndPrograms{Limits: out, LoginMissing: true}
+	}
 	if ctx == nil || ctx.Err() != nil {
 		return fail()
 	}
@@ -612,9 +650,13 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 		// the default: a valid explicit login must not depend on it.
 		resolved, err := explicitHostSessionAuthFile(sourceHome)
 		if err != nil {
-			return fail()
+			res := fail()
+			res.LoginMissing = errors.Is(err, os.ErrNotExist)
+			return res
 		}
-		if _, err := os.Lstat(resolved); err != nil {
+		if _, err := os.Lstat(resolved); errors.Is(err, os.ErrNotExist) {
+			return notLoggedIn()
+		} else if err != nil {
 			return fail()
 		}
 		hostAuthFile = resolved
@@ -623,6 +665,9 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 		resolved, err := resolveHostSessionAuthFile()
 		if err != nil {
 			return fail()
+		}
+		if _, err := os.Lstat(resolved); errors.Is(err, os.ErrNotExist) {
+			return notLoggedIn()
 		}
 		hostAuthFile = resolved
 	}
@@ -676,9 +721,7 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 	// discarding it for a second read would publish nothing on a cold cache
 	// when the backend fails between the two calls.
 	checkedAt := agent.ISOTime(time.Now())
-	reqCtx, cancel := context.WithTimeout(ctx, RateLimitsProbeTimeout)
-	defer cancel()
-	raw, err := client.Request(reqCtx, "account/rateLimits/read", nil, RateLimitsProbeTimeout)
+	raw, err := requestRateLimits(ctx, client)
 	if err != nil {
 		out := agent.MakeUnavailableUsageLimits(checkedAt, agent.UsageUnavailableProbeFailed, RateLimitsFailureMessage(err))
 		out.Unavailable.Answered = answeredByAppServer(client, err)
@@ -730,6 +773,19 @@ func probeSelectedLogin(ctx context.Context, opts Options, sourceHome string, wi
 	}
 	result.Programs = groups
 	return result
+}
+
+// requestRateLimits sends the quota read of a probe that owns its
+// app-server. The read may use all the time the attempt has left: a machine
+// too busy to start the app-server quickly is slow to answer the read too,
+// and a limit of its own would throw the finished start away.
+func requestRateLimits(ctx context.Context, client *Client) (json.RawMessage, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, RateLimitsProbeTimeout)
+		defer cancel()
+	}
+	return client.Request(ctx, "account/rateLimits/read", nil, 0)
 }
 
 // LoginRefreshFailedMessage is the bounded, secret-free reason a quota

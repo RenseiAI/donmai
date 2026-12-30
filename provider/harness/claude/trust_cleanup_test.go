@@ -121,7 +121,7 @@ func TestSeedThenRemove_RoundTrip(t *testing.T) {
 	writeTrustRecord(t, path, map[string]any{
 		"/pre/existing": map[string]any{claudeTrustAcceptedKey: true},
 	})
-	seedTrustFile(path, []string{"/session/worktree"})
+	seedTrustForTest(t, path, []string{"/session/worktree"})
 	if projects := readTrustProjects(t, path); !trustedEntry(projects, "/session/worktree") {
 		t.Fatalf("seed did not land: %v", projects)
 	}
@@ -193,14 +193,14 @@ func TestSpawn_Interactive_SessionEndRemovesSeededTrust(t *testing.T) {
 // and a home-rooted cwd the seeder must refuse.
 func TestSeedWorkspaceTrust_ReturnsNilWhenNothingIsSeeded(t *testing.T) {
 	// No t.Parallel: Setenv forbids it.
-	if seed := seedWorkspaceTrust(agent.Spec{}); seed != nil {
+	if seed := seedWorkspaceTrustForTest(t, agent.Spec{}); seed != nil {
 		t.Errorf("seedWorkspaceTrust(empty) = %+v, want nil — nothing seeded, nothing to clean", seed)
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	cfg := t.TempDir()
-	if seed := seedWorkspaceTrust(agent.Spec{
+	if seed := seedWorkspaceTrustForTest(t, agent.Spec{
 		Cwd: home,
 		Env: map[string]string{claudeConfigDirEnv: cfg},
 	}); seed != nil {
@@ -224,7 +224,7 @@ func TestSeedThenRemove_NeverRemovesTrustThatPredatesTheSeed(t *testing.T) {
 		"/operator/untrusted-explicit": map[string]any{claudeTrustAcceptedKey: false, "history": []any{"h"}},
 		"/operator/untrusted-implicit": map[string]any{"history": []any{"h"}},
 	})
-	seed := seedTrustFile(path, []string{
+	seed := seedTrustForTest(t, path, []string{
 		"/operator/trusted", "/operator/untrusted-explicit", "/operator/untrusted-implicit", "/session/new",
 	})
 	if seed == nil {
@@ -272,8 +272,8 @@ func TestSeedTrustFile_AllAlreadyTrustedWritesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if seed := seedTrustFile(path, []string{"/operator/trusted"}); seed != nil {
-		t.Errorf("seedTrustFile(already trusted) = %+v, want nil", seed)
+	if seed := seedTrustForTest(t, path, []string{"/operator/trusted"}); seed != nil {
+		t.Errorf("seedTrustForTest(t, already trusted) = %+v, want nil", seed)
 	}
 	after, err := os.ReadFile(path)
 	if err != nil {

@@ -1815,8 +1815,8 @@ func TestRun_ProviderErrorExhaustionPostsUpstreamError(t *testing.T) {
 	if res.Upstream == nil {
 		t.Fatal("Upstream is nil, want the endpoint's 429 with code and reset time")
 	}
-	if res.Upstream.HTTPStatus != 429 || res.Upstream.ProviderCode != "usage_limit" || res.Upstream.ResetAt != "1777673400" {
-		t.Errorf("Upstream = %+v, want 429/usage_limit/1777673400", res.Upstream)
+	if res.Upstream.HTTPStatus != 429 || res.Upstream.ProviderCode != "usage_limit" || res.Upstream.ResetAt != "2026-05-01T22:10:00Z" {
+		t.Errorf("Upstream = %+v, want 429/usage_limit/2026-05-01T22:10:00Z", res.Upstream)
 	}
 
 	recovered, prompts := providerErrorThenSuccess(t, "503 Service Unavailable")

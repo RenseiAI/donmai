@@ -120,15 +120,11 @@ func TestReleaseSessionShimRebindClaimIsFencedToItsClaimedController(t *testing.
 		f.daemon.shims.mu.Unlock()
 		t.Fatal("rebind did not install a replacement controller")
 	}
-	replacement.rebinding = true
-	f.daemon.shims.adopted[f.id] = replacement
+	active := f.daemon.claimSessionShimRecoveryLocked(f.id, replacement.controller)
 	f.daemon.shims.mu.Unlock()
 
-	f.daemon.releaseSessionShimRebindClaim(f.id, old.controller)
-	f.daemon.shims.mu.RLock()
-	stillClaimed := f.daemon.shims.adopted[f.id].rebinding
-	f.daemon.shims.mu.RUnlock()
-	if !stillClaimed {
+	f.daemon.releaseSessionShimRecoveryClaim(f.id, &sessionShimRecoveryClaim{lost: old.controller, done: make(chan struct{})})
+	if runningRecovery(f.daemon, f.id) != active {
 		t.Fatal("old completion cleared the replacement controller's active rebind claim")
 	}
 }
@@ -142,10 +138,7 @@ func TestFailedRebindReleasesItsOwnControllerClaim(t *testing.T) {
 	if _, err := f.daemon.RebindAdoptedSessionShim(context.Background(), f.id.OrgID, f.id.SessionID); err == nil {
 		t.Fatal("rebind with refused adoption unexpectedly succeeded")
 	}
-	f.daemon.shims.mu.RLock()
-	stillClaimed := f.daemon.shims.adopted[f.id].rebinding
-	f.daemon.shims.mu.RUnlock()
-	if stillClaimed {
+	if runningRecovery(f.daemon, f.id) != nil {
 		t.Fatal("failed rebind left its own controller claim set")
 	}
 }
@@ -197,7 +190,7 @@ func TestRebindKeepsLiveShimWhileReplacementGenerationIsStaged(t *testing.T) {
 	f.daemon.shims.mu.RLock()
 	staged := f.daemon.shims.adopted[f.id]
 	f.daemon.shims.mu.RUnlock()
-	if staged.controller != old || !staged.rebinding {
+	if staged.controller != old || runningRecovery(f.daemon, f.id) == nil {
 		t.Fatalf("staged entry = %+v, want old controller with active rebind claim", staged)
 	}
 
@@ -278,13 +271,24 @@ func TestTransportCarrierLossRefusesShutdownAndTerminalPrecedence(t *testing.T) 
 	}
 }
 
-// awaitRecoverySignal observes completion, never elapsed time as evidence.
+// awaitRecoverySignal observes completion, never elapsed time as evidence. Its
+// limit only ends a hung test: most signals follow a real shim handshake.
 func awaitRecoverySignal(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// requireStopCancelled fails unless ctx was cancelled. These callbacks also run
+// under limits of their own, so an ended context alone does not show that Stop
+// reached them.
+func requireStopCancelled(ctx context.Context, t *testing.T) {
+	t.Helper()
+	if err := ctx.Err(); !errors.Is(err, context.Canceled) {
+		t.Errorf("callback context ended with %v, want Stop's cancellation", err)
 	}
 }
 
@@ -370,7 +374,8 @@ func TestTransportRecoveryStopCancelsAdmittedPrepareAndJoins(t *testing.T) {
 		n int
 	}
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
-		policy: SessionShimReadoptionPolicy{Attempts: 2, Backoff: time.Millisecond},
+		policy:          SessionShimReadoptionPolicy{Attempts: 2, Backoff: time.Millisecond, AttemptTimeout: readoptionNever},
+		callbackTimeout: readoptionNever, // only Stop can end the callback inside the guard
 		prepare: func(ctx context.Context, _ SessionShimAdoptionPreparation) (sessionshim.PreparedAdoption, error) {
 			calls.Lock()
 			calls.n++
@@ -378,7 +383,11 @@ func TestTransportRecoveryStopCancelsAdmittedPrepareAndJoins(t *testing.T) {
 			calls.Unlock()
 			if n == 1 {
 				close(entered)
-				<-ctx.Done()
+				select {
+				case <-ctx.Done():
+				case <-resume: // the test failed and is cleaning up
+				}
+				requireStopCancelled(ctx, t)
 				close(cancelled)
 				<-resume
 			}
@@ -560,11 +569,16 @@ func TestTransportRecoveryStopWhileWindowExhaustionSettles(t *testing.T) {
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(resume) }) }
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
-		policy:   SessionShimReadoptionPolicy{Mode: ReadoptionLineageLive, Backoff: time.Millisecond, BackoffCap: time.Millisecond, Window: 50 * time.Millisecond},
-		adoption: refusingCarrier(),
+		policy:          SessionShimReadoptionPolicy{Mode: ReadoptionLineageLive, Backoff: time.Millisecond, BackoffCap: time.Millisecond, Window: 50 * time.Millisecond},
+		adoption:        refusingCarrier(),
+		callbackTimeout: readoptionNever, // only Stop can end the callback inside the guard
 		onWindowExhausted: func(ctx context.Context, _ sessionshim.Identity) {
 			close(entered)
-			<-ctx.Done()
+			select {
+			case <-ctx.Done():
+			case <-resume: // the test failed and is cleaning up
+			}
+			requireStopCancelled(ctx, t)
 			close(cancelled)
 			<-resume
 		},

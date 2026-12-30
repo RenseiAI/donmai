@@ -54,10 +54,11 @@ type SessionDetail struct {
 	// predecessor's conversation id and the staged copy of its retained
 	// state. Nil on every other session.
 	NativeResume *agent.NativeResume `json:"nativeResume,omitempty"`
-	// ResumeBriefing is the resume directive's briefing for an interactive
-	// successor this host runs lossy whose claim carries no initial prompt.
-	// The runner delivers it as the first user turn (from a file when it is
-	// too large for the harness's launch arguments).
+	// ResumeBriefing is the resume directive's briefing for a successor this
+	// host runs lossy whose claim carries no prompt of its own. The runner
+	// delivers it as the first user turn of an interactive session (from a
+	// file when it is too large for the harness's launch arguments) or the
+	// user prompt of a headless one.
 	ResumeBriefing string `json:"resumeBriefing,omitempty"`
 	// Resume is the outcome of the session's resume directive: the mode
 	// asked for, the mode used, and why they differ. Nil for a session
@@ -354,6 +355,10 @@ type SessionDetail struct {
 	// this interactive session. Opaque forwarder only — same pattern as
 	// Mode / InitialPrompt.
 	RecordingEnabled *bool `json:"recordingEnabled,omitempty"`
+
+	// Attendance forwards PollWorkItem.Attendance onto the runner's
+	// QueuedWork. Opaque forwarder only.
+	Attendance agent.Attendance `json:"attendance,omitempty"`
 
 	// ContinuePullRequest forwards the named pull request to continue from
 	// PollWorkItem onto the runner's QueuedWork. nil/absent preserves
@@ -1135,6 +1140,16 @@ func (s *sessionDetailStore) DeleteIfOwner(lease sessionDetailLease) bool {
 	// later generation mints its own on install.
 	delete(s.readTokens, lease.sessionID)
 	return true
+}
+
+// leaseOf returns the lease of id's published detail.
+func (s *sessionDetailStore) leaseOf(id string) (sessionDetailLease, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.details[id]; !ok {
+		return sessionDetailLease{}, false
+	}
+	return sessionDetailLease{sessionID: id, generation: s.generations[id]}, true
 }
 
 // Len reports the number of currently-tracked sessions. Useful for

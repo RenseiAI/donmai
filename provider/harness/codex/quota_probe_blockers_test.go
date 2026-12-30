@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/processgroup"
 	"github.com/RenseiAI/donmai/internal/testexec"
 )
 
@@ -197,7 +198,7 @@ func TestProbeQuotaForLoginCancelDuringShutdownReturnsUnknownPromptly(t *testing
 	if err := syscall.Kill(pid, 0); err == nil {
 		t.Fatalf("leader %d still live after owned shutdown", pid)
 	}
-	if state, err := ownedProcessGroupState(pid); err == nil && state.writersRunning {
+	if state, err := processgroup.Inspect(pid); err == nil && state.WritersRunning {
 		t.Fatalf("group %d still has live writers: %+v", pid, state)
 	}
 	assertProbeRootClean(t, root)

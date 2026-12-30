@@ -2,11 +2,14 @@ package systemd
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/RenseiAI/donmai/daemon"
 	"github.com/RenseiAI/donmai/installer/servicepriority"
 )
 
@@ -81,6 +84,32 @@ func TestGenerateUnitFile_User(t *testing.T) {
 	}
 	if !strings.HasSuffix(out, "\n") {
 		t.Errorf("unit file must end with a newline")
+	}
+}
+
+// The daemon exits with ExitCodeRestart after a self-update and relies on the
+// unit to start it again. SuccessExitStatus makes that a clean exit, which
+// Restart=on-failure leaves stopped, so the unit has to force the restart.
+func TestGenerateUnitFile_RestartsOnTheRestartExitCode(t *testing.T) {
+	for _, scope := range []Scope{ScopeUser, ScopeSystem} {
+		t.Run(string(scope), func(t *testing.T) {
+			out, err := GenerateUnitFile(scope, "/usr/local/bin/donmai", InstallOptions{})
+			if err != nil {
+				t.Fatalf("GenerateUnitFile: %v", err)
+			}
+			_, rest, found := strings.Cut(out, "[Service]\n")
+			if !found {
+				t.Fatalf("unit has no [Service] section:\n%s", out)
+			}
+			service, _, _ := strings.Cut(rest, "\n[")
+			lines := strings.Split(service, "\n")
+			for _, directive := range []string{"SuccessExitStatus", "RestartForceExitStatus"} {
+				want := fmt.Sprintf("%s=%d", directive, daemon.ExitCodeRestart)
+				if !slices.Contains(lines, want) {
+					t.Errorf("[Service] has no line %q:\n%s", want, service)
+				}
+			}
+		})
 	}
 }
 
@@ -224,6 +253,24 @@ func TestGenerateUnitFile_ProcessPriorityPerMode(t *testing.T) {
 				t.Errorf("ExecStart changed under mode %q:\n%s", tc.priority, out)
 			}
 		})
+	}
+}
+
+// TestGenerateUnitFile_InteractiveIsTheDefaultUnit pins that the interactive
+// mode is accepted and renders the default unit, which already runs at the
+// normal priority: it adds no directive, and in particular no negative nice.
+func TestGenerateUnitFile_InteractiveIsTheDefaultUnit(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	want, err := GenerateUnitFile(ScopeUser, "/usr/local/bin/af", InstallOptions{ProcessPriority: servicepriority.Default})
+	if err != nil {
+		t.Fatalf("GenerateUnitFile(default): %v", err)
+	}
+	got, err := GenerateUnitFile(ScopeUser, "/usr/local/bin/af", InstallOptions{ProcessPriority: servicepriority.Interactive})
+	if err != nil {
+		t.Fatalf("GenerateUnitFile(interactive): %v", err)
+	}
+	if got != want {
+		t.Errorf("interactive unit differs from the default unit\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 }
 

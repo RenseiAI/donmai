@@ -484,6 +484,53 @@ func TestTerminalEvidence_SuccessCarriesNoFailureEvidence(t *testing.T) {
 	}
 }
 
+// TestTerminalEvidence_SlowPolicyExtensionHasACode: only a policy extension that was
+// too slow has a code in the report. One that is broken fails on every host.
+func TestTerminalEvidence_SlowPolicyExtensionHasACode(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{"slow", agent.ErrPolicyExtensionSlowStart, FailureCodePolicyExtensionSlowStart},
+		{"broken", agent.ErrPolicyExtensionBroken, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			provider := &spawnFailEvidenceProvider{
+				HarnessProvider: stubBaseForEvidence(t, nil),
+				spawnErr:        fmt.Errorf("%w: policy extension failed to load: %w", agent.ErrSpawnFailed, tc.cause),
+			}
+			h := newRunnerHarness(t)
+			h.runner.registry = NewRegistry()
+			if err := h.runner.registry.Register(provider); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			res, err := h.runner.Run(ctx, h.queuedWork("EVIDENCE-SLOW-START"))
+			if !errors.Is(err, tc.cause) || res == nil {
+				t.Fatalf("error = %v, result = %+v; want %v", err, res, tc.cause)
+			}
+			raw, err := h.runner.poster.PrepareTerminalStatusBody(context.Background(), "evidence-slow-start", res.Result, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var body struct {
+				FailureMode, FailureCode string
+				Error                    struct{ Message string }
+			}
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.FailureMode != FailureSpawn || body.FailureCode != tc.want || !strings.Contains(body.Error.Message, tc.cause.Error()) {
+				t.Fatalf("mode = %q, code = %q, message = %q; want %q, %q and the cause", body.FailureMode, body.FailureCode, body.Error.Message, FailureSpawn, tc.want)
+			}
+		})
+	}
+}
+
 // Unknown failure modes report no phase rather than an invented stream
 // phase. Known spawn/provision/stream modes keep their explicit mapping.
 func TestTerminalEvidence_FailurePhaseUnknownReportsNoPhase(t *testing.T) {

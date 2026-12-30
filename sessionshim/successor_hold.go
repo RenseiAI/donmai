@@ -102,7 +102,8 @@ type HoldResult struct {
 
 // HoldOrphan places or renews a successor hold on one orphaned shim.
 //
-// Errors: ErrHoldSuperseded when a newer successor holds the lineage;
+// Errors: ErrHoldSuperseded when a newer successor holds the lineage. If the shim
+// named that holder, the result has its Generation and HeldSince;
 // ErrHoldUnsupported for a shim that predates holds; ErrKeepAliveRefused when
 // the shim is not orphaned (a controller is attached, or its deadline already
 // fired); ErrKeepAliveUnobservable when the shim cannot be reached.
@@ -148,14 +149,15 @@ func exchangeHold(ctx context.Context, rec Record, opts HoldOptions, cancel bool
 	if answer.Hold == nil {
 		return result, fmt.Errorf("%w: shim answered a hold without echoing it", ErrKeepAliveRefused)
 	}
-	if answer.Hold.HolderID != opts.HolderID ||
-		(opts.HolderGeneration != 0 && answer.Hold.HolderGeneration != opts.HolderGeneration) {
-		return result, fmt.Errorf("%w: shim honours holder %q generation %d", ErrHoldSuperseded,
-			answer.Hold.HolderID, answer.Hold.HolderGeneration)
-	}
 	result.Generation = answer.Hold.HolderGeneration
 	if answer.Hold.HeldSinceUnixNano != 0 {
 		result.HeldSince = time.Unix(0, answer.Hold.HeldSinceUnixNano)
+	}
+	// The shim refuses a stale generation itself. A newer one for the same holder
+	// means that a controller ended the earlier hold and is gone again.
+	if answer.Hold.HolderID != opts.HolderID || answer.Hold.HolderGeneration < opts.HolderGeneration {
+		return result, fmt.Errorf("%w: shim honours holder %q generation %d", ErrHoldSuperseded,
+			answer.Hold.HolderID, answer.Hold.HolderGeneration)
 	}
 	if answer.Hold.OrphanedSinceUnixNano != 0 {
 		result.OrphanedSince = time.Unix(0, answer.Hold.OrphanedSinceUnixNano)
@@ -253,12 +255,20 @@ func (s *Shim) renewHold(req shimwire.OrphanHold) (shimwire.OrphanHold, time.Tim
 		s.mu.Unlock()
 		return shimwire.OrphanHold{}, time.Time{}, shimwire.CodeTimeout, "hold ceiling reached"
 	}
+	// Commit the exact deadline before changing the timer or holder. Rename
+	// survives a process crash. Power-loss durability follows at full sync.
+	until := now.Add(s.orphan.Deadline)
+	if err := s.stageHoldLocked(until); err != nil {
+		s.mu.Unlock()
+		s.logger.Warn("sessionshim: publish pending hold", "error", err)
+		return shimwire.OrphanHold{}, time.Time{}, shimwire.CodeInternal, "cannot publish hold deadline"
+	}
 	if req.HolderGeneration == 0 || s.hold == nil {
 		s.holdGeneration++
 		s.hold = &orphanHold{holderID: req.HolderID, generation: s.holdGeneration, since: now}
 	}
 	hold := s.hold
-	hold.until = now.Add(s.orphan.Deadline)
+	hold.until = until
 	prolonged := !hold.warned && now.Sub(s.orphanedAt) >= s.orphan.Deadline
 	if prolonged {
 		hold.warned = true
@@ -266,21 +276,68 @@ func (s *Shim) renewHold(req shimwire.OrphanHold) (shimwire.OrphanHold, time.Tim
 	s.orphanTimer.Stop()
 	s.orphanEpisode++
 	episode := s.orphanEpisode
-	s.orphanTimer = s.afterFunc(s.orphan.Deadline, func() { s.onOrphanDeadline(episode) })
+	s.orphanTimer = s.afterFunc(until.Sub(s.now()), func() { s.onOrphanDeadline(episode) })
 	answer := s.holdAnswerLocked()
-	until := hold.until
+	orphanedAt := s.orphanedAt
 	s.mu.Unlock()
 	if prolonged {
 		// Surface a prolonged hold: the harness has outlived the deadline it
 		// would have reaped at because a successor is still waiting for its
 		// control plane. It stays pending until adoption, cancel or lapse.
 		s.logger.Warn("sessionshim: harness kept past its orphan deadline by a pending successor",
-			"session", s.id.String(), "shim", s.shimID, "holder", req.HolderID, "orphanedSince", s.orphanedAt)
-	}
-	if err := s.publishOrphanRecord(episode, until); err != nil {
-		s.logger.Warn("sessionshim: republish record on successor hold", "session", s.id.String(), "error", err)
+			"session", s.id.String(), "shim", s.shimID, "holder", req.HolderID, "orphanedSince", orphanedAt)
 	}
 	return answer, until, "", ""
+}
+
+func (s *Shim) stageHoldLocked(until time.Time) error {
+	name := holdName(s.id, s.shimID, s.epoch)
+	if until.UnixNano() <= 0 {
+		return ErrRecordInvalid
+	}
+	if err := s.registry.replace(name, fmt.Appendf(nil, "%019d", until.UnixNano()), false); err != nil {
+		return err
+	}
+	if !s.holdFlushQueued {
+		s.holdFlushQueued = true
+		go s.flushHold()
+	}
+	return nil
+}
+
+// At most one flush waits behind a slow record writer. Snapshot the newest
+// renewal only after acquiring recordMu, in the same order as adoption.
+func (s *Shim) flushHold() {
+	s.recordMu.Lock()
+	defer s.recordMu.Unlock()
+	s.mu.Lock()
+	s.holdFlushQueued = false
+	if s.hold == nil || s.orphanExpiring || s.phase != shimwire.PhaseOrphaned {
+		s.mu.Unlock()
+		return
+	}
+	episode, until := s.orphanEpisode, s.hold.until
+	s.mu.Unlock()
+	if err := s.publishRecordWithDeadlineLocked(until); err != nil {
+		s.logger.Warn("sessionshim: republish record on successor hold", "session", s.id.String(), "error", err)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if episode == s.orphanEpisode && s.hold != nil && s.hold.until.Equal(until) {
+		s.clearPendingHoldLocked()
+	}
+}
+
+func (s *Shim) clearPendingHoldLocked() {
+	root, err := s.registry.openRoot()
+	if err == nil {
+		defer func() { _ = root.Close() }()
+		err = removeHold(root, s.id, s.shimID, s.epoch)
+	}
+	if err != nil {
+		s.logger.Warn("sessionshim: clear pending hold", "error", err)
+	}
 }
 
 // serveHoldCancel ends the orphan episode at a local cancel and reaps. It

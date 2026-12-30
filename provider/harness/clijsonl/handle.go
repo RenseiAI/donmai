@@ -21,6 +21,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -83,8 +85,8 @@ const stderrBufferSize = 8 * 1024
 //     does NOT close the channel: Inject() may follow up with another
 //     subprocess whose events must reach the same consumer.
 //  4. Inject(text) spawns `claude --resume <session-id> -p <text>`,
-//     forwards its JSONL stream onto the same channel via sendEvent,
-//     and blocks until that subprocess exits. Inject calls are
+//     forwards its JSONL stream onto the same channel,
+//     and waits for exit unless the queue fills. Inject calls are
 //     serialized (one --resume subprocess at a time); see
 //     ErrInjectInFlight.
 //  5. Stop() (or ctx cancellation) signals shutdown to all goroutines,
@@ -116,9 +118,7 @@ type Handle struct {
 	events          chan agent.Event
 	logger          *slog.Logger
 
-	stdoutPipe io.ReadCloser
-	stderrPipe io.ReadCloser
-	stderrBuf  *boundedBuffer
+	stderrBuf *boundedBuffer
 
 	// sessionID is captured from the first InitEvent and read
 	// concurrently by SessionID(). Use atomic.Pointer to keep reads
@@ -147,9 +147,8 @@ type Handle struct {
 
 	// eventsMu serializes sendEvent / closeEvents access to the events
 	// channel. RLock held while sending; Lock held while closing.
-	// Producers are short-lived (one channel send each) so contention
-	// is negligible. The matching shutdown signal in sendEvent makes a
-	// stuck send observable.
+	// Injection holds a read lock until its subprocess and event
+	// stream finish. Stop signals shutdown before waiting for writers.
 	eventsMu sync.RWMutex
 
 	// done is closed after the parent reader goroutine exits and
@@ -356,38 +355,15 @@ func spawnRaw(
 		return nil
 	}
 
-	stdin, err := cmd.StdinPipe()
+	stdout, stderrBuf, wait, err := startTurn(cmd, stdinPrompt)
 	if err != nil {
 		_ = removeMCPConfig(mcpConfigPath)
-		return nil, fmt.Errorf("%w: stdin pipe: %v", agent.ErrSpawnFailed, err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = removeMCPConfig(mcpConfigPath)
-		_ = stdin.Close()
-		return nil, fmt.Errorf("%w: stdout pipe: %v", agent.ErrSpawnFailed, err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = removeMCPConfig(mcpConfigPath)
-		_ = stdin.Close()
-		_ = stdout.Close()
-		return nil, fmt.Errorf("%w: stderr pipe: %v", agent.ErrSpawnFailed, err)
-	}
-
-	if err := cmd.Start(); err != nil {
-		_ = removeMCPConfig(mcpConfigPath)
-		_ = stdin.Close()
-		_ = stdout.Close()
-		_ = stderr.Close()
 		return nil, fmt.Errorf("%w: cmd start: %v", agent.ErrSpawnFailed, err)
 	}
 
 	if onProcessSpawned != nil && cmd.Process != nil {
 		onProcessSpawned(cmd.Process.Pid)
 	}
-
-	stderrBuf := newBoundedBuffer(stderrBufferSize)
 
 	// Seed the harness-owned resume token before any goroutine starts:
 	// SessionID() is valid from spawn return, and the CLI's own init
@@ -406,8 +382,6 @@ func spawnRaw(
 		cmd:             cmd,
 		events:          make(chan agent.Event, eventBufferSize),
 		logger:          slog.With("provider", "claude", "pid", cmd.Process.Pid),
-		stdoutPipe:      stdout,
-		stderrPipe:      stderr,
 		stderrBuf:       stderrBuf,
 		shutdown:        make(chan struct{}),
 		done:            make(chan struct{}),
@@ -419,16 +393,7 @@ func spawnRaw(
 	// line mapped first would otherwise lose its served-speed echo.
 	h.mapper.RecordRequestedSpeed(requestedSpeed)
 
-	// Launch the prompt-writer in a goroutine. The CLI consumes the
-	// prompt then waits for stdin EOF before producing the result
-	// line, so we close stdin once the prompt is written.
-	go writePromptStdin(stdin, stdinPrompt, h.logger)
-
-	// Launch the stderr drainer.
-	go drainStderr(stderr, stderrBuf, h.logger)
-
-	// Launch the stdout reader.
-	go h.readStdout()
+	go h.readStdout(stdout, wait)
 
 	// Watch the spawn ctx: when it's cancelled, the subprocess is
 	// already being killed by exec.CommandContext. We additionally
@@ -513,26 +478,14 @@ func (h *Handle) Events() <-chan agent.Event { return h.events }
 //     reads events synchronously and only injects in response to
 //     observed downstream signals.
 //
-// Cancellation:
-//
-//   - ctx.Done() during the inject sends SIGTERM to the --resume
-//     subprocess group, then SIGKILL after stopGracePeriod, then
-//     returns ctx.Err.
-//
-// Returns:
-//
-//   - nil when the --resume subprocess exits cleanly.
-//   - ErrInjectInFlight if a prior inject is still running.
-//   - ErrSessionNotReady if no InitEvent has been observed.
-//   - A wrapped error from cmd.Start / cmd.Wait on subprocess failure.
-//   - ctx.Err on cancellation.
-//
-// The MCP config tmpfile from the parent spawn is reused for resume
-// subprocesses so MCP tools remain available across turns. Other
-// per-spawn state (Cwd, Env, allowedTools, etc.) is propagated via
-// the resume argv constructed from a minimal Spec that carries only
-// the inject prompt — the CLI's --resume restores the rest from the
-// captured session.
+// Normally Inject waits and reports process errors directly. If the
+// event queue fills it returns early so the caller can drain it. In
+// that case the terminal result also carries any process failure.
+// The resume process runs in the parent's Cwd and Env and repeats what the
+// session started with (working directories, model, effort, appended
+// instructions, tool lists, turn cap, MCP configuration) from
+// resumeExtraArgs. The MCP config tmpfile of the parent spawn stays in place
+// until Stop, so MCP tools remain available.
 func (h *Handle) Inject(ctx context.Context, text string) error {
 	sid := h.SessionID()
 	if sid == "" {
@@ -541,14 +494,29 @@ func (h *Handle) Inject(ctx context.Context, text string) error {
 	if !h.injectInFlight.CompareAndSwap(false, true) {
 		return fmt.Errorf("provider/claude: Inject: %w", ErrInjectInFlight)
 	}
-	defer h.injectInFlight.Store(false)
+	h.eventsMu.RLock()
+	started := false
+	defer func() {
+		if !started {
+			h.injectInFlight.Store(false)
+			h.eventsMu.RUnlock()
+		}
+	}()
+	select {
+	case <-h.shutdown:
+		return context.Canceled
+	default:
+	}
 
-	// Build the resume argv. The CLI's --resume restores
-	// model/tools/cwd/env from the captured session, so the resume
-	// invocation carries only the new prompt (via stdin) and the
-	// resume id. This is the fixed argv form that the claude provider's
-	// buildArgs emits for an inject-spec (Prompt-only, empty MCP path):
-	// the required headless flags + --resume <id>.
+	// Build the resume argv: the required headless flags, what the harness
+	// repeats from the session's start (resumeExtraArgs, its limits among
+	// them), and --resume <id>. The CLI restores the conversation; the
+	// session's limits are never left to it. So a turn whose repeated
+	// arguments the filter vetoes does not start at all: it would run
+	// without them.
+	if len(h.resumeExtraArgs) > 0 && len(admitResumeArgs(h.resumeExtraArgs)) == 0 {
+		return errors.New("provider/claude: Inject: refused: the arguments to repeat from the session's start are malformed")
+	}
 	argv, stdinPrompt := resumeArgv(sid, text, h.resumeExtraArgs)
 	// The pin rides a --settings string THIS process passes, so it cannot
 	// be widened by callee-controlled input: the extras come from the
@@ -556,10 +524,11 @@ func (h *Handle) Inject(ctx context.Context, text string) error {
 	// resumeArgv vetoes anything but the exact pin pair rather than
 	// passing a second settings layer through.
 
+	turnCtx, cancel := context.WithCancel(ctx)
 	// nolint:gosec // h.binary was resolved via exec.LookPath at
 	// provider construction; argv values come from a closed set of CLI
 	// flags. Same trust model as parent spawn.
-	cmd := exec.CommandContext(ctx, h.binary, argv...)
+	cmd := exec.CommandContext(turnCtx, h.binary, argv...)
 	// Run the resume subprocess in the same working directory as the
 	// parent spawn. Claude segments its on-disk conversation storage by
 	// project (cwd-based); resuming from a different cwd looks under a
@@ -577,120 +546,86 @@ func (h *Handle) Inject(ctx context.Context, text string) error {
 		return nil
 	}
 
-	stdin, err := cmd.StdinPipe()
+	stdout, stderr, wait, err := startTurn(cmd, stdinPrompt)
 	if err != nil {
-		return fmt.Errorf("provider/claude: Inject: stdin pipe: %w", err)
+		cancel()
+		return fmt.Errorf("start continuation: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return fmt.Errorf("provider/claude: Inject: stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		return fmt.Errorf("provider/claude: Inject: stderr pipe: %w", err)
-	}
-
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		_ = stderr.Close()
-		return fmt.Errorf("provider/claude: Inject: cmd start: %w", err)
-	}
-
-	// Drain stdin (the prompt) and stderr asynchronously, mirroring
-	// the parent spawn pattern.
-	go writePromptStdin(stdin, stdinPrompt, h.logger)
-	// Capture resume stderr into a bounded buffer so non-zero exits
-	// surface the tail in the wrapped error (parent spawn does the
-	// same via h.stderrBuf — that one belongs to the parent's
-	// lifetime, so resume gets its own per-call buffer here).
-	resumeStderrBuf := newBoundedBuffer(stderrBufferSize)
-	stderrDone := make(chan struct{})
+	started = true
+	reply := make(chan error, 1)
 	go func() {
-		defer close(stderrDone)
-		drainStderr(stderr, resumeStderrBuf, h.logger)
+		select {
+		case <-h.shutdown:
+			cancel()
+		case <-turnCtx.Done():
+		}
 	}()
-
-	// Stream the resume subprocess's JSONL onto the parent events
-	// channel. Reuse the same scanner config (4MiB max line) as the
-	// parent reader.
-	scanDone := make(chan struct{})
-	go func() {
-		defer close(scanDone)
+	go func(reply chan error) {
+		defer h.eventsMu.RUnlock()
+		defer cancel()
+		// The caller may be the only event consumer. Release it before
+		// blocking on a full queue, retaining ownership until turn end.
+		send := func(ev agent.Event) {
+			select {
+			case h.events <- ev:
+				return
+			default:
+			}
+			if reply != nil {
+				reply <- nil
+				reply = nil
+			}
+			select {
+			case h.events <- ev:
+			case <-turnCtx.Done():
+			}
+		}
+		var result *agent.ResultEvent
 		scanner := bufio.NewScanner(stdout)
 		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 		for scanner.Scan() {
-			raw := scanner.Bytes()
-			if len(raw) == 0 {
+			if len(scanner.Bytes()) == 0 {
 				continue
 			}
-			line := append([]byte(nil), raw...)
-			for _, ev := range h.mapper.MapLine(line) {
-				if ev == nil {
-					continue
+			for _, ev := range h.mapper.MapLine(append([]byte(nil), scanner.Bytes()...)) {
+				if r, ok := ev.(agent.ResultEvent); ok {
+					result = &r
+				} else if ev != nil {
+					send(ev)
 				}
-				// Resume reuses the same session id; the new
-				// system.init line will carry the same id, so we
-				// don't update h.sessionID here. Drop our own ctx
-				// cancellation through sendEvent's shutdown signal
-				// so we don't block on a slow consumer after Stop.
-				h.sendEvent(ev)
 			}
 		}
-		if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-			h.sendEvent(agent.ErrorEvent{
-				Message: fmt.Sprintf("provider/claude: Inject: stdout scan: %v", err),
-				Code:    "inject_stdout_scan",
-			})
-		}
-	}()
-
-	// Wait for the resume subprocess to exit, honoring ctx.Done().
-	// Block on stderrDone too so the bounded buffer is fully populated
-	// before we read its tail for the error wrap.
-	waitErrCh := make(chan error, 1)
-	go func() {
-		<-scanDone
-		<-stderrDone
-		waitErrCh <- cmd.Wait()
-	}()
-
-	select {
-	case err := <-waitErrCh:
-		if err != nil {
-			tail := resumeStderrBuf.String()
-			exitCode := -1
-			if cmd.ProcessState != nil {
-				exitCode = cmd.ProcessState.ExitCode()
-			}
+		_ = stdout.Close()
+		err := <-wait
+		switch {
+		case turnCtx.Err() != nil:
+			err = turnCtx.Err()
+		case err != nil:
+			tail := stderr.String()
 			h.logger.Warn("provider/claude: Inject resume subprocess exited non-zero",
-				"sessionID", sid,
-				"exitCode", exitCode,
-				"stderrTail", tail,
-			)
-			return fmt.Errorf("provider/claude: Inject: cmd wait: %w (stderr tail: %s)", err, tail)
+				"sessionID", sid, "exitCode", cmd.ProcessState.ExitCode(), "stderrTail", tail)
+			err = fmt.Errorf("continuation: %w (stderr tail: %s)", err, tail)
+		case scanner.Err() != nil:
+			err = fmt.Errorf("continuation stdout: %w", scanner.Err())
 		}
-		return nil
-	case <-ctx.Done():
-		// Send SIGTERM, give grace period, then SIGKILL.
-		if cmd.Process != nil {
-			signalProcessGroup(cmd, syscall.SIGTERM)
+		h.injectInFlight.Store(false)
+		if err != nil && reply != nil {
+			reply <- err
+			return
 		}
-		grace := time.NewTimer(stopGracePeriod)
-		defer grace.Stop()
-		select {
-		case <-waitErrCh:
-		case <-grace.C:
-			if cmd.Process != nil {
-				signalProcessGroup(cmd, syscall.SIGKILL)
+		if result == nil || err != nil {
+			message := "continuation exited without a terminal result"
+			if err != nil {
+				message = err.Error()
 			}
-			<-waitErrCh
+			result = &agent.ResultEvent{Errors: []string{message}, ErrorSubtype: "inject_no_result"}
 		}
-		return ctx.Err()
-	}
+		send(*result)
+		if reply != nil {
+			reply <- nil
+		}
+	}(reply)
+	return <-reply
 }
 
 // Stop aborts the session.
@@ -767,46 +702,18 @@ func (h *Handle) doStop(ctx context.Context) error {
 // same channel. Stop() owns the close after all subprocesses have
 // terminated.
 //
-// On EOF without a terminal ResultEvent it emits a synthetic
-// ErrorEvent (code "spawn_no_result") so the runner observes the
-// failure rather than waiting silently.
-func (h *Handle) readStdout() {
+// On EOF or scan failure without a terminal result, emit both
+// a diagnostic and a failed result to end the turn.
+func (h *Handle) readStdout(stdout io.ReadCloser, wait <-chan error) {
 	defer close(h.done)
 	defer func() {
-		// cmd.Wait must be called to release process resources.
-		err := h.cmd.Wait()
-		if err != nil {
+		_ = stdout.Close()
+		if err := <-wait; err != nil {
 			h.waitErr.Store(&err)
 		}
 	}()
 
-	// Force-close the stdout pipe when shutdown is signaled, so the
-	// scanner unblocks even if SIGKILL of the subprocess group does
-	// not immediately propagate a pipe close to us. Without this, a
-	// process group SIGKILL can race with the bufio scanner's blocked
-	// read() — observed empirically on macOS under -race load: the
-	// kernel queues the signal but does not always close the inherited
-	// stdout fd before our scanner is descheduled. Force-closing the
-	// pipe makes the next read return immediately, breaking the loop
-	// regardless of OS-level signal delivery timing.
-	readerExit := make(chan struct{})
-	pipeCloseDone := make(chan struct{})
-	go func() {
-		defer close(pipeCloseDone)
-		select {
-		case <-readerExit:
-			// Scanner finished normally; leave the pipe for cmd.Wait.
-		case <-h.shutdown:
-			// Shutdown initiated; force-close stdout to unblock scanner.
-			_ = h.stdoutPipe.Close()
-		}
-	}()
-	defer func() {
-		close(readerExit)
-		<-pipeCloseDone
-	}()
-
-	scanner := bufio.NewScanner(h.stdoutPipe)
+	scanner := bufio.NewScanner(stdout)
 	// Each JSONL line can be large (an assistant message with
 	// multiple content blocks plus the system.init line which
 	// embeds the available-tools list). Bump the limit accordingly.
@@ -835,10 +742,11 @@ func (h *Handle) readStdout() {
 		}
 	}
 	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-		h.sendEvent(agent.ErrorEvent{
-			Message: fmt.Sprintf("provider/claude: stdout scan: %v", err),
-			Code:    "stdout_scan",
-		})
+		msg := fmt.Sprintf("provider/claude: stdout scan: %v", err)
+		h.sendEvent(agent.ErrorEvent{Message: msg, Code: "stdout_scan"})
+		if !terminal {
+			h.sendEvent(agent.ResultEvent{Errors: []string{msg}, ErrorSubtype: "stdout_scan"})
+		}
 		return
 	}
 	if terminal {
@@ -854,29 +762,32 @@ func (h *Handle) readStdout() {
 		Message: msg,
 		Code:    "spawn_no_result",
 	})
+	// Consumers wait for a result or channel closure. The channel
+	// remains open between turns, even when this was a fresh resume.
+	h.sendEvent(agent.ResultEvent{Errors: []string{msg}, ErrorSubtype: "spawn_no_result"})
 }
 
-// writePromptStdin writes the prompt to the child's stdin and closes
-// it (the CLI reads to EOF before producing the result line). Errors
-// are logged but not surfaced — if the child died early the stdout
-// reader will emit the spawn_no_result ErrorEvent.
-func writePromptStdin(stdin io.WriteCloser, prompt string, logger *slog.Logger) {
-	defer func() { _ = stdin.Close() }()
-	if prompt == "" {
-		return
+// startTurn lets os/exec own the child pipes. Wait reaps the leader
+// immediately, then bounds the drain if descendants inherited descriptors.
+// Closing the stream after the copies finish preserves buffered JSONL.
+func startTurn(cmd *exec.Cmd, prompt string) (*io.PipeReader, *boundedBuffer, <-chan error, error) {
+	reader, writer := io.Pipe()
+	stderr := newBoundedBuffer(stderrBufferSize)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(prompt), writer, stderr
+	cmd.WaitDelay = time.Second
+	if err := cmd.Start(); err != nil {
+		return nil, nil, nil, err
 	}
-	if _, err := io.WriteString(stdin, prompt); err != nil {
-		logger.Debug("write prompt to stdin", "err", err)
-	}
-}
-
-// drainStderr copies subprocess stderr into the bounded buffer for
-// post-mortem diagnostics. Reads to EOF; never blocks the caller.
-func drainStderr(r io.ReadCloser, buf *boundedBuffer, logger *slog.Logger) {
-	defer func() { _ = r.Close() }()
-	if _, err := io.Copy(buf, r); err != nil && !errors.Is(err, io.EOF) {
-		logger.Debug("drain stderr", "err", err)
-	}
+	wait := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		if errors.Is(err, exec.ErrWaitDelay) {
+			err = nil
+		}
+		_ = writer.Close()
+		wait <- err
+	}()
+	return reader, stderr, wait, nil
 }
 
 // boundedBuffer accumulates the last N bytes written, dropping the
@@ -935,18 +846,19 @@ func (b *boundedBuffer) String() string {
 // `buildArgs(agent.Spec{Prompt: text}, "", sid)` output exactly when
 // resumeExtraArgs is empty.
 //
-// resumeExtraArgs is the harness-supplied --settings pin pair — the
-// headless stream-json flags come first, then the pin, then
-// --resume <id> — so the pin sits on the same layer the parent spawn's
+// resumeExtraArgs is what the harness repeats from the session's start:
+// the --settings pin, the skill plugin directory, the model, the appended
+// instructions and the session's limits.
+// The headless stream-json flags come first, then the extras, then
+// --resume <id>, so the pin sits on the same layer the parent spawn's
 // --settings occupies and a repo-local settings file cannot redirect
 // the follow-up turn's bearer (B1: an unpinned --resume in the session
 // cwd re-reads repo config over the parent env). Because the extras
-// cross a trust boundary into this process, they must be EXACTLY the
-// pair (--settings <json whose env names the session's own routing
-// destinations>); anything else — a foreign flag anywhere, a second
-// pair, a non-pin envelope — vetoes the whole thing, so callee input
-// can never smuggle a tool, model, or second settings layer onto the
-// resume turn.
+// cross a trust boundary into this process, they must be exactly what
+// admitResumeArgs lists; anything else — a foreign flag anywhere, a
+// repeated flag, a non-pin envelope — vetoes the whole thing, so callee
+// input can never smuggle a second model or settings layer onto the
+// resume turn. Inject refuses a turn whose extras were vetoed.
 func resumeArgv(sessionID, prompt string, resumeExtraArgs []string) (argv []string, stdinPrompt string) {
 	argv = []string{
 		"-p",
@@ -954,43 +866,72 @@ func resumeArgv(sessionID, prompt string, resumeExtraArgs []string) (argv []stri
 		"--verbose",
 		"--dangerously-skip-permissions",
 	}
-	argv = append(argv, filterRoutingPinArgs(resumeExtraArgs)...)
+	argv = append(argv, admitResumeArgs(resumeExtraArgs)...)
 	argv = append(argv, "--resume", sessionID)
 	return argv, prompt
 }
 
-// filterRoutingPinArgs admits only well-formed harness pairs, each at most
-// once: a `--settings` flag immediately followed by a JSON envelope whose env
-// names are exactly the session's own routing destinations and whose values
-// are non-empty, and a `--plugin-dir` flag followed by the session's own
-// skill plugin directory (isSkillPluginDir). Anything else — a dangling flag,
-// a foreign flag, a second pair of either kind, unparseable JSON, a plugin
-// directory the harness did not create — vetoes the whole thing rather than
-// passing anything through. The whitelist is syntactic (shape + known
-// destination names + the plugin directory's reserved name); the harness
-// renders the values from its own post-projection spec, never from callee
-// input. The pin is emitted first, then the plugin directory.
-func filterRoutingPinArgs(extra []string) []string {
-	// The extras must be EXACTLY these pairs: a foreign fragment
-	// anywhere in the slice vetoes the whole thing rather than being
-	// skipped, so a smuggled tool, model, or second settings layer can
-	// never ride alongside the pin.
-	if len(extra) == 0 || len(extra)%2 != 0 {
-		return nil
+// admitResumeArgs admits only the flags a harness repeats on a resume turn,
+// with a value of their own shape, and each but --add-dir at most once:
+//
+//   - --settings: a JSON envelope whose env names are exactly the session's
+//     own routing destinations (isRoutingPinJSON);
+//   - --add-dir: a directory;
+//   - --plugin-dir: the session's own skill plugin directory
+//     (isSkillPluginDir);
+//   - --model: a model name;
+//   - --max-turns: a positive number;
+//   - --effort: a known level;
+//   - --append-system-prompt: any text, which may start with a dash;
+//   - --allowedTools and --disallowedTools: a tool list;
+//   - --mcp-config: the empty configuration or the session's own tmpfile
+//     (isSessionMCPConfig), always directly followed by --strict-mcp-config.
+//
+// Except for the appended text, no value may itself look like a flag.
+// Anything else vetoes the whole thing rather than being skipped, so nothing
+// can ride alongside. The whitelist is syntactic; the harness renders the
+// values from its own post-projection spec, never from callee input. The
+// flags are emitted in the order above.
+func admitResumeArgs(extra []string) []string {
+	order := []string{
+		"--settings", "--add-dir", "--plugin-dir", "--model", "--max-turns", "--effort",
+		"--append-system-prompt", "--allowedTools", "--disallowedTools", "--mcp-config",
 	}
-	var pin, pluginDir []string
-	for i := 0; i < len(extra); i += 2 {
-		flag, value := extra[i], extra[i+1]
-		switch {
-		case flag == "--settings" && pin == nil && isRoutingPinJSON(value):
-			pin = []string{"--settings", value}
-		case flag == "--plugin-dir" && pluginDir == nil && isSkillPluginDir(value):
-			pluginDir = []string{"--plugin-dir", value}
-		default:
+	admitted := make(map[string][]string, len(order))
+	for len(extra) > 0 {
+		if len(extra) < 2 {
 			return nil
 		}
+		flag, value, size := extra[0], extra[1], 2
+		ok := false
+		switch flag {
+		case "--settings":
+			ok = isRoutingPinJSON(value)
+		case "--plugin-dir":
+			ok = isSkillPluginDir(value)
+		case "--max-turns":
+			n, err := strconv.Atoi(value)
+			ok = err == nil && n > 0
+		case "--effort":
+			ok = agent.EffortLevel(value).Known()
+		case "--append-system-prompt":
+			ok = value != ""
+		case "--add-dir", "--model", "--allowedTools", "--disallowedTools":
+			ok = value != "" && !strings.HasPrefix(value, "-")
+		case "--mcp-config":
+			size = 3
+			ok = isSessionMCPConfig(value) && len(extra) >= size && extra[2] == "--strict-mcp-config"
+		}
+		if !ok || (admitted[flag] != nil && flag != "--add-dir") {
+			return nil
+		}
+		admitted[flag], extra = slices.Concat(admitted[flag], extra[:size]), extra[size:]
 	}
-	return append(pin, pluginDir...)
+	var out []string
+	for _, flag := range order {
+		out = append(out, admitted[flag]...)
+	}
+	return out
 }
 
 // skillPluginDirPrefix mirrors the claude harness's per-session skill plugin

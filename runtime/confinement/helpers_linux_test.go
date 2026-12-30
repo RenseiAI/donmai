@@ -162,9 +162,9 @@ func recordStageNoop(record, mode, state string) {
 // goroutines keep every processor busy while it blocks in system calls and
 // sleeps, so the scheduler hands its processor to another thread and the
 // goroutine resumes wherever one is free. It stops when the thread id
-// changes or after bound, and writes "moved from=<tid> to=<tid>" or
-// "stayed tid=<tid>" to record. A goroutine locked to its thread always
-// stays.
+// changes, and then stays locked to the new thread, or after bound, and
+// writes "moved from=<tid> to=<tid>" or "stayed tid=<tid>" to record. A
+// goroutine locked to its thread always stays.
 func hopThread(record string, bound time.Duration) {
 	start := unix.Gettid()
 	var stop atomic.Bool
@@ -181,7 +181,12 @@ func hopThread(record string, bound time.Duration) {
 		_ = unix.Nanosleep(&pause, nil)
 		runtime.Gosched()
 		time.Sleep(time.Millisecond)
-		now = unix.Gettid()
+		// Read under a lock and keep it after a move: otherwise the goroutine
+		// could be back on its first thread when the stage execs.
+		runtime.LockOSThread()
+		if now = unix.Gettid(); now == start {
+			runtime.UnlockOSThread()
+		}
 	}
 	stop.Store(true)
 	verdict := fmt.Sprintf("stayed tid=%d\n", start)

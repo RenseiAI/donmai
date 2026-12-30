@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net"
@@ -33,6 +34,8 @@ type readoptFixtureOptions struct {
 	// orphan is the REAL shim's orphan policy. Zero uses a deadline long enough
 	// that a test never races the shim's own reaper.
 	orphan sessionshim.OrphanPolicy
+	// callbackTimeout is SessionShimConfig.CallbackTimeout. Zero is 5 s.
+	callbackTimeout time.Duration
 	// lineageLive, onWindowExhausted, onBindLost and onRebind are the composing
 	// seams under test. Nil leaves each unconfigured.
 	lineageLive       func(context.Context, sessionshim.Identity) bool
@@ -97,7 +100,7 @@ func newReadoptFixtureWithOptions(t *testing.T, opts readoptFixtureOptions) *rea
 		_ = shim.Terminate(ctx)
 	})
 	adoption, err := sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "controller-readopt-first",
+		Registry: registry, ControllerID: "controller-readopt-first", DialTimeout: readoptionGuard,
 	})
 	if err != nil || len(adoption.Adopted) != 1 {
 		t.Fatalf("Adopt = %+v, %v", adoption, err)
@@ -110,7 +113,7 @@ func newReadoptFixtureWithOptions(t *testing.T, opts readoptFixtureOptions) *rea
 	}
 	f.daemon = New(Options{SkipRegistration: true, SessionShim: SessionShimConfig{
 		RegistryDir:     filepath.Join(dir, "registry"),
-		CallbackTimeout: 5 * time.Second,
+		CallbackTimeout: cmp.Or(opts.callbackTimeout, 5*time.Second),
 		Orphan:          orphan,
 		HostIDForOrg:    func(context.Context, string) (string, error) { return "wh_readopt_host", nil },
 		OnAdoption: func(ctx context.Context, evidence SessionShimAdoptionEvidence) (SessionShimAdoptionReceipt, error) {
@@ -618,7 +621,10 @@ func TestExhaustedWindowQuarantinesUnderItsOwnReason(t *testing.T) {
 // the lineage is still adopted, and occupancy comes back to zero on its own
 // once the shim's terminal proof lands.
 func TestExhaustedWindowNeverStrandsTheLineage(t *testing.T) {
-	const orphanDeadline = 500 * time.Millisecond
+	t.Parallel()
+	// The shim must still be there when the window ends, however slowly the
+	// window's one attempt runs, and then reap itself while the test waits.
+	const orphanDeadline = 10 * time.Second
 	var notified struct {
 		sync.Mutex
 		adoptedWhenNotified []sessionshim.Identity
@@ -667,7 +673,7 @@ func TestExhaustedWindowNeverStrandsTheLineage(t *testing.T) {
 	// The shim is no longer being extended, so it reaps on its own deadline and
 	// the tombstone reconciler — which only ever looks at the quarantined set —
 	// gives the capacity back. A retained lineage could never reach this.
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for time.Now().Before(deadline) {
 		if f.daemon.SessionShimOccupancy() == 0 {
 			return
@@ -995,10 +1001,11 @@ func TestStartupRefusesLineageLiveWithoutALineagePredicateUnderAnExternalThresho
 // go, for up to thirty seconds. That extension is exactly the one §D8's
 // inequality forbids.
 func TestKeepaliveStopsAsSoonAsTheLineageIsReleased(t *testing.T) {
+	t.Parallel()
 	// The orphan deadline is long enough that the shim cannot reap during the
 	// test whatever the machine is doing: this pin is about the predicate
 	// stopping the loop, and a reap would stop it for the wrong reason.
-	const orphanDeadline = 20 * time.Second
+	const orphanDeadline = 2 * readoptionGuard
 	var held struct {
 		sync.Mutex
 		released bool
@@ -1020,7 +1027,7 @@ func TestKeepaliveStopsAsSoonAsTheLineageIsReleased(t *testing.T) {
 		},
 	})
 	lost := f.lostEntry(t)
-	f.waitForOrphanArmed(t, 5*time.Second)
+	f.waitForOrphanArmed(t, readoptionGuard)
 	registry, err := f.daemon.sessionShimRegistry()
 	if err != nil {
 		t.Fatal(err)
@@ -1030,13 +1037,7 @@ func TestKeepaliveStopsAsSoonAsTheLineageIsReleased(t *testing.T) {
 	defer stop()
 
 	extended := func() int { return f.daemon.sessionShimKeepaliveObservations(f.id).extensions }
-	deadline := time.Now().Add(20 * time.Second)
-	for extended() < 2 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if extended() < 2 {
-		t.Fatalf("the keepalive honoured %d extensions while the lineage was held, want it running", extended())
-	}
+	waitFor(t, readoptionGuard, "the keepalive to extend a held lineage twice", func() bool { return extended() >= 2 })
 
 	held.Lock()
 	held.released = true
@@ -1321,14 +1322,17 @@ func TestKeepaliveAgainstAShimThatCanNeverHonourItStaysBounded(t *testing.T) {
 // the extension has to land shortly after the controller goes, not a whole
 // keepalive interval later.
 func TestTheFirstKeepaliveOfAWindowDoesNotWaitAWholeInterval(t *testing.T) {
+	// Long, so that only a probe that skipped the interval can land inside it: a
+	// busy machine may take seconds to arm the deadline, and the escalating
+	// probe still comes round several times before one interval is up.
 	const (
-		orphanDeadline = 6 * time.Second
-		interval       = 3 * time.Second
+		orphanDeadline = time.Minute
+		interval       = 20 * time.Second
 	)
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
 		policy: SessionShimReadoptionPolicy{
 			Mode: ReadoptionLineageLive, Backoff: time.Second,
-			BackoffCap: time.Second, Window: 30 * time.Second,
+			BackoffCap: time.Second, Window: 2 * time.Minute,
 			KeepaliveInterval: interval,
 		},
 		orphan: sessionshim.OrphanPolicy{

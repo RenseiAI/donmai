@@ -39,12 +39,10 @@
   <!--
     Durability keys (see the pinning tests in installer_test.go):
 
-    ExitTimeOut must cover the daemon's session drain. launchd's default
-    exit window SIGKILLs the whole job process group long before the
-    daemon's graceful drain (config default 600s, daemon config
-    drainTimeoutSeconds) can finish, killing hosted sessions mid-drain on
-    every restart/upgrade/plist reload. 630 = the 600s config-default
-    drain + 30s escalation margin.
+    ExitTimeOut is the time from launchd's SIGTERM to its SIGKILL. 60 is
+    the most that launchd applies; it caps a larger value. The daemon
+    ends its stop, with the sessions it runs directly, before that. A
+    longer wait has to happen before the stop, with a host drain.
 
     AbandonProcessGroup orphans hosted session children instead of
     SIGKILLing them with the job — the prerequisite for any
@@ -54,7 +52,7 @@
     heartbeat/token-refresh timers on battery.
   -->
   <key>ExitTimeOut</key>
-  <integer>630</integer>
+  <integer>60</integer>
 
   <key>AbandonProcessGroup</key>
   <true/>

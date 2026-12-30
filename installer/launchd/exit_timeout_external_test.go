@@ -2,28 +2,28 @@ package launchd_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/RenseiAI/donmai/daemon"
 	"github.com/RenseiAI/donmai/installer/launchd"
 )
 
-// TestExitTimeOutCoversDrainDefault statically asserts the launchd exit
-// window is at least the daemon's config-default graceful drain (plus
-// margin), pinned against the real default rather than a mirrored literal —
-// if the drain default grows past the plist's exit window, launchd would
-// SIGKILL the job mid-drain again and this test fails first.
+// launchdExitTimeOutCap is the longest exit timeout launchd applies.
+const launchdExitTimeOutCap = 60
+
+// TestExitTimeOutCoversTheStop pins that the daemon's stop ends before launchd
+// kills the daemon, with a second to spare, and that the plist does not ask for
+// a time launchd does not give.
 //
 // It lives in the external launchd_test package so it can import daemon no
 // matter how daemon's own dependencies on the installer packages evolve: an
 // in-package test importing daemon would form an import cycle the moment daemon
 // imports launchd.
-func TestExitTimeOutCoversDrainDefault(t *testing.T) {
-	drain := daemon.DefaultConfig().AutoUpdate.DrainTimeoutSeconds
-	if drain <= 0 {
-		t.Fatalf("daemon config-default DrainTimeoutSeconds = %d, want > 0", drain)
+func TestExitTimeOutCoversTheStop(t *testing.T) {
+	if launchd.ExitTimeOutSeconds > launchdExitTimeOutCap {
+		t.Errorf("ExitTimeOutSeconds = %d, but launchd applies at most %d", launchd.ExitTimeOutSeconds, launchdExitTimeOutCap)
 	}
-	if launchd.ExitTimeOutSeconds < drain+30 {
-		t.Errorf("ExitTimeOutSeconds = %d, want >= config-default drain %d + 30s escalation margin",
-			launchd.ExitTimeOutSeconds, drain)
+	if window := launchd.ExitTimeOutSeconds * time.Second; daemon.StopTimeout > window-time.Second {
+		t.Errorf("StopTimeout = %s, want at least a second less than launchd's %s", daemon.StopTimeout, window)
 	}
 }

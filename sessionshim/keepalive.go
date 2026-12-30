@@ -88,6 +88,19 @@ func KeepAlive(ctx context.Context, rec Record, opts KeepAliveOptions) (time.Tim
 	return time.Unix(0, answer.OrphanDeadlineAt), nil
 }
 
+// Observe returns the Hello of a live shim and hangs up. It neither adopts the
+// shim nor extends its orphan clock.
+func Observe(ctx context.Context, rec Record, opts KeepAliveOptions) (shimwire.Hello, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, opts.timeout())
+	defer cancel()
+	conn, _, hello, err := dialShimHello(dialCtx, rec, opts)
+	if err != nil {
+		return shimwire.Hello{}, err
+	}
+	_ = conn.Close()
+	return hello, nil
+}
+
 // orphanBeatRefusal is a shim's Error answer to an orphan beat, kept typed so
 // a caller can tell a superseded hold or a shim that predates holds from any
 // other refusal. It wraps ErrKeepAliveRefused.
@@ -107,64 +120,14 @@ func (e *orphanBeatRefusal) Unwrap() error { return ErrKeepAliveRefused }
 // presented. It never adopts.
 func exchangeOrphanBeat(ctx context.Context, rec Record, opts KeepAliveOptions, beat shimwire.HeartbeatMsg) (shimwire.HeartbeatMsg, shimwire.Hello, error) {
 	var none shimwire.HeartbeatMsg
-	if err := rec.Validate(); err != nil {
-		return none, shimwire.Hello{}, fmt.Errorf("%w: %w", ErrKeepAliveUnobservable, err)
-	}
-	if !peerCredSupported() {
-		return none, shimwire.Hello{}, ErrShimUnsupported
-	}
-	if err := verifySocketIdentity(rec); err != nil {
-		return none, shimwire.Hello{}, fmt.Errorf("%w: %w", ErrKeepAliveUnobservable, err)
-	}
 	dialCtx, cancel := context.WithTimeout(ctx, opts.timeout())
 	defer cancel()
-	var dialer net.Dialer
-	raw, err := dialer.DialContext(dialCtx, "unix", rec.SocketPath)
+	conn, r, hello, err := dialShimHello(dialCtx, rec, opts)
 	if err != nil {
-		return none, shimwire.Hello{}, fmt.Errorf("%w: dial keepalive socket: %w", ErrKeepAliveUnobservable, err)
-	}
-	conn, ok := raw.(*net.UnixConn)
-	if !ok {
-		_ = raw.Close()
-		return none, shimwire.Hello{}, fmt.Errorf("%w: keepalive socket is not a unix connection", ErrKeepAliveUnobservable)
+		return none, hello, err
 	}
 	defer func() { _ = conn.Close() }()
-	uid, err := peerUID(conn)
-	if err != nil {
-		return none, shimwire.Hello{}, fmt.Errorf("%w: verify keepalive peer: %w", ErrKeepAliveUnobservable, err)
-	}
-	if uid != os.Getuid() {
-		return none, shimwire.Hello{}, fmt.Errorf("%w: keepalive peer uid %d is not %d", ErrKeepAliveUnobservable, uid, os.Getuid())
-	}
-	if deadline, ok := dialCtx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	}
 	w := shimwire.NewWriter(conn)
-	r := shimwire.NewReader(conn)
-
-	msg, err := r.Read()
-	if err != nil {
-		return none, shimwire.Hello{}, fmt.Errorf("%w: read keepalive hello: %w", ErrKeepAliveUnobservable, err)
-	}
-	if msg.Type != shimwire.TypeHello {
-		return none, shimwire.Hello{}, fmt.Errorf("%w: expected Hello, got %s", ErrKeepAliveRefused, msg.Type)
-	}
-	hello, err := shimwire.DecodeHello(msg.Body)
-	if err != nil {
-		return none, shimwire.Hello{}, fmt.Errorf("%w: %w", ErrKeepAliveRefused, err)
-	}
-	if hello.OrgID != rec.OrgID || hello.SessionID != rec.SessionID {
-		return none, hello, fmt.Errorf("%w: keepalive reached %s/%s, expected %s/%s",
-			ErrKeepAliveRefused, hello.OrgID, hello.SessionID, rec.OrgID, rec.SessionID)
-	}
-	if opts.ExpectedShimID != "" && hello.ShimID != opts.ExpectedShimID {
-		return none, hello, fmt.Errorf("%w: keepalive reached shim %q, expected %q",
-			ErrKeepAliveRefused, hello.ShimID, opts.ExpectedShimID)
-	}
-	if opts.ExpectedProcessEpoch != 0 && hello.ProcessEpoch != opts.ExpectedProcessEpoch {
-		return none, hello, fmt.Errorf("%w: keepalive reached process epoch %d, expected %d",
-			ErrKeepAliveRefused, hello.ProcessEpoch, opts.ExpectedProcessEpoch)
-	}
 	body, err := shimwire.EncodeHeartbeat(beat)
 	if err != nil {
 		return none, hello, fmt.Errorf("%w: encode keepalive: %w", ErrKeepAliveRefused, err)
@@ -192,6 +155,80 @@ func exchangeOrphanBeat(ctx context.Context, rec Record, opts KeepAliveOptions, 
 	default:
 		return none, hello, fmt.Errorf("%w: shim answered %s", ErrKeepAliveRefused, answer.Type)
 	}
+}
+
+// dialShimHello connects to one shim, authenticates it and reads its Hello. The
+// caller closes the connection, whose I/O is bounded by ctx's deadline. A Hello
+// that names another shim is returned with the error.
+func dialShimHello(ctx context.Context, rec Record, opts KeepAliveOptions) (*net.UnixConn, *shimwire.Reader, shimwire.Hello, error) {
+	var none shimwire.Hello
+	if err := rec.Validate(); err != nil {
+		return nil, nil, none, fmt.Errorf("%w: %w", ErrKeepAliveUnobservable, err)
+	}
+	if !peerCredSupported() {
+		return nil, nil, none, ErrShimUnsupported
+	}
+	if err := verifySocketIdentity(rec); err != nil {
+		return nil, nil, none, fmt.Errorf("%w: %w", ErrKeepAliveUnobservable, err)
+	}
+	var dialer net.Dialer
+	raw, err := dialer.DialContext(ctx, "unix", rec.SocketPath)
+	if err != nil {
+		return nil, nil, none, fmt.Errorf("%w: dial keepalive socket: %w", ErrKeepAliveUnobservable, err)
+	}
+	conn, ok := raw.(*net.UnixConn)
+	if !ok {
+		_ = raw.Close()
+		return nil, nil, none, fmt.Errorf("%w: keepalive socket is not a unix connection", ErrKeepAliveUnobservable)
+	}
+	r, hello, err := readShimHello(ctx, conn, rec, opts)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, hello, err
+	}
+	return conn, r, hello, nil
+}
+
+func readShimHello(ctx context.Context, conn *net.UnixConn, rec Record, opts KeepAliveOptions) (*shimwire.Reader, shimwire.Hello, error) {
+	var none shimwire.Hello
+	uid, err := peerUID(conn)
+	if err != nil {
+		return nil, none, fmt.Errorf("%w: verify keepalive peer: %w", ErrKeepAliveUnobservable, err)
+	}
+	if uid != os.Getuid() {
+		return nil, none, fmt.Errorf("%w: keepalive peer uid %d is not %d", ErrKeepAliveUnobservable, uid, os.Getuid())
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	// Every caller ends ctx with its exchange, and a caller that no longer wants
+	// the answer must not wait for it.
+	context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+	r := shimwire.NewReader(conn)
+	msg, err := r.Read()
+	if err != nil {
+		return nil, none, fmt.Errorf("%w: read keepalive hello: %w", ErrKeepAliveUnobservable, err)
+	}
+	if msg.Type != shimwire.TypeHello {
+		return nil, none, fmt.Errorf("%w: expected Hello, got %s", ErrKeepAliveRefused, msg.Type)
+	}
+	hello, err := shimwire.DecodeHello(msg.Body)
+	if err != nil {
+		return nil, none, fmt.Errorf("%w: %w", ErrKeepAliveRefused, err)
+	}
+	if hello.OrgID != rec.OrgID || hello.SessionID != rec.SessionID {
+		return nil, hello, fmt.Errorf("%w: keepalive reached %s/%s, expected %s/%s",
+			ErrKeepAliveRefused, hello.OrgID, hello.SessionID, rec.OrgID, rec.SessionID)
+	}
+	if opts.ExpectedShimID != "" && hello.ShimID != opts.ExpectedShimID {
+		return nil, hello, fmt.Errorf("%w: keepalive reached shim %q, expected %q",
+			ErrKeepAliveRefused, hello.ShimID, opts.ExpectedShimID)
+	}
+	if opts.ExpectedProcessEpoch != 0 && hello.ProcessEpoch != opts.ExpectedProcessEpoch {
+		return nil, hello, fmt.Errorf("%w: keepalive reached process epoch %d, expected %d",
+			ErrKeepAliveRefused, hello.ProcessEpoch, opts.ExpectedProcessEpoch)
+	}
+	return r, hello, nil
 }
 
 // errOrphanKeepaliveServed ends a connection that carried a keepalive rather
@@ -243,8 +280,8 @@ func (s *Shim) serveOrphanKeepalive(w *shimwire.Writer, msg shimwire.Message) er
 // deadline already fired is on its way to a terminal observation that nothing
 // may take back (§D8, §D10).
 func (s *Shim) refreshOrphanDeadline() (time.Time, bool) {
-	deadline := s.now().Add(s.orphan.Deadline)
 	s.mu.Lock()
+	deadline := s.now().Add(s.orphan.Deadline)
 	if s.phase != shimwire.PhaseOrphaned || s.orphanTimer == nil {
 		s.mu.Unlock()
 		return time.Time{}, false
@@ -254,9 +291,22 @@ func (s *Shim) refreshOrphanDeadline() (time.Time, bool) {
 		s.mu.Unlock()
 		return time.Time{}, false
 	}
+	// A queued hold flush must never overwrite a subsequent keepalive.
+	if s.hold != nil {
+		if err := s.stageHoldLocked(deadline); err != nil {
+			s.orphanTimer.Reset(s.hold.until.Sub(s.now()))
+			s.mu.Unlock()
+			return time.Time{}, false
+		}
+		s.hold.until = deadline
+		s.orphanTimer.Reset(deadline.Sub(s.now()))
+		s.mu.Unlock()
+		return deadline, true
+	}
+	episode := s.orphanEpisode
 	s.orphanTimer.Reset(s.orphan.Deadline)
 	s.mu.Unlock()
-	if err := s.publishRecordWithDeadline(deadline); err != nil {
+	if err := s.publishOrphanRecord(episode, deadline); err != nil {
 		s.logger.Warn("sessionshim: republish record on orphan keepalive",
 			"session", s.id.String(), "error", err)
 	}

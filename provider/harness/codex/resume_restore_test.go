@@ -65,6 +65,20 @@ func resumeScriptServer(t *testing.T, fs *fakeServer, knownThread string) {
 				},
 			})
 		case method == "turn/start" && hasID:
+			fs.mu.Lock()
+			fs.methods = append(fs.methods, method)
+			answer := 0
+			if len(fs.turnStarts) > 0 {
+				answer, fs.turnStarts = fs.turnStarts[0], fs.turnStarts[1:]
+			}
+			fs.mu.Unlock()
+			if answer == turnUnanswered {
+				continue
+			}
+			if answer != 0 {
+				fs.write(t, map[string]any{"jsonrpc": "2.0", "id": idRaw, "error": map[string]any{"code": answer, "message": "busy"}})
+				continue
+			}
 			fs.replyOK(t, idRaw)
 			fs.write(t, map[string]any{
 				"jsonrpc": "2.0",
@@ -228,5 +242,47 @@ func TestRestore_EndToEndDecideFromHarnessErrors(t *testing.T) {
 	receipt = agent.DecideRestore(agent.RestoreRequest{ResumeToken: "thread-owned-1", Harness: agent.HarnessCodex}, nil, backendDown)
 	if receipt.Outcome != agent.RestoreAttentionRequired {
 		t.Fatalf("backend failure must decide attention_required, never fresh: %+v", receipt)
+	}
+}
+
+// TestResume_AUserTurnIsNotSentTwice: a turn/start without an answer may be
+// running, so a message in it is not sent again. The caller is told. An error
+// the server answered with is safe to retry.
+func TestResume_AUserTurnIsNotSentTwice(t *testing.T) {
+	t.Parallel()
+	const busy = -32000
+	turn := &agent.UserTurn{Kind: agent.UserTurnSessionMessage, Text: "a message"}
+	for _, tc := range []struct {
+		name    string
+		turn    *agent.UserTurn
+		answers []int
+		sent    int
+		want    error
+	}{
+		{name: "no answer", turn: turn, answers: []int{turnUnanswered}, sent: 1, want: agent.ErrDeliveryUnknown},
+		{name: "busy, then no answer", turn: turn, answers: []int{busy, turnUnanswered}, sent: 2, want: agent.ErrDeliveryUnknown},
+		{name: "refused", turn: turn, answers: []int{-32602}, sent: 1, want: agent.ErrSpawnFailed},
+		{name: "a prompt of the runner", answers: []int{turnUnanswered}, sent: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p, fs := newResumeTestProvider(t, "thread-1")
+			p.opts.RPCTimeout = 200 * time.Millisecond
+			fs.mu.Lock()
+			fs.turnStarts = tc.answers
+			fs.mu.Unlock()
+			h, err := p.Resume(t.Context(), "thread-1", agent.Spec{Prompt: "the task", UserTurn: tc.turn, Cwd: "/tmp/wt", Autonomous: true})
+			if h != nil {
+				defer func() { _ = h.Stop(context.Background()) }()
+			}
+			if !errors.Is(err, tc.want) || errors.Is(err, agent.ErrDeliveryUnknown) != (tc.want == agent.ErrDeliveryUnknown) {
+				t.Errorf("err = %v, want %v", err, tc.want)
+			}
+			fs.mu.Lock()
+			defer fs.mu.Unlock()
+			if len(fs.methods) != tc.sent {
+				t.Errorf("sent %d turns, want %d", len(fs.methods), tc.sent)
+			}
+		})
 	}
 }

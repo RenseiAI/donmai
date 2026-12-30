@@ -33,8 +33,8 @@
 //
 // Durability contract (session-hosting daemons):
 //
-//	ExitTimeOut (ExitTimeOutSeconds) covers the daemon's graceful session
-//	drain so launchd does not SIGKILL the job process group mid-drain;
+//	ExitTimeOut (ExitTimeOutSeconds) is longer than the daemon's own stop, so
+//	launchd does not SIGKILL the daemon while it ends its sessions;
 //	AbandonProcessGroup orphans hosted session children instead of killing
 //	them with the job; LegacyTimers keeps heartbeat/token-refresh timers
 //	from being deferred by launchd timer coalescing on battery.
@@ -45,10 +45,15 @@
 //	LowPriorityBackgroundIO to the plist (ProcessPriorityPlistKeys). launchd
 //	applies them to the daemon and every process it spawns, and
 //	ProgramArguments is unchanged, so the host binary stays its first
-//	argument. The default mode leaves the plist byte-for-byte as it was.
+//	argument. servicepriority.Interactive adds only ProcessType=Interactive,
+//	which lifts the light resource limits launchd applies to a job without a
+//	ProcessType. The default mode leaves the plist byte-for-byte as it was,
+//	and so keeps those limits. A running job never changes: launchd applies
+//	the keys when it starts a process from the newly loaded plist.
 package launchd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -77,13 +82,14 @@ const LaunchdLabel = "dev.donmai.daemon"
 const RenseiDaemonLabel = "dev.rensei.daemon"
 
 // ExitTimeOutSeconds is the launchd ExitTimeOut written into the generated
-// plist: the window between launchd's SIGTERM and its SIGKILL of the whole
-// job process group. It must be at least the daemon's graceful session
-// drain — the config default is 600s (daemon config drainTimeoutSeconds) —
-// or every restart/upgrade/plist reload SIGKILLs hosted sessions mid-drain.
-// 630 = the 600s config-default drain + 30s escalation margin. If the drain
-// default ever grows, grow this with it (a pinning test asserts coverage).
-const ExitTimeOutSeconds = 630
+// plist: the window between launchd's SIGTERM and its SIGKILL. launchd caps it:
+// for a plist that asks for 61, 100 or 630 seconds, launchctl print shows an exit
+// timeout of 60. Zero means no limit and can stall a system shutdown. The
+// daemon's stop has to be shorter (daemon.StopTimeout; a test asserts it).
+//
+// Plists written before this was known ask for 630 and get the same 60, so they
+// need no reinstall.
+const ExitTimeOutSeconds = 60
 
 // DaemonSubcommand is the subcommand the host binary registers for the
 // LaunchAgent entrypoint. The locked decision is to register a subcommand of
@@ -171,6 +177,16 @@ type InstallOptions struct {
 	// Runner is an optional command runner for tests; nil means run real
 	// commands via os/exec.
 	Runner CommandRunner
+
+	// OnUnloadWait, when set, is called once if the previously loaded job is
+	// still stopping, before Install waits for it. limit is the exit timeout
+	// that launchd reports for that job, after which it kills the job; zero
+	// when launchd does not report one.
+	OnUnloadWait func(limit time.Duration)
+
+	// now and sleep replace the clock in tests; nil means real time.
+	now   func() time.Time
+	sleep func(time.Duration)
 }
 
 // UninstallOptions controls Uninstall behaviour.
@@ -267,8 +283,8 @@ func GeneratePlist(hostBinPath, logPath, errorLogPath string) (string, error) {
 
 // GeneratePlistWithOptions renders the launchd plist for the process-priority
 // mode in opts. The default mode renders exactly what GeneratePlist always
-// has; background adds the launchd keys from ProcessPriorityPlistKeys and
-// leaves ProgramArguments untouched.
+// has; the other modes add the launchd keys from ProcessPriorityPlistKeys and
+// leave ProgramArguments untouched.
 func GeneratePlistWithOptions(hostBinPath, logPath, errorLogPath string, opts InstallOptions) (string, error) {
 	if hostBinPath == "" {
 		return "", fmt.Errorf("launchd: GeneratePlist: hostBinPath is required")
@@ -351,12 +367,10 @@ func GeneratePlistWithOptions(hostBinPath, logPath, errorLogPath string, opts In
   <!--
     Durability keys (see the pinning tests in installer_test.go):
 
-    ExitTimeOut must cover the daemon's session drain. launchd's default
-    exit window SIGKILLs the whole job process group long before the
-    daemon's graceful drain (config default 600s, daemon config
-    drainTimeoutSeconds) can finish, killing hosted sessions mid-drain on
-    every restart/upgrade/plist reload. 630 = the 600s config-default
-    drain + 30s escalation margin.
+    ExitTimeOut is the time from launchd's SIGTERM to its SIGKILL. 60 is
+    the most that launchd applies; it caps a larger value. The daemon
+    ends its stop, with the sessions it runs directly, before that. A
+    longer wait has to happen before the stop, with a host drain.
 
     AbandonProcessGroup orphans hosted session children instead of
     SIGKILLing them with the job — the prerequisite for any
@@ -420,6 +434,23 @@ const backgroundPlistKeys = `  <!--
 
 `
 
+// interactivePlistKeys is the plist fragment for servicepriority.Interactive.
+//
+// launchd applies light resource limits (utility CPU priority and throttled
+// disk I/O) to a job without a ProcessType, and to every child it spawns.
+// ProcessType=Interactive removes them. The low-priority I/O keys stay out:
+// they would bring the disk throttling back.
+const interactivePlistKeys = `  <!--
+    Process priority "interactive": the daemon and every process it spawns
+    run at the normal priority of an application. Without a ProcessType,
+    launchd runs them at utility priority with throttled disk I/O.
+    ProgramArguments is unchanged.
+  -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
+`
+
 // ProcessPriorityPlistKeys returns the plist <key>/<value> fragment that
 // encodes mode, ready to splice into the top-level <dict>. The default mode
 // returns the empty string. It is exported so an embedder that renders its own
@@ -428,10 +459,14 @@ func ProcessPriorityPlistKeys(mode servicepriority.Mode) (string, error) {
 	if err := servicepriority.Validate(mode); err != nil {
 		return "", fmt.Errorf("launchd: %w", err)
 	}
-	if servicepriority.Effective(mode) == servicepriority.Background {
+	switch servicepriority.Effective(mode) {
+	case servicepriority.Interactive:
+		return interactivePlistKeys, nil
+	case servicepriority.Background:
 		return backgroundPlistKeys, nil
+	default:
+		return "", nil
 	}
-	return "", nil
 }
 
 // escapeXML returns s with the five XML predefined entities escaped.
@@ -462,7 +497,8 @@ type InstallResult struct {
 //  2. Ensure a loadable daemon config exists (seed or validate).
 //  3. Create ~/Library/Logs/<brand>/ if missing.
 //  4. Write the plist.
-//  5. Run `launchctl bootstrap gui/<uid> <plist>` unless skipped.
+//  5. Unload the previous job, wait until launchd no longer lists it, then run
+//     `launchctl bootstrap gui/<uid> <plist>`, unless skipped.
 //
 // Note: we use `launchctl bootstrap` (modern, supported on macOS 10.10+)
 // instead of the deprecated `launchctl load -w`.
@@ -525,55 +561,253 @@ func Install(opts InstallOptions) (InstallResult, error) {
 		return res, nil
 	}
 
-	r := runner(opts.Runner)
-	domain := fmt.Sprintf("gui/%d", os.Getuid())
-
-	// Defensive bootout: launchd refuses to bootstrap a label that's
-	// already registered, even if the previous registration is stale
-	// (e.g. from a failed earlier install attempt or a binary upgrade
-	// that left the prior plist path bound). The exact bootstrap error
-	// shape varies — older macOS prints "service already loaded",
-	// current versions print "Bootstrap failed: 5: Input/output error"
-	// with no recognizable substring. Try BOTH bootout forms up front:
-	// the label form succeeds against most registrations, the plist-
-	// path form succeeds when launchd has the service bound to a
-	// specific file path that no longer matches. Both calls are
-	// idempotent — no-ops when the label isn't loaded.
-	target := fmt.Sprintf("%s/%s", domain, LaunchdLabel)
-	_, _ = r.Run("launchctl", "bootout", target)
-	_, _ = r.Run("launchctl", "bootout", domain, plistPath)
-
-	out, runErr := r.Run("launchctl", "bootstrap", domain, plistPath)
-	if runErr != nil && bootstrapNeedsRetry(out) {
-		// Async tear-down race: bootout returned before launchd
-		// finished unbootstrapping (active children draining, signal
-		// propagation, etc.). One bounded retry covers the common case
-		// without burning operator time on permanent failures.
-		time.Sleep(500 * time.Millisecond)
-		_, _ = r.Run("launchctl", "bootout", target)
-		_, _ = r.Run("launchctl", "bootout", domain, plistPath)
-		out, runErr = r.Run("launchctl", "bootstrap", domain, plistPath)
-	}
-	if runErr != nil {
-		// Already-loaded after our pre-bootout means the label is bound
-		// to the same plist we just wrote — semantically a no-op for
-		// the install caller. Other errors are real.
-		txt := strings.ToLower(strings.TrimSpace(string(out)))
-		if !strings.Contains(txt, "already") {
-			return res, fmt.Errorf(
-				"launchd: bootstrap: %w (%s)\n"+
-					"hint: if this persists, run `launchctl bootout %s` then re-try `host install`",
-				runErr, strings.TrimSpace(string(out)), target,
-			)
-		}
+	if err := Reload(ReloadOptions{
+		Label: LaunchdLabel, PlistPath: plistPath,
+		Runner: opts.Runner, OnUnloadWait: opts.OnUnloadWait,
+		now: opts.now, sleep: opts.sleep,
+	}); err != nil {
+		return res, err
 	}
 	res.Loaded = true
 	return res, nil
 }
 
+// ReloadOptions controls Reload. Label and PlistPath are required.
+type ReloadOptions struct {
+	// Label is the job's label, as in the plist.
+	Label string
+	// PlistPath is the service definition to load.
+	PlistPath string
+
+	// Runner and OnUnloadWait are as in InstallOptions.
+	Runner       CommandRunner
+	OnUnloadWait func(limit time.Duration)
+
+	// now and sleep replace the clock in tests; nil means real time.
+	now   func() time.Time
+	sleep func(time.Duration)
+}
+
+// Reload replaces the job registered under Label in the current user's GUI
+// domain with the plist at PlistPath, and returns nil only when a job is loaded
+// under that label. Install uses it. It is exported for programs that write a
+// service definition of their own.
+//
+// Unloading comes first: launchd refuses to bootstrap a label that is already
+// registered, even if that registration is stale (a failed earlier install, or
+// a binary upgrade that left the prior plist path bound). launchd refuses the
+// new job while the old one is still stopping, and lists the old one until its
+// process has ended, so Reload waits for that.
+func Reload(opts ReloadOptions) error {
+	// Without a label, the target below would be the whole domain.
+	if opts.Label == "" || opts.PlistPath == "" {
+		return errors.New("launchd: reload needs a label and a plist path")
+	}
+	r := runner(opts.Runner)
+	plistPath := opts.PlistPath
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	target := fmt.Sprintf("%s/%s", domain, opts.Label)
+
+	wait := newUnloadWait(opts, r, target)
+	// unload reports whether the old job is gone. Both bootout forms are
+	// no-ops when the label is not loaded. The label form succeeds against most
+	// registrations, the plist-path form when launchd has the service bound to
+	// a file path that no longer matches. The label form returns at once, but
+	// the path form blocks until the old process has ended. So the wait, which
+	// tells the operator about it, comes before the path form, unless the label
+	// form failed and there is nothing to wait for yet.
+	unload := func() bool {
+		wait.noteOld()
+		if out, err := r.Run("launchctl", "bootout", target); err == nil || launchctlInProgress(out) {
+			_ = wait.untilGone()
+		}
+		wait.noteOld()
+		_, _ = r.Run("launchctl", "bootout", domain, plistPath)
+		return wait.untilGone()
+	}
+	load := func() (string, error) {
+		out, err := r.Run("launchctl", "bootstrap", domain, plistPath)
+		return strings.TrimSpace(string(out)), err
+	}
+
+	gone := unload()
+	out, err := load()
+	if err != nil && bootstrapNeedsRetry([]byte(out)) {
+		// launchd can stop listing the job shortly before it accepts a new one
+		// under the same label. One bounded retry covers that without burning
+		// operator time on permanent failures.
+		wait.sleep(unloadPollInterval)
+		gone = unload()
+		out, err = load()
+	}
+	if err == nil {
+		return nil
+	}
+	// Already loaded although the old job was gone: another caller loaded the
+	// plist, which is a no-op for this one. While the old job is still stopping,
+	// "already" means that one, and nothing replaces it. The text alone does not
+	// decide, because "operation already in progress" loads nothing: launchd has
+	// to list the job.
+	if gone && !launchctlInProgress([]byte(out)) && strings.Contains(strings.ToLower(out), "already") {
+		if _, printErr := r.Run("launchctl", "print", target); printErr == nil {
+			return nil
+		}
+	}
+	// Several reloads at once unload each other's jobs, and launchd refuses a
+	// load with the same words for a job that stops and for one that another
+	// caller has just loaded. The process tells them apart.
+	if refusedForAJob(out) && wait.replaced() {
+		return nil
+	}
+	reason := ""
+	if !gone {
+		reason = "the previous daemon is still stopping; "
+	}
+	return fmt.Errorf(
+		"launchd: the service %s is not loaded: %sbootstrap: %w (%s)\n"+
+			"To load it, try again, or run:\n"+
+			"  launchctl bootstrap %s %s",
+		opts.Label, reason, err, out, domain, shellQuote(plistPath),
+	)
+}
+
+// refusedForAJob reports whether launchd refused a bootstrap because of a job
+// under the same label, and not because of the plist.
+func refusedForAJob(out string) bool {
+	return bootstrapNeedsRetry([]byte(out)) || strings.Contains(strings.ToLower(out), "already")
+}
+
+// launchctlInProgress reports whether a refusal says that another operation on
+// the job is still running: a bootout then found a job that is stopping, and a
+// bootstrap loaded nothing.
+func launchctlInProgress(out []byte) bool {
+	return strings.Contains(strings.ToLower(string(out)), "in progress")
+}
+
+// unloadPollInterval is the pause between two looks at a job that is stopping,
+// and unloadKillMargin the time launchd gets to kill it at its exit timeout.
+const (
+	unloadPollInterval = 500 * time.Millisecond
+	unloadKillMargin   = 5 * time.Second
+)
+
+// exitTimeoutRegexp matches the exit timeout in launchctl print output.
+var exitTimeoutRegexp = regexp.MustCompile(`(?m)^\s*exit timeout = (\d+)\s*$`)
+
+// loadedExitTimeout returns the exit timeout launchd applies to a loaded job,
+// and zero when the job is not loaded or launchd does not report one. It can be
+// shorter than ExitTimeOut in the plist: launchd applies at most 60 seconds, and
+// a plist written by an earlier version asks for 630.
+func loadedExitTimeout(r CommandRunner, target string) time.Duration {
+	out, err := r.Run("launchctl", "print", target)
+	if err != nil {
+		return 0
+	}
+	match := exitTimeoutRegexp.FindSubmatch(out)
+	if match == nil {
+		return 0
+	}
+	seconds, err := strconv.Atoi(string(match[1]))
+	if err != nil {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// printedPIDRegexp matches the process of the job itself in launchctl print
+// output.
+var printedPIDRegexp = regexp.MustCompile(`(?m)^\s*pid = (\d+)\s*$`)
+
+// unloadWait waits for launchd to finish unloading a job. One deadline covers
+// all waits of a reload.
+type unloadWait struct {
+	run      CommandRunner
+	target   string
+	old      map[string]bool // processes of the jobs this reload unloads
+	limit    time.Duration
+	deadline time.Time
+	now      func() time.Time
+	sleep    func(time.Duration)
+	onWait   func(limit time.Duration)
+}
+
+func newUnloadWait(opts ReloadOptions, r CommandRunner, target string) *unloadWait {
+	w := &unloadWait{
+		run:    r,
+		target: target,
+		old:    make(map[string]bool),
+		limit:  loadedExitTimeout(r, target),
+		now:    opts.now,
+		sleep:  opts.sleep,
+		onWait: opts.OnUnloadWait,
+	}
+	if w.now == nil {
+		w.now = time.Now
+	}
+	if w.sleep == nil {
+		w.sleep = time.Sleep
+	}
+	longest := w.limit
+	if longest == 0 {
+		longest = ExitTimeOutSeconds * time.Second
+	}
+	w.deadline = w.now().Add(longest + unloadKillMargin)
+	return w
+}
+
+// look returns the process of the listed job, empty when it has none. launchctl
+// print fails for a label that launchd does not know.
+func (w *unloadWait) look() (pid string, listed bool) {
+	out, err := w.run.Run("launchctl", "print", w.target)
+	if err != nil {
+		return "", false
+	}
+	if match := printedPIDRegexp.FindSubmatch(out); match != nil {
+		pid = string(match[1])
+	}
+	return pid, true
+}
+
+// noteOld marks the job that is listed now as one that is being unloaded.
+func (w *unloadWait) noteOld() {
+	if pid, _ := w.look(); pid != "" {
+		w.old[pid] = true
+	}
+}
+
+// replaced reports whether launchd lists a job that runs in a process this
+// reload did not unload.
+func (w *unloadWait) replaced() bool {
+	pid, _ := w.look()
+	return pid != "" && !w.old[pid]
+}
+
+// untilGone returns true once launchd no longer lists the old job, and false
+// when it still does at the deadline. A job that is not loaded costs one look.
+func (w *unloadWait) untilGone() bool {
+	for {
+		if pid, listed := w.look(); !listed || (pid != "" && !w.old[pid]) {
+			return true
+		}
+		if !w.now().Before(w.deadline) {
+			return false
+		}
+		if w.onWait != nil {
+			w.onWait(w.limit)
+			w.onWait = nil
+		}
+		w.sleep(unloadPollInterval)
+	}
+}
+
+// shellQuote returns s as one word for a POSIX shell.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // bootstrapNeedsRetry returns true when the launchctl bootstrap stderr
-// matches the async tear-down race pattern: the pre-bootout call
-// returned before launchd actually cleared the prior registration, so
+// matches the async tear-down race pattern: the preceding bootout
+// finished before launchd actually cleared the prior registration, so
 // bootstrap saw a phantom-still-loaded label and emitted exit 5 / I/O
 // error. Idempotent retry after a brief settle is the right reflex;
 // other failure shapes (permission, malformed plist, etc.) should
@@ -585,10 +819,7 @@ func bootstrapNeedsRetry(out []byte) bool {
 		return true
 	}
 	// Pre-Sequoia variants saw "operation already in progress".
-	if strings.Contains(txt, "operation already in progress") {
-		return true
-	}
-	return false
+	return launchctlInProgress(out)
 }
 
 // ── Uninstall ────────────────────────────────────────────────────────────────

@@ -64,6 +64,7 @@ func TestWireNoticeKeys_ClosedList(t *testing.T) {
 	t.Parallel()
 	want := map[string][]string{
 		agent.MessageDeliveryNoticeCode: {"outcome", "reason", "deliveryId", "denial", "channel"},
+		agent.UserTurnNoticeCode:        {"kind", "deliveryId", "textSha256", "outcome", "mayRepeat", "messageTurn"},
 	}
 	got := agent.WireNoticeKeys()
 	if !reflect.DeepEqual(got, want) {

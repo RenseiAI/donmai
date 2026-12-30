@@ -383,6 +383,14 @@ type QueuedWork struct {
 	// Wire shape: "recordingEnabled" (camelCase, omitempty).
 	RecordingEnabled *bool `json:"recordingEnabled,omitempty"`
 
+	// Attendance says whether a person can answer the terminal of an
+	// interactive (Mode == InteractiveRunMode) session: "attended" or
+	// "unattended". Absent, and any value this version does not know, mean
+	// attended. It does not change the mode, the prompt or the permissions.
+	//
+	// Wire shape: "attendance" (camelCase, omitempty).
+	Attendance agent.Attendance `json:"attendance,omitempty"`
+
 	// InterviewBudget is the per-interview runtime budget the runner
 	// enforces when Mode="interview". nil = no caps. Carried through
 	// every wire hop so the strict JSON decoder never drops it.

@@ -271,8 +271,8 @@ func elapse(d *Daemon, p *quotaPoller, by time.Duration) {
 func pollOnce(t *testing.T, d *Daemon, p *quotaPoller, program string) int {
 	t.Helper()
 	before := len(antigravityRunPIDs(t, program))
-	p.untilNextDue(time.Now())
-	p.probeDue(context.Background())
+	p.untilNextDue(agent.UsageHarnessAntigravity, time.Now())
+	p.probeDue(context.Background(), agent.UsageHarnessAntigravity)
 	d.antigravityRuns.wg.Wait()
 	return len(antigravityRunPIDs(t, program)) - before
 }
@@ -480,14 +480,16 @@ func TestQuotaPoller_AntigravityProbeRechecksIntervalEveryMinute(t *testing.T) {
 		// A fresh codex attempt: codex is next due one probe interval out.
 		q.noteCodexProbe("fixture-codex-account", "plus", agent.MakeUsageLimits(agent.ISOTime(now), nil), now)
 		probes := map[string]quotaProbeFunc{agent.UsageHarnessCodex: noop}
+		harness := agent.UsageHarnessCodex
 		if tc.antigravity {
+			harness = agent.UsageHarnessAntigravity
 			probes[agent.UsageHarnessAntigravity] = noop
 		}
 		p := newQuotaPoller(q, probes)
 		interval := tc.interval
 		p.antigravityInterval = func() time.Duration { return interval }
 		p.antigravityFrom, p.antigravityScheduled = now, interval
-		wait := p.untilNextDue(now)
+		wait := p.untilNextDue(harness, now)
 		if wait <= 0 || wait > tc.wantAtMost || wait <= tc.wantAbove {
 			t.Errorf("%s: wait = %v, want above %v and at most %v", tc.name, wait, tc.wantAbove, tc.wantAtMost)
 		}

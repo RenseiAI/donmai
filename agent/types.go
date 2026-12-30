@@ -452,6 +452,28 @@ type Spec struct {
 	// session's harness conversation from a staged copy of its retained
 	// state. Nil on every ordinary spawn.
 	NativeResume *NativeResume `json:"nativeResume,omitempty"`
+
+	// ResumeFallbackPrompt is the first user turn of the fresh conversation
+	// a session starts from when its automatic native resume does not start.
+	// It is known before launch, so a prepared plan covers its exact text
+	// (harnessAuthorityProjection): the fallback runs under the plan the
+	// host approved, never under a prompt chosen after it. Empty when there
+	// is no fallback or it keeps the session's prompt. Never serialized.
+	ResumeFallbackPrompt string `json:"-"`
+
+	// ResumeFallback starts the fallback conversation instead of resuming:
+	// ApplyPreparedHarness delivers ResumeFallbackPrompt as the user prompt
+	// once spec has passed the check of its plan. Whether a resume starts is
+	// known only at launch, so the switch itself is not covered by the plan;
+	// the only text it can select is. Never serialized.
+	ResumeFallback bool `json:"-"`
+
+	// UserTurn, when set, is what a resumed turn says instead of Prompt. It is
+	// written after the plan was approved, so the plan does not cover it:
+	// ApplyPreparedHarness checks spec as approved and only then puts the text in
+	// the prompt's place. Never serialized.
+	UserTurn *UserTurn `json:"-"`
+
 	// Prompt is the task-specific directive.
 	Prompt string `json:"prompt"`
 
@@ -624,6 +646,12 @@ type Spec struct {
 	// additive and omitempty so the wire round-trip is unchanged for
 	// every existing producer.
 	Interactive *InteractiveSpec `json:"interactive,omitempty"`
+
+	// Attendance says whether a person can answer the session's terminal.
+	// Only AttendanceUnattended changes anything: a provider then fails a
+	// spawn that would stop at a question instead of starting it. It does
+	// not select a prompt mode, a permission or a tool.
+	Attendance Attendance `json:"attendance,omitempty"`
 
 	// RequiresLiveNotice declares that this session must be REACHABLE while
 	// it runs: something upstream holds a handle to it and may need to
@@ -1036,6 +1064,14 @@ type Result struct {
 	// Additive — old platforms ignore it.
 	TurnContinuations *TurnContinuations `json:"turnContinuations,omitempty"`
 
+	// MessageTurns counts the turns that messages for the session started in
+	// this run, apart from the turns the runner asked for (TurnContinuations).
+	// Messages that share a turn count once, and a turn that only recalled
+	// memory started does not count. Interactive and interview sessions are
+	// not counted. The runner sets no limit on it. Additive — old platforms
+	// ignore it.
+	MessageTurns int `json:"messageTurns,omitempty"`
+
 	// BudgetBreach names the session budget cap the runner stopped the
 	// session at. With Status "failed" (FailureMode "budget-exceeded") it is
 	// the reason the session failed. With Status "completed" the work was
@@ -1113,6 +1149,11 @@ type Result struct {
 	// FailureDecidedBy names who decided a failure (for example
 	// "runner"). Empty on success. Additive — old platforms ignore it.
 	FailureDecidedBy string `json:"failureDecidedBy,omitempty"`
+
+	// FailureCode is a short stable code for the cause within FailureMode, for a
+	// platform that treats this cause in its own way. Empty when there is none.
+	// Additive — old platforms ignore it.
+	FailureCode string `json:"failureCode,omitempty"`
 }
 
 // WIPRef identifies a reserved remote ref preserving a failed session.
@@ -1185,6 +1226,10 @@ type TurnContinuations struct {
 	// narration-only assistant message with no new commit or pull request.
 	// Additive — old platforms ignore it.
 	NarrationNudges int `json:"narrationNudges,omitempty"`
+	// NotDelivered says why the last follow-up prompt did not reach the agent,
+	// or is empty. No turn followed it, so the turn before it stayed as it
+	// ended. Additive — old platforms ignore it.
+	NotDelivered string `json:"notDelivered,omitempty"`
 }
 
 // TurnManifest is the deterministic turn-outcome the agent writes to

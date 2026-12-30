@@ -73,6 +73,11 @@ func runDaemonShimBatchEmit() int {
 	return 0
 }
 
+// outputBatchGuard ends a batch test that has hung. Nothing measures it: it
+// covers starting a real shim and up to two handshakes, each of which the
+// product itself allows more than five seconds.
+const outputBatchGuard = time.Minute
+
 // The production pump consumes a real selected-v3+ Controller, backed by a real
 // shim and PTY, and hands output to a real candidate whose relay fixture
 // acknowledges each frame fixtureAckDelay after it arrives while the source
@@ -90,7 +95,7 @@ func TestShimOutputBatchBatchesLiveOutput(t *testing.T) {
 	// verdict itself is structural (a multi-frame window while the source
 	// emits), so scheduler jitter delays it instead of flipping it.
 	const fixtureAckDelay = 75 * time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), outputBatchGuard)
 	defer cancel()
 	dir, err := os.MkdirTemp("/tmp", "dob")
 	if err != nil {
@@ -148,7 +153,7 @@ func TestShimOutputBatchBatchesLiveOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adopted, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{Registry: registry, ControllerID: "batch-test", RequireFullHostFrames: true, ResumeFrom: func(sessionshim.Identity) uint64 { return initial.Seq + 1 }})
+	adopted, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{Registry: registry, ControllerID: "batch-test", DialTimeout: readoptionGuard, RequireFullHostFrames: true, ResumeFrom: func(sessionshim.Identity) uint64 { return initial.Seq + 1 }})
 	if err != nil || len(adopted.Adopted) != 1 {
 		t.Fatalf("adopt = %d, %v", len(adopted.Adopted), err)
 	}
@@ -645,7 +650,7 @@ func TestShimOutputBatchPersistsOnlyConfirmedPrefixAndReplaysSuffix(t *testing.T
 		{"future receipt is invalid", func(batch []sessionshim.ControllerEvent) (uint64, error) { return batch[len(batch)-1].Seq + 1, nil }, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), outputBatchGuard)
 			defer cancel()
 			dir, err := os.MkdirTemp("/tmp", "dbp")
 			if err != nil {
@@ -681,12 +686,17 @@ func TestShimOutputBatchPersistsOnlyConfirmedPrefixAndReplaysSuffix(t *testing.T
 			if err := shim.Session().EmitMarker("barrier"); err != nil {
 				t.Fatal(err)
 			}
-			result, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{Registry: registry, ControllerID: "batch-first", RequireFullHostFrames: true})
+			result, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{Registry: registry, ControllerID: "batch-first", DialTimeout: readoptionGuard, RequireFullHostFrames: true})
 			if err != nil || len(result.Adopted) != 1 {
 				t.Fatalf("adopt=%+v %v", result, err)
 			}
 			defer result.Close()
 			ctrl := result.Adopted[0]
+			// The pump batches what is ready. Let the whole replay arrive first,
+			// so that the batch it hands over is all of it and not a prefix.
+			waitFor(t, outputBatchGuard, "the replayed output and its marker", func() bool {
+				return len(ctrl.Events()) > len(source)
+			})
 			reached := make(chan struct{})
 			release := make(chan struct{})
 			callbackError := make(chan error, 1)
@@ -694,7 +704,14 @@ func TestShimOutputBatchPersistsOnlyConfirmedPrefixAndReplaysSuffix(t *testing.T
 			d.opts.SessionShim = SessionShimConfig{
 				CallbackTimeout: time.Second,
 				OnSessionEventDurable: func(_ sessionshim.Identity, event sessionshim.ControllerEvent) error {
-					return fmt.Errorf("barrier or serial frame overtook batch: %d", event.Seq)
+					// Returning an error also closes the controller, so it has to
+					// be reported, or it passes for the refused batch closing it.
+					err := fmt.Errorf("barrier or serial frame overtook batch: %d", event.Seq)
+					select {
+					case callbackError <- err:
+					default:
+					}
+					return err
 				},
 				OnSessionEventDurableBatch: func(_ context.Context, _ sessionshim.Identity, batch []sessionshim.ControllerEvent) (uint64, error) {
 					if len(batch) != 6 {
@@ -743,7 +760,7 @@ func TestShimOutputBatchPersistsOnlyConfirmedPrefixAndReplaysSuffix(t *testing.T
 				t.Fatalf("cursor=%d want%d", got, tc.want)
 			}
 			replay, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{
-				Registry: registry, ControllerID: "batch-replacement", RequireFullHostFrames: true,
+				Registry: registry, ControllerID: "batch-replacement", DialTimeout: readoptionGuard, RequireFullHostFrames: true,
 				ResumeFrom: func(sessionshim.Identity) uint64 { return d.SessionShimForwardedSeq(id.OrgID, id.SessionID) + 1 },
 			})
 			if err != nil || len(replay.Adopted) != 1 {

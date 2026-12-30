@@ -1,6 +1,7 @@
 package sessionshim
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,7 +9,10 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -96,6 +100,34 @@ type AdoptOptions struct {
 
 	// DialTimeout bounds one shim handshake.
 	DialTimeout time.Duration
+	// RedialStalledLast gives a live shim whose every dial failed transiently
+	// one more, under the full DialTimeout, after every other record in the
+	// pass has been answered. The retries inside the walk run under a shorter
+	// cap because later records wait behind them. A startup pass sets it:
+	// nothing dials a lineage that pass quarantined again. False leaves
+	// classification to the walk, for a caller that retries on its own.
+	//
+	// The caller still waits for these dials, so they run a few at a time and
+	// all of them together get one DialTimeout. The callbacks above are still never
+	// called concurrently. The extra dial cannot make the outcome worse: one
+	// that fails to prepare leaves the record classified by its earlier dials.
+	//
+	// It also confines an unanswered preparation to its own record. The record
+	// is dialed once more after the rest, and quarantined if that fails too. The
+	// pass still fails as a whole when Prepare answered for no record at all,
+	// because that says something about the authority and not about a session.
+	RedialStalledLast bool
+	// RedialAllowed, when set, is asked directly before each extra dial of
+	// RedialStalledLast whether the caller may still take the shim: another daemon
+	// may have taken it over since the walk began. It may ask the shim itself. A
+	// shim it refuses is not dialed. That record leaves the pass if Filter then
+	// refuses it too, and is otherwise classified by its earlier dials. Unlike the
+	// other callbacks it is called concurrently, for different records.
+	RedialAllowed func(ctx context.Context, rec Record) bool
+	// Silent reports a shim that the caller has asked and that did not answer. The
+	// pass does not dial it, because every other session would wait for that. It is
+	// quarantined as unreachable and listed in AdoptionResult.Unanswered.
+	Silent func(Identity) bool
 	// ProtocolMin/ProtocolMax optionally narrow the adopting controller range.
 	ProtocolMin uint32
 	ProtocolMax uint32
@@ -111,6 +143,11 @@ type AdoptOptions struct {
 
 	Logger *slog.Logger
 	Now    func() time.Time
+
+	// retryDialTimeout replaces the dial timeout of an attempt after the first, or
+	// keeps it by returning zero. Only tests set it: a healthy handshake can take
+	// longer than the cap on a busy machine.
+	retryDialTimeout func(attempt int) time.Duration
 }
 
 // AdoptionPreparation is the exact authenticated Hello correlation available
@@ -159,7 +196,8 @@ type PreparedAdoption struct {
 
 // ErrAdoptionPreparation reports a composing dependency that failed before
 // controller authority was proposed. Callers fail startup closed rather than
-// converting it into an ordinary compatibility quarantine.
+// converting it into an ordinary compatibility quarantine, except that a pass
+// with AdoptOptions.RedialStalledLast confines it to its own record.
 var ErrAdoptionPreparation = errors.New("sessionshim: adoption preparation failed")
 
 // PreparedAdoptionBounds is the exact local evidence one preparation answer is
@@ -261,6 +299,11 @@ type AdoptionResult struct {
 	// durable proof. These do not consume capacity — the workload is over — but
 	// they still require a terminal report before any claim is released.
 	Tombstoned []Tombstone
+	// Unanswered are the live shims among Quarantined that did not answer: Silent
+	// named them, or every dial of them ended without an answer. A caller may adopt
+	// one later, when it answers. Their quarantine begins with this pass, so its
+	// AgeSeconds is zero.
+	Unanswered []Record
 	// Stale are records whose process is gone with no tombstone. Nothing is
 	// signalled for these: a PID whose start identity no longer matches is a
 	// DIFFERENT process, and §D10 forbids signalling a reused pid.
@@ -379,6 +422,12 @@ func Adopt(ctx context.Context, opts AdoptOptions) (AdoptionResult, error) {
 		seen[id] = append(seen[id], e.Record)
 	}
 
+	var authority preparationAuthority
+	if opts.RedialStalledLast {
+		opts = authority.watch(opts).withSerializedCallbacks()
+	}
+	var stalled []stalledAdoption
+	unprepared := 0
 	for _, e := range entries {
 		if e.Err != nil {
 			if opts.Filter != nil {
@@ -459,40 +508,247 @@ func Adopt(ctx context.Context, opts AdoptOptions) (AdoptionResult, error) {
 			continue
 		}
 
-		ctrl, adoptErr := dialForAdoptionWithRetry(ctx, rec, opts, log)
-		if adoptErr != nil {
-			if errors.Is(adoptErr, ErrAdoptionPreparation) {
-				if opts.QuarantinePreparationFailure != nil && opts.QuarantinePreparationFailure(adoptErr) {
-					quarantined := NewQuarantinedSession(rec, QuarantineAdoptionFailed, adoptErr.Error(), now)
-					if generation, ok := authenticatedHelloGeneration(adoptErr); ok {
-						quarantined.ControllerGeneration = uint64(generation)
-					}
-					result.Quarantined = append(result.Quarantined, quarantined)
-					log.Warn("sessionshim: quarantined shim after decisive adoption preparation conflict",
-						"session", id.String(), "error", adoptErr)
-					continue
-				}
-				result.Close()
-				return result, adoptErr
-			}
-			reason, detail := classifyAdoptionFailure(adoptErr)
-			quarantined := NewQuarantinedSession(rec, reason, detail, now)
-			if generation, ok := authenticatedHelloGeneration(adoptErr); ok {
-				quarantined.ControllerGeneration = uint64(generation)
-			}
-			result.Quarantined = append(result.Quarantined, quarantined)
-			log.Warn("sessionshim: quarantined shim after failed adoption (not killed)",
-				"session", id.String(), "reason", reason, "error", adoptErr)
+		if opts.Silent != nil && opts.Silent(id) {
+			result.quarantineUnanswered(rec, QuarantineSocketUnreachable, "the shim does not answer")
+			log.Warn("sessionshim: quarantined a shim that does not answer (not killed)", "session", id.String())
 			continue
 		}
-		result.Adopted = append(result.Adopted, ctrl)
-		log.Info("sessionshim: adopted live shim",
-			"session", id.String(), "shim", rec.ShimID,
-			"generation", uint64(ctrl.Generation()), "contiguous", ctrl.Adoption().Contiguous)
+
+		first := opts.DialTimeout
+		if unprepared >= unpreparedBeforeShortDials {
+			first = adoptionAttemptDialTimeout(opts.DialTimeout, 2)
+		}
+		ctrl, redial, adoptErr := dialForAdoptionWithRetry(ctx, rec, opts, first, log)
+		if opts.RedialStalledLast && (isRetryableAdoptionFailure(adoptErr) || opts.abortsPass(adoptErr)) {
+			if opts.abortsPass(adoptErr) {
+				unprepared++
+				log.Warn("sessionshim: a shim could not be prepared; dialing it once more after every other record",
+					"session", id.String(), "error", adoptErr)
+			}
+			stalled = append(stalled, stalledAdoption{record: rec, redial: redial, err: adoptErr})
+			continue
+		}
+		if err := result.settle(rec, ctrl, adoptErr, opts, now, log); err != nil {
+			result.Close()
+			return result, err
+		}
+	}
+
+	// The filter may answer differently now: a caller that lost a session
+	// meanwhile must not take it back.
+	stalled = slices.DeleteFunc(stalled, func(s stalledAdoption) bool {
+		return opts.Filter != nil && !opts.Filter(s.record.Identity())
+	})
+	redialStalled(ctx, stalled, opts, log)
+	stalled = slices.DeleteFunc(stalled, func(s stalledAdoption) bool {
+		return s.refused && opts.Filter != nil && !opts.Filter(s.record.Identity())
+	})
+	if !authority.silent() {
+		// The authority answers, so a record it could not prepare is that
+		// record's own problem.
+		opts.QuarantinePreparationFailure = func(error) bool { return true }
+	}
+	for _, s := range stalled {
+		if err := result.settle(s.record, s.ctrl, s.err, opts, now, log); err != nil {
+			result.Close()
+			return result, err
+		}
 	}
 
 	sortResult(&result)
 	return result, nil
+}
+
+// stalledAdoption is one live record whose every dial failed transiently, and
+// then the answer its last dial got.
+type stalledAdoption struct {
+	record Record
+	redial func(context.Context) (*Controller, error)
+	ctrl   *Controller
+	err    error
+	// refused reports that RedialAllowed forbade the last dial.
+	refused bool
+}
+
+// unpreparedBeforeShortDials is how many records may fail to prepare before the
+// first dial of every later one gets the retry cap. Records behind an authority
+// that hangs would otherwise wait a full dial timeout for each one ahead.
+const unpreparedBeforeShortDials = 2
+
+// preparationAuthority records whether a pass asked its Prepare callback
+// anything and whether it ever got an answer. A refusal the caller would
+// quarantine is an answer.
+type preparationAuthority struct{ asked, answered atomic.Bool }
+
+func (a *preparationAuthority) watch(opts AdoptOptions) AdoptOptions {
+	if prepare := opts.Prepare; prepare != nil {
+		opts.Prepare = func(ctx context.Context, evidence AdoptionPreparation) (PreparedAdoption, error) {
+			a.asked.Store(true)
+			prepared, err := prepare(ctx, evidence)
+			if err == nil || (opts.QuarantinePreparationFailure != nil && opts.QuarantinePreparationFailure(err)) {
+				a.answered.Store(true)
+			}
+			return prepared, err
+		}
+	}
+	return opts
+}
+
+func (a *preparationAuthority) silent() bool { return a.asked.Load() && !a.answered.Load() }
+
+// abortsPass reports a preparation failure the caller does not quarantine.
+func (o AdoptOptions) abortsPass(err error) bool {
+	return errors.Is(err, ErrAdoptionPreparation) &&
+		(o.QuarantinePreparationFailure == nil || !o.QuarantinePreparationFailure(err))
+}
+
+// stalledRedialsAtOnce is how many stalled shims are dialed at a time. Enough
+// that one hung shim does not use up the time of the others, few enough not to
+// add much load to a host that is already slow.
+const stalledRedialsAtOnce = 8
+
+// redialStalled dials each stalled shim once more and stores the answer. The
+// whole call takes at most one dial timeout, however many there are, because
+// every adopted session waits for it. A shim whose turn never comes keeps the
+// error it had.
+func redialStalled(ctx context.Context, stalled []stalledAdoption, opts AdoptOptions, log *slog.Logger) {
+	if len(stalled) == 0 {
+		return
+	}
+	deadline := time.Now().Add(ControllerOptions{DialTimeout: opts.DialTimeout}.dialTimeout())
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	log.Warn("sessionshim: every other record is answered; dialing the stalled shims once more before classifying them",
+		"stalled", len(stalled))
+	slots := make(chan struct{}, stalledRedialsAtOnce)
+	var dials sync.WaitGroup
+	for i := range stalled {
+		s := &stalled[i]
+		dials.Go(func() {
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-ctx.Done():
+			}
+			// The clock is read too: a socket deadline can free a slot a moment
+			// before the context reports the same instant.
+			if ctx.Err() != nil || !time.Now().Before(deadline) {
+				return
+			}
+			if opts.RedialAllowed != nil && !opts.RedialAllowed(ctx, s.record) {
+				s.refused = true
+				return
+			}
+			ctrl, err := s.redial(ctx)
+			if opts.abortsPass(err) {
+				// It is no worse off than before.
+				log.Warn("sessionshim: a stalled shim could not be prepared again; classifying it by its earlier dials",
+					"session", s.record.Identity().String(), "error", err)
+				return
+			}
+			s.ctrl, s.err = ctrl, err
+		})
+	}
+	dials.Wait()
+}
+
+// withSerializedCallbacks returns the options with every callback a dial makes
+// behind one lock, so that callers need not expect concurrent calls.
+func (o AdoptOptions) withSerializedCallbacks() AdoptOptions {
+	var mu sync.Mutex
+	if f := o.NextGeneration; f != nil {
+		o.NextGeneration = func(id Identity, current shimwire.Generation) shimwire.Generation {
+			mu.Lock()
+			defer mu.Unlock()
+			return f(id, current)
+		}
+	}
+	if f := o.Prepare; f != nil {
+		o.Prepare = func(ctx context.Context, evidence AdoptionPreparation) (PreparedAdoption, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return f(ctx, evidence)
+		}
+	}
+	if f := o.QuarantinePreparationFailure; f != nil {
+		o.QuarantinePreparationFailure = func(err error) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return f(err)
+		}
+	}
+	if f := o.ResumeFrom; f != nil {
+		o.ResumeFrom = func(id Identity) uint64 {
+			mu.Lock()
+			defer mu.Unlock()
+			return f(id)
+		}
+	}
+	if f := o.ExpectedWorkarea; f != nil {
+		o.ExpectedWorkarea = func(id Identity) string {
+			mu.Lock()
+			defer mu.Unlock()
+			return f(id)
+		}
+	}
+	if f := o.ExpectedWorkareaRoot; f != nil {
+		o.ExpectedWorkareaRoot = func(id Identity) string {
+			mu.Lock()
+			defer mu.Unlock()
+			return f(id)
+		}
+	}
+	if f := o.ExpectedWorkareaLayout; f != nil {
+		o.ExpectedWorkareaLayout = func(id Identity) (string, string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return f(id)
+		}
+	}
+	return o
+}
+
+// settle records the final answer for one dialed record: adopted, or
+// quarantined. It returns an error only for a preparation failure that must
+// abort the whole pass; the caller then closes the result.
+func (r *AdoptionResult) settle(rec Record, ctrl *Controller, adoptErr error, opts AdoptOptions, now time.Time, log *slog.Logger) error {
+	id := rec.Identity()
+	if adoptErr == nil {
+		r.Adopted = append(r.Adopted, ctrl)
+		log.Info("sessionshim: adopted live shim",
+			"session", id.String(), "shim", rec.ShimID,
+			"generation", uint64(ctrl.Generation()), "contiguous", ctrl.Adoption().Contiguous)
+		return nil
+	}
+	reason, detail := QuarantineAdoptionFailed, adoptErr.Error()
+	message := "sessionshim: quarantined shim after failed adoption preparation (not killed)"
+	if !errors.Is(adoptErr, ErrAdoptionPreparation) {
+		reason, detail = classifyAdoptionFailure(adoptErr)
+		message = "sessionshim: quarantined shim after failed adoption (not killed)"
+	} else if opts.abortsPass(adoptErr) {
+		return adoptErr
+	}
+	if isSocketUnreachable(adoptErr) || isRetryableAdoptionFailure(adoptErr) {
+		r.quarantineUnanswered(rec, reason, detail)
+		log.Warn(message, "session", id.String(), "reason", reason, "error", adoptErr)
+		return nil
+	}
+	quarantined := NewQuarantinedSession(rec, reason, detail, now)
+	if generation, ok := authenticatedHelloGeneration(adoptErr); ok {
+		quarantined.ControllerGeneration = uint64(generation)
+	}
+	r.Quarantined = append(r.Quarantined, quarantined)
+	log.Warn(message, "session", id.String(), "reason", reason, "error", adoptErr)
+	return nil
+}
+
+// quarantineUnanswered records a live shim that did not answer. Its generation is
+// published as unknown even if an earlier dial got its Hello: the receiver finds a
+// later adoption by an unknown generation, and an unknown one never contradicts
+// what an earlier pass of the same daemon published.
+func (r *AdoptionResult) quarantineUnanswered(rec Record, reason QuarantineReason, detail string) {
+	r.Quarantined = append(r.Quarantined, NewQuarantinedSession(rec, reason, detail, rec.CreatedAt()))
+	r.Unanswered = append(r.Unanswered, rec)
 }
 
 const (
@@ -513,6 +769,8 @@ const (
 	// quarantine exists to prevent. One record's worst case is bounded at
 	// first + 2s + 2s (5+2+2 = 9s at the default dial timeout), and a caller
 	// that configures a shorter DialTimeout keeps it: this only ever lowers.
+	// RedialStalledLast adds one full dial for a record that stays stalled, but
+	// only once nothing is waiting behind it.
 	//
 	// Be honest about what that does NOT bound. Only the RECORD is bounded; the
 	// pass is not. N hung records still cost 9N seconds serially — against a 90s
@@ -542,8 +800,9 @@ func adoptionAttemptDialTimeout(configured time.Duration, attempt int) time.Dura
 // dialForAdoptionWithRetry dials one record, retrying while the failure says
 // only "not this time".
 //
-// A preparation failure is never retried: it aborts the whole pass, and asking
-// a composing authority again for something it already refused is not recovery.
+// A preparation failure is never retried here: asking a composing authority again
+// at once for something it already refused is not recovery. See RedialStalledLast
+// for what a startup pass does with one.
 // Everything else non-transient returns on the first answer, exactly as before.
 //
 // A retry re-dials the prepared candidate only while the next authenticated
@@ -559,12 +818,17 @@ func adoptionAttemptDialTimeout(configured time.Duration, attempt int) time.Dura
 // fresh candidate from that authenticated live floor; this wrapper never
 // invents a generation locally and the handshake still refuses an answer that
 // does not advance it.
+//
+// firstTimeout bounds the first dial. The returned function dials once more under
+// the caller's own timeout, on the same retained preparation. See
+// AdoptOptions.RedialStalledLast.
 func dialForAdoptionWithRetry(
 	ctx context.Context,
 	rec Record,
 	opts AdoptOptions,
+	firstTimeout time.Duration,
 	log *slog.Logger,
-) (*Controller, error) {
+) (*Controller, func(context.Context) (*Controller, error), error) {
 	configuredTimeout := opts.DialTimeout
 	attemptOpts := opts
 	if opts.Prepare != nil {
@@ -586,11 +850,17 @@ func dialForAdoptionWithRetry(
 			return prepared, nil
 		}
 	}
-	attemptOpts.DialTimeout = adoptionAttemptDialTimeout(configuredTimeout, 1)
-	ctrl, err := dialForAdoption(ctx, rec, attemptOpts)
+	firstOpts := attemptOpts
+	firstOpts.DialTimeout = adoptionAttemptDialTimeout(configuredTimeout, 1)
+	redial := func(ctx context.Context) (*Controller, error) {
+		return dialForAdoption(ctx, rec, firstOpts)
+	}
+	walkOpts := firstOpts
+	walkOpts.DialTimeout = firstTimeout
+	ctrl, err := dialForAdoption(ctx, rec, walkOpts)
 	for attempt := 2; attempt <= adoptionDialAttempts; attempt++ {
-		if !isTransientDialFailure(err) || errors.Is(err, ErrAdoptionPreparation) {
-			return ctrl, err
+		if !isRetryableAdoptionFailure(err) {
+			return ctrl, redial, err
 		}
 		log.Warn("sessionshim: adoption dial failed transiently; retrying from the authenticated shim generation floor before classifying",
 			"session", rec.Identity().String(), "attempt", attempt, "of", adoptionDialAttempts, "error", err)
@@ -603,13 +873,22 @@ func dialForAdoptionWithRetry(
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, err
+			return nil, redial, err
 		}
 		timer.Stop()
 		attemptOpts.DialTimeout = adoptionAttemptDialTimeout(configuredTimeout, attempt)
+		if opts.retryDialTimeout != nil {
+			attemptOpts.DialTimeout = cmp.Or(opts.retryDialTimeout(attempt), attemptOpts.DialTimeout)
+		}
 		ctrl, err = dialForAdoption(ctx, rec, attemptOpts)
 	}
-	return ctrl, err
+	return ctrl, redial, err
+}
+
+// isRetryableAdoptionFailure reports a failure another dial may cure: a
+// transient one that is not the composing authority's own refusal.
+func isRetryableAdoptionFailure(err error) bool {
+	return isTransientDialFailure(err) && !errors.Is(err, ErrAdoptionPreparation)
 }
 
 // clonePreparedAdoption deep-copies a retained preparation answer so a replay
@@ -751,7 +1030,15 @@ func dialForAdoption(ctx context.Context, rec Record, opts AdoptOptions) (*Contr
 	}
 	if opts.Prepare != nil {
 		copts.PrepareAdoption = func(evidence AdoptionPreparation) (PreparedAdoption, error) {
-			prepared, err := opts.Prepare(ctx, evidence)
+			prepareCtx := ctx
+			if opts.RedialStalledLast {
+				// The connection carries this deadline too, so a later answer could
+				// no longer be used, and other records wait meanwhile.
+				var cancel context.CancelFunc
+				prepareCtx, cancel = context.WithTimeout(ctx, ControllerOptions{DialTimeout: opts.DialTimeout}.dialTimeout())
+				defer cancel()
+			}
+			prepared, err := opts.Prepare(prepareCtx, evidence)
 			if err != nil {
 				return PreparedAdoption{}, fmt.Errorf("%w for %s: %w", ErrAdoptionPreparation, evidence.Identity, err)
 			}

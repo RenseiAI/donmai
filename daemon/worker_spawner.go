@@ -339,6 +339,8 @@ type WorkerSpawner struct {
 	admission              spawnerAdmissionMode
 	spawnReservations      map[string]struct{}
 	shimSpawnReservations  map[string]struct{}
+	outputCut              chan struct{} // closed near the end of a stop; see cutOutput
+	outputCutOnce          sync.Once
 	extraProjects          []ProjectConfig // satellite/additional org projects; never clobbered by SetProjects
 	extraEnabledProjectIDs map[string]struct{}
 	terminateProcessGroup  func(*exec.Cmd) error
@@ -404,6 +406,7 @@ type spawnedSession struct {
 	stopRequested         bool                  // guarded by WorkerSpawner.mu
 	forceKillRequested    bool                  // guarded by WorkerSpawner.mu
 	groupTerminationOwner groupTerminationOwner // guarded by WorkerSpawner.mu
+	terminationGrace      time.Duration         // guarded by WorkerSpawner.mu; SIGTERM to SIGKILL, zero = sessionTerminationGrace
 	terminal              bool                  // guarded by WorkerSpawner.mu; Ended delivery owns this generation
 }
 
@@ -428,6 +431,7 @@ func NewWorkerSpawner(opts SpawnerOptions) *WorkerSpawner {
 		sessionHistory:         make(map[string]struct{}),
 		admission:              spawnerAdmissionAll,
 		extraEnabledProjectIDs: make(map[string]struct{}),
+		outputCut:              make(chan struct{}),
 		terminateProcessGroup:  terminateSessionProcessGroup,
 		killProcessGroup:       killSessionProcessGroup,
 		waitProcessGroup:       waitSessionProcessGroup,
@@ -1747,7 +1751,7 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 			// is in its terminal output-drain phase.
 			cancelled = true
 			ctxDone = nil
-			if outcome := s.waitProcessGroup(cmd, sessionTerminationGrace); outcome != processGroupGone {
+			if outcome := s.waitProcessGroup(cmd, s.terminationGraceOf(ss)); outcome != processGroupGone {
 				s.forceKillGeneration(ss)
 			}
 		}
@@ -1802,58 +1806,65 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 			}
 			timer := timerFactory(pumpDrainGrace)
 			for pumpsRemaining > 0 {
+				expired := false
 				select {
 				case <-pumpDone:
 					pumpsRemaining--
 				case <-ctxDone:
 					handleCancellation()
 				case <-timer.C():
-					if s.afterPumpDrainDeadlineSelected != nil {
-						s.afterPumpDrainDeadlineSelected()
+					expired = true
+				case <-s.outputCut:
+					expired = true
+				}
+				if !expired {
+					continue
+				}
+				if s.afterPumpDrainDeadlineSelected != nil {
+					s.afterPumpDrainDeadlineSelected()
+				}
+				switch s.claimReaperGroupTermination(ss) {
+				case reaperGroupTerminationOperatorGrace:
+					if !cancelled {
+						handleCancellation()
 					}
-					switch s.claimReaperGroupTermination(ss) {
-					case reaperGroupTerminationOperatorGrace:
-						if !cancelled {
-							handleCancellation()
-						}
-					case reaperGroupTerminationNatural:
-						// The leader has already exited, so reclaim a surviving group
-						// without rewriting an exit-0 session as an operator termination.
-						if killErr := s.reapRemainingProcessGroup(ss); killErr != nil && !errors.Is(killErr, errSessionProcessExited) {
-							slog.Warn("worker process group cleanup signal failed", "sessionId", spec.SessionID, "err", killErr)
-						}
+				case reaperGroupTerminationNatural:
+					// The leader has already exited, so reclaim a surviving group
+					// without rewriting an exit-0 session as an operator termination.
+					if killErr := s.reapRemainingProcessGroup(ss); killErr != nil && !errors.Is(killErr, errSessionProcessExited) {
+						slog.Warn("worker process group cleanup signal failed", "sessionId", spec.SessionID, "err", killErr)
 					}
-					// Descendants can retain inherited write ends after the group
-					// signal races with their exit. Closing daemon-owned reads makes
-					// pipe-read pumps finish. A PrefixedWriter can itself be blocked,
-					// though, so only retain terminal ownership for a bounded final join.
-					_ = stdout.Close()
-					_ = stderr.Close()
-					closeTimer := timerFactory(pumpCloseJoinGrace)
-					for pumpsRemaining > 0 {
-						select {
-						case <-pumpDone:
-							pumpsRemaining--
-						case <-ctxDone:
-							handleCancellation()
-						case <-closeTimer.C():
-							// Consume notifications already ready at the deadline before
-							// allowing a non-cooperative external writer to outlive this
-							// terminal generation. pumpDone is sized for both later sends.
-							for pumpsRemaining > 0 {
-								select {
-								case <-pumpDone:
-									pumpsRemaining--
-								default:
-									pumpsJoined = false
-									slog.Warn("worker output pump did not stop after pipe close", "sessionId", spec.SessionID, "remainingPumps", pumpsRemaining)
-									pumpsRemaining = 0
-								}
+				}
+				// Descendants can retain inherited write ends after the group
+				// signal races with their exit. Closing daemon-owned reads makes
+				// pipe-read pumps finish. A PrefixedWriter can itself be blocked,
+				// though, so only retain terminal ownership for a bounded final join.
+				_ = stdout.Close()
+				_ = stderr.Close()
+				closeTimer := timerFactory(pumpCloseJoinGrace)
+				for pumpsRemaining > 0 {
+					select {
+					case <-pumpDone:
+						pumpsRemaining--
+					case <-ctxDone:
+						handleCancellation()
+					case <-closeTimer.C():
+						// Consume notifications already ready at the deadline before
+						// allowing a non-cooperative external writer to outlive this
+						// terminal generation. pumpDone is sized for both later sends.
+						for pumpsRemaining > 0 {
+							select {
+							case <-pumpDone:
+								pumpsRemaining--
+							default:
+								pumpsJoined = false
+								slog.Warn("worker output pump did not stop after pipe close", "sessionId", spec.SessionID, "remainingPumps", pumpsRemaining)
+								pumpsRemaining = 0
 							}
 						}
 					}
-					_ = closeTimer.Stop()
 				}
+				_ = closeTimer.Stop()
 			}
 			_ = timer.Stop()
 		}
@@ -1962,6 +1973,12 @@ func sessionWorkareaLayout(parentDir string, spec SessionSpec) (workarea.Layout,
 // entry. Keeping that order prevents same-ID replacement and stale Ended cleanup
 // from crossing generations.
 func (s *WorkerSpawner) StopSession(id string) bool {
+	return s.stopSessionWithin(id, sessionTerminationGrace)
+}
+
+// stopSessionWithin is StopSession with the time from SIGTERM to SIGKILL. The
+// first stop of a generation sets it.
+func (s *WorkerSpawner) stopSessionWithin(id string, grace time.Duration) bool {
 	s.mu.Lock()
 	ss := s.sessions[id]
 	if ss == nil {
@@ -1983,11 +2000,21 @@ func (s *WorkerSpawner) StopSession(id string) bool {
 	// validation and SIGTERM. A repeated Stop remains a successful request
 	// without a second signal.
 	ss.groupTerminationOwner = groupTerminationOperator
+	ss.terminationGrace = grace
 	ss.stopRequested = true
 	_ = s.terminateProcessGroup(ss.cmd)
 	s.mu.Unlock()
 	ss.cancel()
 	return true
+}
+
+func (s *WorkerSpawner) terminationGraceOf(ss *spawnedSession) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ss.terminationGrace > 0 {
+		return ss.terminationGrace
+	}
+	return sessionTerminationGrace
 }
 
 type reaperGroupTermination uint8
@@ -2331,7 +2358,7 @@ func (s *WorkerSpawner) DrainContext(ctx context.Context) error {
 	err := s.awaitDrained(ctx)
 	var incomplete *DrainIncompleteError
 	if errors.As(err, &incomplete) {
-		s.stopAllSessions()
+		s.stopAllSessions(sessionTerminationGrace)
 	}
 	return err
 }
@@ -2393,9 +2420,9 @@ func (s *WorkerSpawner) awaitDrained(ctx context.Context) error {
 // stopAllSessions requests termination of every registered session. The
 // snapshot is taken under the spawner lock and TERM is requested outside it:
 // StopSession serializes each signal with the exact live generation, then the
-// reaper grants the bounded cooperative window before SIGKILL escalation.
+// reaper waits grace before SIGKILL escalation.
 // Pre-start reservations remain owned by their spawn path.
-func (s *WorkerSpawner) stopAllSessions() {
+func (s *WorkerSpawner) stopAllSessions(grace time.Duration) {
 	s.mu.Lock()
 	ids := make([]string, 0, len(s.sessions))
 	for id := range s.sessions {
@@ -2403,7 +2430,7 @@ func (s *WorkerSpawner) stopAllSessions() {
 	}
 	s.mu.Unlock()
 	for _, id := range ids {
-		s.StopSession(id)
+		s.stopSessionWithin(id, grace)
 	}
 }
 

@@ -29,11 +29,12 @@ type QueuedWork struct {
 	// (ADR-2026-11-23, 2026-12-17 amendment). Nil is an ordinary spawn.
 	NativeResume *agent.NativeResume `json:"nativeResume,omitempty"`
 
-	// ResumeBriefing is the resume directive's briefing for an interactive
-	// successor the host runs lossy, when the claim carries no initial
-	// prompt of its own. The runner seeds it as the first user turn, or a
-	// pointer to it on disk when it exceeds the harness's launch-argument
-	// limit (briefingSeed), so a large briefing never fails the spawn.
+	// ResumeBriefing is the resume directive's briefing for a successor the
+	// host runs lossy, when the claim carries no prompt of its own. The
+	// runner makes it the user prompt of a headless session, and the first
+	// user turn of an interactive one: a pointer to it on disk when it
+	// exceeds the harness's launch-argument limit (briefingSeed), so a large
+	// briefing never fails the spawn.
 	ResumeBriefing string `json:"resumeBriefing,omitempty"`
 
 	// Resume carries the daemon's resume admission outcome (including the

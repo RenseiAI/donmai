@@ -341,7 +341,14 @@ func PrepareHarness(spec Spec, manifest HarnessManifest) (Spec, error) {
 	if _, err := RenderExecutionSecurity(spec, manifest); err != nil {
 		return spec, err
 	}
-	adapted, err := PreparePrompt(spec, manifest)
+	source := spec
+	if spec.UserTurn != nil {
+		var err error
+		if source, err = withUserTurn(spec); err != nil {
+			return spec, err
+		}
+	}
+	adapted, err := PreparePrompt(source, manifest)
 	if err != nil {
 		return spec, err
 	}

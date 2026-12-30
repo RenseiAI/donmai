@@ -497,6 +497,7 @@ func assertBeatAgreesWithPublishedBatch(t *testing.T, d *Daemon, fake *sessionSh
 //
 // RED before the fix: the beat/batch invariant breaks after the discharge.
 func TestAmbiguousLaunchReleaseSurvivesABurnedCallerBudget(t *testing.T) {
+	t.Parallel()
 	f := newAmbiguousLaunchFixture(t, "host-ambiguous-burned-budget")
 	d := f.daemon
 
@@ -511,7 +512,10 @@ func TestAmbiguousLaunchReleaseSurvivesABurnedCallerBudget(t *testing.T) {
 		t.Fatalf("adopted entry: %v", err)
 	}
 	// Model the launch-failure state the release is only ever reached from:
-	// trackLaunchedShim never ran, so the lineage is in no adopted set.
+	// trackLaunchedShim never ran, so the lineage is in no adopted set. The
+	// failing launch closes its own controller; nothing else would, and the
+	// fixture's cleanup would wait out the shim's terminal linger instead.
+	t.Cleanup(func() { _ = entry.controller.Close() })
 	d.shims.mu.Lock()
 	delete(d.shims.adopted, sessionshim.Identity{OrgID: f.orgID, SessionID: victim.SessionID})
 	d.shims.mu.Unlock()

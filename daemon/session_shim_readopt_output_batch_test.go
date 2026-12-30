@@ -95,7 +95,7 @@ func TestReadoptedOutputBatchWaitsForCarrierInstall(t *testing.T) {
 	// advance the shim-side durable cursor past the buffered output and the
 	// replacement would resume past it — no batch, nothing to hold.
 	first, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "first-controller", RequireFullHostFrames: true,
+		Registry: registry, ControllerID: "first-controller", DialTimeout: readoptionGuard, RequireFullHostFrames: true,
 	})
 	if err != nil || len(first.Adopted) != 1 {
 		t.Fatalf("first adoption = %+v err=%v", first, err)
@@ -153,18 +153,21 @@ func TestReadoptedOutputBatchWaitsForCarrierInstall(t *testing.T) {
 		},
 		OnSessionEventDurable: func(sessionshim.Identity, sessionshim.ControllerEvent) error { return nil },
 		OnSessionEventDurableBatch: func(_ context.Context, _ sessionshim.Identity, batch []sessionshim.ControllerEvent) (uint64, error) {
-			for i, event := range batch {
-				if i >= len(source) || !bytes.Equal(event.FrameBytes, source[i]) {
-					batchBefore.Add(1)
-					return 0, fmt.Errorf("batch frame %d bytes changed", i)
-				}
-			}
+			// A slow replay arrives in more than one batch, so each is checked
+			// from where the last one ended.
 			mu.Lock()
+			defer mu.Unlock()
 			for _, event := range batch {
+				at := len(batchBytes)
+				if at >= len(source) || !bytes.Equal(event.FrameBytes, source[at]) {
+					batchBefore.Add(1)
+					return 0, fmt.Errorf("batch frame %d bytes changed", at)
+				}
 				batchBytes = append(batchBytes, event.FrameBytes)
 			}
-			mu.Unlock()
-			batchOnce.Do(func() { close(batchDone) })
+			if len(batchBytes) == len(source) {
+				batchOnce.Do(func() { close(batchDone) })
+			}
 			return batch[len(batch)-1].Seq, nil
 		},
 		OnAdoptionBatch: func(context.Context, SessionShimAdoptionBatch) (SessionShimAdoptionBatchReceipt, error) {
@@ -297,7 +300,7 @@ func TestReadoptPathBufferedOutputFlowsThroughTakeoverEmit(t *testing.T) {
 	// durable cursor past the buffered output and the re-adoption would
 	// resume past it — no batch, nothing to hold.
 	first, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "first-controller", RequireFullHostFrames: true,
+		Registry: registry, ControllerID: "first-controller", DialTimeout: readoptionGuard, RequireFullHostFrames: true,
 	})
 	if err != nil || len(first.Adopted) != 1 {
 		t.Fatalf("first adoption = %+v err=%v", first, err)
@@ -310,6 +313,7 @@ func TestReadoptPathBufferedOutputFlowsThroughTakeoverEmit(t *testing.T) {
 		mu          sync.Mutex
 		snapshotSeq uint64
 		batchBytes  [][]byte
+		batchBefore atomic.Int32
 		emitErr     atomic.Value
 	)
 	batchDone := make(chan struct{})
@@ -354,17 +358,20 @@ func TestReadoptPathBufferedOutputFlowsThroughTakeoverEmit(t *testing.T) {
 		},
 		OnSessionEventDurable: func(sessionshim.Identity, sessionshim.ControllerEvent) error { return nil },
 		OnSessionEventDurableBatch: func(_ context.Context, _ sessionshim.Identity, batch []sessionshim.ControllerEvent) (uint64, error) {
-			for i, event := range batch {
-				if i >= len(source) || !bytes.Equal(event.FrameBytes, source[i]) {
-					return 0, fmt.Errorf("batch frame %d bytes changed", i)
-				}
-			}
+			// Checked from where the last batch ended, as above.
 			mu.Lock()
+			defer mu.Unlock()
 			for _, event := range batch {
+				at := len(batchBytes)
+				if at >= len(source) || !bytes.Equal(event.FrameBytes, source[at]) {
+					batchBefore.Add(1)
+					return 0, fmt.Errorf("batch frame %d bytes changed", at)
+				}
 				batchBytes = append(batchBytes, event.FrameBytes)
 			}
-			mu.Unlock()
-			batchOnce.Do(func() { close(batchDone) })
+			if len(batchBytes) == len(source) {
+				batchOnce.Do(func() { close(batchDone) })
+			}
 			return batch[len(batch)-1].Seq, nil
 		},
 		OnAdoptionBatch: func(context.Context, SessionShimAdoptionBatch) (SessionShimAdoptionBatchReceipt, error) {
@@ -415,7 +422,7 @@ func TestReadoptPathBufferedOutputFlowsThroughTakeoverEmit(t *testing.T) {
 
 	// The production entry point for the incident path: one bounded
 	// re-adoption attempt for exactly this identity.
-	if err := d.readoptSessionShimOnce(ctx, registry, d.sessionShimConfig(), id, lost, lostHello, d.shimNow().UnixNano()); err != nil {
+	if err := d.readoptSessionShimOnce(ctx, registry, d.sessionShimConfig(), id, lost, lostHello, d.shimNow().UnixNano(), 0, nil); err != nil {
 		t.Fatalf("re-adoption with buffered output: %v", err)
 	}
 	if stored := emitErr.Load(); stored != nil {
@@ -445,6 +452,9 @@ func TestReadoptPathBufferedOutputFlowsThroughTakeoverEmit(t *testing.T) {
 		if !bytes.Equal(batchBytes[i], want) {
 			t.Fatalf("delivered batch frame %d bytes changed", i)
 		}
+	}
+	if got := batchBefore.Load(); got != 0 {
+		t.Fatalf("batch callback reported %d corrupted frames", got)
 	}
 }
 
@@ -487,7 +497,7 @@ func TestReadoptedOutputBatchRefusedGatePersistsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{
-		Registry: registry, ControllerID: "controller-gate-first", RequireFullHostFrames: true,
+		Registry: registry, ControllerID: "controller-gate-first", DialTimeout: readoptionGuard, RequireFullHostFrames: true,
 	})
 	if err != nil || len(result.Adopted) != 1 {
 		t.Fatalf("adopt = %+v, %v", result, err)

@@ -24,6 +24,7 @@ import (
 	"github.com/RenseiAI/donmai/attachclient"
 	"github.com/RenseiAI/donmai/attachwire"
 	"github.com/RenseiAI/donmai/daemon/seatbudget"
+	"github.com/RenseiAI/donmai/internal/diagnostic"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -382,7 +383,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 		return nil, fmt.Errorf("session shim: %w", err)
 	}
 
-	layout, err := sessionWorkareaLayout(d.spawner.opts.WorktreeParentDir, spec)
+	layout, err := sessionWorkareaLayout(d.Spawner().opts.WorktreeParentDir, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -463,6 +464,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 	rec, err := awaitShimRecord(ctx, shimDiscoveryWait{
 		registry: registry, id: id, launch: launch, started: started,
 		process:        launchProcess,
+		now:            d.shimDiscoveryClock(),
 		liveBound:      cfg.liveDiscoveryTimeout(),
 		prepStallBound: cfg.workspacePrepStallTimeout(),
 		prepMaxBound:   cfg.workspacePrepMaxTimeout(),
@@ -538,7 +540,27 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 	var (
 		prepared       SessionShimAdoptionPreparationResult
 		preparedHostID string
+		preparedInput  sessionshim.AdoptionPreparation
 	)
+	// Before a reconnect that waits, because a new session has a caller. The wait is
+	// not part of the launch clock.
+	deadline, _ := ctx.Deadline()
+	left := time.Until(deadline)
+	turn, _ := d.takeSessionShimTurn(context.WithoutCancel(ctx), id, true, sessionShimTurnWait{limit: cfg.callbackTimeout()})
+	defer turn.end()
+	ctx, cancelDial := context.WithTimeout(context.WithoutCancel(ctx), left)
+	defer cancelDial()
+	adoptionAttempted, adoptionCommitted := false, false
+	// Registered before the publication barrier so it runs after its release.
+	defer func() {
+		if adoptionCommitted {
+			return
+		}
+		abandoned := abandonedSessionShimPreparation(preparedInput, prepared)
+		abandoned.AdoptionAttempted = adoptionAttempted
+		// The launch's own deadline is often what ended it.
+		d.notifySessionShimPreparationAbandoned(context.WithoutCancel(ctx), abandoned)
+	}()
 	baseControllerOpts := d.sessionShimLaunchControllerOptions(cfg, workarea, layout.Root.String())
 	if rec.Workload == sessionshim.WorkloadHeadless {
 		baseControllerOpts.Workload = sessionshim.WorkloadHeadless
@@ -563,6 +585,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 				}
 				preparedHostID = hostID
 				prepared = resolved
+				preparedInput = evidence
 				return resolved.PreparedAdoption, nil
 			}
 			return opts
@@ -664,6 +687,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 	serializedPublication := cfg.OnAdoptionPublished != nil
 	publicationSucceeded := !serializedPublication
 	publicationCommitted := false
+	activationFailed := false
 	if serializedPublication {
 		d.shims.publicationMu.Lock()
 		if d.shims.dynamicPublicationFailed {
@@ -683,7 +707,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 					// before — but the heartbeat lane is restored: a beat that
 					// attests the committed truth is the only channel through
 					// which this divergence can ever be repaired.
-					d.shims.dynamicPublicationFailed = true
+					d.latchSessionShimPublicationFailure(activationFailed)
 					d.restoreSessionShimHeartbeatLane(checkpoint)
 				} else {
 					// Nothing durable advanced: restore the last-committed
@@ -710,6 +734,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 		d.shims.carrierActivationComplete = false
 		d.shims.mu.Unlock()
 	}
+	adoptionAttempted = true
 	receipt, err := d.completeSessionShimAdoption(pubCtx, evidence, prepared)
 	evidence.SnapshotProxy.deactivate()
 	if err != nil {
@@ -718,6 +743,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 		_ = ctrl.Close()
 		return nil, fmt.Errorf("session shim: durable adoption %s: %w", id, err)
 	}
+	adoptionCommitted = true
 	// SnapshotProxy exists only for the synchronous carrier takeover callback.
 	// Published daemon state uses the stable lookup APIs instead.
 	evidence.SnapshotProxy = nil
@@ -785,6 +811,7 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 			// launch failure here would invite a duplicate session.
 			slog.Error("session shim: post-publication carrier activation failed",
 				"session", id.String(), "error", activationErr)
+			activationFailed = d.noteFailedSessionShimActivation(id, ctrl)
 			d.failPendingSessionShimActivations()
 			_ = ctrl.Close()
 			return &handle, nil
@@ -1480,7 +1507,7 @@ func (d *Daemon) recordAmbiguousLaunchBatchQuarantine(
 // barrier on its next tick regardless — this only shortens the wait.
 func (d *Daemon) ringSessionShimPostActivationHeartbeat(ctx context.Context) {
 	d.lifecycleMu.Lock()
-	heartbeat := d.heartbeat
+	heartbeat := d.heartbeatService()
 	d.lifecycleMu.Unlock()
 	if heartbeat == nil {
 		return
@@ -1690,20 +1717,14 @@ type shimChildLogSecretPattern struct {
 	group int
 }
 
-// shimChildLogSecretPatterns are the fixed credential shapes redacted before
-// the guard leaves the file on disk: an authorization header ("Bearer
-// <token>"), JWT-shaped runs, the well-known prefixed API-key/machine-token
-// shapes (OpenAI-style sk-, and the dmk_/rsk_/rsp_ prefixes the credential
-// resolution already recognizes), and KEY=VALUE / "key": "value" pairs whose
-// key looks secret-like (only the value is masked). Any other long opaque run
-// is left to shimChildLogOpaqueRun, the generic catch-all.
+// shimChildLogSecretPatterns are the credential shapes redacted before the
+// guard leaves the file on disk, next to the tokens of known issuers
+// (diagnostic.TokenSpans): an authorization header ("Bearer <token>") and
+// KEY=VALUE / "key": "value" pairs whose key looks secret-like (only the value
+// is masked). Any other long opaque run is left to shimChildLogOpaqueRun, the
+// generic catch-all.
 var shimChildLogSecretPatterns = []shimChildLogSecretPattern{
 	{re: regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`)},
-	{re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,})?`)},
-	{re: regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`)},
-	{re: regexp.MustCompile(`\brsk_[A-Za-z0-9_-]{16,}`)},
-	{re: regexp.MustCompile(`\brsp_[A-Za-z0-9_-]{16,}`)},
-	{re: regexp.MustCompile(`\bdmk_[A-Za-z0-9]{16,}`)},
 	{
 		re:    regexp.MustCompile(`(?i)(?:^|[\s"'](?:export\s+)?)[A-Za-z0-9_.-]*(?:api[_-]?key|auth[_-]?token|secret|password|passwd|private[_-]?key|access[_-]?token|client[_-]?secret|bearer[_-]?token)[A-Za-z0-9_.-]*["']?\s*[=:]\s*["']?([A-Za-z0-9._~+/=-]{8,})`),
 		group: 1,
@@ -1895,7 +1916,7 @@ func redactShimChildLog(f *os.File, size int64) error {
 }
 
 // redactShimChildLogBytes masks every shimChildLogSecretPatterns match (or
-// its masked capture group) and every shimChildLogOpaqueRun hit that
+// its masked capture group), every token of a known issuer and every shimChildLogOpaqueRun hit that
 // shimChildLogOpaqueRunIsSecret calls a suspected credential, with the ASCII
 // byte 'x', in place and span-for-span, and reports whether it changed
 // anything. A masked opaque run is masked whole, padding included.
@@ -1920,6 +1941,9 @@ func redactShimChildLogBytes(buf []byte) bool {
 				mask(start, end)
 			}
 		}
+	}
+	for _, loc := range diagnostic.TokenSpans(buf) {
+		mask(loc[0], loc[1])
 	}
 	for _, loc := range shimChildLogOpaqueRun.FindAllIndex(buf, -1) {
 		if shimChildLogOpaqueRunIsSecret(buf[loc[0]:loc[1]]) {
@@ -2150,10 +2174,11 @@ func removeShimChildLog(registryDir string, id sessionshim.Identity) {
 // environment to own its PTY instead of being owned (§D1 — "the shim process
 // contains the runner-side interactive driver and ptyhost.Session").
 func (d *Daemon) shimCommand() []string {
-	if d.spawner == nil {
+	spawner := d.Spawner()
+	if spawner == nil {
 		return nil
 	}
-	return d.spawner.opts.WorkerCommand
+	return spawner.opts.WorkerCommand
 }
 
 // awaitShimRecord polls the registry until the launched shim publishes a valid
@@ -2181,7 +2206,7 @@ func awaitShimRecord(ctx context.Context, wait shimDiscoveryWait) (sessionshim.R
 	// One addressable wait for the whole call: the probe-error log below is
 	// once-per-launch state, and a value copy per phase would reset it.
 	w := &wait
-	start := time.Now()
+	start := w.clock()
 	tracker := &shimPrepTracker{}
 	ticker := time.NewTicker(shimRecordPollInterval)
 	defer ticker.Stop()
@@ -2194,7 +2219,7 @@ func awaitShimRecord(ctx context.Context, wait shimDiscoveryWait) (sessionshim.R
 		lastErr = err
 		select {
 		case <-ctx.Done():
-			tracker.poll(w, time.Now())
+			tracker.poll(w, w.clock())
 			if !tracker.inProgress() {
 				if rec, ok := awaitShimRecordPostDeadlineGrace(w.registry, w.id, w.launch, w.started); ok {
 					return rec, nil
@@ -2210,7 +2235,7 @@ func awaitShimRecord(ctx context.Context, wait shimDiscoveryWait) (sessionshim.R
 			if w.processIsGone() {
 				return sessionshim.Record{}, w.exitedError(lastErr)
 			}
-			now := time.Now()
+			now := w.clock()
 			tracker.poll(w, now)
 			if w.process != nil && w.liveBound > 0 {
 				if prepErr := w.checkPrepBounds(tracker, start, now); prepErr != nil {
@@ -2252,6 +2277,10 @@ type shimDiscoveryWait struct {
 	// onPrepUpdate is called whenever the launch's observed workspace-prep state
 	// advances or completes so the daemon can project "preparing workspace".
 	onPrepUpdate func(prep *sessionshim.WorkspacePrepRecord)
+	// now is the clock liveBound, prepStallBound and prepMaxBound are measured
+	// on. Nil uses time.Now. The launch clock (ctx) and the poll cadence stay on
+	// real time.
+	now func() time.Time
 	// probeErrorLogged makes the "could not probe the launched process" warning
 	// once-per-launch rather than once-per-poll. Owned by the single goroutine
 	// running the wait; never read after it returns.
@@ -2293,7 +2322,7 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 	if w.process == nil || w.liveBound <= 0 {
 		return sessionshim.Record{}, fmt.Errorf("waiting for discovery record: %w (last read: %v)", ctx.Err(), lastErr)
 	}
-	now := time.Now()
+	now := w.clock()
 	tracker.poll(w, now)
 	if !tracker.seen && !now.Before(start.Add(w.liveBound)) {
 		return sessionshim.Record{}, fmt.Errorf("waiting for discovery record: %w (last read: %v)", ctx.Err(), lastErr)
@@ -2315,7 +2344,7 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 		"session", w.id.String(), "pid", w.started.PID,
 		"preparingWorkspace", tracker.inProgress(),
 		"prepPhase", tracker.lastPhase,
-		"launchBoundElapsed", time.Since(start).String(), "liveBound", w.liveBound.String())
+		"launchBoundElapsed", w.since(start).String(), "liveBound", w.liveBound.String())
 	ticker := time.NewTicker(shimRecordPollInterval)
 	defer ticker.Stop()
 	for {
@@ -2325,7 +2354,7 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 			slog.Warn("session shim: discovery record appeared past the launch timeout while the launched process stayed "+
 				"alive; adopting it rather than failing the accept (shim-discovery-deadline-2026-09-02)",
 				"session", w.id.String(), "pid", rec.PID, "processEpoch", rec.ProcessEpoch,
-				"elapsed", time.Since(start).String())
+				"elapsed", w.since(start).String())
 			return rec, nil
 		case err == nil:
 			// A record exists but is not this launch's. Waiting longer cannot
@@ -2340,7 +2369,7 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 		default:
 			lastErr = err
 		}
-		now = time.Now()
+		now = w.clock()
 		wasCompleted := tracker.completed
 		tracker.poll(w, now)
 		if !wasCompleted && tracker.completed && !tracker.completionLogged {
@@ -2369,6 +2398,18 @@ func (w *shimDiscoveryWait) awaitWhileProcessLives(
 			return sessionshim.Record{}, w.exitedError(lastErr)
 		}
 	}
+}
+
+// clock is the wait's notion of now; since is its elapsed time on that clock.
+func (w *shimDiscoveryWait) clock() time.Time {
+	if w.now != nil {
+		return w.now()
+	}
+	return time.Now()
+}
+
+func (w *shimDiscoveryWait) since(start time.Time) time.Duration {
+	return w.clock().Sub(start)
 }
 
 // processIsGone reports whether the launched process has exited — and, because
@@ -2418,7 +2459,7 @@ func (w *shimDiscoveryWait) exitedError(lastErr error) error {
 // the caller answers with a stop.
 func (w *shimDiscoveryWait) abandonedLiveError(start time.Time, detail string) error {
 	return fmt.Errorf("waiting for discovery record: %w after %s (%s)",
-		errShimDiscoveryAbandonedLiveProcess, time.Since(start).Round(time.Millisecond), detail)
+		errShimDiscoveryAbandonedLiveProcess, w.since(start).Round(time.Millisecond), detail)
 }
 
 // awaitShimRecordPostDeadlineGrace polls a short, independently bounded
@@ -2504,10 +2545,11 @@ func shimDiscoveryRecordMatchesLaunch(rec sessionshim.Record, id sessionshim.Ide
 // reservation is still held), so the live claim is this launch's own. The
 // zero claim means the session carries no scratch directory.
 func (d *Daemon) launchedSessionTmpClaim(sessionID string) sessionTmpClaim {
-	if d.spawner == nil {
+	spawner := d.Spawner()
+	if spawner == nil {
 		return sessionTmpClaim{}
 	}
-	claim, ok := d.spawner.sessionTmpClaimFor(sessionID)
+	claim, ok := spawner.sessionTmpClaimFor(sessionID)
 	if !ok {
 		return sessionTmpClaim{}
 	}
@@ -2586,8 +2628,8 @@ func (d *Daemon) trackLaunchedShim(
 	// still one accepted WorkerSpawner lifecycle. Emit Started only after the
 	// controller and handle are published, and before starting the consumer, so
 	// an immediately available immutable Exit can never overtake it.
-	if d.spawner != nil {
-		d.spawner.emit(SessionEvent{Kind: SessionEventStarted, Handle: handle, Spec: spec})
+	if spawner := d.Spawner(); spawner != nil {
+		spawner.emit(SessionEvent{Kind: SessionEventStarted, Handle: handle, Spec: spec})
 	}
 	if startConsumer {
 		d.consumeShimEvents(ctrl)
@@ -3055,8 +3097,9 @@ type shimStreamEndCause uint8
 var ErrSessionShimCarrierLostPlatform = errors.New("session shim carrier lost at platform persistence")
 
 const (
-	// shimStreamEnded: the shim, or its socket, ended the stream — or this
-	// daemon closed it because the shim broke the sequence contract.
+	// shimStreamEnded: the stream ended and nothing says why. releaseShimIfLive
+	// makes it shimStreamDropped unless the shim itself is gone or has another
+	// owner.
 	shimStreamEnded shimStreamEndCause = iota
 	// shimStreamCarrierLost: this daemon closed the stream because its
 	// durable carrier refused an append or an acknowledgement. The shim and
@@ -3087,6 +3130,9 @@ const (
 	// same disposition, and must: re-adopt first, and withdraw (if at all)
 	// under a reason that is not a claim about the socket.
 	shimStreamConsumerStalled
+	// shimStreamDropped: the connection ended for a reason no other cause names,
+	// and the shim is still there. See shimDropRecovers.
+	shimStreamDropped
 )
 
 func classifySessionShimCarrierLoss(err error) shimStreamEndCause {
@@ -3466,7 +3512,7 @@ func (d *Daemon) finishAdoptedShim(id sessionshim.Identity, exit shimwire.ExitMs
 	// shim. Deliver the same ordinary lifecycle listeners as a direct child, but
 	// only for the immutable Exit frame. A controller disconnect never reaches
 	// this function and therefore never fabricates a terminal outcome.
-	if entry.launched && d.spawner != nil {
+	if spawner := d.Spawner(); entry.launched && spawner != nil {
 		handle := entry.handle
 		var exitErr error
 		switch {
@@ -3479,7 +3525,7 @@ func (d *Daemon) finishAdoptedShim(id sessionshim.Identity, exit shimwire.ExitMs
 		default:
 			handle.State = SessionCompleted
 		}
-		d.spawner.emit(SessionEvent{
+		spawner.emit(SessionEvent{
 			Kind:    SessionEventEnded,
 			Handle:  handle,
 			Spec:    entry.spec,
@@ -3491,7 +3537,7 @@ func (d *Daemon) finishAdoptedShim(id sessionshim.Identity, exit shimwire.ExitMs
 		// exact generation this entry launched with. (The daemon's
 		// session-end listener also attempts a live-claim cleanup; both
 		// are idempotent.)
-		d.spawner.cleanupSessionTmpClaim(entry.spec.SessionID, entry.sessionTmp)
+		spawner.cleanupSessionTmpClaim(entry.spec.SessionID, entry.sessionTmp)
 	}
 
 	// Retain the exact generation through synchronous listener delivery. A
@@ -3662,12 +3708,12 @@ func awaitTombstone(
 // observation. The session is NOT reported as ended: only a terminal receipt or
 // matching tombstone closes the loop (§D7/§D10).
 //
-// A CARRIER loss — this daemon closed the stream because its durable carrier
-// refused — is re-adopted first, through the same pipeline the startup pass
-// runs, and the lineage stays adopted under a strictly newer generation when
-// that succeeds. Every other ending, and a carrier loss whose re-adoption
-// fails inside its bound, withdraws authority and moves the exact live shim
-// into visible, capacity-consuming quarantine.
+// Whatever ended the stream, a shim that is still there is re-adopted first,
+// through the same pipeline the startup pass runs, and the lineage stays adopted
+// under a strictly newer generation when that succeeds. A shim that is gone, has
+// ended its session, or has another owner (see shimDropRecovers), and a
+// re-adoption that fails inside its bound, withdraw authority and move the exact
+// lineage into visible, capacity-consuming quarantine.
 func (d *Daemon) releaseShimIfLive(id sessionshim.Identity, ctrl *sessionshim.Controller, cause shimStreamEndCause) {
 	d.shims.mu.RLock()
 	hook := d.shims.afterReleaseShimIfLive
@@ -3675,25 +3721,40 @@ func (d *Daemon) releaseShimIfLive(id sessionshim.Identity, ctrl *sessionshim.Co
 	if hook != nil {
 		defer hook()
 	}
-	if d.shims.recoveryCtx.Err() != nil {
+	if d.shims.recoveryCtx.Err() != nil || !d.awaitStartupActivationRelease(ctrl) {
 		return
 	}
 	d.shims.mu.RLock()
+	if running := d.shims.recoveryClaims[id]; running != nil && ctrl != nil && running.lost == ctrl {
+		// A rebind owns this controller's recovery. The shim closes the old
+		// connection as soon as it accepts the new generation, so this end may
+		// be the rebind's own doing; if the rebind fails, this release is still
+		// owed.
+		d.shims.wg.Add(1)
+		d.shims.mu.RUnlock()
+		go d.releaseShimAfterRebind(id, ctrl, cause, running)
+		return
+	}
 	entry, ok := d.shims.adopted[id]
 	if ok && ctrl != nil && entry.controller != ctrl {
 		// A replacement controller already owns this identity. A consumer whose
 		// own connection ended must never evict the live one.
 		ok = false
 	}
-	if ok && ctrl != nil && entry.controller == ctrl && entry.rebinding {
-		// sessionshim.Adopt commits the new generation and closes this old
-		// controller before the daemon installs its replacement. The old
-		// consumer's EOF belongs to the active rebind claim, not to a dead
-		// harness; the rebind pipeline will settle the adopted entry.
-		ok = false
+	if ok && ctrl != nil && cause == shimStreamEnded && !entry.terminal && entry.rebindFailed && ctrl.StreamEndCause() == nil {
+		cause = shimStreamCarrierLost
 	}
 	if ok && ctrl != nil && entry.controller == ctrl && !entry.terminal && entry.carrierTransportLoss != nil && ctrl.StreamEndCause() == nil {
 		cause = shimStreamCarrierLost
+	}
+	if ok && ctrl != nil && !entry.terminal && ctrl.StreamEndCause() == nil {
+		if _, failed := d.shims.failedActivations[shimIncarnationFor(entry.adoption)]; failed {
+			// This daemon closed the stream itself after the activation failed. A
+			// consumer parked on a staged Snapshot reports that on its own; one
+			// with nothing staged, as after a consumed-candidate recovery, only
+			// sees the stream end and would condemn a reachable shim.
+			cause = shimStreamCarrierLost
+		}
 	}
 	d.shims.mu.RUnlock()
 	if !ok {
@@ -3701,6 +3762,12 @@ func (d *Daemon) releaseShimIfLive(id sessionshim.Identity, ctrl *sessionshim.Co
 	}
 	if entry.controller != nil {
 		_ = entry.controller.Close()
+		if cause == shimStreamEnded && !entry.terminal && d.shimDropRecovers(id, entry.controller) {
+			cause = shimStreamDropped
+		}
+		if d.shims.recoveryCtx.Err() != nil {
+			return
+		}
 		slog.Info("session shim: controller connection ended without a terminal observation; the shim retains its harness",
 			"session", id.String(), "carrierLost", cause == shimStreamCarrierLost,
 			"consumerStalled", cause == shimStreamConsumerStalled,
@@ -3763,25 +3830,36 @@ func (d *Daemon) releaseShimIfLive(id sessionshim.Identity, ctrl *sessionshim.Co
 	// re-adoption runs is what lets an embedder see the state DURING the
 	// window, which is the only time the observation is worth anything.
 	cfg := d.sessionShimConfig()
-	// ONLY a carrier loss loses the carrier bind. On the ambiguity path the
-	// carrier never refused anything — it was slow — so the binding is not gone
-	// and raising bind-lost would hand the composing layer a fact that did not
-	// happen, on the exact path whose whole point is not to assert what it
-	// cannot observe.
-	if cause == shimStreamCarrierLost && d.noteSessionShimCarrierBindLost(id, ctrl) {
-		d.raiseSessionShimCarrierBindLost(cfg, id)
+	// The recorded state changes for EVERY ending, because the connection the
+	// binding was made on is closed. Only a carrier loss raises the
+	// notification: on the ambiguity path the carrier never refused anything —
+	// it was slow — and raising bind-lost would hand the composing layer a
+	// fact that did not happen, on the exact path whose whole point is not to
+	// assert what it cannot observe.
+	if d.noteSessionShimCarrierBindLost(id, ctrl) {
+		// The re-adoption below restores and copies this entry, so it must
+		// carry the loss just recorded.
+		if current, err := d.adoptedShimEntry(id.OrgID, id.SessionID); err == nil && current.controller == entry.controller {
+			entry = current
+		}
+		if cause == shimStreamCarrierLost {
+			d.raiseSessionShimCarrierBindLost(cfg, id)
+		}
 	}
 	if cause == shimStreamCarrierLostPlatform {
 		slog.Warn("session shim: carrier-lost-platform; re-adopting without spending the quarantine window", "session", id.String())
 	}
 	readopt := d.readoptSessionShimAfterControllerLoss
-	if cause == shimStreamCarrierLostPlatform {
+	if cause == shimStreamCarrierLostPlatform || cause == shimStreamDropped {
+		// Neither says that the carrier cannot be restored, so a second one soon
+		// after a re-adoption is tried again, one backoff later.
 		readopt = d.readoptSessionShimAfterPlatformCarrierLoss
 	}
 	switch readopt(id, entry, attemptBudget) {
 	case readoptionShutdown:
 		// Intentional drain cancellation is not evidence of a dead socket.
-		// Final release owns the adopted map and controller disposal.
+		// Final release owns the adopted map and controller disposal, or a
+		// rebind has replaced this controller and its consumer owns the session.
 		return
 	case readoptionSucceeded:
 		// The streak counts CONSECUTIVE endings that never recovered. A
@@ -3841,6 +3919,13 @@ func (d *Daemon) quarantineLostSessionShim(
 	if hook != nil {
 		hook()
 	}
+	// A rebind in flight settles first: it either replaces this controller, or
+	// fails and leaves the withdrawal to go ahead with no rebind half-way.
+	claim, _ := d.awaitSessionShimRecoveryClaim(d.shims.recoveryCtx, id, entry.controller)
+	if claim == nil {
+		return
+	}
+	defer d.releaseSessionShimRecoveryClaim(id, claim)
 	// Quarantine and Stop share one admission boundary. An outcome computed
 	// before Stop is not permission to mutate after Stop has won; publication
 	// for a quarantine already admitted may finish outside both locks.
@@ -3889,9 +3974,13 @@ func (d *Daemon) quarantineLostSessionShim(
 			Phase:             releasePhase,
 			CreatedAtUnixNano: now.UnixNano(),
 		}, reason, detail, now)
-		q.ControllerGeneration = uint64(entry.controller.Generation())
+		// The generation of the last committed adoption, which is newer than the
+		// lost controller's when a re-adoption committed and its batch did not.
+		q.ControllerGeneration = cmp.Or(current.adoption.ControllerGeneration, uint64(entry.controller.Generation()))
 		d.upsertShimQuarantineLocked(q)
+		d.noteQuarantinedDetailLocked(shimIncarnation{identity: id, shimID: entry.shimID, processEpoch: hello.ProcessEpoch})
 	}
+	d.releaseSessionShimRecoveryClaimLocked(id, claim)
 	d.shims.mu.Unlock()
 	d.lifecycleMu.Unlock()
 	if ok {
@@ -4233,6 +4322,7 @@ func (d *Daemon) handOffQuarantinedTerminalProof(
 		forget = true
 		return false
 	}
+	d.endQuarantinedSession(key, tombstone.ObservedAt())
 
 	// The daemon's quarantine set just changed, and the receiver's did not:
 	// accepting the terminal evidence resolved this lineage's obligation but
@@ -4780,8 +4870,10 @@ func (d *Daemon) shimNow() time.Time {
 			return clock.now()
 		}
 	}
-	if d.spawner != nil && d.spawner.opts.Now != nil {
-		return d.spawner.opts.Now()
+	// The options, not the spawner built from them: a hold reads this clock while
+	// Start is still assigning the spawner.
+	if now := d.opts.SpawnerOptions.Now; now != nil {
+		return now()
 	}
 	return time.Now()
 }
@@ -4813,16 +4905,18 @@ func (d *Daemon) openedShimRegistry() *sessionshim.Registry {
 	return d.shims.registry
 }
 
-// sessionShimRegistry opens the registry once and reuses it for the daemon's
-// lifetime, so the launch path and the startup adoption pass cannot end up
+// sessionShimRegistry opens the configured registry once and reuses it, so the launch path and the startup adoption pass cannot end up
 // pointed at two different directories.
 func (d *Daemon) sessionShimRegistry() (*sessionshim.Registry, error) {
 	d.shims.mu.Lock()
 	defer d.shims.mu.Unlock()
-	if d.shims.registry != nil {
+	// A setup installed later may name another directory than the one the daemon
+	// looked at before.
+	dir := d.sessionShimConfig().RegistryDir
+	if d.shims.registry != nil && d.shims.registry.Dir() == filepath.Clean(dir) {
 		return d.shims.registry, nil
 	}
-	registry, err := sessionshim.NewRegistry(d.sessionShimConfig().RegistryDir)
+	registry, err := sessionshim.NewRegistry(dir)
 	if err != nil {
 		return nil, fmt.Errorf("session shim: open registry: %w", err)
 	}

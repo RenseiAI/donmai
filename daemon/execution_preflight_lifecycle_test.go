@@ -100,6 +100,7 @@ func TestConcurrentDeliveriesWinnerReceiptNeverOverwritten(t *testing.T) {
 // marker the store cannot prove the session never spawned, so a differing
 // republish is refused with a host-defect NACK and the bytes are untouched.
 func TestLegacyMarkerlessReceiptRefusedNotReplaced(t *testing.T) {
+	t.Parallel()
 	const sessionID = "session-legacy-markerless"
 	tests := []struct {
 		name string
@@ -224,6 +225,7 @@ func TestLegacyMarkerlessReceiptRefusedNotReplaced(t *testing.T) {
 // lifecycle and leaves the attempt-pending marker behind. The marker is the
 // affirmative replaceability evidence the legacy path lacks.
 func TestPendingMarkerRedeliveryAfterPreSpawnFailureSucceeds(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		sessionID string

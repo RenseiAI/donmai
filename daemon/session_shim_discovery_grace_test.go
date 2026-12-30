@@ -85,7 +85,9 @@ func validShimDiscoveryRecord(dir string, id sessionshim.Identity, processEpoch 
 // deadline, but that identity-matches the exact launch awaitShimRecord was
 // called for, is adopted rather than treated as a launch that never happened.
 func TestAwaitShimRecordAdoptsALateArrivingMatchingRecord(t *testing.T) {
-	withShortShimDiscoveryGrace(t, 5, 20*time.Millisecond)
+	// The poll ends at the first match, so these ten seconds are only spent when
+	// the late record is never adopted.
+	withShortShimDiscoveryGrace(t, 10, 20*time.Millisecond)
 	dir := t.TempDir()
 	registry, err := sessionshim.NewRegistry(dir)
 	if err != nil {
@@ -99,14 +101,15 @@ func TestAwaitShimRecordAdoptsALateArrivingMatchingRecord(t *testing.T) {
 	// Publish the record only after awaitShimRecord's own ctx has already
 	// expired — the exact condition measured live: the daemon's launch clock
 	// ran out moments before the shim actually published.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
+		<-ctx.Done()
 		time.Sleep(40 * time.Millisecond)
 		errCh <- registry.Put(rec)
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
 	got, err := awaitShimRecord(ctx, shimDiscoveryWait{registry: registry, id: id, launch: launch, started: started})
 	if putErr := <-errCh; putErr != nil {
 		t.Fatalf("Put late record: %v", putErr)
@@ -302,14 +305,15 @@ func TestLaunchSessionShimAdoptsThroughTheRealPathWhenDiscoveryArrivesLate(t *te
 	f := newShimSpawnFixture(t)
 	// Shorter than the worker's own start delay below, so discovery can only
 	// land through the post-deadline grace path — never within the ordinary
-	// wait.
-	f.daemon.opts.SessionShim.LaunchTimeout = 150 * time.Millisecond
+	// wait. It also bounds the handshake that follows, so it is not short
+	// outright: a busy machine has to finish a real one inside it.
+	f.daemon.opts.SessionShim.LaunchTimeout = 1500 * time.Millisecond
 	// TEST-ONLY: the spawned worker (runDaemonShimHelper) sleeps this long
 	// before calling sessionshim.StartFromEnv, reproducing a harness cold
 	// start that lands its discovery record after the launch deadline. See
 	// envDaemonShimHelperStartDelayMS's doc comment — production
 	// sessionshim.Start has no such delay and never reads this variable.
-	f.daemon.spawner.opts.BaseEnv[envDaemonShimHelperStartDelayMS] = "500"
+	f.daemon.spawner.opts.BaseEnv[envDaemonShimHelperStartDelayMS] = "2000"
 
 	spec := f.interactiveSpec("late-discovery-real-launch")
 	handle, err := f.daemon.spawner.AcceptWork(spec)

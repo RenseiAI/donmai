@@ -547,6 +547,7 @@ func TestRepreparedAdoptionBindsOnlyAResignedCarrierEpoch(t *testing.T) {
 	result, err := sessionshim.Adopt(ctx, sessionshim.AdoptOptions{
 		Registry:     registry,
 		ControllerID: "controller-bind-epoch",
+		DialTimeout:  readoptionGuard,
 		Filter:       func(candidate sessionshim.Identity) bool { return candidate == id },
 		Prepare: func(_ context.Context, evidence sessionshim.AdoptionPreparation) (sessionshim.PreparedAdoption, error) {
 			resume := evidence.LastHostSeq + 1

@@ -352,11 +352,11 @@ func (w *shimDiscoveryWait) stalledPrepError(start time.Time, tracker *shimPrepT
 		"phase", phase,
 		"silentFor", silentFor.Round(time.Millisecond).String(),
 		"bytesObserved", tracker.lastBytesObserved,
-		"elapsed", time.Since(start).Round(time.Millisecond).String())
+		"elapsed", w.since(start).Round(time.Millisecond).String())
 	return fmt.Errorf("waiting for discovery record: %w: %w (phase=%s, no progress for %s, bytes=%d, total elapsed %s)",
 		errShimDiscoveryAbandonedLiveProcess, errShimWorkspacePrepStalled,
 		phase, silentFor.Round(time.Millisecond), tracker.lastBytesObserved,
-		time.Since(start).Round(time.Millisecond))
+		w.since(start).Round(time.Millisecond))
 }
 
 func (w *shimDiscoveryWait) prepCeilingError(start time.Time, tracker *shimPrepTracker, prepElapsed time.Duration) error {
@@ -370,16 +370,16 @@ func (w *shimDiscoveryWait) prepCeilingError(start time.Time, tracker *shimPrepT
 		"phase", phase,
 		"prepElapsed", prepElapsed.Round(time.Millisecond).String(),
 		"bytesObserved", tracker.lastBytesObserved,
-		"elapsed", time.Since(start).Round(time.Millisecond).String())
+		"elapsed", w.since(start).Round(time.Millisecond).String())
 	return fmt.Errorf("waiting for discovery record: %w: %w (phase=%s, prep elapsed %s, bytes=%d, total elapsed %s)",
 		errShimDiscoveryAbandonedLiveProcess, errShimWorkspacePrepCeilingExceeded,
 		phase, prepElapsed.Round(time.Millisecond), tracker.lastBytesObserved,
-		time.Since(start).Round(time.Millisecond))
+		w.since(start).Round(time.Millisecond))
 }
 
 func (w *shimDiscoveryWait) postPrepTimeoutError(start time.Time, tracker *shimPrepTracker, lastErr error) error {
-	postPrepElapsed := time.Since(tracker.completedObservedAt).Round(time.Millisecond)
+	postPrepElapsed := w.since(tracker.completedObservedAt).Round(time.Millisecond)
 	return fmt.Errorf("waiting for discovery record: %w: %w (%s after workspace preparation completed, total elapsed %s, last read: %v)",
 		errShimDiscoveryAbandonedLiveProcess, errShimPostPrepDiscoveryTimeout,
-		postPrepElapsed, time.Since(start).Round(time.Millisecond), lastErr)
+		postPrepElapsed, w.since(start).Round(time.Millisecond), lastErr)
 }

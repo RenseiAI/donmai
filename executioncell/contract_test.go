@@ -245,11 +245,18 @@ func TestClosedDecoderTypedFailures(t *testing.T) {
 	})
 	requireContractError(t, err, ErrorInvalidReference)
 
-	_, err = DecodeDispatchIntent(mutate(func(value map[string]any) {
-		auth := value["authBinding"].(map[string]any)
-		auth["id"] = "sk-FAKEFAKEFAKE"
-	}), nil)
-	requireContractError(t, err, ErrorSecretMaterialForbidden)
+	for _, token := range []string{
+		"sk-FAKEFAKEFAKE",
+		"gh" + "p_Fake0Fake1Fake2Fake3Fake4Fake5Fake6F",
+		"github" + "_pat_Fake0Fake1Fake2Fake3_Fake4",
+		"AK" + "IAFAKEFAKEFAKE2345",
+	} {
+		_, err = DecodeDispatchIntent(mutate(func(value map[string]any) {
+			auth := value["authBinding"].(map[string]any)
+			auth["id"] = token
+		}), nil)
+		requireContractError(t, err, ErrorSecretMaterialForbidden)
+	}
 }
 
 func TestAdmissionFallbackRequiresOneCompleteNamedAlternative(t *testing.T) {

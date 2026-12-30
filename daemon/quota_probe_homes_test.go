@@ -29,7 +29,7 @@ func writeClaudeMarkerCLI(t *testing.T, usageLog string) string {
 		"m=$(cat \"$CLAUDE_CONFIG_DIR/marker\" 2>/dev/null)\n" +
 		"case \" $* \" in *\" auth status --json \"*)\n" +
 		"  if [ -z \"$m\" ]; then printf '{\"loggedIn\":false,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\"}\\n'; exit 0; fi\n" +
-		"  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"m\":\"%s\"}\\n' \"$m\"; exit 0;;\n" +
+		"  printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org\",\"email\":\"%s@example.test\"}\\n' \"$m\"; exit 0;;\n" +
 		"esac\n" +
 		"echo \"usage $m\" >> \"" + usageLog + "\"\n" +
 		"case \"$m\" in *slow*) sleep 3;; esac\n" +
@@ -463,7 +463,10 @@ func TestScanObservations_CodexSlowExtraKeepsDefaultReadyAndOrdersWrites(t *test
 	t.Setenv("CODEX_HOME", def)
 	d := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessCodex: bin}})
 	d.config = &Config{QuotaProbeHomes: map[string][]string{agent.UsageHarnessCodex: {a}}}
-	d.observationScan.timeout = 2 * time.Second
+	// The scan always spends this whole limit, on the extra that hangs for
+	// thirty seconds. The default login's real child process has to fit inside
+	// it on a busy machine too.
+	d.observationScan.timeout = 8 * time.Second
 	result, err := d.ScanObservations(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("scan: %v", err)

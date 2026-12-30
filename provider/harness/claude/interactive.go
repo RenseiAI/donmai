@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -50,11 +49,15 @@ func (p *Provider) spawnInteractive(ctx context.Context, spec agent.Spec) (agent
 	// there is no flag that skips it — pre-seeding the record is the only
 	// unattended path. Seed exactly the platform-authorized boundary
 	// (the session cwd plus its declared mutable paths, resolved) before
-	// the child starts. Best-effort: a seed that cannot be written still
-	// spawns, and the modal — not a spawn failure — says so. The seed record
-	// is kept so the session-end cleanup removes exactly these entries and
+	// the child starts. A seed that cannot be written fails the spawn only
+	// when nobody can answer the modal. The seed record is
+	// kept so the session-end cleanup removes exactly these entries and
 	// leaves pre-existing trust untouched (see removeSeededTrust).
-	seed := seedWorkspaceTrust(spec)
+	seed, err := seedWorkspaceTrust(ctx, spec)
+	if err != nil {
+		_ = clijsonl.RemoveMCPConfig(mcpPath)
+		return nil, fmt.Errorf("%w: %w", agent.ErrSpawnFailed, err)
+	}
 
 	// The Stop-hook notice channel is BEST EFFORT at spawn time and load-
 	// bearing at delivery time. A drop directory that cannot be created is a
@@ -575,7 +578,7 @@ func interactiveArgsWith(spec agent.Spec, mcpConfigPath, settingsJSON string) []
 		argv = append(argv, "--append-system-prompt", spec.SystemPromptAppend)
 	}
 
-	// Tool policy: mirrors buildArgs' identical block (cli_args.go) so a
+	// Tool policy: the one rendering buildArgs uses (toolLimitArgs) so a
 	// stamped allow/deny list reaches the interactive REPL the same way it
 	// reaches a headless run of the same Spec. The REPL honors --allowedTools
 	// / --disallowedTools exactly as the headless CLI does (same permission
@@ -584,31 +587,11 @@ func interactiveArgsWith(spec agent.Spec, mcpConfigPath, settingsJSON string) []
 	// including the MCPToolNames merge into --allowedTools: the interactive
 	// profile declares the same MCP tool-policy delivery as headless, and a
 	// name filter stamped for one lane must reach the other.
-	allowed := make([]string, 0)
-	allowed = append(allowed, spec.AllowedTools...)
-	allowed = append(allowed, spec.MCPToolNames...)
-	allowed = dedupAndSort(allowed)
-	if len(allowed) > 0 {
-		argv = append(argv, "--allowedTools", strings.Join(allowed, ","))
-	}
-
-	// Disallowed tools always include the Linear MCP block list when
-	// the session is autonomous (matches the legacy provider and buildArgs).
-	disallowed := append([]string(nil), spec.DisallowedTools...)
-	if spec.Autonomous {
-		disallowed = append(disallowed, linearMCPDisallowList...)
-	}
-	disallowed = dedupAndSort(disallowed)
-	if len(disallowed) > 0 {
-		argv = append(argv, "--disallowedTools", strings.Join(disallowed, ","))
-	}
-
-	// Claude's interactive REPL accepts the same exact per-session MCP file as
-	// headless mode. Strict mode prevents ambient user MCP config from silently
+	//
+	// The REPL also accepts the same exact per-session MCP file as headless
+	// mode, and strict mode prevents ambient user MCP config from silently
 	// widening the session tool surface.
-	if mcpConfigPath != "" {
-		argv = append(argv, "--mcp-config", mcpConfigPath, "--strict-mcp-config")
-	}
+	argv = append(argv, toolLimitArgs(spec, mcpConfigPath)...)
 
 	// End option parsing before the positional seed: the REPL takes the
 	// seed positionally, so without this a seed starting with `-` parses

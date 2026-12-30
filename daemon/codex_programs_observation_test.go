@@ -172,10 +172,8 @@ func TestScanObservations_CodexAccessProgramsRescanClears(t *testing.T) {
 		}
 		checkHealthy(t, rep, extraSlot, defSlot)
 	}
-	d.quota.mu.Lock()
-	d.quota.codexAt = time.Now().Add(-6 * time.Minute)
-	d.quota.mu.Unlock()
-	newQuotaPoller(d.quota, d.quotaProbes()).probeDue(context.Background())
+	rewindLoginChecks(d.quota, 6*time.Minute)
+	probeAllDue(context.Background(), d)
 	if got := accessBySlot(t, mustObservationsNow(t, d)); len(got[extraSlot]) != 0 {
 		t.Fatalf("background poll extra = %v, want []", got[extraSlot])
 	}

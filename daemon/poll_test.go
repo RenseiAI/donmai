@@ -148,6 +148,7 @@ func TestPollServiceStopContextBoundsBlockedCallbackAndLaterCallJoins(t *testing
 }
 
 func TestPollService_EmptyWorkNoDispatch(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(PollResponse{Work: []PollWorkItem{}})
 	}))

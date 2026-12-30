@@ -217,6 +217,9 @@ func (d *Daemon) liveTrustLedgerSessions() func(session string) bool {
 			}
 			live["session:"+id.SessionID] = struct{}{}
 		}
+		for id := range d.shims.pendingHolds {
+			live["session:"+id.SessionID] = struct{}{}
+		}
 		d.shims.mu.RUnlock()
 	}
 	return func(session string) bool {

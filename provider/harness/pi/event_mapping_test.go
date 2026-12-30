@@ -294,8 +294,8 @@ func TestMapEvent_MessageEndProviderError_Upstream(t *testing.T) {
 	if sys.Upstream.ProviderMessage != "Rate limited: quota exhausted" {
 		t.Errorf("Upstream.ProviderMessage = %q", sys.Upstream.ProviderMessage)
 	}
-	if sys.Upstream.ResetAt != "1777673400" {
-		t.Errorf("Upstream.ResetAt = %q, want 1777673400", sys.Upstream.ResetAt)
+	if sys.Upstream.ResetAt != "2026-05-01T22:10:00Z" {
+		t.Errorf("Upstream.ResetAt = %q, want 2026-05-01T22:10:00Z", sys.Upstream.ResetAt)
 	}
 }
 

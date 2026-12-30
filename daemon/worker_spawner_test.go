@@ -1395,6 +1395,7 @@ func TestSpawner_DrainContextReturnsNilWhenDeadlineRacesFinalRelease(t *testing.
 }
 
 func TestSpawner_StopSession_ReleasesSlotOnlyAfterTerminalReap(t *testing.T) {
+	t.Parallel()
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 1,
@@ -1479,6 +1480,7 @@ func TestSpawner_StopSession_UnknownSessionReturnsFalse(t *testing.T) {
 // TestSpawner_StopSession_LeavesSiblingsRunning is the head-of-line-blocking
 // isolation guarantee: killing one session must not touch the others.
 func TestSpawner_StopSession_LeavesSiblingsRunning(t *testing.T) {
+	t.Parallel()
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 3,
@@ -1532,6 +1534,7 @@ func TestSpawner_PauseResume(t *testing.T) {
 // in ActiveWorkareas() with the spawned spec's repository/ref/sessionID
 // and the resolved ProjectID from the allowlist.
 func TestSpawner_ActiveWorkareas_ProjectsLiveSessions(t *testing.T) {
+	t.Parallel()
 	const acceptedAt = "2026-05-07T12:34:56Z"
 	parsedAccepted, err := time.Parse(time.RFC3339, acceptedAt)
 	if err != nil {
@@ -1614,6 +1617,7 @@ func TestSpawner_ActiveWorkareas_EmptyWhenIdle(t *testing.T) {
 // guarantee — multiple in-flight sessions must come back ordered by
 // SessionID so test assertions remain stable across runs.
 func TestSpawner_ActiveWorkareas_DeterministicOrdering(t *testing.T) {
+	t.Parallel()
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "p", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 4,
@@ -2863,6 +2867,7 @@ func TestSpawner_AddProjects_Concurrency(_ *testing.T) {
 // PTY "interactive" and legacy "interview" modes count toward
 // activeInteractive; headless and unknown modes remain excluded.
 func TestSpawner_ActiveInteractiveCount(t *testing.T) {
+	t.Parallel()
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 6,
