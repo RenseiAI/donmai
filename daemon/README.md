@@ -18,6 +18,15 @@ The daemon is a single-machine, multi-project supervisor that:
    the `af` CLI and for the spawned worker children themselves.
 5. Optionally self-updates by drain → fetch → verify → swap → restart.
 
+## Code-survival scans
+
+The daemon runs one scan at a time. Each claim expires locally 50 minutes
+after receipt, including queue time. Set `DONMAI_CODE_SURVIVAL_RUN_TIMEOUT`
+in the daemon environment to limit execution after a scan gets the slot.
+The default of `15m` leaves room for three serial scans. A longer timeout
+can leave queued claims without time to start. Invalid durations, values
+above `50m` and nonpositive values trigger a warning and use the default.
+
 ## Spawn flow (F.2.8)
 
 ```

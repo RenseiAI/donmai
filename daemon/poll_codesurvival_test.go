@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,6 +96,7 @@ func TestScanPollSerializesAcrossPolls(t *testing.T) {
 }
 
 func TestScanPollDeadlineIncludesQueue(t *testing.T) {
+	t.Setenv("DONMAI_CODE_SURVIVAL_RUN_TIMEOUT", "50m")
 	synctest.Test(t, func(t *testing.T) {
 		opts := scanPollOptions("{" + survivalBatchJSON + "}")
 		warnings := make(chan string, 4)
@@ -215,5 +217,78 @@ func TestScanSlotPastDeadline(t *testing.T) {
 	p.scanWG.Wait()
 	if !strings.Contains(warning, "late") || !strings.Contains(warning, context.DeadlineExceeded.Error()) {
 		t.Error("missing deadline warning")
+	}
+}
+
+func TestScanPollRunBudget(t *testing.T) {
+	for setting, want := range map[string]time.Duration{"": 15 * time.Minute, "4m": 4 * time.Minute, "invalid": 15 * time.Minute, "0s": 15 * time.Minute, "1h": 15 * time.Minute} {
+		t.Run("timeout="+setting, func(t *testing.T) {
+			t.Setenv("DONMAI_CODE_SURVIVAL_RUN_TIMEOUT", setting)
+			synctest.Test(t, func(t *testing.T) {
+				opts := scanPollOptions("{" + survivalBatchJSON + "}")
+				started := 0
+				opts.OnCodeSurvival = func(ctx context.Context, _ worker.BatchWorkItem) error {
+					started++
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				p := NewPollService(opts)
+				start := time.Now()
+				p.pollOnce(t.Context())
+				p.scanWG.Wait()
+				if elapsed := time.Since(start); started != 2 || elapsed != 2*want {
+					t.Errorf("started=%d elapsed=%v", started, elapsed)
+				}
+			})
+		})
+	}
+}
+
+func TestScanPollStopDuringHTTP(t *testing.T) {
+	for _, stage := range []string{"clone", "post"} {
+		t.Run(stage, func(t *testing.T) {
+			entered, release, disconnected := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				close(entered)
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					close(disconnected)
+				}
+			}))
+			defer srv.Close()
+			defer close(release)
+			clone := ""
+			if stage == "clone" {
+				clone = srv.URL
+			}
+			claims := base64.RawURLEncoding.EncodeToString([]byte(`{"org_id":"o"}`))
+			opts := scanPollOptions(`{"batchWork":[{"batchJobId":"job","batchKind":"code-survival-scan","contractVersion":1,"orgId":"o","resultAuth":"test.` + claims + `.test","gitCredential":{"cloneUrl":"` + clone + `"},"resultEndpoint":"` + srv.URL + `"}]}`)
+			var logs strings.Builder
+			opts.LogWarn = func(format string, args ...any) { fmt.Fprintf(&logs, format, args...) }
+			p := NewPollService(opts)
+			p.Start()
+			t.Cleanup(p.Stop)
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("request never started")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			if err := p.StopContext(ctx); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-disconnected:
+			case <-ctx.Done():
+				t.Fatal("request survived shutdown")
+			}
+			line := logs.String()
+			if strings.Count(line, "job") != 1 || !strings.Contains(line, "context canceled") || (stage == "post" && !strings.Contains(line, "repo_gone")) {
+				t.Error(line)
+			}
+		})
 	}
 }

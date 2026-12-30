@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -663,8 +664,9 @@ type PollService struct {
 	kgWG  sync.WaitGroup
 	kgSem chan struct{}
 
-	scanWG  sync.WaitGroup
-	scanSem chan struct{}
+	scanRunTimeout time.Duration
+	scanWG         sync.WaitGroup
+	scanSem        chan struct{}
 }
 
 // NewPollService constructs a PollService from opts. OnWork must be non-nil.
@@ -696,12 +698,22 @@ func NewPollService(opts PollOptions) *PollService {
 	if opts.OnCodeSurvival == nil {
 		opts.OnCodeSurvival = daemonScanLane(opts.WorkerVersion).Handler
 	}
+	// Leave time for three serial runs within the shared receipt deadline.
+	runTimeout := 15 * time.Minute
+	if raw := os.Getenv("DONMAI_CODE_SURVIVAL_RUN_TIMEOUT"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 && d <= codeSurvivalTimeout {
+			runTimeout = d
+		} else {
+			opts.LogWarn("daemon poll: invalid DONMAI_CODE_SURVIVAL_RUN_TIMEOUT, using %s", runTimeout)
+		}
+	}
 	return &PollService{
-		scanSem:  make(chan struct{}, 1),
-		opts:     opts,
-		workerID: opts.WorkerID,
-		jwt:      opts.RuntimeJWT,
-		kgSem:    make(chan struct{}, maxConcurrentKgExtract),
+		scanRunTimeout: runTimeout,
+		scanSem:        make(chan struct{}, 1),
+		opts:           opts,
+		workerID:       opts.WorkerID,
+		jwt:            opts.RuntimeJWT,
+		kgSem:          make(chan struct{}, maxConcurrentKgExtract),
 	}
 }
 
@@ -1061,10 +1073,9 @@ func (p *PollService) dispatchCodeSurvival(parent context.Context, item worker.B
 			err = context.DeadlineExceeded
 		}
 		if err == nil {
-			err = p.opts.OnCodeSurvival(ctx, item)
-			if err != nil && ctx.Err() != nil {
-				err = ctx.Err()
-			}
+			run, stop := context.WithTimeout(ctx, p.scanRunTimeout)
+			defer stop()
+			err = p.opts.OnCodeSurvival(run, item)
 		}
 		if err != nil {
 			p.opts.LogWarn("daemon poll: code-survival scan %q incomplete: %q", item.BatchJobID, err)

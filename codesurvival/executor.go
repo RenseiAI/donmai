@@ -189,8 +189,11 @@ func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) error {
 		return err
 	}
 	if err := e.postResult(ctx, log, item, res); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if cause := ctx.Err(); cause != nil {
+			if e.returnErrors && res.SkipReason != nil {
+				return fmt.Errorf("codesurvival: result POST interrupted (scan skipped: %s): %w", *res.SkipReason, cause)
+			}
+			return cause
 		}
 		// Transport errors can include the result address.
 		if e.returnErrors {
