@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"strconv"
@@ -60,6 +61,19 @@ func harnessNameOf(provider agent.Provider) string {
 	return ""
 }
 
+// conversationEnv mirrors the credential overrides stripped by Claude's
+// applyAuthMode before launch. Keep the config directory and any explicit
+// Claude OAuth token, which the child still receives.
+func conversationEnv(harness string, spec agent.Spec) map[string]string {
+	if harness != conversation.HarnessClaude || (spec.AuthMode != agent.AuthHostSession && spec.AuthMode != agent.AuthLocal) {
+		return spec.Env
+	}
+	env := maps.Clone(spec.Env)
+	delete(env, "ANTHROPIC_API_KEY")
+	delete(env, "ANTHROPIC_AUTH_TOKEN")
+	return env
+}
+
 // resumeNatively continues the predecessor's harness conversation from the
 // staged copy the host prepared. It refuses before any harness starts when
 // the provider cannot resume, is a different harness, or runs with a
@@ -74,7 +88,7 @@ func (r *Runner) resumeNatively(ctx context.Context, provider agent.Provider, sp
 	}
 	if nr.ExpectedCredentialFingerprint != "" {
 		getenv, home := r.loginSource()
-		got := conversation.CredentialFor(nr.Harness, spec.Env, getenv, home)
+		got := conversation.CredentialFor(nr.Harness, conversationEnv(nr.Harness, spec), getenv, home)
 		want := conversation.Credential{Kind: nr.ExpectedCredentialKind, Fingerprint: nr.ExpectedCredentialFingerprint}
 		if !got.Known() {
 			return nil, fmt.Errorf("%w (%s): the session's account or key cannot be identified", ErrNativeResumeRefused, conversation.ReasonCredentialUnverified)
@@ -138,7 +152,7 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 		// The account the session itself ran with: its own state login
 		// file (a private codex home's auth.json), else the host login.
 		getenv, home := r.loginSource()
-		c.Credential = conversation.SessionCredential(c, spec.Env, getenv, home)
+		c.Credential = conversation.SessionCredential(c, conversationEnv(harness, spec), getenv, home)
 		if nr := qw.NativeResume; nr != nil {
 			c.ResumedFrom, c.ResumeReasons = resumeOutcome(*nr, id, resumeErr)
 			if resumeErr == nil && len(c.ResumeReasons) > 0 {

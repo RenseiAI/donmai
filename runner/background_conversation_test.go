@@ -2,10 +2,13 @@ package runner
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -197,6 +200,71 @@ func TestConversationReportBackoff(t *testing.T) {
 					t.Fatalf("calls=%d elapsed=%s logs=%s", calls, time.Since(start), buf.String())
 				}
 			})
+		})
+	}
+}
+
+func TestShadowClaudeCapture(t *testing.T) {
+	for _, mode := range []agent.AuthMode{agent.AuthHostSession, agent.AuthLocal} {
+		t.Run(string(mode), func(t *testing.T) {
+			inner, err := stub.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			home := t.TempDir()
+			login := filepath.Join(home, ".claude.json")
+			writeLogin := func(account string) {
+				t.Helper()
+				if err := os.WriteFile(login, []byte(`{"oauthAccount":{"accountUuid":"`+account+`"}}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeLogin("first")
+			p := backgroundProvider{inner, agent.HarnessClaudeCode, agent.ConversationState{Kind: conversation.StateKindClaudeConfig, Path: home}}
+			provider := agent.DecorateProvider(p, func(agent.Spec) []agent.ExtensionDelivery { return nil })
+			var captured conversation.Capture
+			r := &Runner{logger: slog.Default(), loginLookup: codexLoginAt(home), conversationReporter: func(_ context.Context, _ string, c conversation.Capture) { captured = c }}
+			spec := agent.Spec{AuthMode: mode, Env: map[string]string{"CLAUDE_CONFIG_DIR": home, "ANTHROPIC_API_KEY": t.Name(), "ANTHROPIC_AUTH_TOKEN": t.Name()}}
+			qw := QueuedWork{}
+			qw.SessionID = "original"
+			spawn := func() error {
+				h, err := r.spawnWithRetry(t.Context(), provider, spec, qw)
+				if err != nil {
+					return err
+				}
+				for event := range h.Events() {
+					if _, failed := event.(agent.ErrorEvent); failed {
+						t.Error("unexpected provider error during Claude conversation")
+					}
+				}
+				return nil
+			}
+			if err := spawn(); err != nil {
+				t.Fatal(err)
+			}
+			want := conversation.LoginFileCredential(conversation.HarnessClaude, login)
+			if !want.Known() || captured.Credential != want {
+				t.Fatalf("captured=%s want=host-login", captured.Credential.Kind)
+			}
+			qw.SessionID = "successor"
+			qw.NativeResume = &agent.NativeResume{Strict: true, Harness: captured.Harness, ConversationID: captured.ConversationID, ExpectedCredentialKind: want.Kind, ExpectedCredentialFingerprint: want.Fingerprint}
+			if err := spawn(); err != nil {
+				t.Fatal(err)
+			}
+			spec.Env = map[string]string{"CLAUDE_CONFIG_DIR": home}
+			if err := spawn(); err != nil {
+				t.Fatal(err)
+			}
+			writeLogin("second")
+			if err := spawn(); err == nil || !strings.Contains(err.Error(), conversation.ReasonCredentialMismatch) {
+				t.Fatalf("changed account should be refused, got %v", err)
+			}
+			if err := os.Remove(login); err != nil {
+				t.Fatal(err)
+			}
+			if err := spawn(); err == nil || !strings.Contains(err.Error(), conversation.ReasonCredentialUnverified) {
+				t.Fatalf("unknown account should be refused, got %v", err)
+			}
 		})
 	}
 }
