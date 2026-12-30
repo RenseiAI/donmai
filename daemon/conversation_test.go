@@ -1009,11 +1009,16 @@ func TestHandlePollWorkItemReleasesAClaimPinnedElsewhere(t *testing.T) {
 }
 
 func TestBackgroundConversationMissingAtExit(t *testing.T) {
-	d := newConversationDaemon(t)
-	logs, restore := captureSlog(t)
-	defer restore()
-	d.onSessionEndedConversation(SessionEvent{Kind: SessionEventEnded, Spec: SessionSpec{SessionID: "background", Harness: conversation.HarnessCodex}})
-	if s := string(logs.snapshot()); !strings.Contains(s, "WARN") || !strings.Contains(s, "no conversation capture received") {
-		t.Fatal("missing warning for session ending without a capture")
+	for _, harness := range []string{conversation.HarnessCodex, conversation.HarnessClaude, "claude"} {
+		t.Run(harness, func(t *testing.T) {
+			spec := PollItemToSessionSpec(PollWorkItem{SessionID: "background", Harness: harness}, nil)
+			d := newConversationDaemon(t)
+			logs, restore := captureSlog(t)
+			defer restore()
+			d.onSessionEndedConversation(SessionEvent{Kind: SessionEventEnded, Spec: spec})
+			if s := string(logs.snapshot()); !strings.Contains(s, "WARN") || !strings.Contains(s, "no conversation capture received") {
+				t.Fatal("missing warning for session ending without a capture")
+			}
+		})
 	}
 }

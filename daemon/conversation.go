@@ -114,7 +114,8 @@ func (d *Daemon) onSessionEndedConversation(ev SessionEvent) {
 		status, reason = conversation.EndStatusFailed, ev.ExitErr.Error()
 	}
 	missing := d.finalizeConversation(ev.Spec.SessionID, status, reason)
-	if missing && (ev.Spec.Harness == conversation.HarnessCodex || ev.Spec.Harness == conversation.HarnessClaude) {
+	harness := conversation.NormalizeHarness(ev.Spec.Harness)
+	if missing && (harness == conversation.HarnessCodex || harness == conversation.HarnessClaude) {
 		slog.Warn("daemon: session ended without a conversation record", "reason", "no conversation capture received")
 	}
 }
