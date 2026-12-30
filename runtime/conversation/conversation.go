@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"strings"
 	"time"
@@ -76,6 +77,22 @@ func (c Credential) Known() bool { return c.Kind != "" && c.Fingerprint != "" }
 var apiKeyEnv = map[string][]string{
 	HarnessCodex:  {"CODEX_API_KEY", "OPENAI_API_KEY"},
 	HarnessClaude: {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"},
+}
+
+// CredentialEnv returns the session environment for credential lookup.
+// Claude's applyAuthMode strips Anthropic overrides for host logins but
+// preserves CLAUDE_CONFIG_DIR and CLAUDE_CODE_OAUTH_TOKEN. Codex passes
+// session keys through even when it links the host login into its home.
+// Only explicit host-login modes justify ignoring a declared credential.
+// Treat the result as read-only since it may be the original map.
+func CredentialEnv(harness, authMode string, env map[string]string) map[string]string {
+	if harness != HarnessClaude || (authMode != "host-session" && authMode != "local") {
+		return env
+	}
+	filtered := maps.Clone(env)
+	delete(filtered, "ANTHROPIC_API_KEY")
+	delete(filtered, "ANTHROPIC_AUTH_TOKEN")
+	return filtered
 }
 
 // CredentialFor derives the credential identity of a session of harness

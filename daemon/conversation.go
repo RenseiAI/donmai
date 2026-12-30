@@ -638,6 +638,7 @@ type resumeInput struct {
 	// credential is the caller's statement; nil compares this host's
 	// current credential for the harness, under env.
 	credential *conversation.Credential
+	authMode   string
 	env        map[string]string
 	adopt      *AdoptCodexState
 	orgID      string
@@ -770,6 +771,7 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 		conversationID:     dir.ConversationID,
 		cwd:                dir.Cwd,
 		candidateBinding:   dir.CandidateBinding,
+		authMode:           spec.AuthMode,
 		env:                spec.Env,
 		adopt:              dir.Adopt,
 		orgID:              orgID,
@@ -1033,10 +1035,11 @@ func verifyReadableDirInRoot(trustedRoot, rel string) (string, error) {
 }
 
 // hostCredential is the credential identity a successor launched here
-// with env runs as: an API key in env, else the account of this host's
+// with env runs as: a key that reaches the child, else the account of this host's
 // login for harness. A test seam replaces it so tests never read the
 // host's own login files.
-func (d *Daemon) hostCredential(harness string, env map[string]string) conversation.Credential {
+func (d *Daemon) hostCredential(harness, authMode string, env map[string]string) conversation.Credential {
+	env = conversation.CredentialEnv(harness, authMode, env)
 	if d.opts.conversationHostCredential != nil {
 		return d.opts.conversationHostCredential(harness, env)
 	}
@@ -1182,7 +1185,7 @@ func (d *Daemon) recordLaunchReceipt(spec SessionSpec, detail *SessionDetail, ha
 		SessionID:      spec.SessionID,
 		OrganizationID: orgID,
 		Harness:        harness,
-		Credential:     d.hostCredential(harness, spec.Env),
+		Credential:     d.hostCredential(harness, spec.AuthMode, spec.Env),
 		Cwd:            cwd,
 		Branch:         branch,
 		Locator:        locator,

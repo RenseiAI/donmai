@@ -180,7 +180,7 @@ func TestDaemonLaunchPersistsIdentityReceipt(t *testing.T) {
 			if receipt.Branch != tc.wantBranch {
 				t.Errorf("Branch = %q, want %q", receipt.Branch, tc.wantBranch)
 			}
-			wantCred := d.hostCredential(tc.wantHarness, tc.spec.Env)
+			wantCred := d.hostCredential(tc.wantHarness, tc.spec.AuthMode, tc.spec.Env)
 			if receipt.Credential != wantCred || receipt.Credential.Kind != tc.wantCredKind {
 				t.Errorf("Credential = %+v, want %+v (kind %q)", receipt.Credential, wantCred, tc.wantCredKind)
 			}
