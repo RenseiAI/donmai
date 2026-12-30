@@ -162,3 +162,41 @@ func TestConversationReportTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestConversationReportBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name, attempts, delay string
+		latency, elapsed      time.Duration
+		calls                 int
+		warning               string
+	}{
+		{"deadline", "", "", 4930 * time.Millisecond, 5 * time.Second, 1, "status=503"},
+		{"recovery", "", "", 0, 600 * time.Millisecond, 4, ""},
+		{"configured", "2", "250", 0, 250 * time.Millisecond, 2, "status=503"},
+		{"invalid", "999", "-1", 0, 600 * time.Millisecond, 4, "invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DONMAI_CONVERSATION_REPORT_ATTEMPTS", tc.attempts)
+			t.Setenv("DONMAI_CONVERSATION_REPORT_BACKOFF_MS", tc.delay)
+			synctest.Test(t, func(t *testing.T) {
+				var buf bytes.Buffer
+				start := time.Now()
+				calls := 0
+				client := &http.Client{Transport: deliveryTransport(func(*http.Request) (*http.Response, error) {
+					calls++
+					time.Sleep(tc.latency)
+					status := http.StatusServiceUnavailable
+					if time.Since(start) >= 500*time.Millisecond && tc.latency == 0 {
+						status = http.StatusOK
+					}
+					return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+				})}
+				report := NewDaemonConversationReporter(client, "http://example.invalid", "", slog.New(slog.NewTextHandler(&buf, nil)))
+				report(t.Context(), "background", conversation.Capture{})
+				if calls != tc.calls || time.Since(start) != tc.elapsed || !strings.Contains(buf.String(), tc.warning) || (tc.warning == "" && buf.Len() != 0) {
+					t.Fatalf("calls=%d elapsed=%s logs=%s", calls, time.Since(start), buf.String())
+				}
+			})
+		})
+	}
+}

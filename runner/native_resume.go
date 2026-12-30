@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -281,9 +282,25 @@ func (r *Runner) finishConversationCapture(sessionID string) {
 // conversationReportTimeout bounds all attempts to report a capture to the daemon.
 const conversationReportTimeout = 5 * time.Second
 
+func reportSetting(logger *slog.Logger, key string, fallback, maximum int) int {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > maximum {
+		logger.Warn("invalid conversation report setting", "key", key, "default", fallback)
+		return fallback
+	}
+	return n
+}
+
 // NewDaemonConversationReporter posts captures to the admitting daemon's
 // POST /api/daemon/sessions/<id>/conversation with the session's own
 // credential. An empty daemonURL returns nil (no reporting).
+// At launch DONMAI_CONVERSATION_REPORT_ATTEMPTS sets total attempts (1–10,
+// default 4). DONMAI_CONVERSATION_REPORT_BACKOFF_MS sets the linear delay
+// increment (1–5000 ms, default 100). All attempts share five seconds.
 func NewDaemonConversationReporter(client *http.Client, daemonURL, token string, logger *slog.Logger) ConversationReporter {
 	daemonURL = strings.TrimRight(daemonURL, "/")
 	if daemonURL == "" {
@@ -295,6 +312,8 @@ func NewDaemonConversationReporter(client *http.Client, daemonURL, token string,
 	if logger == nil {
 		logger = slog.Default()
 	}
+	attempts := reportSetting(logger, "DONMAI_CONVERSATION_REPORT_ATTEMPTS", 4, 10)
+	backoff := time.Duration(reportSetting(logger, "DONMAI_CONVERSATION_REPORT_BACKOFF_MS", 100, 5000)) * time.Millisecond
 	return func(ctx context.Context, sessionID string, capture conversation.Capture) {
 		body, err := json.Marshal(capture)
 		if err != nil {
@@ -309,7 +328,7 @@ func NewDaemonConversationReporter(client *http.Client, daemonURL, token string,
 		// its account) even if the first write succeeded but its reply was lost.
 		budget, cancel := context.WithTimeout(context.WithoutCancel(ctx), conversationReportTimeout)
 		defer cancel()
-		const attempts = 3
+
 		url := daemonURL + "/api/daemon/sessions/" + sessionID + "/conversation"
 		for attempt := 1; attempt <= attempts; attempt++ {
 			status, reason := postConversation(budget, client, url, token, body)
@@ -322,9 +341,9 @@ func NewDaemonConversationReporter(client *http.Client, daemonURL, token string,
 			}
 			select {
 			case <-budget.Done():
-				logger.Warn("conversation capture failed", "reason", "report deadline exceeded", "attempts", attempt)
+				logger.Warn("conversation capture failed", "reason", "report deadline exceeded", "last_failure", reason, "status", status, "attempts", attempt)
 				return
-			case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
+			case <-time.After(time.Duration(attempt) * backoff):
 			}
 		}
 	}
