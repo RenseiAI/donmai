@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/codesurvival"
 	"github.com/RenseiAI/donmai/kgextract"
 )
 
@@ -21,7 +23,7 @@ import (
 func TestEffectiveRegistrationCapabilities(t *testing.T) {
 	t.Parallel()
 
-	lanes := []string{kgextract.WorkTypeKGExtraction, receiptPreflightNackReasonCapability}
+	lanes := []string{kgextract.WorkTypeKGExtraction, codesurvival.WorkTypeCodeSurvivalScan, receiptPreflightNackReasonCapability}
 	cases := []struct {
 		name     string
 		embedder []string
@@ -40,7 +42,7 @@ func TestEffectiveRegistrationCapabilities(t *testing.T) {
 		{
 			name:     "embedder_that_already_advertises_the_lane_is_not_duplicated",
 			embedder: []string{"local", kgextract.WorkTypeKGExtraction},
-			want:     []string{"local", kgextract.WorkTypeKGExtraction, receiptPreflightNackReasonCapability},
+			want:     []string{"local", kgextract.WorkTypeKGExtraction, codesurvival.WorkTypeCodeSurvivalScan, receiptPreflightNackReasonCapability},
 		},
 		{
 			name:     "explicit_empty_list_is_an_opinion_and_only_gains_the_lanes",
@@ -51,7 +53,7 @@ func TestEffectiveRegistrationCapabilities(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := effectiveRegistrationCapabilities(tc.embedder)
+			got := effectiveRegistrationCapabilities(tc.embedder, daemonScanLane("test"))
 			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
 				t.Fatalf("effectiveRegistrationCapabilities(%v) = %v, want %v", tc.embedder, got, tc.want)
 			}
@@ -206,7 +208,8 @@ func TestEffectiveRegistrationCapabilities_AdvertisesOnlyExecutedLanes(t *testin
 
 	executed := map[string]bool{
 		// Wired unconditionally in NewPollService.
-		kgextract.WorkTypeKGExtraction: true,
+		kgextract.WorkTypeKGExtraction:        true,
+		codesurvival.WorkTypeCodeSurvivalScan: true,
 		// handlePollWorkItem always runs the NACK producer after every local
 		// accept-work rejection, and receiptPreflightNackReasonForError only
 		// emits the closed reason for the canonical typed denial.
@@ -217,7 +220,7 @@ func TestEffectiveRegistrationCapabilities_AdvertisesOnlyExecutedLanes(t *testin
 		substrate[c] = true
 	}
 
-	for _, tag := range effectiveRegistrationCapabilities(nil) {
+	for _, tag := range effectiveRegistrationCapabilities(nil, daemonScanLane("test")) {
 		if substrate[tag] || executed[tag] {
 			continue
 		}
@@ -234,5 +237,21 @@ func TestEffectiveRegistrationCapabilities_AdvertisesOnlyExecutedLanes(t *testin
 		if !executed[tag] {
 			t.Errorf("producer capability %q has no daemon implementation recorded in this test", tag)
 		}
+	}
+}
+
+func TestScanRegistrationRequiresHandler(t *testing.T) {
+	lane := daemonScanLane("test")
+	if lane.Handler == nil || lane.Capability != "code-survival-scan" {
+		t.Fatal("incomplete scan lane")
+	}
+	embedder := []string{lane.Capability}
+	caps := effectiveRegistrationCapabilities(embedder, lane)
+	if strings.Count(strings.Join(caps, ","), lane.Capability) != 1 {
+		t.Errorf("expected one scan capability, got %v", caps)
+	}
+	lane.Handler = nil
+	if slices.Contains(effectiveRegistrationCapabilities(embedder, lane), lane.Capability) {
+		t.Error("advertised scans without a handler")
 	}
 }

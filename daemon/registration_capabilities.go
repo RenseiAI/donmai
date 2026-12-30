@@ -1,7 +1,10 @@
 package daemon
 
 import (
+	"slices"
+
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/codesurvival"
 	"github.com/RenseiAI/donmai/kgextract"
 	"github.com/RenseiAI/donmai/worker"
 )
@@ -52,12 +55,19 @@ var producerCapabilities = []string{receiptPreflightNackReasonCapability}
 // the coordinator always has a matching implementation behind it on this host.
 // The sandbox tag is not decided here: Register reconciles it with the
 // execution-security attestation on every registration path.
-func effectiveRegistrationCapabilities(embedder []string) []string {
+func effectiveRegistrationCapabilities(embedder []string, scan codesurvival.Lane) []string {
 	base := embedder
 	if base == nil {
 		base = baseSubstrateCapabilities
 	}
-	return worker.MergeCapabilities(base, append(laneCapabilities, producerCapabilities...)...)
+	caps := worker.MergeCapabilities(base, laneCapabilities...)
+	if scan.Handler != nil {
+		caps = worker.MergeCapabilities(caps, scan.Capability)
+	} else {
+		// An embedder cannot enable claims without an executor.
+		caps = slices.DeleteFunc(caps, func(tag string) bool { return tag == codesurvival.WorkTypeCodeSurvivalScan })
+	}
+	return worker.MergeCapabilities(caps, producerCapabilities...)
 }
 
 // attestedRegistrationCapabilities reconciles a registration's capability

@@ -1,0 +1,179 @@
+package daemon
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/RenseiAI/donmai/codesurvival"
+	"github.com/RenseiAI/donmai/worker"
+)
+
+type scanPollBody string
+
+func (body scanPollBody) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+}
+
+const survivalBatchJSON = `"batchWork":[{"batchJobId":"first","batchKind":"code-survival-scan"},{"batchJobId":"second","workType":"code-survival-scan"}]`
+
+func scanPollOptions(body string) PollOptions {
+	return PollOptions{
+		WorkerID:        "worker",
+		HTTPClient:      &http.Client{Transport: scanPollBody(body)},
+		IntervalSeconds: 3600,
+	}
+}
+
+func TestScanPollKeepsOtherLanesMoving(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opts := scanPollOptions(`{` + survivalBatchJSON + `,
+ "work":[{"sessionId":"session"}],
+ "landingWork":[{"orgId":"o","repoId":"r"}],
+ "kgExtractWork":[{"batchJobId":"extract","workType":"kg-extraction"}]}`)
+		var work []PollWorkItem
+		var kg string
+		scans := make(chan worker.BatchWorkItem, 2)
+		opts.OnWork = func(item PollWorkItem) error { work = append(work, item); return nil }
+		opts.OnKgExtractWork = func(_ context.Context, item worker.BatchWorkItem) error { kg = item.BatchJobID; return nil }
+		opts.OnCodeSurvival = func(ctx context.Context, item worker.BatchWorkItem) error {
+			scans <- item
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		p := NewPollService(opts)
+		p.Start()
+		defer p.Stop()
+		synctest.Wait()
+		select {
+		case item := <-scans:
+			if item.Kind() != codesurvival.WorkTypeCodeSurvivalScan || !strings.Contains(string(item.Raw), item.BatchJobID) {
+				t.Errorf("wrong scan envelope %v", item)
+			}
+		default:
+			t.Error("no scan started")
+		}
+		if len(work) != 2 || work[0].SessionID != "session" || work[1].WorkType != LandingWorkType || work[1].OrganizationID != "o" || work[1].Repository != "r" || kg != "extract" {
+			t.Errorf("unexpected session/landing count %d or extraction %q while scanning", len(work), kg)
+		}
+	})
+}
+
+func TestScanPollSerializesAcrossPolls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opts := scanPollOptions("{" + survivalBatchJSON + "}")
+		started := make(chan string, 4)
+		release := make(chan struct{})
+		opts.OnCodeSurvival = func(_ context.Context, item worker.BatchWorkItem) error {
+			started <- item.BatchJobID
+			<-release
+			return nil
+		}
+		p := NewPollService(opts)
+		p.pollOnce(t.Context())
+		p.pollOnce(t.Context())
+		synctest.Wait()
+		if got := len(started); got != 1 {
+			t.Errorf("started %d scans before releasing first, want 1", got)
+		}
+		close(release)
+		p.scanWG.Wait()
+		if len(started) != 4 {
+			t.Fatalf("ran %d scans, want 4", len(started))
+		}
+	})
+}
+
+func TestScanPollDeadlineIncludesQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opts := scanPollOptions("{" + survivalBatchJSON + "}")
+		warnings := make(chan string, 4)
+		opts.LogWarn = func(format string, args ...any) { warnings <- fmt.Sprintf(format, args...) }
+		started := make(chan time.Time, 2)
+		opts.OnCodeSurvival = func(ctx context.Context, _ worker.BatchWorkItem) error {
+			deadline, _ := ctx.Deadline()
+			started <- deadline
+			<-ctx.Done()
+			return nil
+		}
+		p := NewPollService(opts)
+		received := time.Now()
+		p.pollOnce(t.Context())
+		synctest.Wait()
+		time.Sleep(codeSurvivalTimeout)
+		synctest.Wait()
+		if len(started) != 1 {
+			t.Fatalf("started %d scans, want only one", len(started))
+		}
+		if budget := (<-started).Sub(received); budget != codeSurvivalTimeout || budget <= 0 || budget > 55*time.Minute {
+			t.Errorf("unexpected scan budget %v", budget)
+		}
+		if len(warnings) != 2 {
+			t.Fatalf("got %d warnings, want two", len(warnings))
+		}
+		logs := <-warnings + "\n" + <-warnings
+		for _, id := range []string{"first", "second"} {
+			if strings.Count(logs, id) != 1 {
+				t.Errorf("want one warning per job, got %s", logs)
+			}
+		}
+	})
+}
+
+func TestScanPollLogsFailureOnce(t *testing.T) {
+	opts := scanPollOptions(`{"batchWork":[{"batchJobId":"broken","workType":"code-survival-scan"}]}`)
+	lockPollTestSlog(t)
+	var logs strings.Builder
+	original := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(original) })
+	opts.LogWarn = func(format string, args ...any) { slog.Warn(fmt.Sprintf(format, args...)) }
+	p := NewPollService(opts)
+	p.pollOnce(t.Context())
+	p.scanWG.Wait()
+	if strings.Count(logs.String(), "broken") != 1 {
+		t.Fatalf("expected one rejection warning, got %s", logs.String())
+	}
+}
+
+func TestScanPollStopJoinsAndRemovesClone(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "clone")
+	t.Setenv("SCAN_MARKER", marker)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Publish the real clone destination atomically, then block until cancellation.
+	script := `#!/bin/sh
+[ "$1" = clone ] || exit 0
+printf %s "$3" > "$SCAN_MARKER.tmp"
+mv "$SCAN_MARKER.tmp" "$SCAN_MARKER"
+exec sleep 30
+`
+	mustWrite(t, filepath.Join(dir, "git"), []byte(script), 0o700)
+	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"org_id":"o"}`))
+	opts := scanPollOptions(`{"batchWork":[{"batchJobId":"running","batchKind":"code-survival-scan","contractVersion":1,"orgId":"o","resultAuth":"test.` + claims + `.test","gitCredential":{"cloneUrl":"fixture"}}]}`)
+	p := NewPollService(opts)
+	p.Start()
+	t.Cleanup(p.Stop)
+	path := string(waitForFile(t, marker, "scan clone"))
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := p.StopContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("clone still present after stop: %v", err)
+	}
+}
