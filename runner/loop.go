@@ -2925,7 +2925,7 @@ func stampLostOwnership(res *Result, pulser *heartbeat.Pulser) {
 }
 
 // The stream can close before runLoop copies the pulser's signal.
-func ownershipLost(pulser *heartbeat.Pulser, lostOwnership <-chan struct{}) bool {
+func ownershipLostNow(pulser *heartbeat.Pulser, lostOwnership <-chan struct{}) bool {
 	var direct <-chan struct{}
 	if pulser != nil {
 		direct = pulser.LostOwnership()
@@ -2962,7 +2962,7 @@ func (r *Runner) classifyStreamStop(
 ) (stopped bool, budget *BudgetExceededError, err error) {
 	// Disambiguate between ctx-cancelled and lost-ownership before
 	// classifying the failure mode.
-	if ownershipLost(pulser, lostOwnership) {
+	if ownershipLostNow(pulser, lostOwnership) {
 		stampLostOwnership(res, pulser)
 		// Best-effort stop the provider so it doesn't keep tokens
 		// running.
@@ -3033,7 +3033,7 @@ func (r *Runner) classifyStreamStop(
 // the work item may belong to another worker now. A session whose host stops
 // it ends as interrupted only when its work was not delivered.
 func classifyBackstopStop(res *Result, pulser *heartbeat.Pulser, lostOwnership <-chan struct{}, stopped bool) error {
-	if ownershipLost(pulser, lostOwnership) {
+	if ownershipLostNow(pulser, lostOwnership) {
 		stampLostOwnership(res, pulser)
 		return heartbeat.ErrLostOwnership
 	}
