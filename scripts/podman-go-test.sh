@@ -14,7 +14,12 @@
 # the same repository they would see on the host. Module and build caches live
 # in a named podman volume and survive between runs.
 #
-# Usage: scripts/podman-go-test.sh [go test arguments]   (default: -race ./...)
+# Usage: scripts/podman-go-test.sh [go test arguments]
+#        (default: -race -timeout 20m ./...)
+#
+# The default is the whole suite, as in `make test-podman`. Its time limit is
+# per package: Go's own 10 minutes are too short for the largest packages under
+# -race on a busy machine.
 #
 # The image is built once per Go version from the official golang image plus
 # the fixture tools the script tests need (jq, ssh-keygen, ruby) and reused.
@@ -60,7 +65,7 @@ CONTAINERFILE
 fi
 
 if [[ $# -eq 0 ]]; then
-  set -- -race ./...
+  set -- -race -timeout 20m ./...
 fi
 
 # Run as a non-root user, as CI does: a root test process passes permission

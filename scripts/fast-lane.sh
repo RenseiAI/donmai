@@ -16,7 +16,9 @@
 #      branch holds nothing HEAD lacks.
 #   2. Compose the squashed commit message (the open pull request, the single
 #      commit, or --title) and run guard-b over it.
-#   3. The gates (run_gates below), fast first, stopping at the first red.
+#   3. The gates (run_gate below), fast first, stopping at the first red. A red
+#      gate names what failed and keeps its log on this machine; nothing of a
+#      gate log is ever published.
 #   4. Land: commit the tested tree onto origin/main with Local-Verify-*
 #      trailers, push it to the branch, post the local-verify status on that
 #      SHA and read it back, comment on the open pull request, read the switch
@@ -720,6 +722,37 @@ guard_changed() {
   bash scripts/check-no-inbound-attach.sh || return 1
 }
 
+# report_red_gate <name> <log>: says on stderr what failed, and keeps the log.
+# `go test ./...` names a failed test where it happens, often far above the end
+# of the log, so the lines that name failures come before the last 40 lines.
+# The scratch directory goes away with this run, so the log moves to a new
+# directory that only this user can read (mktemp -d makes it so). It must stay
+# there: commits, tags, statuses and comments are public.
+report_red_gate() {
+  local name=$1 gate_log=$2 tmp="${TMPDIR:-/tmp}" named kept
+  # The failure lines of go test, of the Go runtime, of the compiler, vet and
+  # the linter (file.go:12:3: ...), and of the script and guard self-tests.
+  # Equal lines count once: a racy test repeats the race warning.
+  named="$(LC_ALL=C awk '
+    /--- FAIL|^FAIL[ \t:]|self-test FAIL:|panic:|fatal error:|WARNING: DATA RACE|^vet: |^[^ \t]+\.go:[0-9]+:[0-9]+: / &&
+      !seen[$0]++ { if (++n <= 40) print }
+    END { if (n > 40) printf "(%d more in the log)\n", n - 40 }
+  ' "${gate_log}")" || named=''
+  if [[ -n "${named}" ]]; then
+    say "gate ${name}: the lines that name failures:" >&2
+    printf '%s\n' "${named}" >&2
+  fi
+  say "gate ${name}: the last 40 lines:" >&2
+  tail -40 "${gate_log}" >&2 || true
+  kept="$(mktemp -d "${tmp%/}/donmai-gate-log.XXXXXX")" || kept=''
+  if [[ -n "${kept}" ]] && mv "${gate_log}" "${kept}/"; then
+    say "gate ${name}: the whole log is kept at ${kept}/${gate_log##*/}" >&2
+  else
+    [[ -z "${kept}" ]] || rm -rf -- "${kept}"
+    say "gate ${name}: warning: could not keep the log" >&2
+  fi
+}
+
 gate_names=()
 gate_lines=()
 run_gate() {
@@ -727,7 +760,7 @@ run_gate() {
   shift
   log "gate ${name}: $*"
   if ! "$@" >"${scratch}/gate-${name}.log" 2>&1 </dev/null; then
-    tail -40 "${scratch}/gate-${name}.log" >&2
+    report_red_gate "${name}" "${scratch}/gate-${name}.log"
     fail "gate ${name} is red; nothing was committed or pushed"
   fi
   gate_names+=("${name}")
@@ -742,7 +775,10 @@ else
 fi
 run_gate lint make lint
 run_gate test-tagged make test-tagged
-run_gate test-podman scripts/podman-go-test.sh -race ./...
+# Go allows a package 10 minutes by default. Under -race the largest packages
+# need most of that on an idle machine, so a busy one would turn the gate red
+# without a failed test.
+run_gate test-podman scripts/podman-go-test.sh -race -timeout 20m ./...
 run_gate build make build
 if [[ "${full}" == true ]]; then
   run_gate vuln make vuln

@@ -13,7 +13,11 @@
 #   - with no new work, release says "nothing to release" only when the
 #     latest tag's publishers, GitHub release and cask are all complete, and
 #     otherwise resumes the watch and fails;
-#   - each gate, switch re-read and version re-check stops the run when red.
+#   - each gate, switch re-read and version re-check stops the run when red;
+#   - a red gate names what failed, wherever it is in the log, and keeps the
+#     log in a private directory; a green run leaves nothing behind;
+#   - the test gate, `make test-podman` and the runner's default give a package
+#     the same 20 minutes.
 # Run from scripts/test-release-workflows.sh (CI: release-contracts).
 set -euo pipefail
 
@@ -205,7 +209,7 @@ new_fixture() {
   wt="${fx}/wt"
   export FAKE_GH_DIR="${fx}/gh"
   export FAKE_ORIGIN="${origin}"
-  mkdir -p "${FAKE_GH_DIR}"
+  mkdir -p "${FAKE_GH_DIR}" "${fx}/tmp"
   git init --quiet --bare "${origin}"
   # Origin hooks let a case act "elsewhere" at a precise moment.
   cat >"${origin}/hooks/pre-receive" <<'HOOK'
@@ -261,6 +265,11 @@ STUB
   cat >"${primary}/scripts/podman-go-test.sh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+printf '%s\n' "$*" >"${FAKE_GH_DIR}/test-podman-args"
+if [[ -n "${FAKE_RED_TEST_LOG:-}" ]]; then
+  cat "${FAKE_RED_TEST_LOG}"
+  exit 1
+fi
 if [[ -n "${FAKE_MOVE_MAIN:-}" ]]; then
   d="$(mktemp -d)"
   git clone --quiet "${FAKE_MOVE_MAIN}" "$d/c"
@@ -321,7 +330,7 @@ CHANGELOG
   printf '{"id":2,%s,"rules":[{"type":"deletion"},{"type":"update"},{"type":"non_fast_forward"}],"bypass_actors":[],"current_user_can_bypass":"never"}\n' \
     "${scope}" >"${FAKE_GH_DIR}/ruleset-2.json"
   unset FAKE_SIGNING_KEY_EXIT FAKE_LINT_FAIL FAKE_MOVE_MAIN FAKE_GUARD_SELFTEST_EXIT FAKE_VENDOR_DRIFT_EXIT \
-    FAKE_CONTRACTS_EXIT FAKE_SWITCH_OFF_DURING_GATES FAST_LANE_TAG_WAIT_SECONDS
+    FAKE_CONTRACTS_EXIT FAKE_SWITCH_OFF_DURING_GATES FAKE_RED_TEST_LOG FAST_LANE_TAG_WAIT_SECONDS
 }
 
 set_vars() {
@@ -349,12 +358,13 @@ snapshot() {
 }
 
 # run_subject <dir> <mode> [args...]: runs the subject, leaving its exit code
-# in $code and its output in ${fx}/out.
+# in $code and its output in ${fx}/out. The log a red gate keeps lands in
+# ${fx}/tmp, not in the temporary directory of whoever runs these tests.
 run_subject() {
   local dir=$1
   shift
   code=0
-  (cd "${dir}" && "${subject}" "$@") >"${fx}/out" 2>&1 || code=$?
+  (cd "${dir}" && TMPDIR="${fx}/tmp" "${subject}" "$@") >"${fx}/out" 2>&1 || code=$?
 }
 
 assert_unchanged() {
@@ -578,6 +588,28 @@ elif check_landed "${old_main}" 'guard lint test-tagged test-podman build'; then
   fi
 fi
 
+# check_nothing_kept: the run left no gate log behind and announced none.
+check_nothing_kept() {
+  if [[ -n "$(ls -A "${fx}/tmp")" ]]; then
+    ls -lAR "${fx}/tmp" >"${fx}/kept"
+    fail_case 'the run left files in the temporary directory' "${fx}/kept"
+  elif grep -Fq 'log is kept' "${fx}/out"; then
+    fail_case 'the run announced a kept log' "${fx}/out"
+  else
+    return 0
+  fi
+  return 1
+}
+case_name='ship: a green run leaves no log behind'
+check_nothing_kept && pass_case
+
+case_name='ship: the test gate gives a package 20 minutes'
+if [[ "$(cat "${FAKE_GH_DIR}/test-podman-args")" != '-race -timeout 20m ./...' ]]; then
+  fail_case 'the test gate ran with other arguments' "${FAKE_GH_DIR}/test-podman-args"
+else
+  pass_case
+fi
+
 case_name='ship: the open pull request names the commit and gets the gate lines'
 new_fixture
 printf '{"number":7,"title":"feat(cli): the widget command","body":"Adds it.","state":"OPEN","url":"u"}\n' >"${FAKE_GH_DIR}/pr.json"
@@ -675,6 +707,138 @@ if [[ "${code}" != 1 ]] || ! grep -Fq 'gate lint is red; nothing was committed o
 else
   assert_unchanged "${before}" && pass_case
 fi
+
+# red_test_log <file>: the log of a red `go test -race ./...`. What failed is
+# in its first lines, far above the last 40, and one test repeats its race
+# warning more often than the 40 lines a run may print.
+red_test_log() {
+  local i
+  {
+    printf 'ok  \texample.test/fixture/first\t1.0s\n'
+    for ((i = 0; i < 60; i++)); do printf 'WARNING: DATA RACE\n  detail %d\n' "${i}"; done
+    printf '%s\n' '--- FAIL: TestFarAbove (0.01s)' '    --- FAIL: TestFarAbove/part (0.01s)' '    far_test.go:7: got 1, want 2'
+    printf 'FAIL\nFAIL\texample.test/fixture/far\t0.5s\n'
+    printf 'panic: test timed out after 20m0s\n\nFAIL\texample.test/fixture/slow\t1200.1s\n'
+    for ((i = 0; i < 200; i++)); do printf 'ok  \texample.test/fixture/pkg%d\t1.0s\n' "${i}"; done
+    printf 'FAIL\n'
+  } >"$1"
+}
+
+# expect_red_gate_report <mode> <dir>: a red test gate stops the run, names
+# every failure, and keeps the whole log, and only that log, where only this
+# user can read it. Nothing is written to the repository or to GitHub.
+expect_red_gate_report() {
+  local mode=$1 dir=$2 before kept want
+  red_test_log "${fx}/red.log"
+  export FAKE_RED_TEST_LOG="${fx}/red.log"
+  before="$(snapshot)"
+  run_subject "${dir}" "${mode}"
+  unset FAKE_RED_TEST_LOG
+  if [[ "${code}" != 1 ]] || ! grep -Fq 'gate test-podman is red; nothing was committed or pushed' "${fx}/out"; then
+    fail_case "exit ${code}, want 1 with a red test gate" "${fx}/out"
+    return
+  fi
+  for want in '--- FAIL: TestFarAbove (0.01s)' '    --- FAIL: TestFarAbove/part (0.01s)' \
+    $'FAIL\texample.test/fixture/far\t0.5s' $'FAIL\texample.test/fixture/slow\t1200.1s' \
+    'panic: test timed out after 20m0s' 'WARNING: DATA RACE'; do
+    if [[ "$(grep -Fxc -- "${want}" "${fx}/out")" != 1 ]]; then
+      fail_case "output does not have this line of the log once: ${want}" "${fx}/out"
+      return
+    fi
+  done
+  if [[ "$(grep -c 'example.test/fixture/pkg' "${fx}/out")" != 39 ]]; then
+    fail_case 'the last 40 lines of the log are not in the output' "${fx}/out"
+    return
+  fi
+  kept="$(sed -n 's/^.*the whole log is kept at //p' "${fx}/out")"
+  if [[ "${kept}" != "${fx}/tmp/"*/gate-test-podman.log || ! -f "${kept}" ]]; then
+    fail_case "the kept log '${kept}' does not exist, or its path is not printed exactly once" "${fx}/out"
+  elif ! cmp -s "${fx}/red.log" "${kept}"; then
+    fail_case 'the kept log is not the whole log of the gate' "${kept}"
+  elif [[ "$(find "${fx}/tmp" -type f | wc -l | tr -d ' ')" != 1 ]]; then
+    find "${fx}/tmp" -type f >"${fx}/kept"
+    fail_case 'more than the log of the red gate was kept' "${fx}/kept"
+  elif [[ "$(find "${kept%/*}" -prune -perm 700)" != "${kept%/*}" ]]; then
+    ls -ld "${kept%/*}" >"${fx}/kept"
+    fail_case 'other users can read the kept log' "${fx}/kept"
+  else
+    assert_unchanged "${before}" && pass_case
+  fi
+}
+
+case_name='ship: a red test gate names a failure far above the end and keeps its log'
+new_fixture
+expect_red_gate_report ship "${wt}"
+
+case_name='release: a red test gate names a failure far above the end and keeps its log'
+new_fixture
+expect_red_gate_report release "${primary}"
+
+case_name='ship: a red gate with many failures prints 40 of them and counts the rest'
+new_fixture
+for ((i = 100; i < 160; i++)); do printf -- '--- FAIL: TestMany%d (0.00s)\n' "${i}"; done >"${fx}/red.log"
+for ((i = 0; i < 50; i++)); do printf 'ok  \texample.test/fixture/pkg%d\t1.0s\n' "${i}"; done >>"${fx}/red.log"
+export FAKE_RED_TEST_LOG="${fx}/red.log"
+run_subject "${wt}" ship
+unset FAKE_RED_TEST_LOG
+if [[ "${code}" != 1 || "$(grep -c -- '--- FAIL: TestMany' "${fx}/out")" != 40 ]]; then
+  fail_case "exit ${code}, want 1 with 40 of the 60 failures" "${fx}/out"
+elif expect_output '--- FAIL: TestMany100 ' '--- FAIL: TestMany139 ' '(20 more in the log)'; then
+  pass_case
+fi
+
+# Every kind of failure line the gates print is reported, and only those.
+case_name='ship: a red gate reports compiler, vet, lint, runtime and self-test failures'
+new_fixture
+cat >"${fx}/named" <<'NAMED'
+runner/run.go:12:3: undefined: launch
+vet: ./daemon/host.go:7:14: undefined: hostName
+afcli/agent.go:40:2: ineffectual assignment to err (ineffassign)
+fatal error: concurrent map writes
+self-test FAIL: a tracker ID in a file name
+diff-gate self-test FAIL: an unresolvable range
+FAIL: signal exit 1, expected 143
+FAIL [ship: a case]: exit 0, want 1
+NAMED
+{
+  cat "${fx}/named"
+  printf '%s\n' '# example.test/fixture/runner' '    far_test.go:7: got 1, want 2' '    see run.go:12:3: for the reason' \
+    $'\t/src/runner/run.go:12 +0x1d' 'runner/run.go:12: a note' 'vetted 3 files' 'guard-b self-test: 58 checks'
+  for ((i = 0; i < 50; i++)); do printf 'ok  \texample.test/fixture/pkg%d\t1.0s\n' "${i}"; done
+} >"${fx}/red.log"
+export FAKE_RED_TEST_LOG="${fx}/red.log"
+run_subject "${wt}" ship
+unset FAKE_RED_TEST_LOG
+sed -n '/: the lines that name failures:$/,/: the last 40 lines:$/p' "${fx}/out" | sed '1d;$d' >"${fx}/reported"
+if [[ "${code}" != 1 ]]; then
+  fail_case "exit ${code}, want 1 with a red test gate" "${fx}/out"
+elif ! diff "${fx}/named" "${fx}/reported" >"${fx}/diff"; then
+  fail_case 'the reported lines are not the failure lines of the log' "${fx}/diff"
+else
+  pass_case
+fi
+
+# Losing the log must not hide which gate is red, nor leave a directory behind.
+for tool in mktemp mv; do
+  case_name="ship: a red gate whose log cannot be kept (${tool} fails) still reports the gate"
+  new_fixture
+  mkdir "${fx}/bin"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf '[[ "$*" != *donmai-gate-log* ]] || { echo "%s: no space left" >&2; exit 1; }\n' "${tool}"
+    printf 'exec "%s" "$@"\n' "$(command -v "${tool}")"
+  } >"${fx}/bin/${tool}"
+  chmod +x "${fx}/bin/${tool}"
+  export FAKE_LINT_FAIL=1
+  PATH="${fx}/bin:${PATH}" run_subject "${wt}" ship
+  unset FAKE_LINT_FAIL
+  if [[ "${code}" != 1 ]]; then
+    fail_case "exit ${code}, want 1 with a red lint gate" "${fx}/out"
+  elif expect_output "${tool}: no space left" 'lint: red' 'warning: could not keep the log' \
+    'gate lint is red; nothing was committed or pushed'; then
+    check_nothing_kept && pass_case
+  fi
+done
 
 case_name='ship: main moving during the gates stops the landing'
 new_fixture
@@ -820,7 +984,7 @@ elif check_released "${old_main}"; then
     fail_case 'tag v0.1.1 is not SSH-signed' "${fx}/out"
   elif [[ "$(grep -oE -- '--workflow (release|worker-image|e2b-template)\.yml' "${FAKE_GH_DIR}/calls" | sort -u | wc -l | tr -d ' ')" != 3 ]]; then
     fail_case 'not every publisher workflow was checked' "${FAKE_GH_DIR}/calls"
-  elif expect_output 'Casks/donmai.rb is at v0.1.1' 'released v0.1.1 at '; then
+  elif check_nothing_kept && expect_output 'Casks/donmai.rb is at v0.1.1' 'released v0.1.1 at '; then
     pass_case
   fi
 fi
@@ -1207,6 +1371,14 @@ elif [[ "$(env VERSION=v9.9.9 TAGGER=central NO_WATCH=1 FULL=1 DRY_RUN=1 make -s
 elif [[ "${quoted}" != "$(printf '[ship]\n[--title]\n[%s]' "${title_with_quotes}")" ]]; then
   printf '%s\n' "${quoted}" >"${temp_dir}/make.out"
   fail_case 'make ship broke a quoted title' "${temp_dir}/make.out"
+else
+  pass_case
+fi
+
+case_name='make test-podman gives a package 20 minutes'
+make -s -n -C "${root_dir}" test-podman >"${temp_dir}/make.out"
+if [[ "$(cat "${temp_dir}/make.out")" != './scripts/podman-go-test.sh -race -timeout 20m ./...' ]]; then
+  fail_case 'make test-podman runs another command' "${temp_dir}/make.out"
 else
   pass_case
 fi

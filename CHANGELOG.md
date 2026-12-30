@@ -8,7 +8,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
-No unreleased changes.
+### Chores
+
+- `make ship`, `make release` and `make test-podman` give each package 20 minutes instead of Go's default of 10, so that a busy machine no longer turns the test gate red when no test has failed
+- When a gate of `make ship` or `make release` is red, the output has up to 40 lines from anywhere in its log that report a failed test or package, a panic, a data race, or a compiler, vet or lint error, and then the last 40 lines as before. The whole log stays in a private directory on the same machine, and its path is printed. It was deleted before
 
 ## v0.73.42 — 2026-12-30
 

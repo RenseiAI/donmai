@@ -416,12 +416,19 @@ make ship FULL=1      # also make vuln and make release-dry-run
      The release workflows run those files, so their contract tests gate
      them.
    - `make lint` (gofumpt included) and `make test-tagged`.
-   - `go test -race ./...` in a Linux podman container
+   - `go test -race -timeout 20m ./...` in a Linux podman container
      (`scripts/podman-go-test.sh`, also `make test-podman`), so the daemon
-     install tests never touch the host's service.
+     install tests never touch the host's service. The limit is per package;
+     Go's default of 10 minutes is too short for the largest ones on a busy
+     machine.
    - `make build`.
 
-   A red gate lands nothing.
+   A red gate lands nothing. It prints the lines of its log that report a
+   failed test or package, a panic, a data race, or a compiler, vet or lint
+   error (at most 40), and then the last 40 lines. The whole log stays on this
+   machine, in a new temporary directory that only you can read; the command
+   prints its path. Nothing of a log is ever published. A green run leaves no
+   log behind.
 4. **Lands** exactly the tested tree as one commit on `origin/main`:
    - The commit carries `Local-Verify-Platform` (an OS and architecture such
      as `darwin/arm64`, never the host name), `Local-Verify-Gates`,
