@@ -29,6 +29,7 @@ import (
 	"log/slog"
 	"slices"
 
+	"github.com/RenseiAI/donmai/runtime/conversation"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -38,7 +39,15 @@ import (
 // (prompt, body, contexts) and receipts are left out too — the runner read
 // them at bootstrap and never re-reads them.
 func restorableSessionDetail(d *SessionDetail) *SessionDetail {
+	// Preserve the claim identity for a pre-start refusal, without restoring
+	// launch instructions, prompts or credentials.
+	var claim *conversation.ResumeOutcome
+	if d.NativeResume != nil {
+		claim = &conversation.ResumeOutcome{Mode: conversation.ModeNative, PredecessorSessionID: d.NativeResume.PredecessorSessionID}
+	}
 	return &SessionDetail{
+		Resume:            claim,
+		RunPublishedAt:    d.RunPublishedAt,
 		SessionID:         d.SessionID,
 		AgentCardID:       d.AgentCardID,
 		AgentCardName:     d.AgentCardName,

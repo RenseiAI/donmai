@@ -30,7 +30,10 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/provider/harness/codex"
+	"github.com/RenseiAI/donmai/runner"
 	"github.com/RenseiAI/donmai/runtime/conversation"
+	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 	"github.com/RenseiAI/donmai/runtime/statehome"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
@@ -495,19 +498,53 @@ func (s *Server) handleConversationCapture(w http.ResponseWriter, r *http.Reques
 	}
 	var capture conversation.Capture
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&capture); err != nil {
-		http.Error(w, "invalid body: "+err.Error(), http.StatusBadRequest)
+		http.Error(w, "invalid body", http.StatusBadRequest)
 		return
 	}
 	capture.Harness = conversation.NormalizeHarness(capture.Harness)
 	capture.OrganizationID = strings.TrimSpace(capture.OrganizationID)
+	var started time.Time
 	if detail, ok := s.daemon.SessionDetail(id); ok {
 		if detail.SessionID != id || (detail.OrganizationID != "" && capture.OrganizationID != "" && detail.OrganizationID != capture.OrganizationID) {
 			http.Error(w, "conversation does not match session", http.StatusBadRequest)
 			return
 		}
+		started = detail.RunPublishedAt
+		if !started.IsZero() &&
+			detail.Resume != nil && detail.Resume.Mode == conversation.ModeNative && detail.Resume.PredecessorSessionID != "" {
+			// The claim lies on the session that owns the conversation, which is
+			// not the named predecessor after a failed launch in between.
+			pred := detail.Resume.PredecessorSessionID
+			if detail.NativeResume != nil && detail.NativeResume.PredecessorSessionID != "" {
+				pred = detail.NativeResume.PredecessorSessionID
+			}
+			unlock := s.daemon.lockPredecessor(pred)
+			defer unlock()
+			if capture.ResumeNotStarted && capture.RunPublishedAt.Equal(started) {
+				current, active := s.daemon.SessionDetail(id)
+				rec, found, err := store.Get(id)
+				if !active || !current.RunPublishedAt.Equal(started) || err != nil || found && (!rec.Ended() || !started.After(*rec.EndedAt)) {
+					http.Error(w, "invalid resume report", http.StatusConflict)
+					return
+				}
+				if holder, ok := store.SuccessorOf(pred); ok && holder == id {
+					// The session goes on, and it can still fail without a
+					// conversation of its own. Its outcome then leads the next
+					// follow-up back to this one, and it holds its retention.
+					store.DiscardStaged(id)
+					store.ReleaseSuccessor(pred, id)
+				}
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		}
 		if capture.OrganizationID == "" {
 			capture.OrganizationID = detail.OrganizationID
 		}
+	}
+	if capture.ResumeNotStarted {
+		http.Error(w, "invalid resume report", http.StatusConflict)
+		return
 	}
 	receipt, hasReceipt, err := store.GetLaunchReceipt(id)
 	if err != nil || (hasReceipt && receipt.OrganizationID != "" && capture.OrganizationID != "" && receipt.OrganizationID != capture.OrganizationID) {
@@ -517,12 +554,7 @@ func (s *Server) handleConversationCapture(w http.ResponseWriter, r *http.Reques
 	if capture.OrganizationID == "" {
 		capture.OrganizationID = receipt.OrganizationID
 	}
-	if !capture.Credential.Known() {
-		capture.Credential = conversation.StateCredential(capture)
-	}
-	// Only the launch receipt can fill a missing login. The daemon's
-	// default account may differ from the session's private environment.
-	rec, err := store.CaptureWithFallback(id, capture, s.daemon.conversationNow(), receipt.Credential)
+	rec, err := store.CaptureForRun(id, capture, s.daemon.conversationNow(), started)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -572,7 +604,7 @@ func (s *Server) handleConversationRecord(w http.ResponseWriter, r *http.Request
 	}
 	switch {
 	case found:
-		if !rec.Credential.Known() && hasReceipt && receipt.Credential.Known() {
+		if !rec.Credential.Known() && !rec.CredentialUnverified && hasReceipt && receipt.Credential.Known() {
 			rec.Credential = receipt.Credential
 		}
 		view.Record = rec
@@ -720,6 +752,10 @@ type ResumeRequest struct {
 	// CandidateBinding optionally verifies a previously observed opaque
 	// candidate binding.
 	CandidateBinding string `json:"candidateBinding,omitempty"`
+	// Interactive selects the PTY login path for credential lookup.
+	Interactive     bool `json:"interactive,omitempty"`
+	EndpointBound   bool `json:"endpointBound,omitempty"`
+	PlatformGateway bool `json:"platformGateway,omitempty"`
 	// Credential is the successor's account or key identity. Absent
 	// compares this host's current credential for the harness.
 	Credential *conversation.Credential `json:"credential,omitempty"`
@@ -766,9 +802,10 @@ type ResumeResponse struct {
 	// claim-time rediscovery adopts the exact same candidate.
 	CandidateBinding string `json:"candidateBinding,omitempty"`
 	DryRun           bool   `json:"dryRun"`
-	// CredentialSource says what the credential comparison used: the
-	// request's credential, or this host's current one for the harness.
+	// CredentialSource is "runner" when final verification must wait for launch.
+	// Otherwise it identifies the request's credential, or this host's current one for the harness.
 	CredentialSource string `json:"credentialSource,omitempty"`
+	LaunchAssumption string `json:"launchAssumption,omitempty"`
 	// ConversationLogin is the non-secret provider account or API key
 	// identity that the original conversation ran under, when known.
 	ConversationLogin *conversation.Credential `json:"conversationLogin,omitempty"`
@@ -847,6 +884,9 @@ func (d *Daemon) ResumeSession(predecessorID string, req ResumeRequest) (*Resume
 		cwd:                req.Cwd,
 		candidateBinding:   req.CandidateBinding,
 		credential:         req.Credential,
+		interactive:        req.Interactive,
+		endpointBound:      req.EndpointBound,
+		platformGateway:    req.PlatformGateway,
 		adopt:              req.Adopt,
 		orgID:              req.OrganizationID,
 		requireSameAccount: req.RequireSameAccount,
@@ -857,6 +897,7 @@ func (d *Daemon) ResumeSession(predecessorID string, req ResumeRequest) (*Resume
 	resp.Mode, resp.Refused, resp.Reasons = ev.mode, ev.refused, ev.reasons
 	resp.Harness, resp.ConversationID, resp.Branch = ev.harness, ev.conversationID, ev.branch
 	resp.CandidateBinding = ev.candidateBinding
+	resp.LaunchAssumption = ev.launchAssumption
 	resp.CredentialSource, resp.ResumedBy = ev.credentialSource, ev.resumedBy
 	resp.ConversationLogin = credentialPtr(ev.conversationCredential)
 	resp.CurrentLogin = credentialPtr(ev.credential)
@@ -877,14 +918,15 @@ const reasonInvalidRequest = "invalid_request"
 // resumeInput is one resume evaluation's question.
 type resumeInput struct {
 	predecessorID    string
-	successorID      string // empty for a preflight
 	mode             conversation.Mode
 	harness          string
 	conversationID   string
 	cwd              string
 	candidateBinding string
-	// credential is the caller's statement; nil compares this host's
-	// current credential for the harness, under env.
+	interactive      bool
+	platformGateway  bool
+	endpointBound    bool
+	// credential is the caller's statement. Nil uses the projected host launch.
 	credential *conversation.Credential
 	authMode   string
 	env        map[string]string
@@ -915,6 +957,7 @@ type resumeEvaluation struct {
 	loginStatus            string
 	savedStateAvailable    bool
 	resumedBy              string
+	launchAssumption       string
 	// predecessor and evidence state the predecessor's liveness as the
 	// host can prove it (PredecessorRunning/Ended/Unknown, Evidence*).
 	predecessor string
@@ -969,12 +1012,12 @@ func (e *ResumeRefusal) Error() string {
 // outcome on the session's detail and in the conversation store. A refused
 // native directive returns *ResumeRefusal. The returned rollback undoes
 // what this call created when the admission that follows fails.
-func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), error) {
+func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(ownsFolder bool), error) {
 	dir := spec.Resume
-	noop := func() {}
+	noop := func(bool) {}
 	mode, ok := conversation.ParseMode(dir.Mode)
 	workspacePolicy, wsPolicyErr := validateResumeWorkspacePolicy(dir.WorkspacePolicy)
-	refuse := func(reasons ...conversation.Reason) (func(), error) {
+	refuse := func(reasons ...conversation.Reason) (func(ownsFolder bool), error) {
 		return noop, &ResumeRefusal{PredecessorSessionID: dir.PredecessorSessionID, Reasons: reasons}
 	}
 	switch {
@@ -1017,13 +1060,15 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 
 	input := resumeInput{
 		predecessorID:      dir.PredecessorSessionID,
-		successorID:        spec.SessionID,
 		mode:               mode,
 		harness:            spec.Harness,
 		conversationID:     dir.ConversationID,
 		cwd:                dir.Cwd,
 		candidateBinding:   dir.CandidateBinding,
 		authMode:           spec.AuthMode,
+		interactive:        spec.Mode == interactiveRunMode || detail != nil && detail.Mode == interactiveRunMode,
+		endpointBound:      hasResumeEndpoint(detail),
+		platformGateway:    hasPlatformGateway(detail),
 		env:                spec.Env,
 		adopt:              dir.Adopt,
 		orgID:              orgID,
@@ -1060,7 +1105,10 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 	if ev.refused {
 		return refuse(ev.reasons...)
 	}
-	degrade := func(reason conversation.Reason) (func(), error) {
+	if dir.RequireSameAccount && detail == nil {
+		return refuse(conversation.Reason{Code: reasonInvalidRequest, Message: "account verification requires session detail"})
+	}
+	degrade := func(reason conversation.Reason) (func(ownsFolder bool), error) {
 		if mode == conversation.ModeNative {
 			return refuse(append(ev.reasons, reason)...)
 		}
@@ -1081,7 +1129,6 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 				store.ReleaseSuccessor(claimTarget, existingHolder)
 			}
 		}
-		prior, _ := store.SuccessorOf(claimTarget)
 		holder, won, err := store.ClaimSuccessor(claimTarget, spec.SessionID)
 		switch {
 		case err != nil:
@@ -1093,9 +1140,7 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 				return r, err
 			}
 		default:
-			// A re-delivered claim of the same successor wins again but did
-			// not create the claim, so its failure must not withdraw it.
-			created = prior != spec.SessionID
+			created = true
 		}
 	}
 	if ev.mode == conversation.ModeNative && res.candidate != nil {
@@ -1131,6 +1176,10 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 		Reasons: ev.reasons, Harness: ev.harness, ConversationID: ev.conversationID,
 		RetentionDays: dir.RetentionDays, Workspace: ev.workspace,
 	}
+	if dir.RequireSameAccount {
+		cred := ev.rec.Credential
+		outcome.RequiredCredential = &cred
+	}
 	if detail != nil {
 		if staged != "" {
 			detail.NativeResume = &agent.NativeResume{
@@ -1153,12 +1202,17 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(), e
 		detail.Resume = &out
 	}
 	if err := store.PutResumeOutcome(spec.SessionID, outcome); err != nil {
-		slog.Warn("daemon: resume outcome not recorded", "session_id", spec.SessionID, "err", err) //nolint:gosec // G706: structured slog handler escapes values.
-	}
-	return func() {
 		if created {
 			store.ReleaseSuccessor(claimTarget, spec.SessionID)
-			store.DiscardSession(spec.SessionID)
+		}
+		return refuse(conversation.Reason{Code: conversation.ReasonStateMissing, Message: "could not save the successor resume policy"})
+	}
+	return func(ownsFolder bool) {
+		if created {
+			store.ReleaseSuccessor(claimTarget, spec.SessionID)
+			if ownsFolder {
+				store.DiscardAdmission(spec.SessionID)
+			}
 		}
 	}, nil
 }
@@ -1203,6 +1257,7 @@ func (d *Daemon) adoptCodexState(store *conversation.Store, predecessorID string
 	if reason != nil {
 		return nil, errors.New(reason.Message)
 	}
+	d.reconcileLaunchReceipt(store, predecessorID, cand)
 	if dryRun {
 		return candidateRecord(predecessorID, cand, now), nil
 	}
@@ -1311,13 +1366,49 @@ func verifyReadableDirInRoot(trustedRoot, rel string) (string, error) {
 // login for harness. A test seam replaces it so tests never read the
 // host's own login files.
 func (d *Daemon) hostCredential(harness, authMode string, env map[string]string) conversation.Credential {
-	harness = conversation.NormalizeHarness(harness)
-	env = conversation.CredentialEnv(harness, authMode, env)
-	if d.opts.conversationHostCredential != nil {
-		return d.opts.conversationHostCredential(harness, env)
+	return d.launchCredential(conversation.NormalizeHarness(harness), authMode, env, false, false)
+}
+
+func hasPlatformGateway(detail *SessionDetail) bool {
+	return detail != nil && detail.PlatformURL != "" && detail.McpAuthToken != ""
+}
+
+func hasResumeEndpoint(detail *SessionDetail) bool {
+	if detail == nil || detail.ResolvedProfile == nil {
+		return false
 	}
-	home, _ := os.UserHomeDir()
-	return conversation.CredentialFor(harness, env, os.Getenv, home)
+	profile := detail.ResolvedProfile
+	return profile.Endpoint != nil || strings.EqualFold(strings.TrimSpace(profile.ServingHost), string(agent.HostGateway))
+}
+
+func (d *Daemon) launchCredential(harness, authMode string, env map[string]string, interactive, platformGateway bool) conversation.Credential {
+	if d.opts.conversationHostCredential != nil {
+		return d.opts.conversationHostCredential(harness, conversation.CredentialEnv(harness, authMode, env))
+	}
+	// Reproduce the worker's inherited layer, then the runner's filtering.
+	process := map[string]string{}
+	for _, entry := range composeEnv(d.opts.SpawnerOptions.BaseEnv, runtimeenv.FilterHostOwnedMap(env)) {
+		k, v, _ := strings.Cut(entry, "=")
+		process[k] = v
+	}
+	spec := agent.Spec{AuthMode: agent.AuthMode(authMode), Env: map[string]string{}}
+	composer := runtimeenv.NewComposer()
+	// A blocked override can still arrive through the runner's session
+	// payload. In that case the inherited login cannot prove the account.
+	if conversation.HasBlockedCredential(harness, conversation.CredentialEnv(harness, authMode, env), composer.IsBlocked) {
+		return conversation.Credential{}
+	}
+	for _, entry := range composer.Compose(process, agent.Spec{}) {
+		k, v, _ := strings.Cut(entry, "=")
+		spec.Env[k] = v
+	}
+	if interactive {
+		if harness == conversation.HarnessCodex && platformGateway {
+			return codex.PlatformInteractiveCredential(conversation.Capture{Harness: harness}, spec.Env, func(k string) string { return process[k] }, process["HOME"])
+		}
+		spec.Interactive = &agent.InteractiveSpec{}
+	}
+	return runner.LaunchCredential(conversation.Capture{Harness: harness}, spec, func(k string) string { return process[k] }, process["HOME"])
 }
 
 // cloneResumeDirective copies a directive so a spec never aliases the work
@@ -1349,17 +1440,18 @@ func cloneDays(in *int) *int {
 
 // recordHarnessStateRetention keeps the work item's
 // harnessStateRetentionDays for the session, read when it ends.
-func (d *Daemon) recordHarnessStateRetention(spec SessionSpec) {
-	if spec.HarnessStateRetentionDays == nil {
-		return
-	}
+func (d *Daemon) recordHarnessStateRetention(spec SessionSpec) error {
 	store := d.conversationStore()
 	if store == nil {
-		return
+		return nil
 	}
-	if err := store.PutRetentionDays(spec.SessionID, *spec.HarnessStateRetentionDays); err != nil {
-		slog.Warn("daemon: harness state retention not recorded", "session_id", spec.SessionID, "err", err) //nolint:gosec // G706: structured slog handler escapes values.
+	if err := store.ClearRunOverrides(spec.SessionID, spec.Resume != nil); err != nil {
+		return err
 	}
+	if spec.HarnessStateRetentionDays != nil {
+		return store.PutRetentionDays(spec.SessionID, *spec.HarnessStateRetentionDays)
+	}
+	return nil
 }
 
 // recordLaunchReceipt persists a minimal, credential-free launch identity
@@ -1461,18 +1553,27 @@ func (d *Daemon) recordLaunchReceipt(spec SessionSpec, detail *SessionDetail, ha
 		predecessorID = strings.TrimSpace(detail.Resume.PredecessorSessionID)
 	}
 
+	// An endpoint or a spawn hook decides the login later. Without them the
+	// daemon has looked itself, and a login it cannot name is not the host's.
+	decidedLater := hasResumeEndpoint(detail) || d.opts.SpawnerOptions.OnPreSpawn != nil
+	var credential conversation.Credential
+	if !decidedLater {
+		credential = d.launchCredential(harness, spec.AuthMode, spec.Env, spec.Mode == interactiveRunMode || detail != nil && detail.Mode == interactiveRunMode, hasPlatformGateway(detail))
+	}
 	receipt := conversation.LaunchReceipt{
-		Version:              conversation.LaunchReceiptVersion,
-		SessionID:            spec.SessionID,
-		PredecessorSessionID: predecessorID,
-		OrganizationID:       orgID,
-		Harness:              harness,
-		Credential:           d.hostCredential(harness, spec.AuthMode, spec.Env),
-		Cwd:                  cwd,
-		Branch:               branch,
-		Locator:              locator,
-		LaunchedAt:           launchedAt,
-		RetentionDays:        retentionDays,
+		Version:                 conversation.LaunchReceiptVersion,
+		LaunchCredentialVersion: conversation.LaunchCredentialVersion,
+		SessionID:               spec.SessionID,
+		PredecessorSessionID:    predecessorID,
+		OrganizationID:          orgID,
+		Harness:                 harness,
+		Credential:              credential,
+		OwnCredential:           !credential.Known() && (!decidedLater || conversation.HasOwnCredential(harness, conversation.CredentialEnv(harness, spec.AuthMode, spec.Env))),
+		Cwd:                     cwd,
+		Branch:                  branch,
+		Locator:                 locator,
+		LaunchedAt:              launchedAt,
+		RetentionDays:           retentionDays,
 	}
 	if err := store.WriteLaunchReceipt(receipt); err != nil {
 		slog.Warn("daemon: launch receipt not recorded", "session_id", spec.SessionID, "err", err) //nolint:gosec // G706: structured slog handler escapes values.

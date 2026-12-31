@@ -17,6 +17,11 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 ### Fixes
 
 - A message to a background session now counts as delivered only after the agent receives it. Messages that arrive during later turns also get a turn or a reason they could not be delivered. The server hears when a turn starts even if it switches between offering a list and a single message
+- Continue an earlier conversation only with the account or key that it was really launched with. The login is now fixed when the agent starts. One that cannot be identified stays unknown, where it could be taken for the login of the host before:
+  - Conversations recorded before this update name no login, because the old record could name the wrong one. A native follow-up of such a conversation is refused with `credential_unverified`, and an automatic one starts a new conversation from the briefing. A follow-up that requires the same account is refused in every mode
+  - A follow-up that ends before its agent starts gives the conversation back at once, and the next one can name either session
+  - A conversation counts as continued also when the daemon stopped before the follow-up started. When the same session is delivered again, a native follow-up is refused with `predecessor_already_resumed`, and an automatic one starts from the briefing
+  - An interactive Claude Code session on the login of the host no longer inherits a key or a provider switch from the environment of the daemon
 
 ### Chores
 

@@ -130,7 +130,7 @@ func TestPolledClaudeResume(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer release()
+			defer release(true)
 			if detail.NativeResume == nil || detail.NativeResume.ExpectedCredentialFingerprint == "" {
 				t.Fatal("no verified native admission")
 			}
@@ -147,6 +147,9 @@ func TestPolledClaudeAccountCheck(t *testing.T) {
 	const first = `{"oauthAccount":{"accountUuid":"first"}}`
 	const other = `{"oauthAccount":{"accountUuid":"other"}}`
 	const mismatch = conversation.ReasonCredentialMismatch
+	// A work item alone cannot prove that a blocked credential reached the runner.
+	const unverified = conversation.ReasonCredentialUnverified
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
 	for _, tc := range []struct {
 		name                     string
 		keyed                    bool
@@ -155,59 +158,63 @@ func TestPolledClaudeAccountCheck(t *testing.T) {
 		{"switched login", false, other, "host-session", "one", mismatch},
 		{"unknown login", false, "{}", "local", "one", conversation.ReasonCredentialUnverified},
 		{"key to login", true, first, "host-session", "one", mismatch},
-		{"login to key", false, first, "byok", "one", mismatch},
-		{"different keys", true, first, "byok", "two", mismatch},
-		{"missing mode", false, first, "", "one", mismatch},
-		{"unknown mode", false, first, "future", "one", mismatch},
+		{"login to key", false, first, "byok", "one", unverified},
+		{"different keys", true, first, "byok", "two", unverified},
+		{"missing mode", false, first, "", "one", unverified},
+		{"unknown mode", false, first, "future", "one", unverified},
+		{"no override", false, first, "byok", "", ""},
 		{"same login", false, first, "local", "one", ""},
 	} {
-		for _, mode := range []string{"native", "lossy"} {
-			t.Run(tc.name+"/"+mode, func(t *testing.T) {
-				d := newConversationDaemon(t)
-				d.opts.conversationHostCredential = nil
-				store := d.conversationStore()
-				config := t.TempDir()
-				login := filepath.Join(config, ".claude.json")
-				if err := os.WriteFile(login, []byte(first), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				env := map[string]string{"CLAUDE_CONFIG_DIR": config}
-				if tc.keyed {
-					env["ANTHROPIC_API_KEY"] = "one"
-				}
-				c := conversation.Capture{
-					Harness: conversation.HarnessClaude, StateKind: conversation.StateKindClaudeConfig,
-					StatePath: config, ConversationID: "thread",
-					Credential: conversation.CredentialFor(conversation.HarnessClaude, env, nil, ""),
-				}
-				writeClaudeTranscript(t, config, c.ConversationID)
-				if _, err := store.Capture("original", c, time.Now()); err != nil {
-					t.Fatal(err)
-				}
-				if _, _, err := store.Finalize("original", conversation.EndStatusEnded, "", time.Now(), time.Hour); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(login, []byte(tc.login), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				env["ANTHROPIC_API_KEY"] = tc.key
-				item := PollWorkItem{
-					SessionID: "followup", Harness: c.Harness, Env: env, ResolvedProfile: &SessionResolvedProfile{AuthMode: tc.mode},
-					Resume: &ResumeDirective{Mode: mode, PredecessorSessionID: "original", RequireSameAccount: true},
-				}
-				release, err := d.admitResume(PollItemToSessionSpec(item, nil), &SessionDetail{})
-				defer release()
-				if tc.reason == "" {
-					if err != nil {
+		for _, name := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"} {
+			for _, mode := range []string{"native", "lossy"} {
+				t.Run(tc.name+"/"+mode+"/"+name, func(t *testing.T) {
+					d := newConversationDaemon(t)
+					d.opts.conversationHostCredential = nil
+					store := d.conversationStore()
+					config := t.TempDir()
+					login := filepath.Join(config, ".claude.json")
+					if err := os.WriteFile(login, []byte(first), 0o600); err != nil {
 						t.Fatal(err)
 					}
-					return
-				}
-				var refusal *ResumeRefusal
-				if !errors.As(err, &refusal) || !hasReason(refusal.Reasons, tc.reason) {
-					t.Fatalf("expected %s, got %v", tc.reason, err)
-				}
-			})
+					env := map[string]string{"CLAUDE_CONFIG_DIR": config}
+					if tc.keyed {
+						env[name] = "one"
+					}
+					c := conversation.Capture{
+						LaunchCredentialVersion: conversation.LaunchCredentialVersion,
+						Harness:                 conversation.HarnessClaude, StateKind: conversation.StateKindClaudeConfig,
+						StatePath: config, ConversationID: "thread",
+						Credential: conversation.CredentialFor(conversation.HarnessClaude, env, nil, ""),
+					}
+					writeClaudeTranscript(t, config, c.ConversationID)
+					if _, err := store.Capture("original", c, time.Now()); err != nil {
+						t.Fatal(err)
+					}
+					if _, _, err := store.Finalize("original", conversation.EndStatusEnded, "", time.Now(), time.Hour); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(login, []byte(tc.login), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					env[name] = tc.key
+					item := PollWorkItem{
+						SessionID: "followup", Harness: c.Harness, Env: env, ResolvedProfile: &SessionResolvedProfile{AuthMode: tc.mode},
+						Resume: &ResumeDirective{Mode: mode, PredecessorSessionID: "original", RequireSameAccount: true},
+					}
+					release, err := d.admitResume(PollItemToSessionSpec(item, nil), &SessionDetail{})
+					defer release(true)
+					if tc.reason == "" {
+						if err != nil {
+							t.Fatal(err)
+						}
+						return
+					}
+					var refusal *ResumeRefusal
+					if !errors.As(err, &refusal) || !hasReason(refusal.Reasons, tc.reason) {
+						t.Fatalf("expected %s, got %v", tc.reason, err)
+					}
+				})
+			}
 		}
 	}
 }

@@ -120,7 +120,8 @@ func codexFixture(t *testing.T) Capture {
 	writeFile(t, filepath.Join(home, "auth.json"), `{"secret":"x"}`)
 	writeFile(t, filepath.Join(home, "config.toml"), "")
 	return Capture{
-		Harness: HarnessCodex, ConversationID: "thread-1", StateKind: StateKindCodexHome, StatePath: home,
+		LaunchCredentialVersion: LaunchCredentialVersion,
+		Harness:                 HarnessCodex, ConversationID: "thread-1", StateKind: StateKindCodexHome, StatePath: home,
 		CredentialFiles: []string{filepath.Join(home, "auth.json")},
 		Credential:      Credential{Kind: CredentialKindHostLogin, Fingerprint: "f"},
 	}
@@ -425,6 +426,33 @@ func TestStoreRefusesUnsafeSessionIDs(t *testing.T) {
 		if _, err := store.RetainedPath(id); err != nil {
 			t.Errorf("RetainedPath(%q) err = %v, want accepted", id, err)
 		}
+	}
+}
+
+func TestLaunchCredentialLegacy(t *testing.T) {
+	store := NewStore(t.TempDir())
+	writeFile(t, filepath.Join(store.Root(), "old", recordFileName), `{"sessionId":"old","conversationId":"thread","harness":"codex","credential":{"kind":"host-login","fingerprint":"previous"}}`)
+	rec, found, err := store.Get("old")
+	if err != nil || !found || rec.Credential.Known() {
+		t.Fatal("legacy credential trusted")
+	}
+}
+
+func TestLaunchCredentialAmbiguous(t *testing.T) {
+	c := codexFixture(t)
+	writeCodexAuth(t, c.StatePath, "account", "user")
+	c.Credential = SessionCredential(c, map[string]string{"OPENAI_API_KEY": "first", "CODEX_API_KEY": "second"}, nil, "")
+	if c.Credential.Known() {
+		t.Fatal("several sources selected")
+	}
+	c.CredentialUnverified = true
+	store := NewStore(t.TempDir())
+	if _, err := store.Capture("ambiguous", c, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	rec, _, err := store.Finalize("ambiguous", EndStatusEnded, "", time.Now(), time.Hour)
+	if err != nil || rec.Credential.Known() {
+		t.Fatal("ambiguous launch inherited private login")
 	}
 }
 

@@ -2,15 +2,18 @@ package afcli
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/RenseiAI/donmai/daemon"
+	"github.com/RenseiAI/donmai/runtime/conversation"
 )
 
 // TestResolveAgentRunDaemonURL pins both halves of the resolution: the
@@ -136,5 +139,29 @@ func TestRunAgentRun_PreflightNamesTheUnreachableAddress(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), daemonURLSourceFlag) {
 		t.Errorf("error %q does not name where that address came from", err.Error())
+	}
+}
+
+func TestAgentRunReportsUnusedResume(t *testing.T) {
+	var reports atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"sessionId":"next","nativeResume":{},"runPublishedAt":"2026-12-01T00:00:00Z","admissionReceipt":{}}`))
+			return
+		}
+		var c conversation.Capture
+		if r.URL.Path != "/api/daemon/sessions/next/conversation" || json.NewDecoder(r.Body).Decode(&c) != nil || !c.ResumeNotStarted || c.RunPublishedAt.Format(time.RFC3339) != "2026-12-01T00:00:00Z" {
+			t.Error("invalid unused resume report")
+		}
+		reports.Add(1)
+	}))
+	defer srv.Close()
+	t.Setenv("DONMAI_DAEMON_URL", srv.URL)
+	err := runAgentRun(t.Context(), &cobra.Command{}, &agentRunOpts{sessionID: "next"})
+	if err == nil || !strings.Contains(err.Error(), "adaptation-ready") {
+		t.Fatalf("unexpected preflight result: %v", err)
+	}
+	if reports.Load() != 1 {
+		t.Error("expected one unused resume report")
 	}
 }

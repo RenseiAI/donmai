@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"sync"
+	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/kit"
@@ -36,6 +37,7 @@ type CredentialEnvRequirement struct {
 // Wire shape: JSON, camelCase tags. Forward-compat — new fields can be
 // added freely; clients ignore unknown fields.
 type SessionDetail struct {
+	RunPublishedAt time.Time `json:"runPublishedAt,omitzero"` // daemon-owned run boundary for conversation capture
 	// SessionID is the platform session UUID. Always populated.
 	SessionID string `json:"sessionId"`
 
@@ -843,6 +845,7 @@ func (s *sessionDetailStore) Publish(lease sessionDetailLease, d *SessionDetail)
 		return false
 	}
 	cp := *d
+	cp.RunPublishedAt = time.Now()
 	// Fold in the latest credentials observed on the reservation. The
 	// private copy may predate a refresh that arrived mid-accept; the
 	// reservation holds the newest values under the same lock.

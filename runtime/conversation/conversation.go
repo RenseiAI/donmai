@@ -73,10 +73,28 @@ type Credential struct {
 func (c Credential) Known() bool { return c.Kind != "" && c.Fingerprint != "" }
 
 // apiKeyEnv lists, per harness, the environment names whose value is the
-// credential the harness authenticates with. The first non-empty one wins.
+// credential the harness authenticates with. Several active names leave the account unknown.
 var apiKeyEnv = map[string][]string{
 	HarnessCodex:  {"CODEX_API_KEY", "OPENAI_API_KEY"},
 	HarnessClaude: {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"},
+}
+
+// HasBlockedCredential reports whether a session supplies a harness credential
+// that cannot be inferred from the inherited worker environment.
+func HasBlockedCredential(harness string, env map[string]string, blocked func(string) bool) bool {
+	for _, name := range apiKeyEnv[harness] {
+		if env[name] != "" && blocked(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasOwnCredential reports whether a session supplies any credential for its
+// harness, including a Codex access token, which names no account.
+func HasOwnCredential(harness string, env map[string]string) bool {
+	return HasBlockedCredential(harness, env, func(string) bool { return true }) ||
+		harness == HarnessCodex && strings.TrimSpace(env["CODEX_ACCESS_TOKEN"]) != ""
 }
 
 // CredentialEnv returns the session environment for credential lookup.
@@ -112,12 +130,27 @@ func CredentialFor(harness string, env map[string]string, getenv func(string) st
 	if !ok {
 		return Credential{}
 	}
+	var key string
 	for _, name := range names {
-		if v := strings.TrimSpace(env[name]); v != "" {
-			return Credential{Kind: CredentialKindAPIKey, Fingerprint: digest(harness, CredentialKindAPIKey, name, v)}
+		if strings.TrimSpace(env[name]) != "" {
+			if key != "" {
+				return Credential{}
+			}
+			key = name
 		}
 	}
+	if key != "" {
+		return KeyCredential(harness, key, env[key])
+	}
 	return LoginFileCredential(harness, hostLoginFile(harness, env, getenv, home))
+}
+
+// KeyCredential fingerprints the single credential selected by a harness.
+func KeyCredential(harness, name, value string) Credential {
+	if strings.TrimSpace(value) == "" {
+		return Credential{}
+	}
+	return Credential{Kind: CredentialKindAPIKey, Fingerprint: digest(harness, CredentialKindAPIKey, name, value)}
 }
 
 // hostLoginFile is where the host's own login for harness records its
@@ -191,10 +224,18 @@ func digest(parts ...string) string {
 	return hex.EncodeToString(key)
 }
 
+// LaunchCredentialVersion identifies the rule used by the reporting runner.
+const LaunchCredentialVersion = 2
+
 // Capture is what a runner reports about its session's harness
 // conversation. It carries locations and identifiers only, never
 // conversation bytes or credential values.
 type Capture struct {
+	LaunchCredentialVersion int       `json:"launchCredentialVersion,omitempty"`
+	RunPublishedAt          time.Time `json:"runPublishedAt,omitzero"`
+	// ResumeNotStarted is a control report, never a conversation record.
+	ResumeNotStarted bool `json:"resumeNotStarted,omitempty"`
+
 	Harness string `json:"harness"`
 	// AdapterVersion is the session's tool/lifecycle profile id (the
 	// capability matrix's adapter version), when the runner selected one.
@@ -212,6 +253,8 @@ type Capture struct {
 	Branch          string     `json:"branch,omitempty"`
 	OrganizationID  string     `json:"organizationId,omitempty"`
 	Credential      Credential `json:"credential"`
+	// CredentialUnverified prevents an ambiguous launch being reinterpreted as a file login.
+	CredentialUnverified bool `json:"credentialUnverified,omitempty"`
 	// HarnessPID is the harness process id, the evidence a host uses to
 	// prove the harness dead when the session never recorded an end.
 	HarnessPID int `json:"harnessPid,omitempty"`

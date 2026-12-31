@@ -45,6 +45,7 @@ type orphanDiscoveryResult struct {
 	Capture         conversation.Capture
 	CandidatePath   string
 	Binding         string
+	ThreadStartedAt time.Time
 	OriginalEndedAt time.Time
 	AccountProof    conversation.AccountProof
 	TopLevelMatches int
@@ -108,6 +109,7 @@ func (c codexOrphanDiscoverer) Discover(query orphanDiscoveryQuery) orphanDiscov
 	out.Capture = capture
 	out.CandidatePath = cand.CodexHome
 	out.Binding = cand.Binding
+	out.ThreadStartedAt = cand.StartedAt
 	out.OriginalEndedAt = cand.ModTime
 	if out.OriginalEndedAt.IsZero() {
 		out.OriginalEndedAt = cand.StartedAt
@@ -369,6 +371,7 @@ type resolvedCandidate struct {
 	capture         conversation.Capture
 	candidatePath   string
 	binding         string
+	threadStartedAt time.Time
 	originalEndedAt time.Time
 	retainUntil     time.Time
 	endReason       string
@@ -491,7 +494,7 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 			if got.SessionID != effectiveID || (got.OrganizationID != "" && recordOrg != "" && got.OrganizationID != recordOrg) {
 				return refusedConversationScope(now)
 			}
-			if !got.Credential.Known() {
+			if !got.Credential.Known() && !got.CredentialUnverified {
 				if receipt, hasReceipt, rerr := store.GetLaunchReceipt(effectiveID); rerr == nil && hasReceipt && receipt.Credential.Known() &&
 					(receipt.OrganizationID == "" || orgID == "" || receipt.OrganizationID == orgID) {
 					got.Credential = receipt.Credential
@@ -566,7 +569,7 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 			inMem.EndReason = provenGoneEndReasons[evidence]
 			inMem.Retained = res.stateReadable
 			inMem.RetainUntil = &until
-			if !inMem.Credential.Known() && len(inMem.CredentialFiles) > 0 {
+			if !inMem.CredentialUnverified && !inMem.Credential.Known() && len(inMem.CredentialFiles) > 0 {
 				if cred := conversation.StateCredential(inMem.Capture); cred.Known() {
 					inMem.Credential = cred
 					res.historicalSource = "private_login_link"
@@ -627,7 +630,6 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 						res.discoveryReason = conversation.ReasonCandidateChanged
 						res.discoveryMessage = stateReason.Message
 					} else {
-						backfillCandidateCredentialFromReceipt(store, effectiveID, orgID, cand)
 						res.candidate = cand
 						res.discoveryStatus = "shim_key"
 						if adoptSource == "explicit_adopt" {
@@ -651,14 +653,6 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 				orphanIn := in
 				orphanIn.predecessorID = effectiveID
 				d.resolveOrphanDiscovery(orphanIn, orgID, endedAt, now, &res, &rec, &liveness, &evidence, &stateReason)
-				if res.candidate != nil && !res.candidate.capture.Credential.Known() {
-					backfillCandidateCredentialFromReceipt(store, effectiveID, orgID, res.candidate)
-					if res.candidate.capture.Credential.Known() {
-						res.historicalProof = res.candidate.accountProof
-						res.historicalSource = res.candidate.accountProof.Source
-						rec = candidateRecord(effectiveID, res.candidate, now)
-					}
-				}
 			default:
 				res.discoveryStatus = "skipped"
 				res.discoveryMessage = "orphan discovery requires independent terminal or reaped proof that the predecessor is dead"
@@ -669,6 +663,12 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 		}
 	}
 
+	if cand := res.candidate; cand != nil {
+		d.reconcileLaunchReceipt(store, effectiveID, cand)
+		res.historicalProof = cand.accountProof
+		res.historicalSource = cand.accountProof.Source
+		rec = candidateRecord(effectiveID, cand, now)
+	}
 	ev := resumeEvaluation{
 		rec:              rec,
 		inheritedFrom:    res.inheritedFrom,
@@ -703,14 +703,24 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 			}
 		}
 	}
-	if in.credential != nil && in.credential.Known() {
+	switch {
+	case in.credential != nil && in.credential.Known() && !in.endpointBound:
 		ev.credential, ev.credentialSource = *in.credential, "request"
-	} else if ev.harness != "" {
-		ev.credential, ev.credentialSource = d.hostCredential(ev.harness, in.authMode, in.env), "host"
+	case in.endpointBound || d.opts.SpawnerOptions.OnPreSpawn != nil:
+		ev.credentialSource = "runner"
+	case ev.harness != "":
+		ev.credential, ev.credentialSource = d.launchCredential(ev.harness, in.authMode, in.env, in.interactive, in.platformGateway), "host"
+		ev.launchAssumption = "headless launch without an endpoint binding"
+		if in.interactive {
+			ev.launchAssumption = "interactive launch without an endpoint binding or platform gateway"
+			if in.platformGateway {
+				ev.launchAssumption = "interactive launch with a platform gateway and no endpoint binding"
+			}
+		}
 	}
 	ev.loginStatus = classifyLoginStatus(ev.conversationCredential, ev.credential)
 	if store != nil {
-		if holder, ok := store.SuccessorOf(effectiveID); ok && holder != in.successorID {
+		if holder, ok := store.SuccessorOf(effectiveID); ok {
 			if res.inheritedFrom == "" || !containsSessionID(res.inheritedChain, holder) {
 				ev.resumedBy = holder
 				pre = append(pre, conversation.Reason{
@@ -720,12 +730,15 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 			}
 		}
 	}
+	// Only the successor check can wait. A missing predecessor credential
+	// still refuses native resume and every same-account continuation.
+	pending := ev.credentialSource == "runner" && rec != nil && rec.Credential.Known()
 	decision := conversation.DecideWithStateReason(
 		rec,
 		res.stateReadable,
 		stateReason,
 		liveness,
-		conversation.Request{Mode: in.mode, Harness: in.harness, Credential: ev.credential},
+		conversation.Request{Mode: in.mode, Harness: in.harness, Credential: ev.credential, CredentialPending: pending},
 		now,
 	)
 	// Attach specific historical account conflict/untrusted detail when applicable.
@@ -748,7 +761,7 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 	} else if len(pre) > 0 && decision.Refused {
 		ev.reasons = append(pre, ev.reasons...)
 	}
-	if in.requireSameAccount && !ev.refused {
+	if in.requireSameAccount && !ev.refused && !pending {
 		if why, ok := sameAccount(rec, ev.credential); !ok {
 			ev.mode, ev.refused = "", true
 			ev.reasons = append(ev.reasons, why)
@@ -916,6 +929,7 @@ func (d *Daemon) resolveOrphanDiscovery(
 		capture:         hit.Capture,
 		candidatePath:   hit.CandidatePath,
 		binding:         hit.Binding,
+		threadStartedAt: hit.ThreadStartedAt,
 		originalEndedAt: origEnd,
 		retainUntil:     retainUntil,
 		endReason:       orphanReapedEndReason,
@@ -949,6 +963,50 @@ func chooseOriginalEndTime(tombEndedAt, artifactTime, now time.Time) time.Time {
 		end = now
 	}
 	return end
+}
+
+func (d *Daemon) reconcileLaunchReceipt(store *conversation.Store, id string, cand *resolvedCandidate) {
+	c := &cand.capture
+	c.LaunchCredentialVersion = conversation.LaunchCredentialVersion
+	receipt, found, err := store.GetLaunchReceipt(id)
+	if !found && err == nil {
+		// Finalization must not infer a login from a rejected proof.
+		if cand.accountProof.Status != conversation.AccountProofVerified {
+			c.Credential = conversation.Credential{}
+			c.CredentialUnverified = true
+		}
+		return
+	}
+	home := receipt.Locator.CodexHome
+	if err == nil && home != "" && home != c.StatePath {
+		// The system temporary directory may itself be a symlink.
+		home, err = adoptableHome(home, d.opts.conversationAdoptRoots)
+	}
+	proof := conversation.AccountProof{Source: "launch_receipt", Status: conversation.AccountProofUntrusted}
+	switch {
+	case err != nil || receipt.Harness != c.Harness || receipt.LaunchCredentialVersion != conversation.LaunchCredentialVersion:
+	case c.OrganizationID != "" && receipt.OrganizationID != "" && receipt.OrganizationID != c.OrganizationID:
+	// A reused session ID can refer to an older thread or another private
+	// home even when both launches used the same account.
+	case c.Harness != conversation.HarnessCodex || cand.threadStartedAt.Before(receipt.LaunchedAt) || (home != "" && home != c.StatePath):
+	// The worker may create its home and resolve its login after admission.
+	// An incomplete receipt cannot contradict independent verified evidence,
+	// unless the launch ran with a credential that nobody could name.
+	case !receipt.OwnCredential && cand.accountProof.Status == conversation.AccountProofVerified && c.Credential.Known() &&
+		(!receipt.Credential.Known() || receipt.Credential == c.Credential):
+		proof = cand.accountProof
+	case home == "":
+	case !receipt.Credential.Known():
+		proof.Status = conversation.AccountProofMissing
+	case cand.accountProof.Status == conversation.AccountProofMissing:
+		proof.Status = conversation.AccountProofVerified
+		proof.Credential = receipt.Credential
+	default:
+		proof.Status = conversation.AccountProofConflict
+	}
+	cand.accountProof = proof
+	c.Credential = proof.Credential
+	c.CredentialUnverified = !proof.Credential.Known()
 }
 
 func candidateRecord(predecessorID string, cand *resolvedCandidate, now time.Time) *conversation.Record {
@@ -1085,6 +1143,7 @@ func (d *Daemon) inspectCodexAdopt(
 		capture:         capture,
 		candidatePath:   resolvedHome,
 		binding:         c.Binding,
+		threadStartedAt: c.StartedAt,
 		originalEndedAt: origEnd,
 		retainUntil:     origEnd.Add(retention),
 		endReason:       endReason,
@@ -1131,28 +1190,6 @@ func hasPathTraversalSegment(p string) bool {
 		}
 	}
 	return false
-}
-
-func backfillCandidateCredentialFromReceipt(store *conversation.Store, sessionID, orgID string, cand *resolvedCandidate) {
-	if store == nil || cand == nil || cand.capture.Credential.Known() {
-		return
-	}
-	if cand.accountProof.Status != "" && cand.accountProof.Status != conversation.AccountProofMissing {
-		return
-	}
-	receipt, hasReceipt, err := store.GetLaunchReceipt(sessionID)
-	if err != nil || !hasReceipt || !receipt.Credential.Known() {
-		return
-	}
-	if receipt.OrganizationID != "" && orgID != "" && receipt.OrganizationID != orgID {
-		return
-	}
-	cand.capture.Credential = receipt.Credential
-	cand.accountProof = conversation.AccountProof{
-		Credential: receipt.Credential,
-		Status:     conversation.AccountProofVerified,
-		Source:     "launch_receipt",
-	}
 }
 
 func firstNonEmpty(a, b string) string {

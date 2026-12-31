@@ -167,6 +167,10 @@ func (s *Store) getLocked(id string) (Record, bool, error) {
 	if strings.TrimSpace(rec.SessionID) == "" || strings.TrimSpace(rec.Harness) == "" || strings.TrimSpace(rec.ConversationID) == "" {
 		return Record{}, false, fmt.Errorf("%w: record missing required fields", ErrRecordCorrupt)
 	}
+	if rec.LaunchCredentialVersion != LaunchCredentialVersion || rec.CredentialUnverified {
+		rec.Credential = Credential{}
+		rec.CredentialUnverified = true
+	}
 	return rec, true, nil
 }
 
@@ -202,12 +206,12 @@ func (s *Store) putLocked(rec Record) error {
 // Capture records (or refreshes) what a running session reported. A
 // capture after the session ended is refused: the end froze the record.
 func (s *Store) Capture(id string, c Capture, now time.Time) (Record, error) {
-	return s.CaptureWithFallback(id, c, now, Credential{})
+	return s.CaptureForRun(id, c, now, time.Time{})
 }
 
-// CaptureWithFallback uses a launch or host identity only when neither
-// the incoming capture nor the stored session identified the account.
-func (s *Store) CaptureWithFallback(id string, c Capture, now time.Time, fallback Credential) (Record, error) {
+// CaptureForRun permits replacing a frozen conversation only with evidence
+// that the daemon published a new worker after the prior run ended.
+func (s *Store) CaptureForRun(id string, c Capture, now, started time.Time) (Record, error) {
 	if err := c.Validate(); err != nil {
 		return Record{}, err
 	}
@@ -217,11 +221,30 @@ func (s *Store) CaptureWithFallback(id string, c Capture, now time.Time, fallbac
 	if err != nil {
 		return Record{}, err
 	}
+	replacing := found && rec.Ended() && started.After(*rec.EndedAt) && !started.After(now)
+	// A worker must echo the publication that authorized this report.
+	// Compare the stored boundary too, in case the handler was already
+	// processing the previous worker's report when the new one arrived.
+	if !c.RunPublishedAt.IsZero() && !started.Equal(c.RunPublishedAt) ||
+		found && c.RunPublishedAt.Before(rec.RunPublishedAt) ||
+		replacing && c.RunPublishedAt.IsZero() {
+		return Record{}, errors.New("conversation: stale run")
+	}
+	if replacing {
+		if rec.OrganizationID != c.OrganizationID {
+			return Record{}, errors.New("conversation: run organization changed")
+		}
+		found = false
+	}
 	if found && rec.Ended() {
 		return Record{}, fmt.Errorf("conversation: session %s already ended", id)
 	}
 	if !found {
 		rec = Record{SessionID: id, CapturedAt: now}
+	}
+	if c.LaunchCredentialVersion != LaunchCredentialVersion || c.CredentialUnverified {
+		c.Credential = Credential{}
+		c.CredentialUnverified = true
 	}
 	if rec.SessionID != id || (rec.OrganizationID != "" && c.OrganizationID != "" && rec.OrganizationID != c.OrganizationID) {
 		return Record{}, errors.New("conversation: capture does not match recorded owner")
@@ -231,20 +254,27 @@ func (s *Store) CaptureWithFallback(id string, c Capture, now time.Time, fallbac
 	}
 	prev := rec.Capture
 	rec.Capture = c
-	if !rec.Credential.Known() && prev.Credential.Known() {
+	if !rec.Credential.Known() && !rec.CredentialUnverified && prev.Credential.Known() {
 		// Preserve the earlier recorded account identity if a later refresh
-		// capture did not include one.
+		// capture did not include one. One that could not verify it wins.
 		rec.Credential = prev.Credential
-	}
-	if !rec.Credential.Known() && fallback.Known() {
-		rec.Credential = fallback
 	}
 	if rec.HarnessPID == 0 {
 		// A later capture that learned no process keeps the earlier one.
 		rec.HarnessPID, rec.HarnessStartedAt = prev.HarnessPID, prev.HarnessStartedAt
 		rec.HarnessStartTicks, rec.HarnessBootID = prev.HarnessStartTicks, prev.HarnessBootID
 	}
-	return rec, s.putLocked(rec)
+	if err := s.putLocked(rec); err != nil {
+		return rec, err
+	}
+	if replacing {
+		// A successor claimed the previous conversation, never this new one.
+		dir, _ := s.sessionDir(id)
+		if err := os.Remove(filepath.Join(dir, successorFileName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return rec, fmt.Errorf("conversation: clear prior successor: %w", err)
+		}
+	}
+	return rec, nil
 }
 
 // Finalize closes a session's record: it copies the harness conversation
@@ -280,7 +310,7 @@ func (s *Store) FinalizeWith(id string, opts FinalizeOptions) (Record, bool, err
 	// takes it from the login file in its own state location, and that is
 	// recorded durably BEFORE anything deletes credentials: once deleted
 	// the account can never be proven again.
-	if !rec.Credential.Known() && len(rec.CredentialFiles) > 0 {
+	if !rec.CredentialUnverified && !rec.Credential.Known() && len(rec.CredentialFiles) > 0 {
 		if cred := StateCredential(rec.Capture); cred.Known() {
 			rec.Credential = cred
 			if err := s.putLocked(rec); err != nil {

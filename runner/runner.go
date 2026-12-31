@@ -1013,6 +1013,7 @@ func (r *Runner) recordWriterQuiescence(sessionID string, quiesced bool) {
 func (r *Runner) run(ctx context.Context, qw QueuedWork, admission *HarnessAdmission) (*Result, error) {
 	bound, bindErr := bindCapabilityRealizationSelection(qw, r.capabilityRealizations, r.selectionPolicy, true)
 	if bindErr != nil {
+		r.reportUnusedResume(ctx, qw)
 		return nil, fmt.Errorf("runner: bind capability realization selection: %w", bindErr)
 	}
 	qw = bound
@@ -1033,6 +1034,7 @@ func (r *Runner) run(ctx context.Context, qw QueuedWork, admission *HarnessAdmis
 
 	// Validate the QueuedWork early so callers get a clear error.
 	if err := validateQueuedWork(qw); err != nil {
+		r.reportUnusedResume(ctx, qw)
 		res := &Result{
 			SessionID:       qw.SessionID,
 			IssueIdentifier: qw.IssueIdentifier,

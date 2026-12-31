@@ -33,6 +33,9 @@ type SessionResumeWorkspaceOutcome struct {
 // SessionResumeRequest is the request payload for
 // POST /api/daemon/sessions/<id>/resume.
 type SessionResumeRequest struct {
+	Interactive        bool   `json:"interactive,omitempty"`
+	EndpointBound      bool   `json:"endpointBound,omitempty"`
+	PlatformGateway    bool   `json:"platformGateway,omitempty"`
 	OrganizationID     string `json:"organizationId,omitempty"`
 	Mode               string `json:"mode,omitempty"`
 	DryRun             bool   `json:"dryRun"`
@@ -53,6 +56,7 @@ type SessionResumeCredential struct {
 // SessionResumeResponse is the response payload from
 // POST /api/daemon/sessions/<id>/resume.
 type SessionResumeResponse struct {
+	LaunchAssumption     string                         `json:"launchAssumption,omitempty"`
 	PredecessorSessionID string                         `json:"predecessorSessionId"`
 	InheritedFrom        string                         `json:"inheritedFrom,omitempty"`
 	RequestedMode        string                         `json:"requestedMode"`

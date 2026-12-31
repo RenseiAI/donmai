@@ -25,6 +25,19 @@ func (c *DaemonClient) DiagnoseConversationContext(ctx context.Context, sessionI
 	}
 	path := "/api/daemon/sessions/" + url.PathEscape(id) + "/conversation/diagnose"
 	params := url.Values{}
+	if opts.Interactive {
+		params.Set("interactive", "true")
+	}
+	if opts.EndpointBound {
+		params.Set("endpointBound", "true")
+	}
+	if opts.PlatformGateway {
+		params.Set("platformGateway", "true")
+	}
+	if opts.RequireSameAccount {
+		params.Set("requireSameAccount", "true")
+	}
+
 	if v := strings.TrimSpace(opts.OrganizationID); v != "" {
 		params.Set("organizationId", v)
 	}

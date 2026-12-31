@@ -27,13 +27,14 @@ func claudeConversationFixture(t *testing.T, cred conversation.Credential) conve
 		t.Fatal(err)
 	}
 	return conversation.Capture{
-		Harness:        conversation.HarnessClaude,
-		ConversationID: "claude-conv-1",
-		StateKind:      conversation.StateKindClaudeConfig,
-		StatePath:      cfgDir,
-		Branch:         "feat/claude-session",
-		Credential:     cred,
-		HarnessPID:     424243,
+		LaunchCredentialVersion: conversation.LaunchCredentialVersion,
+		Harness:                 conversation.HarnessClaude,
+		ConversationID:          "claude-conv-1",
+		StateKind:               conversation.StateKindClaudeConfig,
+		StatePath:               cfgDir,
+		Branch:                  "feat/claude-session",
+		Credential:              cred,
+		HarnessPID:              424243,
 	}
 }
 
@@ -470,7 +471,7 @@ func TestSpawnFailedSuccessorInheritsPredecessorConversationAndLogin(t *testing.
 	if err != nil {
 		t.Fatalf("admitResume under loginA: %v", err)
 	}
-	t.Cleanup(rollback)
+	t.Cleanup(func() { rollback(true) })
 	if recDetail.NativeResume == nil || recDetail.NativeResume.PredecessorSessionID != "pred-1" ||
 		recDetail.NativeResume.ExpectedCredentialFingerprint != loginA.Fingerprint {
 		t.Fatalf("recovery NativeResume = %+v, want predecessor pred-1 with loginA", recDetail.NativeResume)
@@ -802,7 +803,7 @@ func TestConversationScopedEndpoints(t *testing.T) {
 	}
 	recordResumeLink(t, store, "failed", "pred", conversation.ModeNative)
 	for _, id := range []string{"receipt", "failed"} {
-		if err := store.WriteLaunchReceipt(conversation.LaunchReceipt{SessionID: id, Harness: c.Harness, OrganizationID: "a", Credential: c.Credential, LaunchedAt: now}); err != nil {
+		if err := store.WriteLaunchReceipt(conversation.LaunchReceipt{LaunchCredentialVersion: conversation.LaunchCredentialVersion, SessionID: id, Harness: c.Harness, OrganizationID: "a", Credential: c.Credential, LaunchedAt: now}); err != nil {
 			t.Fatal(err)
 		}
 	}

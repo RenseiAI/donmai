@@ -88,7 +88,7 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 			Code:    conversation.ReasonHarnessResumeUnconfirmed,
 			Message: "the harness did not start the resume; the session runs a fresh conversation",
 		})
-		if qw.NativeResume.Strict {
+		if qw.NativeResume.Strict || (qw.Resume != nil && qw.Resume.RequiredCredential != nil && errors.Is(err, ErrNativeResumeRefused)) {
 			return nil, err
 		}
 		// auto: a native resume that cannot start downgrades to a fresh
@@ -110,7 +110,16 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 			}
 		}
 	}
-	handle, err := provider.Spawn(ctx, spec)
+	// Check each fresh launch, including automatic fallback and retries.
+	spawn := func() (agent.Handle, error) {
+		if qw.Resume != nil && qw.Resume.RequiredCredential != nil {
+			if err := r.checkCredential(provider, spec, *qw.Resume.RequiredCredential); err != nil {
+				return nil, err
+			}
+		}
+		return provider.Spawn(ctx, spec)
+	}
+	handle, err := spawn()
 	for attempt := 1; spawnRetryAllowed(qw, attempt, err); attempt++ {
 		r.logger.Warn("provider spawn failed; retrying under the stage retry policy",
 			"sessionId", qw.SessionID,
@@ -122,7 +131,7 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 		if r.waitRetryBackoffFor(ctx, qw.Retry, attempt) != nil {
 			break
 		}
-		handle, err = provider.Spawn(ctx, spec)
+		handle, err = spawn()
 	}
 	if err == nil {
 		r.reportConversation(ctx, provider, spec, qw, handle, int(harnessPID.Load()), resumeErr)
@@ -134,7 +143,7 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 // again as retry number attempt: it failed, the stage retry policy has
 // retries left, and the failure is not a typed delivery refusal.
 func spawnRetryAllowed(qw QueuedWork, attempt int, err error) bool {
-	return err != nil && qw.Retry != nil && attempt <= qw.Retry.Retries && !deliveryUnsupported(err)
+	return err != nil && !errors.Is(err, ErrNativeResumeRefused) && qw.Retry != nil && attempt <= qw.Retry.Retries && !deliveryUnsupported(err)
 }
 
 // deliveryUnsupported reports whether err carries a typed delivery refusal

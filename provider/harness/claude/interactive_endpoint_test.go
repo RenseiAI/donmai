@@ -249,3 +249,24 @@ func TestSpawn_Interactive_MismatchedEndpointCompanyFailsLoudly(t *testing.T) {
 		t.Fatal("Spawn: want error for a non-anthropic endpoint company on the interactive lane, got nil")
 	}
 }
+
+func TestFollowupHostPTY(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix PTY")
+	}
+	t.Setenv("DONMAI_INJECTED_ENV_KEYS", "ANTHROPIC_API_KEY")
+	t.Setenv("ANTHROPIC_API_KEY", "injected")
+	t.Setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+	for _, mode := range []agent.AuthMode{agent.AuthHostSession, agent.AuthLocal} {
+		dir := t.TempDir()
+		p := newFakeInteractiveProvider(t, `if [ -n "$ANTHROPIC_API_KEY$CLAUDE_CODE_USE_BEDROCK" ]; then echo leaked; else echo clean; fi > "$PWD/check"`)
+		h, err := p.Spawn(t.Context(), agent.Spec{Cwd: dir, AuthMode: mode, Interactive: &agent.InteractiveSpec{Cols: 80, Rows: 24}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		awaitPTYExit(t, h)
+		if readCapturedFile(t, dir, "check") != "clean\n" {
+			t.Errorf("%s inherited override", mode)
+		}
+	}
+}

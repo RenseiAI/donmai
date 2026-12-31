@@ -33,6 +33,8 @@ func defaultSessionResumeClient(cfg afclient.DaemonConfig) sessionResumeDoer {
 // handling (`--workspace=branch|clean-base`).
 func newSessionResumeCmd(factory sessionResumeClientFactory) *cobra.Command {
 	var (
+		interactive, endpointBound, platformGateway bool
+
 		native             bool
 		mode               string
 		workspace          string
@@ -73,6 +75,9 @@ func newSessionResumeCmd(factory sessionResumeClientFactory) *cobra.Command {
 			resp, err := client.ResumeSessionPreflight(cmd.Context(), sessionID, afclient.SessionResumeRequest{
 				Mode:               string(resolvedMode),
 				DryRun:             dryRun,
+				Interactive:        interactive,
+				EndpointBound:      endpointBound,
+				PlatformGateway:    platformGateway,
 				Harness:            strings.TrimSpace(harness),
 				ConversationID:     strings.TrimSpace(conversationID),
 				RequireSameAccount: requireSameAccount,
@@ -101,6 +106,9 @@ func newSessionResumeCmd(factory sessionResumeClientFactory) *cobra.Command {
 	cmd.Flags().BoolVar(&native, "native", false, "Require native conversation resume (equivalent to --mode=native)")
 	cmd.Flags().StringVar(&mode, "mode", "", "Resume mode: auto (default), native, or lossy")
 	cmd.Flags().StringVar(&workspace, "workspace", string(conversation.WorkspacePolicyBranch), "Workspace policy when predecessor branch is missing: branch (default, refuse) or clean-base")
+	cmd.Flags().BoolVar(&interactive, "interactive", false, "Assume an interactive successor")
+	cmd.Flags().BoolVar(&endpointBound, "endpoint-bound", false, "Defer endpoint credential verification to the runner")
+	cmd.Flags().BoolVar(&platformGateway, "platform-gateway", false, "Assume a platform gateway for interactive login")
 	cmd.Flags().StringVar(&harness, "harness", "", "Successor harness override")
 	cmd.Flags().StringVar(&conversationID, "conversation-id", "", "Expected harness conversation ID")
 	cmd.Flags().StringVar(&repository, "repository", "", "Repository remote URL or path to verify the predecessor branch against")
@@ -130,6 +138,9 @@ func resolveSessionResumeMode(rawMode string, native bool) (conversation.Mode, e
 
 func renderSessionResumeResponse(w io.Writer, resp *afclient.SessionResumeResponse) {
 	status := "eligible"
+	if resp.CredentialSource == "runner" {
+		status = "pending account verification"
+	}
 	if resp.Refused {
 		status = "refused"
 	}
@@ -139,6 +150,12 @@ func renderSessionResumeResponse(w io.Writer, resp *afclient.SessionResumeRespon
 		_, _ = fmt.Fprintf(w, "Mode:        %s (requested %s)\n", resp.Mode, resp.RequestedMode)
 	} else {
 		_, _ = fmt.Fprintf(w, "Requested:   %s\n", resp.RequestedMode)
+	}
+	if resp.LaunchAssumption != "" {
+		_, _ = fmt.Fprintln(w, "Assuming", resp.LaunchAssumption)
+	}
+	if resp.CredentialSource == "runner" {
+		_, _ = fmt.Fprintln(w, "The runner must verify the account before launch.")
 	}
 	if resp.Harness != "" {
 		_, _ = fmt.Fprintf(w, "Harness:     %s\n", resp.Harness)

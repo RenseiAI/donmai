@@ -29,13 +29,15 @@ const ReasonPredecessorAlreadyResumed = "predecessor_already_resumed"
 // why they differ.
 type ResumeOutcome struct {
 	// EndStatus is empty until the daemon observes a terminal event.
-	EndStatus            string   `json:"endStatus,omitempty"`
-	PredecessorSessionID string   `json:"predecessorSessionId"`
-	RequestedMode        Mode     `json:"requestedMode"`
-	Mode                 Mode     `json:"mode"`
-	Reasons              []Reason `json:"reasons,omitempty"`
-	Harness              string   `json:"harness,omitempty"`
-	ConversationID       string   `json:"conversationId,omitempty"`
+	EndStatus string `json:"endStatus,omitempty"`
+	// RequiredCredential binds even a fresh briefing or an automatic fallback to the predecessor.
+	RequiredCredential   *Credential `json:"requiredCredential,omitempty"`
+	PredecessorSessionID string      `json:"predecessorSessionId"`
+	RequestedMode        Mode        `json:"requestedMode"`
+	Mode                 Mode        `json:"mode"`
+	Reasons              []Reason    `json:"reasons,omitempty"`
+	Harness              string      `json:"harness,omitempty"`
+	ConversationID       string      `json:"conversationId,omitempty"`
 	// RetentionDays overrides how long this successor's own conversation
 	// is retained after it ends. Nil keeps the host's configured period.
 	RetentionDays *int `json:"retentionDays,omitempty"`
@@ -44,10 +46,111 @@ type ResumeOutcome struct {
 	Workspace *WorkspaceOutcome `json:"workspace,omitempty"`
 }
 
+// SnapshotEndedOverrides saves prior settings for rollback on a failed start.
+// An absent record also needs rollback, even on a first launch.
+func (s *Store) SnapshotEndedOverrides(id string) (func() error, error) {
+	dir, err := s.sessionDir(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info, err := os.Lstat(dir)
+	if err == nil && !info.IsDir() {
+		return nil, nil
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	rec, found, err := s.getLocked(id)
+	if err != nil || found && !rec.Ended() {
+		return nil, err
+	}
+	saved := make(map[string][]byte)
+	for _, name := range []string{resumeFileName, retentionFileName} {
+		path := filepath.Join(dir, name)
+		fi, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !fi.Mode().IsRegular() || fi.Size() > maxRecordBytes {
+			return nil, errors.New("conversation: invalid run override")
+		}
+		raw, err := os.ReadFile(path) //nolint:gosec // G304: validated session directory and fixed filename.
+		if err != nil {
+			return nil, err
+		}
+		saved[name] = raw
+	}
+	return func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		current, ok, err := s.getLocked(id)
+		if err != nil || ok != found {
+			return err
+		}
+		if ok && (!current.Ended() || !current.RunPublishedAt.Equal(rec.RunPublishedAt) || !current.CapturedAt.Equal(rec.CapturedAt) || !current.EndedAt.Equal(*rec.EndedAt)) {
+			return nil
+		}
+		root, err := os.OpenRoot(dir)
+		if errors.Is(err, fs.ErrNotExist) && len(saved) == 0 {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer func() { _ = root.Close() }()
+		var errs []error
+		for _, name := range []string{resumeFileName, retentionFileName} {
+			if raw, ok := saved[name]; ok {
+				errs = append(errs, root.WriteFile(name, raw, fileMode))
+			} else if err := root.Remove(name); !errors.Is(err, fs.ErrNotExist) {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}, nil
+}
+
+// ClearRunOverrides removes policy left by an earlier run before a
+// newly reserved worker can publish a capture or finish.
+func (s *Store) ClearRunOverrides(id string, keepResume bool) error {
+	dir, err := s.sessionDir(id)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// An absent or linked directory cannot hold a local run's overrides.
+	info, err := os.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && !info.IsDir() {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(s.root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	for _, name := range []string{retentionFileName, resumeFileName} {
+		if name == resumeFileName && keepResume {
+			continue
+		}
+		if err := root.Remove(filepath.Join(id, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // ClaimSuccessor records successor as the one session that resumes
-// predecessor. It is idempotent for the same successor (a re-delivered
-// claim); for any other it reports the holder and ok=false. The marker is
-// created exclusively, so two concurrent claims cannot both win.
+// predecessor. Even the same id may represent a new run after a crash.
+// Only exclusive creation wins. Existing markers always return ok=false.
 func (s *Store) ClaimSuccessor(predecessor, successor string) (holder string, ok bool, err error) {
 	if _, err := s.sessionDir(successor); err != nil {
 		return "", false, err
@@ -79,7 +182,7 @@ func (s *Store) ClaimSuccessor(predecessor, successor string) (holder string, ok
 		return "", false, fmt.Errorf("conversation: read successor marker: %w", err)
 	}
 	holder = strings.TrimSpace(string(raw))
-	return holder, holder == successor, nil
+	return holder, false, nil
 }
 
 // SuccessorOf reports the successor that claimed predecessor, if any.
@@ -147,8 +250,41 @@ func (s *Store) ResumeOutcomeOf(successor string) (ResumeOutcome, bool) {
 	return out, true
 }
 
-// DiscardSession removes everything the store holds for id: used when a
-// successor's admission failed after its staged copy was made.
+// DiscardAdmission removes only the failed admission's staging and outcome.
+// An earlier ended run may still own the record and retained conversation.
+func (s *Store) DiscardAdmission(id string) {
+	if _, err := s.sessionDir(id); err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	root, err := os.OpenRoot(s.root)
+	if err != nil {
+		return
+	}
+	defer func() { _ = root.Close() }()
+	_ = root.RemoveAll(filepath.Join(id, stagedDirName))
+	_ = root.Remove(filepath.Join(id, resumeFileName))
+}
+
+// DiscardStaged removes only the unused staged copy of a session that has
+// started. Its outcome stays: a later follow-up needs it to find the session
+// that owns the conversation.
+func (s *Store) DiscardStaged(id string) {
+	if _, err := s.sessionDir(id); err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	root, err := os.OpenRoot(s.root)
+	if err != nil {
+		return
+	}
+	defer func() { _ = root.Close() }()
+	_ = root.RemoveAll(filepath.Join(id, stagedDirName))
+}
+
+// DiscardSession removes everything the store holds for id.
 func (s *Store) DiscardSession(id string) {
 	dir, err := s.sessionDir(id)
 	if err != nil {

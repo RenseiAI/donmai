@@ -65,17 +65,22 @@ type LaunchLocator struct {
 // the session launched with. It never carries raw tokens, API keys, or login
 // file contents.
 type LaunchReceipt struct {
-	Version              int           `json:"version"`
-	SessionID            string        `json:"sessionId"`
-	PredecessorSessionID string        `json:"predecessorSessionId,omitempty"`
-	OrganizationID       string        `json:"organizationId,omitempty"`
-	Harness              string        `json:"harness"`
-	Credential           Credential    `json:"credential,omitzero"`
-	Cwd                  string        `json:"cwd,omitempty"`
-	Branch               string        `json:"branch,omitempty"`
-	Locator              LaunchLocator `json:"locator,omitzero"`
-	LaunchedAt           time.Time     `json:"launchedAt"`
-	RetentionDays        *int          `json:"retentionDays,omitempty"`
+	Version                 int        `json:"version"`
+	SessionID               string     `json:"sessionId"`
+	PredecessorSessionID    string     `json:"predecessorSessionId,omitempty"`
+	OrganizationID          string     `json:"organizationId,omitempty"`
+	Harness                 string     `json:"harness"`
+	LaunchCredentialVersion int        `json:"launchCredentialVersion,omitempty"`
+	Credential              Credential `json:"credential,omitzero"`
+	// OwnCredential marks a launch that did not run with a login anyone can
+	// name: the session brought its own credential, or the daemon looked and
+	// could not identify one. A login found later is then no proof.
+	OwnCredential bool          `json:"ownCredential,omitempty"`
+	Cwd           string        `json:"cwd,omitempty"`
+	Branch        string        `json:"branch,omitempty"`
+	Locator       LaunchLocator `json:"locator,omitzero"`
+	LaunchedAt    time.Time     `json:"launchedAt"`
+	RetentionDays *int          `json:"retentionDays,omitempty"`
 }
 
 // Expired reports whether a receipt without a conversation record has passed
@@ -236,6 +241,10 @@ func (s *Store) getLaunchReceiptLocked(sessionID string) (LaunchReceipt, bool, e
 	receipt.Harness = NormalizeHarness(receipt.Harness)
 	if err := validateLaunchReceipt(receipt, sessionID); err != nil {
 		return LaunchReceipt{}, false, fmt.Errorf("%w: %w", ErrLaunchReceiptCorrupt, err)
+	}
+	if receipt.LaunchCredentialVersion != LaunchCredentialVersion {
+		// Written under a rule that could name the wrong login.
+		receipt.Credential = Credential{}
 	}
 	return receipt, true, nil
 }
