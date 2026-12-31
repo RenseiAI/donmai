@@ -865,7 +865,7 @@ func (r *Runner) runBackstop(ctx context.Context, qw QueuedWork, branch string, 
 		// output) decides: a remote head that is not an ancestor of the
 		// session's HEAD is divergence, while a policy rejection of an
 		// otherwise fast-forward push is not.
-		if qw.ContinuePullRequest != nil && continueHeadDiverged(backstopCtx, worktreePath, branch) {
+		if qw.ContinuePullRequest != nil && continueHeadDiverged(backstopCtx, worktreePath, branch, r.continueFetchOptions(qw)) {
 			report.ContinueDiverged = true
 			report.Diagnostics = fmt.Sprintf("%s: continued pull request #%d branch %q moved after dispatch; refusing to push: %v", ErrContinuePullRequestDiverged, qw.ContinuePullRequest.Number, branch, err)
 			return report

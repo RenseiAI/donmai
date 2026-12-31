@@ -65,10 +65,15 @@
 package gitexec
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/url"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/RenseiAI/donmai/internal/diagnostic"
 )
 
 // envGitConfigCount is git's count variable: it tells git how many
@@ -95,6 +100,107 @@ type Auth struct {
 	// with no remote at all — Header cannot be scoped and is therefore NOT
 	// emitted. That is deliberate: see HardenedEnv.
 	RemoteURL string
+	// ResetScoped clears earlier headers at this exact URL before adding Header.
+	ResetScoped bool
+}
+
+var basicEncodings = []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding}
+
+func basicSecrets(login, password string) []string {
+	pair := login + ":" + password
+	values := []string{login, password}
+	for _, enc := range basicEncodings {
+		values = append(values, enc.EncodeToString([]byte(pair)))
+	}
+	return values
+}
+
+// HeaderSecrets returns values a remote might echo in diagnostics, including
+// the individual login and password after decoding HTTP Basic authentication.
+func HeaderSecrets(header string) []string {
+	_, value, _ := strings.Cut(header, ":")
+	fields := strings.Fields(value)
+	if len(fields) == 0 {
+		return []string{header}
+	}
+	payload := fields[len(fields)-1]
+	secrets := []string{header, payload}
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "Basic") {
+		return secrets
+	}
+	for _, enc := range basicEncodings {
+		if decoded, err := enc.DecodeString(payload); err == nil {
+			if login, password, ok := strings.Cut(string(decoded), ":"); ok {
+				return append(secrets, basicSecrets(login, password)...)
+			}
+			break
+		}
+	}
+	return secrets
+}
+
+// FailureSecrets includes credentials git can read directly from origin,
+// even when no extra header was selected for the request.
+func FailureSecrets(origin, repo string, headers ...string) []string {
+	var secrets []string
+	for _, header := range headers {
+		secrets = append(secrets, HeaderSecrets(header)...)
+	}
+	for _, raw := range []string{origin, repo} {
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.User != nil {
+			password, hasPassword := u.User.Password()
+			if u.Scheme == "ssh" && u.User.Username() == "git" && !hasPassword {
+				continue
+			}
+			// Preserve the original percent escapes alongside decoded components.
+			if _, authority, ok := strings.Cut(raw, "://"); ok {
+				if i := strings.LastIndexByte(strings.SplitN(authority, "/", 2)[0], '@'); i >= 0 {
+					login, pass, _ := strings.Cut(authority[:i], ":")
+					secrets = append(secrets, login, pass)
+				}
+			}
+			secrets = append(secrets, basicSecrets(u.User.Username(), password)...)
+		}
+	}
+	return secrets
+}
+
+var (
+	gitURLUserinfoRE       = regexp.MustCompile(`://[^/\s?#]+@`)
+	githubFineGrainedPATRE = regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]+\b`)
+)
+
+// StripCredentials removes credentials from git output before it becomes
+// part of a session's terminal reason: explicit runtime tokens/headers,
+// fine-grained GitHub PATs, and everything diagnostic.Redact masks (URL
+// userinfo, Authorization/Bearer headers, standard provider token prefixes).
+func StripCredentials(raw string, extraSecrets ...string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Mask complete payloads before shorter credentials contained in them.
+	secrets := slices.Clone(extraSecrets)
+	slices.SortFunc(secrets, func(a, b string) int { return len(b) - len(a) })
+	for _, secret := range secrets {
+		if secret = strings.TrimSpace(secret); secret != "" {
+			s = strings.ReplaceAll(s, secret, "[REDACTED]")
+		}
+	}
+	s = gitURLUserinfoRE.ReplaceAllString(s, "://[REDACTED]@")
+	s = githubFineGrainedPATRE.ReplaceAllString(s, "[REDACTED]")
+	s = diagnostic.Redact(s)
+	return strings.TrimSpace(s)
+}
+
+// FailureDetail masks before truncating so a boundary cannot expose a prefix.
+func FailureDetail(out string, secrets ...string) string {
+	detail := StripCredentials(out, secrets...)
+	const maxDetail = 512
+	if len(detail) > maxDetail {
+		detail = detail[:maxDetail] + "…"
+	}
+	return detail
 }
 
 // ExtraHeaderConfigKey returns the URL-scoped git config key that carries an
@@ -215,6 +321,9 @@ func HardenedEnv(baseEnv []string, suppressCredentialHelper bool, auth Auth) []s
 	if auth.Header != "" {
 		// No scope, no header. Never fall back to the bare "http.extraHeader".
 		if key, ok := ExtraHeaderConfigKey(auth.RemoteURL); ok {
+			if auth.ResetScoped {
+				pairs = append(pairs, kv{key: key})
+			}
 			pairs = append(pairs, kv{key: key, value: auth.Header})
 		}
 	}

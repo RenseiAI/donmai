@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 
+	"github.com/RenseiAI/donmai/internal/gitexec"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 )
 
@@ -91,31 +93,38 @@ func (m *Manager) fetchPullRequestHead(ctx context.Context, dst string, spec Pro
 	remoteRef := pr.RemoteHeadRef()
 
 	observer := m.progressObserverFor(spec)
+	var headers []string
+	// Fetch retries can mint different headers and report the first failure.
+	detail := func(out []byte) string {
+		//nolint:gosec // Fixed local git query in the provisioned clone.
+		origin, _ := exec.CommandContext(ctx, "git", "-C", dst, "remote", "get-url", originRemote).Output()
+		return gitexec.FailureDetail(string(out), gitexec.FailureSecrets(string(origin), spec.RepoURL, headers...)...)
+	}
 	fetchOut, fetchErr := m.runRemoteWithCredentialRetry(ctx, spec.SessionID, "fetch", m.credentialPropagationDelays(), func() ([]byte, error) {
-		out, err := m.runGitWithProgress(ctx, spec.RepoURL, ProgressPhaseFetch, true, observer,
+		out, header, err := m.runGitWithProgressHeader(ctx, spec.RepoURL, ProgressPhaseFetch, true, observer,
 			"-C", dst, "fetch", "--no-tags", originRemote,
 			"+"+remoteRef+":"+localRef)
+		headers = append(headers, header)
 		if err != nil && isCredentialPropagationError(out) {
-			err = fmt.Errorf("%w: %w (%s)", ErrCredentialPropagation, err, strings.TrimSpace(string(out)))
+			err = fmt.Errorf("%w: %w", ErrCredentialPropagation, err)
 		}
 		return out, err
 	})
 	if fetchErr != nil {
-		out := fetchOut
-		err := fetchErr
 		return fmt.Errorf("%w: pull request #%d %s into %s: %w (%s)",
-			ErrPullRequestFetch, pr.Number, remoteRef, localRef, err, gitDetail(out))
+			ErrPullRequestFetch, pr.Number, remoteRef, localRef, fetchErr, detail(fetchOut))
 	}
 
-	out, err := m.runGit(ctx, "", "-C", dst, "rev-parse", "--verify", "--end-of-options", localRef+"^{commit}")
+	out, header, err := m.runGitWithHeader(ctx, "", "-C", dst, "rev-parse", "--verify", "--end-of-options", localRef+"^{commit}")
 	if err != nil {
+		headers = append(headers, header)
 		return fmt.Errorf("%w: resolve %s after fetching pull request #%d: %w (%s)",
-			ErrPullRequestFetch, localRef, pr.Number, err, gitDetail(out))
+			ErrPullRequestFetch, localRef, pr.Number, err, detail(out))
 	}
 	fetched := strings.TrimSpace(string(out))
 	if !strings.EqualFold(fetched, pr.HeadSHA) {
 		return fmt.Errorf("%w: pull request #%d dispatched at head %s but %s now resolves to %s; refusing to run against a head the dispatch did not choose",
-			ErrPullRequestHeadMismatch, pr.Number, pr.HeadSHA, localRef, fetched)
+			ErrPullRequestHeadMismatch, pr.Number, pr.HeadSHA, localRef, detail(out))
 	}
 
 	if err := m.requirePullRequestBase(ctx, dst, pr); err != nil {
@@ -163,14 +172,59 @@ func (m *Manager) hasCommit(ctx context.Context, dst, commit string) bool {
 	return err == nil
 }
 
-// gitDetail trims git's combined output for inclusion in an error message and
-// bounds it, so a pathological remote cannot push the session's stated failure
-// reason past what a human or a log line can read.
-func gitDetail(out []byte) string {
-	detail := strings.TrimSpace(string(out))
-	const maxDetail = 512
-	if len(detail) > maxDetail {
-		return detail[:maxDetail] + "…"
+// HasGitAuth reports whether the manager was configured with a per-invocation
+// GitAuth callback. Callers that perform post-provision remote operations on
+// the worktree can check this and route fetches through FetchBranch so they
+// receive the same scoped authorization and credential-propagation retries.
+func (m *Manager) HasGitAuth() bool {
+	return m != nil && m.gitAuth != nil
+}
+
+// FetchBranch uses the dispatched address for both authentication and fetch,
+// independently of the origin stored by a single-branch clone.
+func (m *Manager) FetchBranch(ctx context.Context, dst, repoURL, sessionID, branch string) ([]byte, error) {
+	remote, _ := gitexec.CleanURL(repoURL)
+	if !m.HasGitAuth() || remote == "" || branch == "" {
+		return nil, errors.New("runtime/worktree: missing managed branch fetch parameters")
 	}
-	return detail
+	refSpec := "+refs/heads/" + branch + ":refs/remotes/origin/" + branch
+	var headers []string
+	out, err := m.runRemoteWithCredentialRetry(ctx, sessionID, "fetch", m.credentialPropagationDelays(), func() ([]byte, error) {
+		header, suppress, err := m.gitAuth(ctx, remote)
+		if err != nil {
+			return nil, errors.New("runtime/worktree: cannot resolve branch fetch authorization")
+		}
+		headers = append(headers, header)
+		env := gitexec.HardenedEnv([]string{"GIT_CONFIG_PARAMETERS="}, suppress, gitexec.Auth{Header: header, RemoteURL: remote, ResetScoped: true})
+		return m.envRunner(ctx, env, "git", "-C", dst, "fetch", "--no-tags", "--", remote, refSpec)
+	})
+	if err != nil && isCredentialPropagationError(out) {
+		err = fmt.Errorf("%w: %w", ErrCredentialPropagation, err)
+	}
+	return []byte(gitexec.StripCredentials(string(out), gitexec.FailureSecrets("", repoURL, headers...)...)), err
+}
+
+// ContinuedBranchTip reads the dispatched remote outside the agent checkout.
+// Without managed authentication, use only the session's numbered Git config.
+func (m *Manager) ContinuedBranchTip(ctx context.Context, remote, branch string, config []string) (string, bool) {
+	args := []string{"ls-remote", "--heads", "--", remote, "refs/heads/" + branch}
+	var out []byte
+	var err error
+	if m.HasGitAuth() {
+		out, err = m.runPublicationGit(ctx, remote, args...)
+	} else {
+		//nolint:gosec // fixed git operation with a literal remote after --.
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = "/"
+		cmd.Env = append(publicationGitEnv("", ""), config...)
+		out, err = cmd.Output()
+	}
+	if err != nil {
+		return "", false
+	}
+	return parseRemoteBranchListing(out, branch)
+}
+
+func gitDetail(out []byte) string {
+	return gitexec.FailureDetail(string(out))
 }

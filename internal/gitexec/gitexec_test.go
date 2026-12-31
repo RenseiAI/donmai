@@ -1,9 +1,11 @@
 package gitexec_test
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -640,5 +642,16 @@ func TestHardenedEnvInheritedHeaderNotSentByRealGit(t *testing.T) {
 				t.Errorf("header git would send to %s = %q, want %q", tc.requestURL, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestHeaderSecretsBasicVariants(t *testing.T) {
+	t.Parallel()
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		payload := enc.EncodeToString([]byte("ab?:pass"))
+		got := gitexec.HeaderSecrets("Authorization: Basic " + payload)
+		if !slices.Contains(got, "ab?") || !slices.Contains(got, "pass") {
+			t.Error("missing decoded Basic credentials")
+		}
 	}
 }

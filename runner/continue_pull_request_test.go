@@ -171,18 +171,18 @@ func TestContinueHeadDiverged(t *testing.T) {
 		gitRun(t, other, "add", "-A")
 		gitRun(t, other, "commit", "-q", "-m", "someone else")
 		gitRun(t, other, "push", "-q", "origin", branch)
-		if !continueHeadDiverged(context.Background(), repo, branch) {
+		if !continueHeadDiverged(context.Background(), repo, branch, continueFetchOptions{repoURL: remote}) {
 			t.Fatal("continueHeadDiverged = false after the head moved; want true")
 		}
 	})
 
 	t.Run("fast-forwardable head is not diverged", func(t *testing.T) {
-		_, repo := backstopRemoteFixture(t)
+		remote, repo := backstopRemoteFixture(t)
 		gitRun(t, repo, "push", "-q", "origin", "origin/main:refs/heads/"+branch)
 		gitRun(t, repo, "fetch", "-q", "origin", branch)
 		gitRun(t, repo, "checkout", "-q", branch)
 		writeFile(t, repo, "src/fix.go", "package fix\n")
-		if continueHeadDiverged(context.Background(), repo, branch) {
+		if continueHeadDiverged(context.Background(), repo, branch, continueFetchOptions{repoURL: remote}) {
 			t.Fatal("continueHeadDiverged = true with the remote head behind the session; want false")
 		}
 	})
@@ -203,7 +203,7 @@ func TestContinueHeadDiverged(t *testing.T) {
 		} else if !strings.Contains(out, "non-fast-forward") {
 			t.Fatalf("push output = %q; want the hook's misleading wording present", out)
 		}
-		if continueHeadDiverged(context.Background(), repo, branch) {
+		if continueHeadDiverged(context.Background(), repo, branch, continueFetchOptions{repoURL: remote}) {
 			t.Fatal("continueHeadDiverged = true for a policy rejection; want false")
 		}
 	})
@@ -227,14 +227,14 @@ func TestContinueHeadDiverged(t *testing.T) {
 		if got := gitRun(t, remote, "rev-parse", "refs/tags/"+branch); got != tagTarget {
 			t.Fatalf("remote tag = %q, want %q", got, tagTarget)
 		}
-		if continueHeadDiverged(context.Background(), repo, branch) {
+		if continueHeadDiverged(context.Background(), repo, branch, continueFetchOptions{repoURL: remote}) {
 			t.Fatal("continueHeadDiverged = true with a same-named tag; want false: the probe must fetch the branch, not the tag")
 		}
 	})
 
 	t.Run("empty ref is not diverged", func(t *testing.T) {
-		_, repo := backstopRemoteFixture(t)
-		if continueHeadDiverged(context.Background(), repo, "") {
+		remote, repo := backstopRemoteFixture(t)
+		if continueHeadDiverged(context.Background(), repo, "", continueFetchOptions{repoURL: remote}) {
 			t.Fatal("continueHeadDiverged with an empty ref = true; want false")
 		}
 	})
@@ -243,11 +243,11 @@ func TestContinueHeadDiverged(t *testing.T) {
 		// A probe that cannot read the remote proves nothing: an unknown
 		// ref fails the fetch, and the failure must read as "not
 		// diverged", never as divergence.
-		_, repo := backstopRemoteFixture(t)
+		remote, repo := backstopRemoteFixture(t)
 		if out, err := runGit(context.Background(), repo, gitIdentity{}, "fetch", "origin", continueBranchRef("continued/does-not-exist")); err == nil {
 			t.Fatalf("fixture setup: fetch of a missing ref succeeded: %q", out)
 		}
-		if continueHeadDiverged(context.Background(), repo, "continued/does-not-exist") {
+		if continueHeadDiverged(context.Background(), repo, "continued/does-not-exist", continueFetchOptions{repoURL: remote}) {
 			t.Fatal("continueHeadDiverged = true for a failed fetch; want false")
 		}
 	})
@@ -256,7 +256,7 @@ func TestContinueHeadDiverged(t *testing.T) {
 		// merge-base exits 128 when the ancestry question cannot even be
 		// asked (here an unborn HEAD): a usage-level git failure is not
 		// proof the remote head moved.
-		_, repo := backstopRemoteFixture(t)
+		remote, repo := backstopRemoteFixture(t)
 		gitRun(t, repo, "push", "-q", "origin", "origin/main:refs/heads/continued/pr-12")
 		const orphan = "orphan-probe-branch"
 		gitRun(t, repo, "checkout", "-q", "--orphan", orphan)
@@ -266,7 +266,7 @@ func TestContinueHeadDiverged(t *testing.T) {
 		} else if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 128 {
 			t.Fatalf("fixture setup: merge-base err = %v (%q); want exit 128", err, out)
 		}
-		if continueHeadDiverged(context.Background(), repo, "continued/pr-12") {
+		if continueHeadDiverged(context.Background(), repo, "continued/pr-12", continueFetchOptions{repoURL: remote}) {
 			t.Fatal("continueHeadDiverged = true with an unreadable HEAD; want false")
 		}
 	})
@@ -679,7 +679,7 @@ func TestRunBackstop_ContinueModeRefusesDivergence(t *testing.T) {
 	gitRun(t, other, "push", "-q", "origin", branch)
 
 	qw := QueuedWork{QueuedWork: queuedWorkBase("CONT-DIVERGE")}
-	qw.Repository = "https://github.com/example/project.git"
+	qw.Repository = remote
 	qw.ContinuePullRequest = &prompt.ContinuePullRequest{Number: 12, HeadRef: branch, HeadSha: head}
 	res := &Result{}
 	res.WorktreePath = repo

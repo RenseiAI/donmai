@@ -348,6 +348,7 @@ echo "password=$(cat %[2]q)"
 			res.WorktreePath = p.repo
 			qw := QueuedWork{QueuedWork: queuedWorkBase("ENG-88")}
 			if tc.continued {
+				qw.Repository = p.bare
 				qw.ContinuePullRequest = &prompt.ContinuePullRequest{Number: 1, HeadRef: session}
 			}
 			before := remoteRefs(t, p.bare)["refs/heads/"+session]

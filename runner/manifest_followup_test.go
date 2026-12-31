@@ -591,6 +591,7 @@ func runScriptedSession(t *testing.T, cfg scriptedSession) (*Result, *verdictScr
 			qw.Ref = cfg.ref
 		}
 		if cfg.continueNumber > 0 {
+			qw.Env = continuedMirrorEnv(bare, cfg.repository)
 			// The continued head branch starts at main, exactly the
 			// shape a real pull request head the clone never saw has
 			// after the checkout fetches it.
@@ -1334,4 +1335,10 @@ func TestRun_PrintedManifestNeverRaisesTheSameTurnsMarker(t *testing.T) {
 			assertVerdict(t, res, tc.want)
 		})
 	}
+}
+
+// The continued fetch and isolated head probe read the session's numbered
+// config. Give them the same local mirror that githubRepositoryFixture sets for clone.
+func continuedMirrorEnv(bare, repository string) map[string]string {
+	return map[string]string{"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "url." + bare + ".insteadOf", "GIT_CONFIG_VALUE_0": repository}
 }
