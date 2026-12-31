@@ -193,8 +193,20 @@ func (m *Manager) runGitWithProgress(
 	observer ProgressObserver,
 	args ...string,
 ) ([]byte, error) {
+	out, _, err := m.runGitWithProgressHeader(ctx, repoURL, phase, addProgressFlag, observer, args...)
+	return out, err
+}
+
+func (m *Manager) runGitWithProgressHeader(
+	ctx context.Context,
+	repoURL string,
+	phase string,
+	addProgressFlag bool,
+	observer ProgressObserver,
+	args ...string,
+) ([]byte, string, error) {
 	if observer == nil {
-		return m.runGit(ctx, repoURL, args...)
+		return m.runGitWithHeader(ctx, repoURL, args...)
 	}
 	observer(ProgressEvent{Phase: phase, Detail: staticGitPhaseLabel(phase)})
 	if addProgressFlag {
@@ -202,17 +214,18 @@ func (m *Manager) runGitWithProgress(
 	}
 	if m.gitAuth == nil {
 		if !m.customRunner {
-			return defaultStreamingRunner(ctx, nil, phase, observer, "git", args...)
+			out, err := defaultStreamingRunner(ctx, nil, phase, observer, "git", args...)
+			return out, "", err
 		}
 		out, err := m.runner(ctx, "git", args...)
 		if len(out) > 0 {
 			observer(ProgressEvent{Phase: phase, BytesDelta: len(out), Detail: safeGitProgressDetail(phase, out)})
 		}
-		return out, err
+		return out, "", err
 	}
 	header, suppress, err := m.gitAuth(ctx, repoURL)
 	if err != nil {
-		return nil, fmt.Errorf("runtime/worktree: resolve git auth: %w", err)
+		return nil, "", fmt.Errorf("runtime/worktree: resolve git auth: %w", err)
 	}
 	if header != "" && repoURL != "" {
 		if _, scoped := gitexec.ExtraHeaderConfigKey(repoURL); !scoped {
@@ -221,11 +234,12 @@ func (m *Manager) runGitWithProgress(
 	}
 	env := gitexec.HardenedEnv(nil, suppress, gitexec.Auth{Header: header, RemoteURL: repoURL})
 	if !m.customEnvRunner {
-		return defaultStreamingRunner(ctx, env, phase, observer, "git", args...)
+		out, err := defaultStreamingRunner(ctx, env, phase, observer, "git", args...)
+		return out, header, err
 	}
 	out, err := m.envRunner(ctx, env, "git", args...)
 	if len(out) > 0 {
 		observer(ProgressEvent{Phase: phase, BytesDelta: len(out), Detail: safeGitProgressDetail(phase, out)})
 	}
-	return out, err
+	return out, header, err
 }

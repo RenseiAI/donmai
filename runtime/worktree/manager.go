@@ -2504,12 +2504,20 @@ func canonicalParentPath(parent string) string {
 // When m.gitAuth is nil this routes straight through the env-free CommandRunner
 // — byte-identical to the pre-seam path.
 func (m *Manager) runGit(ctx context.Context, repoURL string, args ...string) ([]byte, error) {
+	out, _, err := m.runGitWithHeader(ctx, repoURL, args...)
+	return out, err
+}
+
+// runGitWithHeader also returns the header resolved for this exact attempt
+// so callers can scrub echoed credentials without minting a new one.
+func (m *Manager) runGitWithHeader(ctx context.Context, repoURL string, args ...string) ([]byte, string, error) {
 	if m.gitAuth == nil {
-		return m.runner(ctx, "git", args...)
+		out, err := m.runner(ctx, "git", args...)
+		return out, "", err
 	}
 	header, suppress, err := m.gitAuth(ctx, repoURL)
 	if err != nil {
-		return nil, fmt.Errorf("runtime/worktree: resolve git auth: %w", err)
+		return nil, "", fmt.Errorf("runtime/worktree: resolve git auth: %w", err)
 	}
 	if header != "" && repoURL != "" {
 		if _, scoped := gitexec.ExtraHeaderConfigKey(repoURL); !scoped {
@@ -2523,7 +2531,8 @@ func (m *Manager) runGit(ctx context.Context, repoURL string, args ...string) ([
 		}
 	}
 	env := gitexec.HardenedEnv(nil, suppress, gitexec.Auth{Header: header, RemoteURL: repoURL})
-	return m.envRunner(ctx, env, "git", args...)
+	out, err := m.envRunner(ctx, env, "git", args...)
+	return out, header, err
 }
 
 func (m *Manager) retainedPath(path string) (bool, error) {

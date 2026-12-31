@@ -3,6 +3,7 @@ package worktree_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -584,5 +585,51 @@ func TestPullRequestRecordIsAbsentByDefault(t *testing.T) {
 	}
 	if got := (&workarea.PullRequestV1{Number: 7}).RemoteHeadRef(); got != "refs/pull/7/head" {
 		t.Errorf("RemoteHeadRef() = %q, want refs/pull/7/head", got)
+	}
+}
+
+func TestPullRequestCredentialEcho(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"fetch", "rev-parse"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			attempt := 0
+			var credential string
+			m, err := worktree.NewManager(worktree.Options{
+				ParentDir: t.TempDir(), CredentialPropagationRetryDelays: []time.Duration{0},
+				GitAuth: func(context.Context, string) (string, bool, error) {
+					attempt++
+					credential = fmt.Sprintf("sampleCredential%d", attempt)
+					return "Authorization: Bearer " + credential, true, nil
+				},
+				EnvCommandRunner: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
+					if args[2] == phase {
+						return []byte(phase + " authentication failed: " + credential + " originLogin"), errors.New("exit status 128")
+					}
+					return nil, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := worktree.ProvisionSpec{
+				RepoURL: "https://github.com/org/repo", OnProgress: func(worktree.ProgressEvent) {},
+				PullRequest: &workarea.PullRequestV1{Owner: "org", Repo: "repo", Number: 7, HeadSHA: strings.Repeat("a", 40)},
+			}
+			dst := t.TempDir()
+			if _, err := gitQuery(t, dst, "init"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := gitQuery(t, dst, "remote", "add", "origin", "https://originLogin@github.com/org/repo"); err != nil {
+				t.Fatal(err)
+			}
+			err = m.FetchPullRequestHead(t.Context(), dst, spec)
+			if !errors.Is(err, worktree.ErrPullRequestFetch) || !strings.Contains(err.Error(), phase+" authentication failed") {
+				t.Fatal("missing fetch diagnostic")
+			}
+			if strings.Contains(err.Error(), "sampleCredential") || strings.Contains(err.Error(), "originLogin") {
+				t.Fatal("credential in pull request error")
+			}
+		})
 	}
 }

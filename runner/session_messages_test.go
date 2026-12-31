@@ -1472,6 +1472,7 @@ func TestMessageRefreshDeadline(t *testing.T) {
 			if tc.continued {
 				l.work.Repository = followUpRepository
 				bare := githubRepositoryFixture(t, followUpRepository)
+				l.work.Env = continuedMirrorEnv(bare, followUpRepository)
 				gitRun(t, bare, "branch", "continued", "main")
 				setPullRef(t, bare, 7, pullAtSessionCommit)
 				l.work.ContinuePullRequest = &prompt.ContinuePullRequest{Number: 7, HeadRef: "continued", HeadSha: gitRun(t, bare, "rev-parse", "main")}
