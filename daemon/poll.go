@@ -18,6 +18,7 @@ import (
 	"github.com/RenseiAI/donmai/codesurvival"
 	"github.com/RenseiAI/donmai/executioncell"
 	"github.com/RenseiAI/donmai/internal/kit"
+	"github.com/RenseiAI/donmai/internal/paniclog"
 	"github.com/RenseiAI/donmai/kgextract"
 	"github.com/RenseiAI/donmai/runner"
 	"github.com/RenseiAI/donmai/runtime/workarea"
@@ -1079,6 +1080,7 @@ func (p *PollService) dispatchCodeSurvival(parent context.Context, item worker.B
 		if err == nil {
 			run, stop := context.WithTimeout(ctx, p.scanRunTimeout)
 			defer stop()
+			defer p.recoverBatch("code-survival", item.BatchJobID)
 			err = p.opts.OnCodeSurvival(run, item)
 		}
 		if err != nil {
@@ -1114,10 +1116,17 @@ func (p *PollService) dispatchKgExtract(ctx context.Context, item worker.BatchWo
 				item.BatchJobID)
 			return
 		}
+		defer p.recoverBatch("kg-extraction", item.BatchJobID)
 		if herr := handler(ctx, item); herr != nil {
 			p.opts.LogWarn("daemon poll: kg-extraction item %q failed: %v", item.BatchJobID, herr)
 		}
 	}()
+}
+
+func (p *PollService) recoverBatch(lane, id string) {
+	if v := recover(); v != nil {
+		p.opts.LogWarn("daemon poll: %s item %q failed: %q", lane, id, paniclog.Error(v))
+	}
 }
 
 // callPollEndpoint issues a GET against /api/workers/<id>/poll with the given

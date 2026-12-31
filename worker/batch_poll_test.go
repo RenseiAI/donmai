@@ -3,11 +3,14 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/internal/testlimit"
@@ -282,4 +285,64 @@ func TestBatchWorkItemBatchKind(t *testing.T) {
 			}
 		})
 	}
+}
+
+type panicPollTransport struct{}
+
+func (panicPollTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	const body = `{
+ "work_items":[{"id":"session"}],
+ "batchWork":[{"batchJobId":"scan"},{"batchJobId":"second"}],
+ "kgExtractWork":[{"batchJobId":"extract"},{"batchJobId":"last"}]
+ }`
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestPollBatchPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs strings.Builder
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		defer slog.SetDefault(prev)
+		client := NewClient("https://example.invalid", "")
+		client.WorkerID = "worker"
+		client.HTTPClient.Transport = panicPollTransport{}
+		ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
+		defer cancel()
+		session := make(chan string)
+		finished := make(chan bool, 1)
+		agent := func(WorkItem) error {
+			go func() {
+				select {
+				case <-ctx.Done():
+					finished <- false
+				case id := <-session:
+					finished <- id == "last"
+				}
+			}()
+			return nil
+		}
+		var ids []string
+		batch := func(_ context.Context, item BatchWorkItem) error {
+			ids = append(ids, item.BatchJobID)
+			switch item.BatchJobID {
+			case "scan", "extract":
+				panic("fictional-private-text")
+			case "last":
+				session <- item.BatchJobID
+				cancel()
+			}
+			return nil
+		}
+		if err := client.PollLoopWithBatch(ctx, time.Millisecond, agent, batch); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(ids, ",") != "scan,second,extract,last" || !<-finished {
+			t.Fatal("session or batch interrupted")
+		}
+		line := logs.String()
+		if strings.Count(line, "runtime/debug.Stack") != 2 || strings.Count(line, "\n") != 2 || strings.Contains(line, "fictional-private-text") || !strings.Contains(line, "batchJobId=scan") || !strings.Contains(line, "batchJobId=extract") {
+			t.Error("wrong panic logs")
+		}
+	})
 }

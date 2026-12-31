@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/paniclog"
 )
 
 // Poll fetches the next batch of work items assigned to this worker.
@@ -137,6 +139,11 @@ func (c *Client) dispatchBatchItem(ctx context.Context, item BatchWorkItem, batc
 			"worker_id", c.WorkerID, "batchJobId", item.BatchJobID, "workType", item.WorkType)
 		return
 	}
+	defer func() {
+		if v := recover(); v != nil {
+			slog.Default().Warn("poll batch handler panic", "batchJobId", item.BatchJobID, "err", paniclog.Error(v))
+		}
+	}()
 	if herr := batchHandler(ctx, item); herr != nil {
 		slog.Default().Warn("poll batch handler error", "worker_id", c.WorkerID,
 			"batchJobId", item.BatchJobID, "workType", item.WorkType, "err", herr)

@@ -2,6 +2,7 @@ package codesurvival
 
 import (
 	"context"
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
@@ -18,6 +20,8 @@ import (
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
 )
+
+const scanBuilderMode = ssa.InstantiateGenerics | ssa.BuildSerially
 
 // goReachableFiles is the subset of survivingByFile keys that are Go source.
 func goFiles(survivingByFile map[string][]int) []string {
@@ -37,7 +41,8 @@ func goFiles(survivingByFile map[string][]int) []string {
 //
 // RTA vs CHA decision:
 //   - If any `package main` with a `func main` is found, seed RTA (Rapid Type
-//     Analysis) from those mains + the other entrypoints. RTA is precise: it
+//     Analysis) from mains and concrete entrypoints. Union this with CHA
+//     from open generic entrypoints only. RTA is precise: it
 //     prunes methods of types never instantiated, so dead exported helpers in a
 //     binary are correctly cold.
 //   - If NO main package exists (a library-only repo), RTA has no natural root,
@@ -55,6 +60,12 @@ func goFiles(survivingByFile map[string][]int) []string {
 // partial=true (the executor maps that to status:partial, hotWeighted=null).
 // A file the analysis could not cover leaves its surviving lines unknown→hot.
 func analyzeGoReachability(ctx context.Context, log *slog.Logger, repoPath string, survivingByFile map[string][]int) reachabilityResult {
+	return analyzeWithRTA(ctx, log, repoPath, survivingByFile, rta.Analyze)
+}
+
+type rtaAnalysis func([]*ssa.Function, bool) *rta.Result
+
+func analyzeWithRTA(ctx context.Context, log *slog.Logger, repoPath string, survivingByFile map[string][]int, analyze rtaAnalysis) reachabilityResult {
 	res := reachabilityResult{language: "go"}
 	targets := goFiles(survivingByFile)
 	if len(targets) == 0 {
@@ -70,36 +81,37 @@ func analyzeGoReachability(ctx context.Context, log *slog.Logger, repoPath strin
 		Tests:   false,
 	}
 	pkgs, err := packages.Load(cfg, "./...")
-	if err != nil {
-		log.Warn("code-survival: go reachability load failed; degrading", "err", err)
-		res.partial = true
-		return res
+	switch {
+	case err != nil:
+		res.diagnostic = "package load failed"
+	case len(pkgs) == 0:
+		res.diagnostic = "no packages loaded"
+	default:
+		res.diagnostic = failedPackages(pkgs)
 	}
-	if packages.PrintErrors(pkgs) > 0 {
-		// Type/parse errors on part of the tree: keep going with what loaded, but
-		// mark partial so the executor reports status:partial.
-		res.partial = true
-	}
-	if len(pkgs) == 0 {
+	if res.diagnostic != "" {
+		// Even a sound library may be called only by a broken main.
 		res.partial = true
 		return res
 	}
 
-	prog, ssaPkgs := ssautil.AllPackages(pkgs, ssa.InstantiateGenerics)
+	// Keep build panics on the goroutine that can recover them.
+	prog, ssaPkgs := ssautil.AllPackages(pkgs, scanBuilderMode)
 	prog.Build()
 
-	reachable, seeded := goReachableSet(prog, ssaPkgs)
-	if !seeded {
+	reachable, diagnostic := goReachableSet(prog, ssaPkgs, analyze)
+	res.diagnostic = diagnostic
+	if reachable == nil {
 		// No entrypoints found at all → cannot prove anything hot. Degrade.
 		log.Warn("code-survival: go reachability found no entrypoints; degrading")
 		res.partial = true
 		return res
 	}
-	// Index reachable functions by their types.Object for O(1) decl lookup.
+	// Instantiated methods have distinct objects but share a declaration.
 	reachableObjs := map[types.Object]bool{}
 	for fn := range reachable {
-		if obj := fn.Object(); obj != nil {
-			reachableObjs[obj] = true
+		if obj, ok := fn.Object().(*types.Func); ok {
+			reachableObjs[obj.Origin()] = true
 		}
 	}
 
@@ -123,11 +135,41 @@ func analyzeGoReachability(ctx context.Context, log *slog.Logger, repoPath strin
 	return res
 }
 
+// failedPackages reports likely causes before downstream failures.
+func failedPackages(pkgs []*packages.Package) string {
+	var causes, others []string
+	packages.Visit(pkgs, nil, func(p *packages.Package) {
+		own := len(p.Errors) != 0 || (p.Module != nil && p.Module.Error != nil)
+		if !own && !p.IllTyped && p.Types != nil {
+			return
+		}
+		for _, dep := range p.Imports {
+			if dep.IllTyped {
+				own = false
+				break
+			}
+		}
+		if own {
+			causes = append(causes, p.PkgPath)
+		} else {
+			others = append(others, p.PkgPath)
+		}
+	})
+	slices.Sort(causes)
+	slices.Sort(others)
+	names := slices.Concat(causes, others)
+	if len(names) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("failed packages: %s (total %d, %s)", strings.Join(names[:min(20, len(names))], ", "), len(names), runtime.Version())
+}
+
 // goReachableSet builds the reachable-function set from the seeded entrypoints.
-// Returns the set keyed by the *types.Func-backed SSA function and whether any
-// entrypoint seed was found.
-func goReachableSet(prog *ssa.Program, ssaPkgs []*ssa.Package) (map[*ssa.Function]bool, bool) {
-	mains := ssautil.MainPackages(ssaPkgs)
+// A nil set means no seeds. A successful fallback can carry a diagnostic.
+func goReachableSet(prog *ssa.Program, ssaPkgs []*ssa.Package, analyze rtaAnalysis) (map[*ssa.Function]bool, string) {
+	// AllPackages leaves nil entries for packages that failed type checking.
+	valid := slices.DeleteFunc(slices.Clone(ssaPkgs), func(p *ssa.Package) bool { return p == nil })
+	mains := ssautil.MainPackages(valid)
 	var roots []*ssa.Function
 	for _, m := range mains {
 		if fn := m.Func("main"); fn != nil {
@@ -140,31 +182,77 @@ func goReachableSet(prog *ssa.Program, ssaPkgs []*ssa.Package) (map[*ssa.Functio
 	// Seed user-facing handler/command entrypoints from all packages.
 	roots = append(roots, extraEntrypoints(prog)...)
 
-	reachable := map[*ssa.Function]bool{}
-	if len(roots) > 0 && len(mains) > 0 {
-		// RTA: precise, rooted at mains (+ handlers/commands).
-		r := rta.Analyze(roots, false)
-		if r != nil {
-			for fn := range r.Reachable {
-				reachable[fn] = true
+	if len(roots) == 0 {
+		return nil, ""
+	}
+	var result *rta.Result
+	var diagnostic string
+	if len(mains) > 0 {
+		// RTA requires concrete types, including for nested handler closures.
+		var concrete, open []*ssa.Function
+		for _, fn := range roots {
+			if openRoot(fn) {
+				open = append(open, fn)
+			} else {
+				concrete = append(concrete, fn)
 			}
-			return reachable, true
+		}
+		result, diagnostic = tryRTA(analyze, concrete)
+		if result != nil {
+			roots = open
 		}
 	}
 
-	// CHA fallback (library-only repo, or RTA produced nothing): conservative
-	// whole-program call graph; mark everything reachable from a seed root hot.
-	if len(roots) == 0 {
-		return reachable, false
+	// Traverse CHA independently: a node also reached by RTA may have
+	// additional dynamic callees when reached from an open handler.
+	reachable := map[*ssa.Function]bool{}
+	if len(roots) > 0 {
+		markCHA(prog, roots, reachable)
 	}
+	if result != nil {
+		for fn := range result.Reachable {
+			reachable[fn] = true
+		}
+	}
+	return reachable, diagnostic
+}
+
+// CHA enumerates package functions but skips methods on uninstantiated
+// generic types. Expose their bodies as additional members of this scan's
+// private SSA packages while CHA builds its index. They are candidates,
+// not roots. A qualified method name cannot collide with a Go identifier.
+func includeGenericMethods(prog *ssa.Program) func() {
+	var added []*ssa.Function
+	for _, pkg := range prog.AllPackages() {
+		for _, member := range pkg.Members {
+			t, ok := member.(*ssa.Type)
+			if !ok {
+				continue
+			}
+			named, ok := t.Type().(*types.Named)
+			if !ok || named.TypeParams().Len() == 0 {
+				continue
+			}
+			for method := range named.Methods() {
+				if fn := prog.FuncValue(method); fn != nil {
+					added = append(added, fn)
+				}
+			}
+		}
+	}
+	for _, fn := range added {
+		fn.Pkg.Members[fn.String()] = fn
+	}
+	return func() {
+		for _, fn := range added {
+			delete(fn.Pkg.Members, fn.String())
+		}
+	}
+}
+
+func markCHA(prog *ssa.Program, queue []*ssa.Function, reachable map[*ssa.Function]bool) {
+	defer includeGenericMethods(prog)()
 	cg := cha.CallGraph(prog)
-	cg.DeleteSyntheticNodes()
-	seedNodes := map[*ssa.Function]bool{}
-	for _, r := range roots {
-		seedNodes[r] = true
-	}
-	// BFS over CHA edges from the seeds.
-	queue := append([]*ssa.Function(nil), roots...)
 	for len(queue) > 0 {
 		fn := queue[0]
 		queue = queue[1:]
@@ -182,7 +270,95 @@ func goReachableSet(prog *ssa.Program, ssaPkgs []*ssa.Package) (map[*ssa.Functio
 			}
 		}
 	}
-	return reachable, true
+}
+
+func tryRTA(analyze rtaAnalysis, roots []*ssa.Function) (result *rta.Result, diagnostic string) {
+	defer func() {
+		if p := recover(); p != nil {
+			diagnostic = fmt.Sprintf("RTA panicked, falling back to CHA: %v", p)
+		}
+	}()
+	return analyze(roots, false), ""
+}
+
+// A full argument list can still carry a caller's type parameters. Closures
+// can also depend on an enclosing type without mentioning it in their signature.
+func openRoot(fn *ssa.Function) bool {
+	seen := make(map[types.Type]bool)
+	var open func(types.Type) bool
+	open = func(typ types.Type) bool {
+		if seen[typ] {
+			return false
+		}
+		seen[typ] = true
+		switch t := typ.(type) {
+		case *types.TypeParam:
+			return true
+		case interface{ TypeArgs() *types.TypeList }: // named types and aliases
+			for arg := range t.TypeArgs().Types() {
+				if open(arg) {
+					return true
+				}
+			}
+			// Preserve arguments of intermediate aliases and named types.
+			if alias, ok := typ.(*types.Alias); ok {
+				return open(alias.Rhs())
+			}
+			return open(typ.Underlying())
+		case *types.Map:
+			return open(t.Key()) || open(t.Elem())
+		case interface{ Elem() types.Type }: // pointers, slices, arrays and channels
+			return open(t.Elem())
+		case *types.Signature:
+			return (t.Recv() != nil && open(t.Recv().Type())) || open(t.Params()) || open(t.Results())
+		case *types.Struct:
+			for field := range t.Fields() {
+				if open(field.Type()) {
+					return true
+				}
+			}
+		case *types.Tuple:
+			for v := range t.Variables() {
+				if open(v.Type()) {
+					return true
+				}
+			}
+		case *types.Interface:
+			for embedded := range t.EmbeddedTypes() {
+				if open(embedded) {
+					return true
+				}
+			}
+			for m := range t.ExplicitMethods() {
+				if open(m.Type()) {
+					return true
+				}
+			}
+		case *types.Union:
+			for term := range t.Terms() {
+				if open(term.Type()) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for ; fn != nil; fn = fn.Parent() {
+		if fn.TypeParams().Len() > len(fn.TypeArgs()) || open(fn.Signature) {
+			return true
+		}
+		for _, arg := range fn.TypeArgs() {
+			if open(arg) {
+				return true
+			}
+		}
+		for _, v := range fn.FreeVars {
+			if open(v.Type()) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // extraEntrypoints scans every SSA function for user-facing seeds beyond main:

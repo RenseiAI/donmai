@@ -638,3 +638,63 @@ func TestRepairPrompt_BoundsQuotedOutput(t *testing.T) {
 		t.Errorf("repair prompt must mark the truncation; got tail %q", got[len(got)-120:])
 	}
 }
+
+type panicEmitter struct{}
+
+func (panicEmitter) Emit(_ context.Context, _ string, content string) (string, error) {
+	if content == "bad" {
+		panic("fictional-private-text")
+	}
+	return goodGraphJSON, nil
+}
+
+func TestExtractionPanic(t *testing.T) {
+	for _, stage := range []string{"factory", "observation", "mixed"} {
+		t.Run(stage, func(t *testing.T) {
+			var logs strings.Builder
+			var hits atomic.Int32
+			var auth string
+			var result KGExtractionResult
+			srv := captureServer(t, &hits, &auth, &result)
+			defer srv.Close()
+			item := fixtureItem(srv.URL, Observation{ID: "one", Content: "bad"})
+			factory := stubFactory(panicEmitter{})
+			want, count := StatusError, 0
+			if stage == "factory" {
+				factory = func(context.Context, KgExtractWorkItem) (Emitter, error) { panic("fictional-private-text") }
+			}
+			if stage == "mixed" {
+				item.Observations = append(item.Observations, Observation{ID: "two", Content: "good"})
+				want, count = StatusPartial, 1
+			}
+			e := NewExecutor(Options{EmitterFactory: factory, Logger: slog.New(slog.NewTextHandler(&logs, nil)), HTTPClient: srv.Client()})
+			if err := e.Handle(t.Context(), item); err != nil {
+				t.Fatal(err)
+			}
+			if hits.Load() != 1 || result.Status != want || len(result.Results) != count || result.Error == "" {
+				t.Fatalf("posts=%d status=%s results=%d", hits.Load(), result.Status, len(result.Results))
+			}
+			if strings.Count(logs.String(), "runtime/debug.Stack") != 1 || strings.Contains(logs.String(), "fictional-private-text") || strings.Contains(result.Error, "fictional-private-text") || strings.Contains(result.Error, "goroutine") || strings.Contains(result.Error, "panic:") {
+				t.Fatal("unsafe or missing diagnostic")
+			}
+		})
+	}
+}
+
+type panicPost struct{ calls int }
+
+func (p *panicPost) RoundTrip(*http.Request) (*http.Response, error) {
+	p.calls++
+	panic("post interrupted")
+}
+
+func TestExtractionPostPanicEscapes(t *testing.T) {
+	transport := new(panicPost)
+	e := NewExecutor(Options{Logger: discardLogger(), HTTPClient: &http.Client{Transport: transport}})
+	defer func() {
+		if recover() == nil || transport.calls != 1 {
+			t.Errorf("expected panic after one POST, got %d attempts", transport.calls)
+		}
+	}()
+	_ = e.Handle(t.Context(), fixtureItem("https://example.invalid"))
+}

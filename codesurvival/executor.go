@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/paniclog"
 	"github.com/RenseiAI/donmai/tempown"
 )
 
@@ -149,7 +150,16 @@ func NewExecutor(opts Options) *Executor {
 // Handle rejects invalid claims and returns attempt errors without posting.
 // By default it logs delivery failures and returns nil after attempting to
 // post. CallerLogsFailures hands incomplete outcomes to the caller for logging.
-func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) error {
+func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) (err error) {
+	var diagnostic string
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("codesurvival: %w", paniclog.Error(v))
+		}
+		if err != nil && diagnostic != "" {
+			err = fmt.Errorf("%w (reachability: %s)", err, diagnostic)
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -183,7 +193,7 @@ func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) error {
 		return fmt.Errorf("codesurvival: org claim rejected: %w", err)
 	}
 
-	res, scanErr := e.scan(ctx, log, item)
+	res, scanErr := e.scan(ctx, log, item, &diagnostic)
 
 	// Cancellation can interrupt any stage, including workarea cleanup.
 	if err := ctx.Err(); err != nil {
@@ -215,13 +225,17 @@ func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) error {
 		if res.Status == StatusSkipped || res.Status == StatusFailed {
 			return fmt.Errorf("codesurvival: scan %s", res.Status)
 		}
-		e.logger.Info("code-survival: scan complete", "batchJobId", item.BatchJobID, "status", res.Status)
+		outcome := e.logger
+		if diagnostic != "" {
+			outcome = outcome.With("reachability", diagnostic)
+		}
+		outcome.Info("code-survival: scan complete", "batchJobId", item.BatchJobID, "status", res.Status)
 	}
 	return nil
 }
 
 // Any posted result closes the check. Return attempt failures separately.
-func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkItem) (CodeSurvivalScanResult, error) {
+func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkItem, diagnostic *string) (CodeSurvivalScanResult, error) {
 	base := e.baseResult(ctx, item)
 	if ctx.Err() != nil {
 		return base, nil
@@ -320,12 +334,12 @@ func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkIte
 	// (RW4) Reachability / hot-path weighting. Runs ON TOP of survival, over the
 	// SAME clone. NEVER hard-fails survival: any degradation collapses to
 	// status:partial + hotWeighted=null with survival preserved intact.
-	e.applyReachability(ctx, log, &base, wa.Path, scan.survivingByFile)
+	*diagnostic = e.applyReachability(ctx, log, &base, wa.Path, scan.survivingByFile)
 	if ctx.Err() != nil {
 		return base, nil
 	}
 
-	log.Info("code-survival: scan complete",
+	log.Info("code-survival: scan complete", "reachability", *diagnostic,
 		"status", base.Status,
 		"linesTotalAtMerge", base.Survival.LinesTotalAtMerge,
 		"linesSurviving", base.Survival.LinesSurviving,
@@ -348,7 +362,15 @@ func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkIte
 //     fail, partial), the result is status:partial + hotWeighted=null +
 //     perSymbol=[]. Survival counts are untouched.
 //   - Reachability NEVER sets status:failed; survival owns hard-fail (RW3).
-func (e *Executor) applyReachability(ctx context.Context, log *slog.Logger, base *CodeSurvivalScanResult, repoPath string, survivingByFile map[string][]int) {
+func (e *Executor) applyReachability(ctx context.Context, log *slog.Logger, base *CodeSurvivalScanResult, repoPath string, survivingByFile map[string][]int) (diagnostic string) {
+	defer func() {
+		if v := recover(); v != nil {
+			base.Status = StatusPartial
+			base.HotWeighted = nil
+			base.PerSymbol = []ScanSymbolBreakdown{}
+			diagnostic = paniclog.Error(v).Error()
+		}
+	}()
 	// Stamp toolchain versions (audit + drift detection) regardless of outcome.
 	base.Executor.Toolchains.Go = goToolchainVersion()
 	base.Executor.Toolchains.Node = nodeToolchainVersion(ctx)
@@ -374,6 +396,7 @@ func (e *Executor) applyReachability(ctx context.Context, log *slog.Logger, base
 
 	if len(goTargets) > 0 {
 		gr := e.goReachability(ctx, log, repoPath, survivingByFile)
+		diagnostic = gr.diagnostic
 		degraded = degraded || gr.partial
 		passes = append(passes, gr)
 	}
@@ -401,6 +424,7 @@ func (e *Executor) applyReachability(ctx context.Context, log *slog.Logger, base
 	}
 	// Reachability succeeded: a pure-survival OK stays OK (status already set by
 	// the survival pass; reachability success never downgrades it).
+	return diagnostic
 }
 
 // baseResult builds the result skeleton shared by every exit path: the contract
