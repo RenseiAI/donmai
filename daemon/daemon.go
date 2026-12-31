@@ -756,6 +756,7 @@ type Daemon struct {
 	// conversations is the conversation store (conversation.go), created
 	// on first use.
 	conversationsOnce sync.Once
+	scratchWarning    sync.Once
 	conversations     *conversation.Store
 	// conversationLocks serializes claim-time orphan adoption and successor
 	// admission per predecessor session id.
@@ -2333,11 +2334,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 		}
 		d.recordOSSRoutingDecision(ev.Spec.SessionID)
 	})
-	// Reclaim per-session scratch directories recorded by a previous
-	// generation for sessions that are no longer running. Adoption ran
-	// earlier in Start, so live adopted lineages are known and their
-	// directories are protected; the sweep never fails startup.
-	d.sweepSessionTmpDirs()
+	// Adoption has settled. Recover conversations before reclaiming their
+	// scratch, off the startup path even when registration is disabled.
+	d.startConversationSweepLoop(ctx)
 
 	if regResp != nil {
 		// Heartbeat, poll and the proactive refresher share ONE refresher, so a
@@ -2550,7 +2549,6 @@ func (d *Daemon) Start(ctx context.Context) error {
 		// end with their parent context rather than with Stop.
 		d.startCodexOrphanSweepLoop(ctx)
 		d.startTempJanitorLoop(ctx)
-		d.startConversationSweepLoop(ctx)
 
 		// Poll loop — the binding constraint that makes the daemon actually
 		// receive work. Without this the platform's heartbeat-only sidecar

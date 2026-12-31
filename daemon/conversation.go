@@ -400,10 +400,22 @@ func (d *Daemon) sweepConversations(now time.Time) {
 		slog.Warn("daemon: conversation sweep could not list records", "err", err)
 	}
 	for i := range unended {
+		if d.landingCtx != nil && d.landingCtx.Err() != nil {
+			return
+		}
 		liveness, evidence, endedAt, _ := d.probeLiveness(unended[i].SessionID, unended[i].OrganizationID, &unended[i])
-		if liveness == conversation.LivenessProvenDead {
+		if liveness == conversation.LivenessProvenDead && (d.landingCtx == nil || d.landingCtx.Err() == nil) {
 			d.finalizeConversationAt(unended[i].SessionID, conversation.EndStatusFailed, provenGoneEndReasons[evidence], endedAt)
 		}
+	}
+	// Retry deferred scratch on every pass, including records closed by
+	// another recovery path since the previous pass.
+	if d.landingCtx != nil && d.landingCtx.Err() != nil {
+		return
+	}
+	d.sweepSessionTmpDirs()
+	if d.landingCtx != nil && d.landingCtx.Err() != nil {
+		return
 	}
 	removed, err := store.Sweep(now, d.conversationRetention())
 	if err != nil {
@@ -455,6 +467,8 @@ func (d *Daemon) startConversationSweepLoop(ctx context.Context) {
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-d.landingCtx.Done():
 				return
 			case <-ticker.C:
 				d.sweepConversations(time.Now())

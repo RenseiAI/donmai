@@ -204,6 +204,11 @@ func TestRegistryScanReportsBadEntriesInsteadOfAborting(t *testing.T) {
 		t.Fatalf("write bad: %v", err)
 	}
 
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := reg.ScanContext(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled scan: %v", err)
+	}
 	entries, err := reg.Scan()
 	if err != nil {
 		t.Fatalf("Scan: %v", err)

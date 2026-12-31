@@ -271,10 +271,15 @@ the worker starts, writes an ownership marker into it, and records it in
 `<state home>/session-tmp-record/session-tmpdirs.json`. The directory is
 removed when the session completes, fails or is stopped, and on the
 reaper's terminal path. For a session owned by a session shim, it is
-removed when the shim exits. If the daemon dies mid-session, the next
-daemon start sweeps every recorded directory whose session is no longer
-running. The sweep only removes recorded paths that still pass the checks
-above; it never matches by name prefix.
+removed when the shim exits. After a crash, the daemon runs recovery in
+the background at startup and hourly. It copies conversations before removing
+scratch. A continued turn can add another directory for the same session.
+Recovery retries previous directories until their recording processes and
+sessions have ended and the open conversation of the session has been saved.
+If the session starts again before that, its new run replaces the open
+conversation, and the earlier one is not copied. The sweep only removes
+recorded paths that still pass the checks above. It never matches by name
+prefix.
 
 ### Tool output bound (`maxToolOutputBytes`)
 
