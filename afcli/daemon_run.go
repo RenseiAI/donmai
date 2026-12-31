@@ -264,7 +264,9 @@ func daemonProviderView(cfg Config, logger *slog.Logger) (*runner.ProviderView, 
 	})
 }
 
-func waitForDaemonWorkers(wg *sync.WaitGroup, started bool) {
+var runDaemonLeaseReaper = (*worktree.Manager).RunTerminalLeaseReaper
+
+func waitForDaemonWorkers(wg *sync.WaitGroup, started bool, shutdownTimeout time.Duration) {
 	// A refused start must leave no workers touching the caller's state.
 	if !started {
 		wg.Wait()
@@ -277,9 +279,11 @@ func waitForDaemonWorkers(wg *sync.WaitGroup, started bool) {
 		wg.Wait()
 		close(done)
 	}()
+	timer := time.NewTimer(shutdownTimeout)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-timer.C:
 		slog.Warn("timed out waiting for daemon background workers to exit")
 	}
 }
@@ -306,6 +310,7 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 		port            int
 		skipWizard      bool
 		standaloneCreds string
+		shutdownTimeout time.Duration
 	)
 
 	cmd := &cobra.Command{
@@ -330,6 +335,9 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if shutdownTimeout <= 0 || shutdownTimeout > 5*time.Minute {
+				return errors.New("--shutdown-timeout must be > 0 and <= 5m")
+			}
 			// Resolve the optional CLI path before any startup reader or writer.
 			// Daemon.New resolves its own options later, after these consumers.
 			if configPath == "" {
@@ -535,11 +543,11 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 			started := false
 			defer func() {
 				cancel()
-				waitForDaemonWorkers(bgWG, started)
+				waitForDaemonWorkers(bgWG, started, shutdownTimeout)
 			}()
 
 			bgWG.Go(func() {
-				leaseManager.RunTerminalLeaseReaper(ctx, workarea.ReaperOptions{
+				runDaemonLeaseReaper(leaseManager, ctx, workarea.ReaperOptions{
 					OnError: func(err error) { slog.Warn("terminal lease reaping failed", "err", err) },
 				})
 			})
@@ -601,7 +609,7 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 			_, _ = fmt.Fprintf(out, "[daemon] http listening on %s (starting)\n", srv.Addr())
 
 			if err := d.Start(ctx); err != nil {
-				shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 				defer shutdownCancel()
 				if shutdownErr := srv.Shutdown(shutdownCtx); shutdownErr != nil {
 					slog.Warn("daemon HTTP server shutdown failed", "err", shutdownErr)
@@ -656,6 +664,8 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 	cmd.Flags().StringVar(&jwtPath, "jwt-path", "", "Path to cached JWT (default: ~/.donmai/daemon.jwt)")
 	cmd.Flags().StringVar(&host, "host", "", "HTTP bind host or host:port (loopback only; default: 127.0.0.1)")
 	cmd.Flags().IntVar(&port, "port", 0, "HTTP bind port (default: 7734)")
+	cmd.Flags().DurationVar(&shutdownTimeout, "shutdown-timeout", 5*time.Second,
+		"Limit failed-start HTTP shutdown and normal-stop background worker exit (> 0 and <= 5m). Choose a value that fits within service-manager stop deadlines.")
 	cmd.Flags().BoolVar(&skipWizard, "skip-wizard", false, "Skip the first-run setup wizard")
 	cmd.Flags().StringVar(&standaloneCreds, "standalone-creds", "auto",
 		"Standalone credential mode (on|off|auto). When on, donmai seeds child agent env from process env + ${gitRoot}/.env.local. When auto, on is selected when DONMAI_DAEMON_JWT is unset (i.e. not running under a downstream embedder's credential pipeline).")
