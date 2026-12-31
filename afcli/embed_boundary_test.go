@@ -1,32 +1,14 @@
 package afcli
 
-// embed_boundary_test.go — regression guard for the embed-boundary debrand.
-//
-// When an embedder sets BinaryName (e.g. "rensei"), no user-facing help or
-// error-hint string emitted by RegisterCommands' subtree should contain a
-// hardcoded "`donmai <verb>`" command invocation.  The pattern "`donmai "
-// (backtick + "donmai ") is the canonical marker: it means a help string is
-// still directing the user to run a non-existent binary.
-//
-// The test:
-//  1. Registers all afcli commands under a root with BinaryName="testhost".
-//  2. Walks the entire command tree recursively.
-//  3. For each command, collects Use/Short/Long/Example strings.
-//  4. Asserts none of them contains the pattern "`donmai " (backtick followed
-//     by the word "donmai" followed by a space — the exact shape that appears
-//     in user-actionable command hints).
-//
-// It does NOT check for the bare word "donmai" in prose (e.g. env var names
-// like DONMAI_DAEMON_URL, path prefixes like .donmai/, or comments); only the
-// invocation pattern matters for embed-boundary correctness.
-
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 // backtickDonmaiVerb is the exact pattern that indicates a hardcoded
@@ -35,12 +17,13 @@ const backtickDonmaiVerb = "`donmai "
 
 // collectCommandStrings gathers all user-facing text fields for a command.
 func collectCommandStrings(cmd *cobra.Command) []string {
-	return []string{
-		cmd.Use,
-		cmd.Short,
-		cmd.Long,
-		cmd.Example,
+	fields := []string{cmd.Use, cmd.Short, cmd.Long, cmd.Example}
+	addUsage := func(flag *pflag.Flag) {
+		fields = append(fields, flag.Usage)
 	}
+	cmd.Flags().VisitAll(addUsage)
+	cmd.PersistentFlags().VisitAll(addUsage)
+	return fields
 }
 
 // walkCommandTree visits cmd and all its sub-commands recursively.
@@ -54,29 +37,44 @@ func walkCommandTree(cmd *cobra.Command, path string, fn func(path string, field
 	}
 }
 
-// TestRegisterCommands_NoBinaryNameLeakWhenEmbedded asserts that when
-// BinaryName is set to a non-"donmai" value, no help/error string in the
-// command tree contains a hardcoded "`donmai <verb>" invocation hint.
-func TestRegisterCommands_NoBinaryNameLeakWhenEmbedded(t *testing.T) {
-	t.Parallel()
+// Match standalone and hyphenated tokens while allowing the public GitHub org.
+var downstreamBrand = regexp.MustCompile(`(?i)\b` + "ren" + "sei" + `\b`)
 
-	const embedBinary = "testhost"
-
-	root := &cobra.Command{
-		Use:   embedBinary,
-		Short: "embed boundary test root",
-	}
-
-	// Register all afcli commands with a non-default BinaryName.
-	// EnableLegacyWorkerFleet ensures fleet/worker subtree is included.
+func checkCommandHelp(t *testing.T, configured, want string) *cobra.Command {
+	t.Helper()
+	root := &cobra.Command{Use: want}
 	RegisterCommands(root, Config{
-		BinaryName:              embedBinary,
+		BinaryName:              configured,
 		EnableLegacyWorkerFleet: true,
-		EnableDashboard:         false,
+		EnableDashboard:         true,
 		ClientFactory: func() afclient.DataSource {
 			return afclient.NewMockClient()
 		},
 	})
+
+	walkCommandTree(root, want, func(path string, fields []string) {
+		for _, field := range fields {
+			if downstreamBrand.MatchString(field) {
+				t.Errorf("%s contains downstream branding in %q", path, field)
+			}
+		}
+	})
+
+	run, _, err := root.Find([]string{"host", "run"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hint := "Start the long-running " + want + " daemon process."; !strings.Contains(run.Long, hint) {
+		t.Errorf("host run help missing %q", hint)
+	}
+	return root
+}
+
+func TestRegisterCommands_NoBinaryNameLeakWhenEmbedded(t *testing.T) {
+	t.Parallel()
+
+	const embedBinary = "testhost"
+	root := checkCommandHelp(t, embedBinary, embedBinary)
 
 	type leak struct {
 		path  string
@@ -110,6 +108,7 @@ func TestRegisterCommands_NoBinaryNameLeakWhenEmbedded(t *testing.T) {
 func TestRegisterCommands_StandaloneBinaryNameIsDefault(t *testing.T) {
 	t.Parallel()
 
+	checkCommandHelp(t, "", "donmai")
 	cfg := Config{}
 	if got := binaryName(cfg); got != "donmai" {
 		t.Errorf("binaryName(Config{}) = %q, want %q", got, "donmai")

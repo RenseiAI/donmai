@@ -404,7 +404,7 @@ func (m *MockClient) GetWorkareaPoolStats(_ MachineID) (*WorkareaPoolStats, erro
 		},
 		{
 			ID:           "pool-003",
-			Repository:   "github.com/renseiai/platform",
+			Repository:   "github.com/example/service",
 			Ref:          "main",
 			ToolchainKey: "node-20+java-17",
 			Status:       PoolMemberWarming,
@@ -413,7 +413,7 @@ func (m *MockClient) GetWorkareaPoolStats(_ MachineID) (*WorkareaPoolStats, erro
 		},
 		{
 			ID:                 "pool-004",
-			Repository:         "github.com/renseiai/platform",
+			Repository:         "github.com/example/service",
 			Ref:                "main",
 			ToolchainKey:       "node-20+java-17",
 			Status:             PoolMemberInvalid,
@@ -625,7 +625,7 @@ func mockAgentCards() []AgentCard {
 			SourceProviderID: "db:internal",
 			Runtimes: []RuntimePath{
 				{Kind: RuntimeKindNative, Config: map[string]any{"providerId": "claude"}, Preference: ptr(0)},
-				{Kind: RuntimeKindNPM, Config: map[string]any{"package": "@rensei/dev-agent"}, Preference: ptr(1)},
+				{Kind: RuntimeKindNPM, Config: map[string]any{"package": "@example/dev-agent"}, Preference: ptr(1)},
 			},
 			Auth: []AuthRequirement{{Kind: "host-session"}},
 			Requires: []SubstrateRequirement{

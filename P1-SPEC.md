@@ -2,7 +2,7 @@
 
 - **Date:** 2026-06-06
 - **Phase:** Phase 1 of the two-axis provider program (`runs/completed/2026-06-06-provider-plugin-architecture` §7.1)
-- **Repo:** `donmai` (OSS); consumed downstream by `rensei-tui` (regenerated registry, P1b) and `platform` (consumes `matrix.json`)
+- **Repo:** `donmai` (OSS); consumed downstream by the TUI embedder (regenerated registry, P1b) and the control plane (consumes `matrix.json`)
 - **Status:** Implementation spec (precise, additive). NO behavior change.
 - **Authoritative inputs:** `02-two-axis-architecture.md` §2/§3, `03-capability-matrix-spec.md`, `ADR-2026-06-06-two-axis-provider-model.md` D1–D3.
 - **Hard constraint:** every existing caller, provider, and test compiles and passes **unchanged**. The runtime Spawn path is byte-for-byte identical when `Spec.Endpoint` is the zero value (which it always is until Phase 3 wires resolution). This phase only *adds* types, manifests, generated artifacts, and a CI gate.
@@ -26,7 +26,7 @@ Today the runtime contract is `agent.Provider` (`Name() / Capabilities() / Spawn
 - `HarnessProvider` is defined as a **superset interface that embeds `Provider`** and adds one method, `Manifest() HarnessManifest`. `Session` is a **type alias** for `Handle` (`type Session = Handle`). Every existing provider keeps satisfying `Provider`; it becomes a `HarnessProvider` *only* once we add a `Manifest()` method to it (an additive method, not a replacement — `Capabilities()` stays).
 - `ModelEndpointProvider` is a **brand-new interface** with no existing implementor; the four company endpoint packages are new files only.
 - `Spec` gains **one optional field**, `Endpoint EndpointBinding` (zero value = today's behavior). `Spec.Model` stays the source of truth; `EndpointBinding.Model` is *not* yet read by any provider. Nothing in the Spawn path reads `Spec.Endpoint` in P1.
-- The SoT (`matrix/`), the per-provider `manifest.go` files, the generated `harnesses.json` / `endpoints.json` / `matrix.json`, the generated registry+alias map, and the CI parity test are all **new files**. The generated registry is *introduced but not yet consumed* — `buildAgentRunRegistry` and the rensei-tui fork keep working verbatim (P1b swaps them to the generated registry; out of scope here).
+- The SoT (`matrix/`), the per-provider `manifest.go` files, the generated `harnesses.json` / `endpoints.json` / `matrix.json`, the generated registry+alias map, and the CI parity test are all **new files**. The generated registry is *introduced but not yet consumed* — `buildAgentRunRegistry` and the downstream TUI fork keep working verbatim (P1b swaps them to the generated registry; out of scope here).
 
 Net: P1 is purely additive. `go build ./...` and `go test -race ./...` pass with zero edits to provider Spawn logic. The only edits to *existing* files are: (a) `agent/types.go` gains the new value types + the one `Spec.Endpoint` field; (b) each `provider/*/<name>.go` gains a `Manifest()` method (additive, alongside `Capabilities()`); (c) one new `//go:generate` directive lives in `matrix/`.
 
@@ -68,7 +68,7 @@ const (
 	HostOAuthCLI ServingHost = "oauth-cli" // host login (agy / claude-sub / codex-sub) — BringsOwnAuth
 )
 
-// AuthMode — the canonical 5-mode set (no api-key mode; byok=user key, metered=Rensei key).
+// AuthMode — the canonical 5-mode set (no api-key mode; byok=user key, metered=provider-managed key).
 type AuthMode string
 
 const (
@@ -513,7 +513,7 @@ matrix/
   parity_test.go             // the CI parity gate (§5)
 ```
 
-> **Placement of generated artifacts:** the doc (`03`) implies repo-root JSON. Recommend the JSON live at a stable committed path (`matrix/` root, not `testdata/` — `testdata/` is ignored by `go build` and we want platform/rensei-tui to read it). Final path: `matrix/capability-matrix.json` + the three split files at `matrix/`. The parity test regenerates into a temp buffer and `bytes.Equal`-compares against the committed files.
+> **Placement of generated artifacts:** the doc (`03`) implies repo-root JSON. Recommend the JSON live at a stable committed path (`matrix/` root, not `testdata/` — `testdata/` is ignored by `go build` and the control plane and TUI embedder need to read it). Final path: `matrix/capability-matrix.json` + the three split files at `matrix/`. The parity test regenerates into a temp buffer and `bytes.Equal`-compares against the committed files.
 
 ### 4.2 Hand-authored input (`matrix/cells.go`)
 
@@ -550,7 +550,7 @@ In `matrix/doc.go`:
 A single pure test (no network, no daemon). Asserts the six gate rules from `03` §parity-gate + the manifest-agreement rule:
 
 1. **Byte-identical to fresh generate.** Run the generator into in-memory buffers; `bytes.Equal` each against the committed `capability-matrix.json` / `harnesses.json` / `endpoints.json` / `matrix.json`. Fail with a diff hint ("`run make generate`").
-2. **Every `legacyProviderId` present.** Each non-null `cell.legacyProviderId` and each legacy-alias-map key is a known `agent.ProviderName` const AND resolves to a cell in `matrix.json`. (Cross-repo: §6 covers the `PROVIDER_REGISTRY` / rensei-tui registry half — P1 asserts the OSS half; the platform/rensei-tui assertion lands when they consume the JSON in P1b.)
+2. **Every `legacyProviderId` present.** Each non-null `cell.legacyProviderId` and each legacy-alias-map key is a known `agent.ProviderName` const AND resolves to a cell in `matrix.json`. (Cross-repo: §6 describes the control plane `PROVIDER_REGISTRY` and downstream TUI registry. P1 checks the OSS registry. Checks for both downstream registries land when they consume the JSON in P1b.)
 3. **Protocol intersection.** For every cell: `cell.protocol ∈ harness.drives` AND `cell.protocol == endpoint.host(cell.host).protocol` (i.e. `cell.protocol ∈ harness.Drives ∩ {host's protocol}`). For `raw`, `harness.drives` is the union of the two `raw` packages.
 4. **authModes subset + declared.** `cell.authModes ⊆ endpoint.host(cell.host).authModes`; each authMode ∈ the canonical 5-mode enum. (The "declared in some access_policy baseline" half is platform-side; P1 asserts the enum-membership half.)
 5. **AGENT_ENV_BLOCKLIST de-dup.** Read `internal/credentials/blocklist.AgentEnvBlocklist`; assert no `HostDesc.EnvKeys` entry across all endpoints collides with a blocklist entry (an endpoint must never declare an env key the snapshot would strip), and assert the blocklist has no duplicate entries.
@@ -567,7 +567,7 @@ The implementer MUST demonstrate all of the following before declaring P1 done:
 
 - **`go build ./...` passes** in donmai (and `GOWORK=off go build ./...` for the OSS-standalone check). No existing import breaks; the new packages compile.
 - **`make test` (`go test -race ./...`) stays green** with **zero edits to existing test files**. Specifically the known-good suites must pass unchanged: `runner/registry_test.go`, every `provider/*/*_test.go`, `runner/loop` tests, `afcli/agent_run` tests, `internal/credentials/*_test.go`.
-- **`buildAgentRunRegistry` is untouched** (both donmai's `afcli/agent_run.go` and the rensei-tui fork `cmd/rensei/registry.go`). The generated registry (`matrix/registry_gen.go`) is introduced but **not yet consumed** — swapping the registries to generated is P1b. The legacy `ProviderName`-keyed `runner.Registry` still resolves `claude/codex/gemini/agy-cli/ollama/opencode/amp/stub` exactly as today.
+- **`buildAgentRunRegistry` is untouched** (both donmai's `afcli/agent_run.go` and the downstream TUI embedder’s registry fork). The generated registry (`matrix/registry_gen.go`) is introduced but **not yet consumed** — swapping the registries to generated is P1b. The legacy `ProviderName`-keyed `runner.Registry` still resolves `claude/codex/gemini/agy-cli/ollama/opencode/amp/stub` exactly as today.
 - **Spawn path identical when `Spec.Endpoint.IsZero()`.** No provider's `Spawn`/`Resume` reads `Spec.Endpoint` in P1. `Spec.Model` / `Spec.Env` remain authoritative. Demonstrate by grep: `grep -rn 'spec.Endpoint\|Spec.Endpoint\|\.Endpoint' provider/ runner/` returns only the new manifest/endpoint files, never a Spawn callsite.
 - **Wire round-trip unchanged.** `Spec` JSON with no `endpoint` key deserializes identically (the `omitempty` tag guarantees no new field is emitted for existing producers). Add a table test asserting `json.Marshal(Spec{...})` of a pre-P1-shaped Spec produces no `"endpoint"` key.
 - **Aliases byte-match.** The legacy-alias map covers every current `ProviderName` const that names a real provider (`claude, codex, gemini, agy-cli, ollama, opencode, amp, stub`); reserved-but-unimplemented names (`spring-ai, a2a, jules`) need NO cell (they have no provider) — assert they are intentionally absent, not silently dropped.
@@ -611,7 +611,7 @@ The implementer MUST demonstrate all of the following before declaring P1 done:
 | `Makefile` | add `generate:` target (`go generate ./matrix/...`); optionally a `verify-generated:` that runs the parity test |
 | `agent/doc.go` (if present) | optional: a sentence noting the two new families are additive |
 
-**No edits** to: `agent/provider.go`, `agent/handle.go`, `runner/registry.go`, `afcli/agent_run.go`, `rensei-tui/cmd/rensei/registry.go`, any provider Spawn/Resume/Capabilities, any existing test.
+**No edits** to: `agent/provider.go`, `agent/handle.go`, `runner/registry.go`, `afcli/agent_run.go`, the downstream TUI registry, any provider Spawn/Resume/Capabilities, any existing test.
 
 ### 7.3 Build/test gate plan (deterministic execution order)
 
@@ -621,7 +621,7 @@ The implementer MUST demonstrate all of the following before declaring P1 done:
 4. Add `matrix/cells.go`, `matrix/gen/main.go`. Run `go run ./matrix/gen` → produces the JSON + `registry_gen.go`. Commit the artifacts.
 5. Add `matrix/parity_test.go`. `GOWORK=off go test -race ./matrix/...` green.
 6. Full gate: `make fmt && make lint && GOWORK=off go build ./... && make test` (`go test -race ./...`) — all green, no existing test edited.
-7. Type gate (per CLAUDE.md): `go build ./...` in the workspace AND `GOWORK=off go build ./...` standalone. Validate rensei-tui still builds against the new donmai (`GOWORK=off` in rensei-tui) — it should, since nothing it imports changed signature.
+7. Type gate (per CLAUDE.md): `go build ./...` in the workspace AND `GOWORK=off go build ./...` standalone. Validate that the downstream TUI embedder still builds against the new donmai (`GOWORK=off` in the embedder repo) — it should, since nothing it imports changed signature.
 
 ---
 
@@ -636,5 +636,5 @@ The implementer MUST demonstrate all of the following before declaring P1 done:
 - **EnvKeys vs blocklist collision (rule #5).** None of the declared endpoint env keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AMP_API_KEY`, AWS/Vertex creds) may appear in `AgentEnvBlocklist` (which lists daemon-auth surfaces like `DONMAI_DAEMON_JWT`, `WORKER_API_KEY`). Verify before committing — a collision means the snapshot would strip a key the endpoint needs.
 - **Cross-protocol cells must not appear.** opencode's `Drives` is `[openai-chat]` ONLY — no `anthropic-messages`. Authoring an `opencode × anthropic` cell trips rule #3. The north-star `opencode × google` rides Google's `local` (`/v1` openai-chat) host, NOT the gemini-generate host.
 - **amp cost honesty.** amp's `direct` cell is `metered` + `needsApiKey:true` + `bringsOwnAuth:false`. Authoring it as host-subscription/≈$0 violates the structural cost-honesty invariant (a key-needing cell cannot be bringsOwnAuth) and is the explicit `02` remediation #2 regression to avoid.
-- **Generated-artifact path.** Don't put the committed JSON under `testdata/` (excluded from build/embed). Platform and rensei-tui will read these files; keep them at `matrix/`.
+- **Generated-artifact path.** Don't put the committed JSON under `testdata/` (excluded from build/embed). The control plane and TUI embedder will read these files; keep them at `matrix/`.
 - **`GOWORK=off` decoupling.** The generator and parity test import only in-module packages so they run identically with and without the go.work workspace. Validate both — a workspace-only import would red the OSS CI lane.

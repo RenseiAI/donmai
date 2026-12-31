@@ -1,6 +1,6 @@
 # result
 
-Posts an `agent.Result` back to the Rensei platform when a session
+Posts an `agent.Result` back to the control plane when a session
 finishes, in the order locked by F.1.1 §6:
 
 1. `POST /api/sessions/<id>/completion` — canonical "session done"
@@ -81,6 +81,5 @@ combines them so downstream logs see the full picture.
 
 - F.1.1 §6 (Result Posting) — locked endpoint + retry contract
 - F.0.1 §5 — legacy result shape
-- Live platform routes verified at
-  `platform/src/app/api/sessions/[id]/{completion,status}/route.ts`
-  (Phase 2a port of the legacy donmai-platform handlers).
+- Control plane endpoints for session completion and status updates
+  (see the POST requests above).
