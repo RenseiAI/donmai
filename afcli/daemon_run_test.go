@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -879,13 +880,165 @@ func TestForwardArchiveRootToRegistryCarriesQuiescence(t *testing.T) {
 	}
 }
 
-func TestHostRunStartupErrorReleasesResources(t *testing.T) {
+func hostRunAddress(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return addr
+}
+
+func hostRunHome(t *testing.T) string {
+	t.Helper()
 	priorHome := statehome.BaseHome()
 	t.Cleanup(func() { statehome.SetBaseHome(priorHome) })
+	home := t.TempDir()
+	statehome.SetBaseHome(home)
+	t.Setenv("HOME", home)
+	t.Setenv(afclient.ControlTokenFileEnv, filepath.Join(home, "control.token"))
 	t.Setenv("DONMAI_ORCHESTRATOR_URL", "")
 	t.Setenv("DONMAI_DAEMON_FORCE_STUB", "")
 	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "")
+	return home
+}
 
+func TestHostRunShutdownTimeoutHelp(t *testing.T) {
+	hostRunHome(t)
+	cmd := newHostCmd(nil, Config{})
+	cmd.SetArgs([]string{"run", "--help"})
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	if err := cmd.ExecuteContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"--shutdown-timeout", "failed-start HTTP shutdown", "normal-stop background worker exit", "service-manager stop deadlines", "(default 5s)"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("help missing %q", want)
+		}
+	}
+}
+
+func TestHostRunShutdownTimeoutValidation(t *testing.T) {
+	for _, value := range []string{"0", "-1s", "5m1ns"} {
+		t.Run(value, func(t *testing.T) {
+			home := hostRunHome(t)
+			cmd := newDaemonRunCmd(Config{})
+			cmd.SilenceErrors = true
+			cmd.SetArgs([]string{"--shutdown-timeout=" + value, "--skip-wizard", "--standalone-creds=off"})
+			err := cmd.ExecuteContext(t.Context())
+			if err == nil || !strings.Contains(err.Error(), "--shutdown-timeout must be > 0 and <= 5m") {
+				t.Fatalf("unexpected validation result: %v", err)
+			}
+			if entries, err := os.ReadDir(home); err != nil || len(entries) != 0 {
+				t.Fatalf("expected untouched home, got %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+type hostRunOutputFunc func([]byte)
+
+func (f hostRunOutputFunc) Write(p []byte) (int, error) {
+	f(p)
+	return len(p), nil
+}
+
+func TestHostRunFailedStartHTTPTimeout(t *testing.T) {
+	home := hostRunHome(t)
+	const timeout = 100 * time.Millisecond
+	addr := hostRunAddress(t)
+	cmd := newDaemonRunCmd(Config{HostBinaryVersion: "test"})
+	cmd.SetArgs([]string{"--host", addr, "--skip-wizard", "--standalone-creds=off", "--config", filepath.Join(home, "daemon.yaml"), "--shutdown-timeout=" + timeout.String()})
+	cmd.SilenceErrors = true
+
+	var start time.Time
+	// The listening message is synchronous, before Start can refuse setup.
+	cmd.SetOut(hostRunOutputFunc(func(p []byte) {
+		if !strings.HasPrefix(string(p), "[daemon] http listening on ") {
+			return
+		}
+
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		// A response on a later connection proves Serve accepted the first.
+		client := http.Client{Timeout: time.Second}
+		resp, err := client.Get("http://" + addr + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		start = time.Now()
+	}))
+	if err := cmd.ExecuteContext(t.Context()); !errors.Is(err, afclient.ErrNeedsSetup) {
+		t.Fatalf("expected setup refusal, got %v", err)
+	}
+	rebound, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rebound.Close()
+	if elapsed := time.Since(start); elapsed < timeout || elapsed > timeout+time.Second {
+		t.Fatalf("shutdown and rebind took %v for %v timeout", elapsed, timeout)
+	}
+}
+
+func TestHostRunRefusedStartJoinsWorker(t *testing.T) {
+	home := hostRunHome(t)
+	cancelled := make(chan struct{})
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	original := runDaemonLeaseReaper
+	t.Cleanup(func() { runDaemonLeaseReaper = original })
+	runDaemonLeaseReaper = func(_ *worktree.Manager, ctx context.Context, _ workarea.ReaperOptions) {
+		<-ctx.Done()
+		close(cancelled)
+		<-release
+	}
+	addr := hostRunAddress(t)
+	cmd := newDaemonRunCmd(Config{HostBinaryVersion: "test"})
+	cmd.SetArgs([]string{"--host", addr, "--skip-wizard", "--standalone-creds=off", "--config", filepath.Join(home, "daemon.yaml"), "--shutdown-timeout=10ms"})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	done := make(chan error, 1)
+	go func() { done <- cmd.ExecuteContext(t.Context()) }()
+	select {
+	case <-cancelled:
+	case err := <-done:
+		t.Fatalf("returned before worker cancellation: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("worker never observed cancellation")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("returned with worker held: %v", err)
+	case <-time.After(100 * time.Millisecond):
+		unblock()
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, afclient.ErrNeedsSetup) {
+			t.Fatalf("expected setup refusal, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("command did not return after worker exited")
+	}
+}
+
+func TestHostRunStartupErrorReleasesResources(t *testing.T) {
+	external := filepath.Join(t.TempDir(), "external.token")
+	t.Setenv(afclient.ControlTokenFileEnv, external)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -897,10 +1050,9 @@ func TestHostRunStartupErrorReleasesResources(t *testing.T) {
 	// Hold the port for the first attempt, then exercise repeated setup refusals.
 	var homes []string
 	for attempt := range 6 {
-		home := t.TempDir()
+		home := hostRunHome(t)
 		homes = append(homes, home)
-		statehome.SetBaseHome(home)
-		t.Setenv("HOME", home)
+
 		cmd := newDaemonRunCmd(Config{HostBinaryVersion: "test"})
 		cmd.SetArgs([]string{"--config", filepath.Join(home, "daemon.yaml"), "--port", port, "--skip-wizard", "--standalone-creds=off"})
 		var output bytes.Buffer
@@ -914,16 +1066,26 @@ func TestHostRunStartupErrorReleasesResources(t *testing.T) {
 		} else if !errors.Is(err, afclient.ErrNeedsSetup) || !strings.Contains(output.String(), "http listening on "+addr) {
 			t.Fatalf("expected setup refusal after bind, got %v (%s)", err, output.String())
 		}
+		if _, err := os.Stat(filepath.Join(home, "control.token")); err != nil {
+			t.Fatalf("missing isolated control token: %v", err)
+		}
+		if _, err := os.Stat(external); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("inherited token path touched: %v", err)
+		}
 		if err := os.RemoveAll(home); err != nil {
 			t.Fatal(err)
 		}
-		if attempt > 0 {
-			listener, err = net.Listen("tcp", addr)
-			if err != nil {
-				t.Fatalf("rebind after setup refusal: %v", err)
+		if attempt == 0 {
+			if err := listener.Close(); err != nil {
+				t.Fatal(err)
 			}
+			continue
 		}
-		if err := listener.Close(); err != nil {
+		rebound, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatalf("rebind after setup refusal: %v", err)
+		}
+		if err := rebound.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -940,7 +1102,7 @@ func TestWaitForDaemonWorkersRefusedStart(t *testing.T) {
 		wg.Go(func() { time.Sleep(6 * time.Second) })
 
 		start := time.Now()
-		waitForDaemonWorkers(&wg, false)
+		waitForDaemonWorkers(&wg, false, 25*time.Millisecond)
 		if elapsed := time.Since(start); elapsed != 6*time.Second {
 			t.Fatalf("refused start waited %v, want worker exit at 6s", elapsed)
 		}
@@ -960,13 +1122,13 @@ func TestWaitForDaemonWorkersNormalStop(t *testing.T) {
 		start := time.Now()
 		done := make(chan time.Duration, 1)
 		go func() {
-			waitForDaemonWorkers(&wg, true)
+			waitForDaemonWorkers(&wg, true, 2*time.Second)
 			done <- time.Since(start)
 		}()
 		select {
 		case elapsed := <-done:
-			if elapsed != 5*time.Second {
-				t.Fatalf("normal stop waited %v, want 5s", elapsed)
+			if elapsed != 2*time.Second {
+				t.Fatalf("normal stop waited %v, want 2s", elapsed)
 			}
 		case <-time.After(6 * time.Second):
 			t.Fatal("normal stop still blocked after 6s")
@@ -980,7 +1142,7 @@ func TestWaitForDaemonWorkersEarlyExit(t *testing.T) {
 		wg.Go(func() { time.Sleep(time.Second) })
 
 		start := time.Now()
-		waitForDaemonWorkers(&wg, true)
+		waitForDaemonWorkers(&wg, true, 2*time.Second)
 		if elapsed := time.Since(start); elapsed != time.Second {
 			t.Fatalf("normal stop waited %v, want worker exit at 1s", elapsed)
 		}
