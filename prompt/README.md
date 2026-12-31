@@ -20,7 +20,7 @@ system, user, err := b.Build(prompt.QueuedWork{
     IssueIdentifier: "ENG-123",
     ProjectName:     "smoke-alpha",
     OrganizationID:  "org_xxx",
-    Repository:      "github.com/RenseiAI/rensei-smokes-alpha",
+    Repository:      "github.com/example/service",
     Ref:             "main",
     WorkType:        string(prompt.WorkTypeDevelopment),
     PromptContext:   "<issue identifier=\"ENG-123\">…</issue>",

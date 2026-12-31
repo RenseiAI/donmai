@@ -1,4 +1,4 @@
-// Package result posts an [agent.Result] back to the Rensei platform
+// Package result posts an [agent.Result] back to the control plane
 // at the end of a session.
 //
 // Per F.1.1 §6, the wire contract is:

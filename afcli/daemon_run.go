@@ -302,6 +302,7 @@ func waitForDaemonWorkers(wg *sync.WaitGroup, started bool, shutdownTimeout time
 // newAgentRunCmd's per-session registry already applies, or the two never
 // agree on a receipt-bearing session's ToolLifecycleReceipt.
 func newDaemonRunCmd(cfg Config) *cobra.Command {
+	bin := binaryName(cfg)
 	hostVersion := cfg.HostBinaryVersion
 	var (
 		configPath      string
@@ -316,7 +317,7 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "run",
 		Short: "Run the daemon (long-running entry point)",
-		Long: "Start the long-running rensei daemon process.\n\n" +
+		Long: "Start the long-running " + bin + " daemon process.\n\n" +
 			"This is the service entry point registered by `host install` —\n" +
 			"the launchd plist (macOS) and systemd unit (Linux) call this\n" +
 			"subcommand. It loads ~/.donmai/daemon.yaml, registers with the\n" +
