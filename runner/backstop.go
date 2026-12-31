@@ -1187,7 +1187,9 @@ func parseCanonicalGitHubPullRequestURL(raw string) (string, int, error) {
 	return parts[1] + "/" + parts[2], number, nil
 }
 
-func missingMutablePullRequests(res *Result, declaration workarea.NormalizedDeclaration) []string {
+// declaredPullRequests maps each declared repository to the pull request known
+// for it.
+func declaredPullRequests(res *Result, declaration workarea.NormalizedDeclaration) map[string]string {
 	known := make(map[string]string)
 	if res != nil && res.Manifest != nil {
 		for _, repository := range manifestRepositoryEntries(res.Manifest) {
@@ -1204,6 +1206,11 @@ func missingMutablePullRequests(res *Result, declaration workarea.NormalizedDecl
 	if res != nil && res.PullRequestURL != "" {
 		known[declaration.Selected.Name] = res.PullRequestURL
 	}
+	return known
+}
+
+func missingMutablePullRequests(res *Result, declaration workarea.NormalizedDeclaration) []string {
+	known := declaredPullRequests(res, declaration)
 	var missing []string
 	for _, repository := range declaration.Repositories {
 		if repository.Authority == workarea.RepositoryMutable && known[repository.Name] == "" {

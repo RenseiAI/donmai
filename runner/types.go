@@ -563,6 +563,10 @@ type Result struct {
 	// Carry the resolved contract back to Run for stage transitions.
 	answerOnly bool
 
+	// untouchedMissing: the only pull requests missing are for repositories
+	// the session never changed.
+	untouchedMissing bool
+
 	// rescueTargets are the session's git checkouts, each with the commit it
 	// was provisioned at. Run reads them before teardown to preserve any work
 	// that exists nowhere else (see preserveUnpublishedWork).

@@ -50,6 +50,10 @@ type rescueTarget struct {
 	path string
 	// base is HEAD right after provisioning; "" when it could not be read.
 	base string
+	// startRefs are the refs at the start, nil when the start was not proven
+	// to be upstream's. They serve only to excuse an untouched repository
+	// (see untouched).
+	startRefs map[string]string
 	// sessionDocuments is the checkout-relative pack directory (with a
 	// trailing slash) this session published negotiated documents into,
 	// or "" when it published none inside this checkout. Only that exact

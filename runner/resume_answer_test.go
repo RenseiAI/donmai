@@ -151,6 +151,11 @@ func TestResumeAnswerRequiresCleanCheckouts(t *testing.T) {
 	if !q.isResumeAnswer(t.Context(), res, turn) {
 		t.Fatal("clean checkout required delivery")
 	}
+	gitRun(t, dir, "checkout", "-q", "-b", "look")
+	gitRun(t, dir, "checkout", "-q", "-")
+	if !q.isResumeAnswer(t.Context(), res, turn) {
+		t.Error("looking at another branch required delivery")
+	}
 	t.Run("checkout budget", func(t *testing.T) {
 		bin := t.TempDir()
 		if err := testexec.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\ncase \" $* \" in *' status '*) exec sleep 2;; esac\nPATH=$REAL_PATH exec git \"$@\"\n"), 0o700); err != nil {

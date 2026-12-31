@@ -871,6 +871,10 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 		}
 		recordRescueTargets(ctx, res, targets)
 		reseedRescueBasesFromDeclaration(ctx, res, res.WorkareaRoot, r.wt, qw.SessionID, r.logger)
+		// What an earlier session left in any repository is not visible here.
+		if qw.Resume == nil {
+			r.recordStartRefs(ctx, res, qw.SessionID)
+		}
 	case selectedRepositoryMutable:
 		recordRescueTargets(ctx, res, []rescueTarget{{path: wpath}})
 	}
@@ -2367,6 +2371,7 @@ tailRecovery:
 	if budgetStop != nil {
 		res.BudgetReport = enforcer.Report(r.now())
 		res.BudgetBreach = &agent.BudgetBreach{Cap: string(budgetStop.Cap), Detail: budgetStop.Detail}
+		r.excuseUntouched(verifyCtx, qw, res, branch, repositoryDeclaration)
 		if !deliveredAtBudgetStop(qw, res, repositoryDeclaration) {
 			res.Status = "failed"
 			res.FailureMode = FailureBudgetExceeded
@@ -2658,6 +2663,16 @@ tailRecovery:
 	if repositoryDeclaration != nil && qw.requiresPR() {
 		missingPRs = missingMutablePullRequests(res, *repositoryDeclaration)
 	}
+	// A repository the session never changed owes no pull request. That counts
+	// only when nothing else keeps the session from completing.
+	if streamRes.terminalSuccess {
+		r.excuseUntouched(verifyCtx, qw, res, branch, repositoryDeclaration)
+	}
+	if res.untouchedMissing {
+		r.logger.Info("no pull request needed for repositories the session never changed",
+			"sessionId", qw.SessionID, "repositories", missingPRs)
+		missingPRs = nil
+	}
 	// An exhausted session keeps the failure mode of the bound it ran out
 	// of: the backstop's open-PR attempt ran, but the turn never finished.
 	if repositoryDeclaration != nil && len(missingPRs) > 0 && !followUps.exhausted {
@@ -2675,7 +2690,7 @@ tailRecovery:
 			res.FailureMode = FailureBackstop
 			res.Error = "completion contract missing pull requests for mutable repositories: " + strings.Join(missingPRs, ", ") + backstopReason(res)
 		}
-	} else if res.BackstopReport != nil && res.PullRequestURL == "" && qw.requiresPR() {
+	} else if res.BackstopReport != nil && res.PullRequestURL == "" && !res.untouchedMissing && qw.requiresPR() {
 		res.Status = "failed"
 		if res.BackstopReport.NoChanges {
 			res.DeliveryOutcome = agent.DeliveryOutcomeNoChanges
@@ -3173,17 +3188,17 @@ func (r *Runner) stopAtBudget(qw QueuedWork, handle agent.Handle, enforcer *Budg
 // deliveredAtBudgetStop reports whether a session a budget cap ended had
 // already delivered its work: work that owes a pull request, with the
 // session's own verified pull request (one per mutable repository of a
-// declared workarea), a passed turn result, and no failure the runner
-// recorded. Such a session ends completed with the breach recorded, not
-// failed: the cap stopped work that was already done.
+// declared workarea, see excuseUntouched), a passed turn result, and no
+// failure the runner recorded. Such a session ends completed with the breach
+// recorded, not failed: the cap stopped work that was already done.
 func deliveredAtBudgetStop(qw QueuedWork, res *Result, declaration *workarea.NormalizedDeclaration) bool {
-	if !qw.requiresPR() || res.PullRequestURL == "" || res.WorkResult != "passed" {
+	if !qw.requiresPR() || res.PullRequestURL == "" && !res.untouchedMissing || res.WorkResult != "passed" {
 		return false
 	}
 	if res.FailureMode != "" || res.Status == "failed" {
 		return false
 	}
-	return declaration == nil || len(missingMutablePullRequests(res, *declaration)) == 0
+	return declaration == nil || res.untouchedMissing || len(missingMutablePullRequests(res, *declaration)) == 0
 }
 
 // takesMidTurnWrapUp reports whether a harness that declares nd takes the

@@ -418,10 +418,12 @@ func TestRun_ReenteredSessionRescuesWorkCommittedBeforeReentry(t *testing.T) {
 	}
 	bare := githubRepositoryFixture(t, "https://github.com/example/reentry-repo")
 	_ = bare
+	githubRepositoryFixture(t, "https://github.com/example/reentry-other")
 	declaration := &workarea.RepositoryDeclarationV1{
 		Protocol: workarea.ProtocolSessionRootV1,
 		Repositories: []workarea.DeclaredRepositoryV1{
 			{Source: workarea.RepositorySource{Repository: "https://github.com/example/reentry-repo"}, Name: "primary", Role: workarea.RepositoryRolePrimary, Authority: workarea.RepositoryMutable},
+			{Source: workarea.RepositorySource{Repository: "https://github.com/example/reentry-other"}, Name: "other", Role: workarea.RepositoryRoleSecondary, Authority: workarea.RepositoryMutable},
 		},
 	}
 	workareaCaps := &agent.HarnessCaps{
@@ -507,6 +509,15 @@ func TestRun_ReenteredSessionRescuesWorkCommittedBeforeReentry(t *testing.T) {
 	gitRun(t, res1.WorktreePath, "add", "attempt1.txt")
 	gitRun(t, res1.WorktreePath, "-c", "user.email=test@example.com", "-c", "user.name=test", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "first attempt commit")
 	attemptHead := gitRun(t, res1.WorktreePath, "rev-parse", "HEAD")
+	// A checkout that starts on such a commit has no proven start.
+	started := &Result{rescueTargets: []rescueTarget{
+		{name: "primary", path: res1.WorktreePath},
+		{name: "other", path: filepath.Join(filepath.Dir(res1.WorktreePath), "other")},
+	}}
+	first.recordStartRefs(ctx, started, "test-session-REENTRY")
+	if started.rescueTargets[0].startRefs != nil || started.rescueTargets[1].startRefs == nil {
+		t.Errorf("start refs = %+v; want them for the other repository only", started.rescueTargets)
+	}
 
 	// Second attempt: re-enters the same generation on a manager that
 	// already owns it, crashes, and tears down.
@@ -521,6 +532,12 @@ func TestRun_ReenteredSessionRescuesWorkCommittedBeforeReentry(t *testing.T) {
 	}
 	if res2.Status != "failed" {
 		t.Fatalf("Status = %q (%s: %s); want failed", res2.Status, res2.FailureMode, res2.Error)
+	}
+	// The refs found on re-entry can be the first attempt's work.
+	for i := range res2.rescueTargets {
+		if res1.rescueTargets[i].startRefs == nil || res2.rescueTargets[i].startRefs != nil {
+			t.Errorf("start refs of %s: want them recorded by the first attempt only", res2.rescueTargets[i].name)
+		}
 	}
 	patch := onlyRescuePatch(t, rescueDir)
 	body := readFile(t, patch)
