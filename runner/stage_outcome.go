@@ -151,7 +151,7 @@ func classifyStageOutcome(qw QueuedWork, res *Result) stageDecision {
 	}
 	contract := qw.completionContract()
 	switch {
-	case contract.pr && res.PullRequestURL == "":
+	case contract.pr && res.PullRequestURL == "" && !res.untouchedMissing:
 		return stageDecision{outcome: stagewire.OutcomeFailure, reason: "no-pull-request"}
 	case (contract.verdict || contract.workResult) && res.WorkResult != "passed":
 		return stageDecision{reason: "no-verdict", comment: diagnosticCommentBody()}
