@@ -90,7 +90,18 @@ func worktreeProvisionStrategy(qw QueuedWork) worktree.CloneStrategy {
 	return worktree.StrategyClone
 }
 
-// runLoop drives the per-session orchestration steps in F.1.1 §4
+// Report only a normal return before the provider handoff. A panic or
+// ambiguous provider error must leave the predecessor claimed.
+func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, admission *HarnessAdmission) (*Result, error) {
+	var handedOff bool
+	res, err := r.runLoopSteps(ctx, qw, startedAt, admission, &handedOff)
+	if !handedOff {
+		r.reportUnusedResume(ctx, qw)
+	}
+	return res, err
+}
+
+// runLoopSteps drives the per-session orchestration steps in F.1.1 §4
 // order. Returns the in-progress Result (always non-nil) plus a
 // terminal err the caller may surface.
 //
@@ -122,7 +133,7 @@ func worktreeProvisionStrategy(qw QueuedWork) worktree.CloneStrategy {
 // the step ordering that is the package's primary contract.
 //
 //nolint:gocyclo,funlen // intentional — see comment above.
-func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, admission *HarnessAdmission) (_ *Result, loopErr error) {
+func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int64, admission *HarnessAdmission, handedOff *bool) (_ *Result, loopErr error) {
 	res := &Result{
 		SessionID:       qw.SessionID,
 		IssueIdentifier: qw.IssueIdentifier,
@@ -1526,6 +1537,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 	if r.prepObserver != nil {
 		_ = r.prepObserver.Complete()
 	}
+	*handedOff = true
 	handle, err := r.spawnWhileOwned(ctx, provider, spec, qw, pulser)
 	liveBearer := harnessKeptLiveMCPGatewayBearer(provider, effectiveMCPBearerFile.Path)
 	if err == nil && staticBearerAdvisory && !liveBearer {

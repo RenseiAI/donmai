@@ -3,6 +3,7 @@ package runner
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/executioncell"
@@ -23,6 +24,8 @@ import (
 // during F.2.7 drive the field set.
 type QueuedWork struct {
 	prompt.QueuedWork
+
+	RunPublishedAt time.Time `json:"runPublishedAt,omitzero"`
 
 	// NativeResume, when set, continues a prior session's harness
 	// conversation natively from the staged copy the host prepared

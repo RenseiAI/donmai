@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/provider/harness/claude"
+	"github.com/RenseiAI/donmai/provider/harness/codex"
 	"github.com/RenseiAI/donmai/runtime/conversation"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
@@ -60,28 +62,48 @@ func harnessNameOf(provider agent.Provider) string {
 	return ""
 }
 
+// LaunchCredential compares the projected launch, including endpoint-only
+// bindings. A capture can also supply the session's private login location.
+func LaunchCredential(c conversation.Capture, spec agent.Spec, getenv func(string) string, home string) conversation.Credential {
+	switch c.Harness {
+	case conversation.HarnessCodex:
+		return codex.LaunchCredential(c, spec, getenv, home)
+	case conversation.HarnessClaude:
+		return claude.LaunchCredential(c, spec, getenv, home)
+	default:
+		return conversation.Credential{}
+	}
+}
+
+func (r *Runner) checkCredential(provider agent.Provider, spec agent.Spec, want conversation.Credential) error {
+	getenv, home := r.loginSource()
+	got := LaunchCredential(conversation.Capture{Harness: harnessNameOf(provider)}, spec, getenv, home)
+	if !got.Known() || !want.Known() {
+		return fmt.Errorf("%w (%s): the session's account or key cannot be identified", ErrNativeResumeRefused, conversation.ReasonCredentialUnverified)
+	}
+	if got != want {
+		return fmt.Errorf("%w (%s): the session runs with a different account or key than the conversation", ErrNativeResumeRefused, conversation.ReasonCredentialMismatch)
+	}
+	return nil
+}
+
+func (r *Runner) reportUnusedResume(ctx context.Context, qw QueuedWork) {
+	if qw.NativeResume != nil && r.conversationReporter != nil && !qw.RunPublishedAt.IsZero() {
+		r.conversationReporter(ctx, qw.SessionID, conversation.Capture{RunPublishedAt: qw.RunPublishedAt, ResumeNotStarted: true})
+	}
+}
+
 // resumeNatively continues the predecessor's harness conversation from the
 // staged copy the host prepared. It refuses before any harness starts when
 // the provider cannot resume, is a different harness, or runs with a
 // different account or key than the predecessor recorded.
 func (r *Runner) resumeNatively(ctx context.Context, provider agent.Provider, spec agent.Spec, qw QueuedWork) (agent.Handle, error) {
 	nr := *qw.NativeResume
-	if !provider.Capabilities().SupportsSessionResume {
-		return nil, fmt.Errorf("%w (%s): provider %s cannot resume a session", ErrNativeResumeRefused, conversation.ReasonUnsupportedHarness, provider.Name())
-	}
-	if harness := harnessNameOf(provider); nr.Harness != "" && harness != nr.Harness {
-		return nil, fmt.Errorf("%w (%s): the session runs %s, the conversation is %s", ErrNativeResumeRefused, conversation.ReasonHarnessMismatch, harness, nr.Harness)
-	}
-	if nr.ExpectedCredentialFingerprint != "" {
-		getenv, home := r.loginSource()
-		got := conversation.CredentialFor(nr.Harness, conversation.CredentialEnv(nr.Harness, string(spec.AuthMode), spec.Env), getenv, home)
-		want := conversation.Credential{Kind: nr.ExpectedCredentialKind, Fingerprint: nr.ExpectedCredentialFingerprint}
-		if !got.Known() {
-			return nil, fmt.Errorf("%w (%s): the session's account or key cannot be identified", ErrNativeResumeRefused, conversation.ReasonCredentialUnverified)
-		}
-		if got != want {
-			return nil, fmt.Errorf("%w (%s): the session runs with a different account or key than the conversation", ErrNativeResumeRefused, conversation.ReasonCredentialMismatch)
-		}
+	if err := r.checkNativeResume(provider, spec, qw); err != nil {
+		// Only a normal refusal before provider.Resume proves that the
+		// predecessor was unused. Keep the claim on crashes or provider errors.
+		r.reportUnusedResume(ctx, qw)
+		return nil, err
 	}
 	// spec's prompt already is the resumed conversation's first new user turn
 	// (launchPromptsFor). It must not change here: a prepared plan covers it.
@@ -91,6 +113,25 @@ func (r *Runner) resumeNatively(ctx context.Context, provider agent.Provider, sp
 		return nil, fmt.Errorf("native resume of conversation %s: %w", nr.ConversationID, err)
 	}
 	return handle, nil
+}
+
+func (r *Runner) checkNativeResume(provider agent.Provider, spec agent.Spec, qw QueuedWork) error {
+	nr := qw.NativeResume
+	if !provider.Capabilities().SupportsSessionResume {
+		return fmt.Errorf("%w (%s): provider %s cannot resume a session", ErrNativeResumeRefused, conversation.ReasonUnsupportedHarness, provider.Name())
+	}
+	if harness := harnessNameOf(provider); nr.Harness != "" && harness != nr.Harness {
+		return fmt.Errorf("%w (%s): the session runs %s, the conversation is %s", ErrNativeResumeRefused, conversation.ReasonHarnessMismatch, harness, nr.Harness)
+	}
+	want := conversation.Credential{Kind: nr.ExpectedCredentialKind, Fingerprint: nr.ExpectedCredentialFingerprint}
+	required := qw.Resume != nil && qw.Resume.RequiredCredential != nil
+	if required && *qw.Resume.RequiredCredential != want {
+		return fmt.Errorf("%w (%s): inconsistent credential requirement", ErrNativeResumeRefused, conversation.ReasonCredentialUnverified)
+	}
+	if nr.ExpectedCredentialFingerprint != "" || required {
+		return r.checkCredential(provider, spec, want)
+	}
+	return nil
 }
 
 // reportConversation hands the started session's conversation locator to
@@ -120,35 +161,27 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 		}
 	}
 	proc := harnessProcessIdentity(pid)
-	launchGetenv, launchHome := r.loginSource()
 	harness := harnessNameOf(provider)
-	launchEnv := conversation.CredentialEnv(harness, string(spec.AuthMode), spec.Env)
-	launchHostCred := conversation.CredentialFor(harness, launchEnv, launchGetenv, launchHome)
+	getenv, home := r.loginSource()
+	credential := func(c conversation.Capture) conversation.Credential { return LaunchCredential(c, spec, getenv, home) }
 	capture := func(id string, where agent.ConversationState) conversation.Capture {
 		c := conversation.Capture{
-			Harness:         harness,
-			AdapterVersion:  qw.toolLifecycleProfileID,
-			ConversationID:  id,
-			StateKind:       where.Kind,
-			StatePath:       where.Path,
-			CredentialFiles: append([]string(nil), where.CredentialFiles...),
-			Cwd:             spec.Cwd,
-			Repository:      qw.Repository,
-			Branch:          qw.Branch,
-			HarnessPID:      pid,
+			LaunchCredentialVersion: conversation.LaunchCredentialVersion,
+			RunPublishedAt:          qw.RunPublishedAt,
+			Harness:                 harness,
+			AdapterVersion:          qw.toolLifecycleProfileID,
+			ConversationID:          id,
+			StateKind:               where.Kind,
+			StatePath:               where.Path,
+			CredentialFiles:         append([]string(nil), where.CredentialFiles...),
+			Cwd:                     spec.Cwd,
+			Repository:              qw.Repository,
+			Branch:                  qw.Branch,
+			HarnessPID:              pid,
 		}
 		c.HarnessStartedAt, c.HarnessStartTicks, c.HarnessBootID = proc.StartedAt, proc.StartTicks, proc.BootID
-		// Keep SessionCredential's precedence: a key actually sent to
-		// the child, then private state, then the launch-time host login.
-		c.Credential = launchHostCred
-		if launchHostCred.Kind != conversation.CredentialKindAPIKey {
-			if private := conversation.StateCredential(c); private.Known() {
-				c.Credential = private
-			} else if !launchHostCred.Known() {
-				getenv, home := r.loginSource()
-				c.Credential = conversation.CredentialFor(harness, launchEnv, getenv, home)
-			}
-		}
+		c.Credential = credential(c)
+		c.CredentialUnverified = !c.Credential.Known()
 		if nr := qw.NativeResume; nr != nil {
 			c.ResumedFrom, c.ResumeReasons = resumeOutcome(*nr, id, resumeErr)
 			if resumeErr == nil && len(c.ResumeReasons) > 0 {
@@ -163,6 +196,21 @@ func (r *Runner) reportConversation(ctx context.Context, provider agent.Provider
 		if id, where, ok := resolver.ResolveConversation(); ok {
 			r.conversationReporter(ctx, qw.SessionID, capture(id, where))
 			return
+		}
+		// The thread may appear much later. Freeze the launch identity now,
+		// before the process environment or host login can change.
+		initial := credential(conversation.Capture{Harness: harness})
+		credential = func(c conversation.Capture) conversation.Credential {
+			// A login of the session's own replaces only the host's. A key keeps
+			// its precedence and an unknown login stays unknown. Only a private
+			// folder declares credential files: the shared one can hold another
+			// account by now.
+			if initial.Kind == conversation.CredentialKindHostLogin && len(c.CredentialFiles) > 0 {
+				if own := conversation.StateCredential(c); own.Known() {
+					return own
+				}
+			}
+			return initial
 		}
 		r.watchConversation(ctx, qw.SessionID, resolver, capture)
 		return

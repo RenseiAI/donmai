@@ -48,6 +48,9 @@ func newSessionDiagnoseCmd(orgFunc func() string) *cobra.Command {
 
 func newSessionDiagnoseCmdWithFactory(factory sessionDiagnoseClientFactory, orgFunc func() string) *cobra.Command {
 	var (
+		interactive, endpointBound, platformGateway bool
+		requireSameAccount                          bool
+
 		orgID          string
 		mode           string
 		harness        string
@@ -73,12 +76,16 @@ identity, liveness, retention, and workspace.`,
 			}
 			client := factory(resolveSessionDiagnoseDaemonConfig())
 			resp, err := client.DiagnoseConversationContext(cmd.Context(), args[0], afclient.ConversationDiagnoseOptions{
-				OrganizationID: effectiveOrg,
-				Mode:           strings.TrimSpace(mode),
-				Harness:        strings.TrimSpace(harness),
-				ConversationID: strings.TrimSpace(conversationID),
-				Cwd:            strings.TrimSpace(cwd),
-				Branch:         strings.TrimSpace(branch),
+				OrganizationID:     effectiveOrg,
+				Mode:               strings.TrimSpace(mode),
+				Interactive:        interactive,
+				EndpointBound:      endpointBound,
+				PlatformGateway:    platformGateway,
+				RequireSameAccount: requireSameAccount,
+				Harness:            strings.TrimSpace(harness),
+				ConversationID:     strings.TrimSpace(conversationID),
+				Cwd:                strings.TrimSpace(cwd),
+				Branch:             strings.TrimSpace(branch),
 			})
 			if err != nil {
 				return fmt.Errorf("diagnose session %s: %w", args[0], err)
@@ -88,6 +95,10 @@ identity, liveness, retention, and workspace.`,
 	}
 	cmd.Flags().StringVar(&orgID, "org", "", "Organization ID for org-scoped lookup")
 	cmd.Flags().StringVar(&mode, "mode", "auto", "Resume mode to evaluate (auto, native, lossy)")
+	cmd.Flags().BoolVar(&interactive, "interactive", false, "Assume an interactive successor")
+	cmd.Flags().BoolVar(&endpointBound, "endpoint-bound", false, "Defer endpoint credential verification to the runner")
+	cmd.Flags().BoolVar(&platformGateway, "platform-gateway", false, "Assume a platform gateway for interactive login")
+	cmd.Flags().BoolVar(&requireSameAccount, "require-same-account", false, "Require the predecessor account even for a fresh briefing")
 	cmd.Flags().StringVar(&harness, "harness", "", "Target successor harness override")
 	cmd.Flags().StringVar(&conversationID, "conversation-id", "", "Expected harness conversation or thread ID")
 	cmd.Flags().StringVar(&cwd, "cwd", "", "Original working directory hint for orphan discovery")
@@ -104,10 +115,17 @@ func renderConversationDiagnose(w io.Writer, resp *afclient.ConversationDiagnose
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Session: %s\n", resp.SessionID)
+	if resp.LaunchAssumption != "" {
+		fmt.Fprintln(&b, "Assuming", resp.LaunchAssumption)
+	}
 	if resp.OrganizationID != "" {
 		fmt.Fprintf(&b, "Organization: %s\n", resp.OrganizationID)
 	}
-	fmt.Fprintf(&b, "Native Eligible: %v (mode: %s)\n", resp.EligibleNative, resp.Mode)
+	if resp.EligibleNative && resp.CurrentIdentity.Status == "pending" {
+		fmt.Fprintln(&b, "Native eligibility pending runner account verification")
+	} else {
+		fmt.Fprintf(&b, "Native Eligible: %v (mode: %s)\n", resp.EligibleNative, resp.Mode)
+	}
 
 	fmt.Fprintf(&b, "\nDiscovery:\n")
 	fmt.Fprintf(&b, "  status: %s\n", resp.Discovery.Status)

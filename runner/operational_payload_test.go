@@ -185,6 +185,8 @@ func TestOperationalPayloadProjectionClassifiesEveryQueuedWorkField(t *testing.T
 		// supplied per spawn by the daemon/detail path and stays out of
 		// the canonical admission projection.
 		"DeferFailureTransition": "daemon-runtime",
+		// The daemon stamps each publication after admission to fence captures.
+		"RunPublishedAt": "daemon-runtime",
 		// NativeResume is the host's own launch input for a successor (the
 		// staged copy of a predecessor's retained conversation, set by the
 		// daemon's resume route), never part of the admitted intent;

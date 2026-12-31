@@ -77,7 +77,7 @@ func TestConversationSpawnFailureClaims(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(rollback)
+	t.Cleanup(func() { rollback(true) })
 	if holder, ok := store.SuccessorOf("pred"); !ok || holder != "retry" {
 		t.Fatalf("claim after recovery = (%q, %v), want retry", holder, ok)
 	}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/RenseiAI/donmai/provider/harness/activityrelay"
 	"github.com/RenseiAI/donmai/provider/harness/clijsonl"
 	"github.com/RenseiAI/donmai/provider/harness/ptycli"
+	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 	"github.com/google/uuid"
 )
 
@@ -158,7 +161,19 @@ func (p *Provider) spawnInteractive(ctx context.Context, spec agent.Spec) (agent
 	argv := append([]string{idFlag, sessionID}, interactiveArgsWith(spec, mcpPath, settings)...)
 	// The pinned id rides the InitEvent, so the runner records the
 	// conversation a later successor resumes.
-	h, err := ptycli.SpawnWithOptions(ctx, p.binary, argv, spec, p.Manifest(), ptycli.SpawnOptions{Cleanup: cleanup, ConversationID: sessionID})
+	// Compose once so PTY inheritance cannot restore a stripped route.
+	if usesHostLogin(spec.AuthMode) {
+		env := map[string]string{}
+		for _, entry := range runtimeenv.ComposeChildEnv(os.Environ(), spec.Env) {
+			k, v, _ := strings.Cut(entry, "=")
+			env[k] = v
+		}
+		for _, name := range hostLoginStrippedEnv {
+			delete(env, name)
+		}
+		spec.Env = env
+	}
+	h, err := ptycli.SpawnWithOptions(ctx, p.binary, argv, spec, p.Manifest(), ptycli.SpawnOptions{ExactEnv: usesHostLogin(spec.AuthMode), Cleanup: cleanup, ConversationID: sessionID})
 	if err != nil {
 		if relay != nil {
 			_ = relay.Close()

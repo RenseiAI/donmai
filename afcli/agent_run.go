@@ -530,6 +530,15 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 		return preflightErr(fmt.Sprintf(
 			"fetch session detail from %s (%s): %v", daemonURL, daemonURLSource, err))
 	}
+	// Until the runner takes over, a preflight failure leaves the native
+	// conversation unused. Report against the exact publication we fetched.
+	pendingResume := detail.NativeResume != nil
+	defer func() {
+		if pendingResume {
+			report := runner.NewDaemonConversationReporter(detailClient, daemonURL, daemonToken, logger)
+			report(runCtx, sessionID, conversation.Capture{ResumeNotStarted: true, RunPublishedAt: detail.RunPublishedAt})
+		}
+	}()
 	// The bootstrap read consumed the per-session read credential: drop it
 	// from this process's environment before anything it spawns can
 	// inherit it. The credential cache below already captured the token
@@ -941,6 +950,7 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 	}
 
 	logger.Info("donmai agent run: invoking runner.RunAdmitted", "sessionId", qw.SessionID)
+	pendingResume = false
 	res, runErr := r.RunAdmitted(runCtx, qw, admission)
 
 	out := cmd.OutOrStdout()
@@ -2059,6 +2069,7 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 		RepositoryFilter:        d.RepositoryFilter,
 		CacheSeedID:             d.CacheSeedID,
 		PullRequest:             d.PullRequest,
+		RunPublishedAt:          d.RunPublishedAt,
 		NativeResume:            cloneNativeResume(d.NativeResume),
 		ResumeBriefing:          d.ResumeBriefing,
 		Resume:                  cloneResumeOutcome(d.Resume),
@@ -2167,6 +2178,7 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 		qw = admitted
 		// The native resume block and the briefing are the host's own launch
 		// input, never part of the admitted payload.
+		qw.RunPublishedAt = d.RunPublishedAt
 		qw.NativeResume = cloneNativeResume(d.NativeResume)
 		qw.ResumeBriefing = d.ResumeBriefing
 		qw.Resume = cloneResumeOutcome(d.Resume)

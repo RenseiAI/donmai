@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/runtime/conversation"
 )
 
 // ErrInteractiveCodexAuthProjection identifies a platform-session spawn whose
@@ -62,7 +64,7 @@ func interactiveCodexAuthError(detail string) error {
 // entries are scoped to the canonical host CODEX_HOME and Codex exposes no
 // secret-free projection API for a different home.
 func resolveInteractiveCodexAuth(specEnv map[string]string) (interactiveCodexAuthProjection, error) {
-	key, value, ok, err := resolveEnvironmentCodexAuth(specEnv)
+	key, value, ok, err := resolveEnvironmentCodexAuth(specEnv, os.Getenv)
 	if err != nil {
 		return interactiveCodexAuthProjection{}, err
 	}
@@ -131,7 +133,7 @@ type interactiveCodexAuthSource struct {
 	layer string
 }
 
-func resolveEnvironmentCodexAuth(specEnv map[string]string) (key, value string, ok bool, err error) {
+func resolveEnvironmentCodexAuth(specEnv map[string]string, getenv func(string) string) (key, value string, ok bool, err error) {
 	var sources []interactiveCodexAuthSource
 	for _, candidateKey := range codexEnvironmentAuthKeys {
 		if candidateValue, present := specEnv[candidateKey]; present {
@@ -140,7 +142,10 @@ func resolveEnvironmentCodexAuth(specEnv map[string]string) (key, value string, 
 			}
 			continue
 		}
-		if candidateValue := os.Getenv(candidateKey); strings.TrimSpace(candidateValue) != "" {
+		if getenv == nil {
+			continue
+		}
+		if candidateValue := getenv(candidateKey); strings.TrimSpace(candidateValue) != "" {
 			sources = append(sources, interactiveCodexAuthSource{key: candidateKey, value: candidateValue, layer: "ambient"})
 		}
 	}
@@ -226,4 +231,68 @@ func readHostCodexAuthStoreMode(hostHome string) (mode string, explicit bool, er
 	default:
 		return "", true, fmt.Errorf("host cli_auth_credentials_store=%q is not file, keyring, or auto", mode)
 	}
+}
+
+// LaunchCredential follows the gateway binding before interactive login.
+// A headless app-server receives the composed environment without the
+// interactive login command's extra ambient lookup.
+func LaunchCredential(c conversation.Capture, spec agent.Spec, getenv func(string) string, home string) conversation.Credential {
+	_, key, routed, err := gatewayBinding(spec)
+	if err != nil {
+		return conversation.Credential{}
+	}
+	if routed {
+		return conversation.KeyCredential(c.Harness, codexGatewayEnvKey, key)
+	}
+	if spec.Interactive != nil {
+		if !hasPlatformSessionMCPAuthority(spec.MCPServers) {
+			// Without projection only the composed child environment matters.
+			if strings.TrimSpace(spec.Env["CODEX_ACCESS_TOKEN"]) != "" {
+				return conversation.Credential{}
+			}
+			if dir := spec.Env["CODEX_HOME"]; dir != "" {
+				if !filepath.IsAbs(dir) {
+					return conversation.Credential{}
+				}
+				return conversation.CredentialFor(c.Harness, spec.Env, func(string) string { return dir }, home)
+			}
+			return conversation.SessionCredential(c, spec.Env, getenv, home)
+		}
+		return PlatformInteractiveCredential(c, spec.Env, getenv, home)
+	}
+	token, present := spec.Env["CODEX_ACCESS_TOKEN"]
+	if !present && getenv != nil {
+		token = getenv("CODEX_ACCESS_TOKEN")
+	}
+	if strings.TrimSpace(token) != "" {
+		return conversation.Credential{}
+	}
+	return conversation.SessionCredential(c, spec.Env, getenv, home)
+}
+
+// PlatformInteractiveCredential follows the isolated login path when a
+// platform gateway is projected into an interactive session.
+func PlatformInteractiveCredential(c conversation.Capture, env map[string]string, getenv func(string) string, home string) conversation.Credential {
+	name, value, ok, err := resolveEnvironmentCodexAuth(env, getenv)
+	if err != nil {
+		return conversation.Credential{}
+	}
+	if ok {
+		return conversation.KeyCredential(c.Harness, name, value)
+	}
+	dir := ""
+	if getenv != nil {
+		dir = strings.TrimSpace(getenv("CODEX_HOME"))
+	}
+	if dir == "" {
+		dir = filepath.Join(home, ".codex")
+	}
+	if !filepath.IsAbs(dir) {
+		return conversation.Credential{}
+	}
+	mode, _, err := readHostCodexAuthStoreMode(dir)
+	if err != nil || mode != "" && mode != "file" {
+		return conversation.Credential{}
+	}
+	return conversation.CredentialFor(c.Harness, env, getenv, home)
 }

@@ -82,6 +82,8 @@ type Request struct {
 	// digest or the host login's account identity. Unknown cannot prove the
 	// same account and reports credential_unverified.
 	Credential Credential
+	// CredentialPending requires the runner to verify the successor before launch.
+	CredentialPending bool
 }
 
 // Decision is the outcome: the mode the successor starts in, or a refusal.
@@ -163,6 +165,8 @@ func DecideWithStateReason(rec *Record, stateReadable bool, stateReason *Reason,
 		switch {
 		case !rec.Credential.Known():
 			reasons = append(reasons, Reason{ReasonCredentialUnverified, "the original session recorded no credential identity"})
+		case req.CredentialPending && !req.Credential.Known():
+		// The runner receives the required fingerprint with the staged state.
 		case !req.Credential.Known():
 			reasons = append(reasons, Reason{ReasonCredentialUnverified, "the successor's account or key cannot be identified"})
 		case req.Credential != rec.Credential:

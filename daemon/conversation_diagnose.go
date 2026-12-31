@@ -14,12 +14,15 @@ import (
 // ConversationDiagnoseRequest carries the optional parameters for a
 // non-mutating conversation resume diagnostic check.
 type ConversationDiagnoseRequest struct {
-	OrganizationID string
-	Mode           string
-	Harness        string
-	ConversationID string
-	Cwd            string
-	Branch         string
+	EndpointBound, PlatformGateway bool
+	Interactive                    bool
+	RequireSameAccount             bool
+	OrganizationID                 string
+	Mode                           string
+	Harness                        string
+	ConversationID                 string
+	Cwd                            string
+	Branch                         string
 }
 
 // DiagnosticDiscovery reports how the resolver located (or failed to locate)
@@ -89,6 +92,7 @@ type DiagnosticWorkspace struct {
 // non-mutating and reports separate outcomes for discovery, historical
 // identity, current identity, liveness, retention, and workspace.
 type ConversationDiagnoseResponse struct {
+	LaunchAssumption   string                `json:"launchAssumption,omitempty"`
 	SessionID          string                `json:"sessionId"`
 	InheritedFrom      string                `json:"inheritedFrom,omitempty"`
 	OrganizationID     string                `json:"organizationId,omitempty"`
@@ -120,12 +124,16 @@ func (s *Server) handleConversationDiagnose(w http.ResponseWriter, r *http.Reque
 	q := r.URL.Query()
 	orgID := conversationRequestOrg(r)
 	resp, status := s.daemon.DiagnoseConversation(id, ConversationDiagnoseRequest{
-		OrganizationID: orgID,
-		Mode:           strings.TrimSpace(q.Get("mode")),
-		Harness:        strings.TrimSpace(q.Get("harness")),
-		ConversationID: strings.TrimSpace(q.Get("conversationId")),
-		Cwd:            strings.TrimSpace(q.Get("cwd")),
-		Branch:         strings.TrimSpace(q.Get("branch")),
+		OrganizationID:     orgID,
+		Interactive:        q.Get("interactive") == "true",
+		EndpointBound:      q.Get("endpointBound") == "true",
+		PlatformGateway:    q.Get("platformGateway") == "true",
+		RequireSameAccount: q.Get("requireSameAccount") == "true",
+		Mode:               strings.TrimSpace(q.Get("mode")),
+		Harness:            strings.TrimSpace(q.Get("harness")),
+		ConversationID:     strings.TrimSpace(q.Get("conversationId")),
+		Cwd:                strings.TrimSpace(q.Get("cwd")),
+		Branch:             strings.TrimSpace(q.Get("branch")),
 	})
 	writeJSON(w, status, resp)
 }
@@ -144,12 +152,16 @@ func (d *Daemon) DiagnoseConversation(predecessorID string, req ConversationDiag
 		}, http.StatusBadRequest
 	}
 	res := d.resolveResume(resumeInput{
-		predecessorID:  predecessorID,
-		mode:           mode,
-		harness:        strings.TrimSpace(req.Harness),
-		conversationID: strings.TrimSpace(req.ConversationID),
-		cwd:            strings.TrimSpace(req.Cwd),
-		orgID:          strings.TrimSpace(req.OrganizationID),
+		predecessorID:      predecessorID,
+		interactive:        req.Interactive,
+		endpointBound:      req.EndpointBound,
+		platformGateway:    req.PlatformGateway,
+		requireSameAccount: req.RequireSameAccount,
+		mode:               mode,
+		harness:            strings.TrimSpace(req.Harness),
+		conversationID:     strings.TrimSpace(req.ConversationID),
+		cwd:                strings.TrimSpace(req.Cwd),
+		orgID:              strings.TrimSpace(req.OrganizationID),
 	})
 
 	ev := res.eval
@@ -163,6 +175,7 @@ func (d *Daemon) DiagnoseConversation(predecessorID string, req ConversationDiag
 		Reasons:            ev.reasons,
 		Discovery:          buildDiagnosticDiscovery(res),
 		HistoricalIdentity: buildHistoricalIdentity(res),
+		LaunchAssumption:   res.eval.launchAssumption,
 		CurrentIdentity:    buildCurrentIdentity(res),
 		Liveness:           buildDiagnosticLiveness(res),
 		Retention:          buildDiagnosticRetention(res),
@@ -236,6 +249,9 @@ func buildHistoricalIdentity(res resumeResolution) DiagnosticIdentity {
 }
 
 func buildCurrentIdentity(res resumeResolution) DiagnosticIdentity {
+	if res.eval.credentialSource == "runner" {
+		return DiagnosticIdentity{Status: "pending", Source: "runner", Message: "the runner must verify the account before launch"}
+	}
 	cred := res.eval.credential
 	if !cred.Known() {
 		if res.eval.harness == "" {

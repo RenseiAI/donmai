@@ -38,7 +38,8 @@ func codexConversationFixture(t *testing.T) conversation.Capture {
 		}
 	}
 	return conversation.Capture{
-		Harness: conversation.HarnessCodex, ConversationID: "thread-1",
+		LaunchCredentialVersion: conversation.LaunchCredentialVersion,
+		Harness:                 conversation.HarnessCodex, ConversationID: "thread-1",
 		StateKind: conversation.StateKindCodexHome, StatePath: home,
 		CredentialFiles: []string{filepath.Join(home, "auth.json")},
 		Branch:          "feature/x",
@@ -935,8 +936,12 @@ func TestWorkItemHarnessStateRetention(t *testing.T) {
 	d := newConversationDaemon(t)
 	store := d.conversationStore()
 	five, two := 5, 2
-	d.recordHarnessStateRetention(SessionSpec{SessionID: "plain", HarnessStateRetentionDays: &five})
-	d.recordHarnessStateRetention(SessionSpec{SessionID: "directed", HarnessStateRetentionDays: &five})
+	if err := d.recordHarnessStateRetention(SessionSpec{SessionID: "plain", HarnessStateRetentionDays: &five}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.recordHarnessStateRetention(SessionSpec{SessionID: "directed", HarnessStateRetentionDays: &five}); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.PutResumeOutcome("directed", conversation.ResumeOutcome{PredecessorSessionID: "pred", RetentionDays: &two}); err != nil {
 		t.Fatal(err)
 	}
@@ -1020,5 +1025,168 @@ func TestBackgroundConversationMissingAtExit(t *testing.T) {
 				t.Fatal("missing warning for session ending without a capture")
 			}
 		})
+	}
+}
+
+func TestLaunchCredentialAdmission(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "first")
+	d := newConversationDaemon(t)
+	d.opts.conversationHostCredential = nil
+	want := conversation.CredentialFor(conversation.HarnessClaude, map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "first"}, nil, "")
+	if d.hostCredential(conversation.HarnessClaude, "host-session", nil) != want {
+		t.Error("process token missed")
+	}
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "second")
+	if d.hostCredential(conversation.HarnessClaude, "host-session", nil) == want {
+		t.Error("changed token matched")
+	}
+	d.opts.SpawnerOptions.OnPreSpawn = func(_ SessionSpec, env []string) ([]string, error) {
+		return append(env, "CODEX_API_KEY="+claimKeyEnv["CODEX_API_KEY"]), nil
+	}
+	c := codexConversationFixture(t)
+	c.Credential = claimKeyCredential()
+	store := d.conversationStore()
+	if _, err := store.Capture("pred", c, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Finalize("pred", conversation.EndStatusEnded, "", time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	pre, _ := d.ResumeSession("pred", ResumeRequest{DryRun: true, Mode: "native", RequireSameAccount: true})
+	diag, _ := d.DiagnoseConversation("pred", ConversationDiagnoseRequest{Mode: "native", RequireSameAccount: true})
+	if pre.Refused || pre.CredentialSource != "runner" || diag.CurrentIdentity.Status != "pending" || !diag.EligibleNative {
+		t.Fatal("missing conditional preflight")
+	}
+	spec, detail := resumeClaim("next", "native")
+	spec.Env = nil
+	spec.Resume.RequireSameAccount = true
+	rollback, err := d.admitResume(spec, detail)
+	if err != nil {
+		t.Fatalf("late key refused at admission: %v", err)
+	}
+	defer rollback(true)
+	if detail.Resume == nil || detail.Resume.RequiredCredential == nil || *detail.Resume.RequiredCredential != c.Credential || detail.NativeResume == nil || detail.NativeResume.ExpectedCredentialFingerprint != c.Credential.Fingerprint {
+		t.Fatal("missing runner comparison")
+	}
+}
+
+func TestLaunchCredentialSecondRun(t *testing.T) {
+	d := newConversationDaemon(t)
+	srv := newQuotaTestServer(t, d)
+	store := d.conversationStore()
+	for _, c := range []conversation.Capture{codexConversationFixture(t), codexConversationFixture(t)} {
+		lease, ok := d.sessionDetails.Reserve("again", "", "")
+		if !ok || !d.sessionDetails.Publish(lease, &SessionDetail{SessionID: "again"}) {
+			t.Fatal("second reservation refused")
+		}
+		published, _ := d.SessionDetail("again")
+		c.RunPublishedAt = published.RunPublishedAt
+		resp, _ := postJSON(t, srv.URL+"/api/daemon/sessions/again/conversation", c)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("capture status %d", resp.StatusCode)
+		}
+		rec, found, err := store.Finalize("again", conversation.EndStatusEnded, "", time.Now(), time.Hour)
+		if err != nil || !found || rec.StatePath != c.StatePath {
+			t.Fatal("wrong conversation retained")
+		}
+		if _, found := store.SuccessorOf("again"); found {
+			t.Fatal("stale successor")
+		}
+		if _, won, err := store.ClaimSuccessor("again", "other"); err != nil || !won {
+			t.Fatal("claim refused")
+		}
+		d.sessionDetails.DeleteIfOwner(lease)
+	}
+}
+
+func TestLaunchCredentialPreview(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
+	t.Setenv("CODEX_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("CODEX_ACCESS_TOKEN", "first")
+	d := newConversationDaemon(t)
+	d.opts.conversationHostCredential = nil
+	c := codexConversationFixture(t)
+	c.Credential = d.launchCredential(c.Harness, "", nil, true, true)
+	if !c.Credential.Known() || d.hostCredential(c.Harness, "", nil).Known() {
+		t.Fatal("interactive login projection applied incorrectly")
+	}
+	store := d.conversationStore()
+	if _, err := store.Capture("pred", c, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Finalize("pred", conversation.EndStatusEnded, "", time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		token  string
+		accept bool
+	}{{"first", true}, {"second", false}, {"", false}} {
+		t.Setenv("CODEX_ACCESS_TOKEN", tc.token)
+		pre, _ := d.ResumeSession("pred", ResumeRequest{DryRun: true, Mode: "native", Interactive: true, PlatformGateway: true, RequireSameAccount: true})
+		diag, _ := d.DiagnoseConversation("pred", ConversationDiagnoseRequest{Mode: "native", Interactive: true, PlatformGateway: true, RequireSameAccount: true})
+		spec, detail := resumeClaim("next", "lossy")
+		spec.Env = nil
+		spec.Mode = interactiveRunMode
+		detail.PlatformURL = "https://example.invalid"
+		detail.McpAuthToken = "fixture"
+		spec.Resume.RequireSameAccount = true
+		release, err := d.admitResume(spec, detail)
+		release(true)
+		if pre.Refused == tc.accept || diag.EligibleNative != tc.accept || (err == nil) != tc.accept {
+			t.Fatal("preview and admission must follow the interactive credential")
+		}
+		if tc.accept && (detail.Resume == nil || detail.Resume.RequiredCredential == nil || *detail.Resume.RequiredCredential != c.Credential) {
+			t.Fatal("briefing lacks account constraint")
+		}
+	}
+	spec, detail := resumeClaim("gateway", "native")
+	detail.ResolvedProfile = &SessionResolvedProfile{ServingHost: "gateway"}
+	release, err := d.admitResume(spec, detail)
+	defer release(true)
+	if err != nil || detail.NativeResume == nil {
+		t.Fatal("endpoint identity must be verified by the runner")
+	}
+}
+
+func TestLaunchCredentialClaudeContinuation(t *testing.T) {
+	config := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", config)
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "first")
+	d := newConversationDaemon(t)
+	d.opts.conversationHostCredential = nil
+	store := d.conversationStore()
+	c := conversation.Capture{Harness: conversation.HarnessClaude, LaunchCredentialVersion: conversation.LaunchCredentialVersion, StateKind: conversation.StateKindClaudeConfig, StatePath: config, ConversationID: "thread"}
+	writeClaudeTranscript(t, config, c.ConversationID)
+	c.Credential = d.hostCredential(c.Harness, "host-session", nil)
+	if _, err := store.Capture("original", c, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Finalize("original", conversation.EndStatusEnded, "", time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"native", "lossy"} {
+		for _, tc := range []struct {
+			process, session string
+			allow            bool
+		}{{"first", "", true}, {"second", "", false}, {"second", "first", true}, {"first", "second", false}, {"", "", false}} {
+			t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", tc.process)
+			spec := SessionSpec{SessionID: "next", Harness: c.Harness, AuthMode: "host-session", Resume: &ResumeDirective{Mode: mode, PredecessorSessionID: "original", RequireSameAccount: true}}
+			if tc.session != "" {
+				spec.Env = map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": tc.session}
+			}
+			detail := &SessionDetail{}
+			release, err := d.admitResume(spec, detail)
+			release(true)
+			if (err == nil) != tc.allow {
+				t.Fatalf("%s admission did not follow token precedence", mode)
+			}
+			if tc.allow && (detail.Resume == nil || detail.Resume.RequiredCredential == nil || *detail.Resume.RequiredCredential != c.Credential) {
+				t.Fatal("account constraint lost")
+			}
+		}
 	}
 }

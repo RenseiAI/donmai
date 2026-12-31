@@ -4086,35 +4086,15 @@ func (d *Daemon) AcceptWorkWithDetail(spec SessionSpec, detail *SessionDetail) (
 }
 
 func (d *Daemon) acceptWorkWithDetail(spec SessionSpec, detail *SessionDetail, permit *localLaunchPermit) (*SessionHandle, error) {
-	// A resume directive is applied first, as part of this one admission:
-	// the successor is launched by the claim, never by a separate call.
-	// A session this host already runs skips it, so a re-delivered claim
-	// cannot restage or withdraw a running successor's resume.
-	if spec.Resume != nil && !d.sessionRunningHere(spec.SessionID) {
-		rollback, err := d.admitResume(spec, detail)
-		if err != nil {
-			return nil, err
-		}
-		handle, err := d.acceptWorkAdmitted(spec, detail, permit)
-		if err != nil {
-			rollback()
-			return nil, err
-		}
-		d.recordHarnessStateRetention(spec)
-		d.recordLaunchReceipt(spec, detail, handle)
-		return handle, nil
-	}
 	handle, err := d.acceptWorkAdmitted(spec, detail, permit)
 	if err == nil {
-		d.recordHarnessStateRetention(spec)
 		d.recordLaunchReceipt(spec, detail, handle)
 	}
 	return handle, err
 }
 
-// acceptWorkAdmitted is the ordinary admission, after any resume directive
-// was applied.
-func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, permit *localLaunchPermit) (*SessionHandle, error) {
+// acceptWorkAdmitted reserves the successor before staging its resume.
+func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, permit *localLaunchPermit) (_ *SessionHandle, admitErr error) {
 	if local := d.localRuntime.Load(); local != nil {
 		if err := local.allowAccept(spec, detail, permit); err != nil {
 			return nil, err
@@ -4253,6 +4233,59 @@ func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, per
 			}
 			detailReserved = true
 		}
+	}
+	// Snapshot before resume admission writes the successor outcome. Keep
+	// the lease stable through both cleanup and restoration on a failed start.
+	if !d.sessionRunningHere(spec.SessionID) {
+		var restore func() error
+		if store := d.conversationStore(); store != nil {
+			var err error
+			restore, err = store.SnapshotEndedOverrides(spec.SessionID)
+			if err != nil {
+				if spec.Resume != nil {
+					return nil, fmt.Errorf("snapshot conversation settings: %w", err)
+				}
+				// A launch that continues nothing does not depend on them.
+				slog.Warn("daemon accept: earlier conversation settings not saved", "session_id", spec.SessionID, "err", err)
+			}
+		}
+		var rollback func(bool)
+		if spec.Resume != nil {
+			var err error
+			rollback, err = d.admitResume(spec, detail)
+			if err != nil {
+				return nil, err
+			}
+		}
+		defer func() {
+			if admitErr == nil || (rollback == nil && restore == nil) {
+				return
+			}
+			// A replacement owns the folder, but the refused admission
+			// still owns its claim on the predecessor.
+			var ownsFolder bool
+			if detailReserved {
+				d.sessionDetails.mu.RLock()
+				defer d.sessionDetails.mu.RUnlock()
+				pending := d.sessionDetails.reserved[spec.SessionID]
+				ownsFolder = d.sessionDetails.generations[spec.SessionID] == detailLease.generation || (pending != nil && pending.generation == detailLease.generation)
+			} else {
+				ownsFolder = !d.sessionRunningHere(spec.SessionID)
+			}
+			if rollback != nil {
+				rollback(ownsFolder)
+			}
+			if !ownsFolder {
+				return
+			}
+			if restore != nil {
+				if err := restore(); err != nil {
+					admitErr = errors.Join(admitErr, fmt.Errorf("restore conversation settings: %w", err))
+				}
+			}
+		}()
+	}
+	if detail != nil {
 		if len(detail.AdmissionReceipt) > 0 {
 			// The narrow-only claim gate runs first: for a claim-bound
 			// admission it either validates an already-supplied ClaimReceipt
@@ -4626,6 +4659,14 @@ func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, per
 	if detailReserved {
 		if d.sessionDetails == nil || !d.sessionDetails.Publish(detailLease, detail) {
 			return nil, fmt.Errorf("session %q already has an active detail", spec.SessionID)
+		}
+	}
+	if detailReserved || !d.sessionRunningHere(spec.SessionID) {
+		if err := d.recordHarnessStateRetention(spec); err != nil {
+			if spec.Resume != nil {
+				return nil, fmt.Errorf("prepare conversation retention: %w", err)
+			}
+			slog.Warn("daemon accept: conversation retention not recorded", "session_id", spec.SessionID, "err", err)
 		}
 	}
 	handle, err := spawner.AcceptWork(spec)

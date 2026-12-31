@@ -5,6 +5,11 @@ import "time"
 // ConversationDiagnoseOptions carries optional query parameters for
 // GET /api/daemon/sessions/<id>/conversation/diagnose.
 type ConversationDiagnoseOptions struct {
+	Interactive        bool `json:"interactive,omitempty"`
+	EndpointBound      bool `json:"endpointBound,omitempty"`
+	PlatformGateway    bool `json:"platformGateway,omitempty"`
+	RequireSameAccount bool
+
 	OrganizationID string
 	Mode           string
 	Harness        string
@@ -88,6 +93,7 @@ type ConversationDiagnosticWorkspace struct {
 // ConversationDiagnoseResponse is the response from
 // GET /api/daemon/sessions/<id>/conversation/diagnose.
 type ConversationDiagnoseResponse struct {
+	LaunchAssumption   string                          `json:"launchAssumption,omitempty"`
 	SessionID          string                          `json:"sessionId"`
 	OrganizationID     string                          `json:"organizationId,omitempty"`
 	Mode               string                          `json:"mode,omitempty"`

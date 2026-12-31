@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/runtime/conversation"
 )
 
 // Env-var NAMES (never values) the Claude Code CLI consumes for endpoint
@@ -410,4 +411,19 @@ func setIfAbsent(env map[string]string, key, value string) {
 		return
 	}
 	env[key] = value
+}
+
+// LaunchCredential applies the same endpoint and login projections as Spawn and Resume.
+func LaunchCredential(c conversation.Capture, spec agent.Spec, getenv func(string) string, home string) conversation.Credential {
+	projected, err := applyEndpoint(spec)
+	if err != nil {
+		return conversation.Credential{}
+	}
+	projected, _ = applyAuthMode(projected)
+	for _, name := range pinnedFallbackRoutingEnv {
+		if strings.HasPrefix(name, "CLAUDE_CODE_USE_") && projected.Env[name] != "" {
+			return conversation.Credential{}
+		}
+	}
+	return conversation.SessionCredential(c, projected.Env, getenv, home)
 }
