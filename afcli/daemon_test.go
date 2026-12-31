@@ -38,7 +38,15 @@ func TestDaemonSetMaxConcurrentSessionsZeroPersists(t *testing.T) {
 				t.Fatal(err)
 			}
 			mock := &mockDaemon{setCapResp: &afclient.SetCapacityResponse{OK: true, Key: "capacity.maxConcurrentSessions", Value: "0"}}
-			if _, err := newTestHostCmd(mock, []string{"set", "capacity.maxConcurrentSessions", "0", "--config", path}); err != nil {
+			_, err := newTestHostCmd(mock, []string{"set", "capacity.maxConcurrentSessions", "0", "--config", path})
+			if tc.name == "merged" || tc.name == "alias" {
+				data, readErr := os.ReadFile(path)
+				if err == nil || !strings.Contains(err.Error(), "please write this entry out") || readErr != nil || string(data) != "machine: {id: capacity-fixture}\norchestrator: {url: https://example.test}\n"+tc.capacity {
+					t.Fatalf("expected unchanged refusal: %v %s", err, data)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			body, err := os.ReadFile(path)
@@ -55,15 +63,6 @@ func TestDaemonSetMaxConcurrentSessionsZeroPersists(t *testing.T) {
 			}
 			if mock.setCapKey != "capacity.maxConcurrentSessions" || mock.setCapValue != "0" {
 				t.Fatalf("runtime notification lost explicit zero: key=%s value=%s", mock.setCapKey, mock.setCapValue)
-			}
-			if tc.name == "merged" || tc.name == "alias" {
-				if capacity["maxVCpuPerSession"] != 6 {
-					t.Fatalf("unmodelled inherited capacity lost: %s", body)
-				}
-				defaults := doc["defaults"].(map[string]any)
-				if defaults["maxConcurrentSessions"] != 3 {
-					t.Fatalf("shared anchor mutated: %s", body)
-				}
 			}
 		})
 	}
@@ -2241,8 +2240,8 @@ func TestDaemonStatusScanPresence(t *testing.T) {
 
 func TestDaemonSetIndirectAliases(t *testing.T) {
 	for _, tc := range []struct{ name, seed, changed string }{
-		{"nested", "repoKeeper: {maxDiskGb: &disk 7}\ndefaults: &limits {poolMaxDiskGb: *disk}\ncapacity: *limits\n", "capacity.poolMaxDiskGb"},
-		{"shadowed", "defaults: &n 1\nprojects: [{id: &n 4, repository: stub}]\nlimits: &limits {maxConcurrentScans: *n}\ncapacity: *limits\n", "repeated anchor"},
+		{"nested", "repoKeeper: {maxDiskGb: &disk 7}\ndefaults: &limits {poolMaxDiskGb: *disk}\ncapacity: *limits\n", "repoKeeper"},
+		{"shadowed", "defaults: &n 1\nprojects: [{id: &n 4, repository: stub}]\nlimits: &limits {maxConcurrentScans: *n}\ncapacity: *limits\n", ""},
 		{"independent", "defaults: &limits {poolMaxDiskGb: 7}\ncapacity: *limits\n", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2258,7 +2257,7 @@ func TestDaemonSetIndirectAliases(t *testing.T) {
 			_, err = newTestHostCmd(&mockDaemon{setCapResp: &afclient.SetCapacityResponse{OK: true}}, []string{"set", "--config", path, "repoKeeper.maxDiskGb", "9"})
 			if tc.changed != "" {
 				data, readErr := os.ReadFile(path)
-				if err == nil || !strings.Contains(err.Error(), tc.changed) || !strings.Contains(err.Error(), "by hand") || readErr != nil || string(data) != seed {
+				if err == nil || !strings.Contains(err.Error(), tc.changed) || !strings.Contains(err.Error(), "please write this entry out") || readErr != nil || string(data) != seed {
 					t.Errorf("want refusal naming %s and unchanged file, got %v, unchanged=%t", tc.changed, err, string(data) == seed)
 				}
 			} else if err != nil {
@@ -2271,6 +2270,57 @@ func TestDaemonSetIndirectAliases(t *testing.T) {
 			cfg, err := afclient.ReadDaemonYAML(path)
 			if err != nil || tc.changed == "" && cfg.RepoKeeper.MaxDiskGb != 9 {
 				t.Fatalf("unexpected client readback (%v)", err)
+			}
+		})
+	}
+}
+
+func TestHostSetKeepsAuthoredValues(t *testing.T) {
+	for _, tc := range []struct{ name, key, enabled, disk, extra string }{
+		{"yes", "capacity.maxConcurrentSessions", "yes", "50", ""},
+		{"on", "capacity.maxConcurrentSessions", "on", "50", ""},
+		{"float", "capacity.maxConcurrentSessions", "true", "50.0", ""},
+		{"comments", "repoKeeper.fetchIntervalSeconds", "true", "50", ""},
+		{"combined", "repoKeeper.fetchIntervalSeconds", "on", "50.0", ""},
+		{"merge", "capacity.maxConcurrentSessions", "true", "50", `defaults: &defaults {cloneStrategy: full, extra: keep}
+projects: [{<<: *defaults, id: p, repository: a}]
+repositories: [{<<: *defaults, id: r, projectId: p, source: a}]
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "daemon.yaml")
+			lines := []string{"enabled: " + tc.enabled + " # switch", "maxDiskGb: " + tc.disk + " # limit", "extra: retained # note"}
+			seed := "machine: {id: fixture}\norchestrator: {url: stub}\ncapacity: {maxConcurrentSessions: 3}\nrepoKeeper:\n  " + strings.Join(lines, "\n  ") + "\n  fetchIntervalSeconds: 45\n" + tc.extra
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mock := &mockDaemon{setCapResp: &afclient.SetCapacityResponse{OK: true}}
+			if _, err := newTestHostCmd(mock, []string{"set", "--config", path, tc.key, "0"}); err != nil {
+				t.Fatal(err)
+			}
+			client, err := afclient.ReadDaemonYAML(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := daemon.LoadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range lines {
+				if !strings.Contains(string(data), line+"\n") {
+					t.Errorf("missing %q", line)
+				}
+			}
+			sessions, interval := 0, int64(45)
+			if tc.key == "repoKeeper.fetchIntervalSeconds" {
+				sessions, interval = 3, 0
+			}
+			if client.Capacity.MaxConcurrentSessions != sessions || loaded.Capacity.MaxConcurrentSessions != sessions || client.RepoKeeper.FetchIntervalSeconds != interval || loaded.RepoKeeper.FetchIntervalSeconds != interval || !client.RepoKeeper.Enabled || !loaded.RepoKeeper.Enabled || loaded.RepoKeeper.MaxDiskGb != 50 || client.RepoKeeper.MaxDiskGb != 50 {
+				t.Errorf("wrong values after set: %s", data)
 			}
 		})
 	}

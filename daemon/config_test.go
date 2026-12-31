@@ -1793,22 +1793,22 @@ func TestSaveHostCapacity(t *testing.T) {
 		name, seed, refuse string
 	}{
 		{"direct", "capacity: " + limits + "\n", ""},
-		{"innerMerge", shared + "capacity: {<<: *c}\n", ""},
-		{"alias", shared + "capacity: *c\n", ""},
-		{"rootMerge", "base: &b {capacity: &c " + limits + "}\n<<: *b\nobserver: *c\n", ""},
-		{"nonzero", "base: &b {capacity: {maxConcurrentSessions: 5, poolMaxDiskGb: 7, maxConcurrentScans: 4}}\n<<: *b\n", ""},
-		{"rootInline", "base: &b {capacity: " + limits + "}\n<<: *b\n", ""},
-		{"rootSequence", shared + "base: &b {capacity: *c}\n<<: [*b, {capacity: {maxConcurrentSessions: 2}}]\n", ""},
-		{"shadowed", "defaults: &n 1\nprojects: [{id: &n 4, repository: stub}]\nlimits: &limits {maxConcurrentScans: *n}\ncapacity: *limits\n", "repeated anchor"},
-		{"recursive", "extra: &loop [*loop]\n", "by hand"},
-		{"coupled", "capacity: {poolMaxDiskGb: &disk 0, maxConcurrentSessions: *disk}\n", "capacity.maxConcurrentSessions"},
-		{"nestedAnchor", "base: &b {capacity: {poolMaxDiskGb: &disk 7}}\n<<: *b\n", "repeated anchor"},
-		{"repeatedAnchor", shared + "capacity: *c\nother: &c {}\n", "repeated anchor"},
+		{"innerMerge", shared + "capacity: {<<: *c}\n", "capacity"},
+		{"alias", shared + "capacity: *c\n", "capacity"},
+		{"rootMerge", "base: &b {capacity: &c " + limits + "}\n<<: *b\nobserver: *c\n", "capacity"},
+		{"nonzero", "base: &b {capacity: {maxConcurrentSessions: 5, poolMaxDiskGb: 7, maxConcurrentScans: 4}}\n<<: *b\n", "capacity"},
+		{"rootInline", "base: &b {capacity: " + limits + "}\n<<: *b\n", "capacity"},
+		{"rootSequence", shared + "base: &b {capacity: *c}\n<<: [*b, {capacity: {maxConcurrentSessions: 2}}]\n", "capacity"},
+		{"shadowed", "defaults: &n 1\nprojects: [{id: &n 4, repository: stub}]\nlimits: &limits {maxConcurrentScans: *n}\ncapacity: *limits\n", "capacity"},
+		{"recursive", "extra: &loop [*loop]\n", ""},
+		{"coupled", "capacity: {poolMaxDiskGb: &disk 0, maxConcurrentSessions: *disk}\n", "capacity"},
+		{"nestedAnchor", "base: &b {capacity: {poolMaxDiskGb: &disk 7}}\n<<: *b\n", "capacity"},
+		{"repeatedAnchor", shared + "capacity: *c\nother: &c {}\n", "capacity"},
 		{"invalidTail", "capacity: " + limits + "\n---\n[", "trailing YAML"},
-		{"rootKey", "key: &k capacity\n*k : " + limits + "\n", "aliased key"},
-		{"leafKey", "key: &k poolMaxDiskGb\ncapacity:\n  *k : 7\n", "aliased key"},
+		{"rootKey", "key: &k capacity\n*k : " + limits + "\n", "capacity"},
+		{"leafKey", "key: &k poolMaxDiskGb\ncapacity:\n  *k : 7\n", "capacity"},
 		{"secondDocument", "capacity: " + limits + "\n---\nextra: true\n", "multiple YAML documents"},
-		{"removedAnchor", "projects: &p []\nobserver: *p\n", "anchor"},
+		{"removedAnchor", "projects: &p []\nobserver: *p\n", ""},
 	} {
 		for _, action := range []string{"save", "set", "edit"} {
 			t.Run(tc.name+"/"+action, func(t *testing.T) {
@@ -1840,10 +1840,13 @@ func TestSaveHostCapacity(t *testing.T) {
 				if readErr != nil {
 					t.Fatal(readErr)
 				}
-				readOnly := action == "save" && (tc.name == "coupled" || tc.name == "nestedAnchor")
+				readOnly := action == "save" && tc.refuse == "capacity"
 				refuse := tc.refuse
-				if action == "set" && tc.name == "removedAnchor" {
-					refuse = "" // setting one limit keeps the project sections
+				if tc.name == "removedAnchor" && (!bytes.Contains(data, []byte("projects: &p []")) || !bytes.Contains(data, []byte("observer: *p"))) {
+					t.Fatalf("shared list changed: %s", data)
+				}
+				if tc.name == "nestedAnchor" && bytes.Count(data, []byte("&disk 7")) != 1 {
+					t.Fatalf("inherited anchor changed: %s", data)
 				}
 				if refuse != "" && !readOnly {
 					if err == nil || !strings.Contains(err.Error(), refuse) || string(data) != original {
@@ -1875,7 +1878,7 @@ func TestSaveHostCapacity(t *testing.T) {
 					t.Fatalf("unchanged alias replaced: %s", data)
 				}
 				if tc.name == "direct" {
-					want := original + "projects: []\n"
+					want := original
 					if action != "save" {
 						want = strings.Replace(want, "poolMaxDiskGb: 7", "poolMaxDiskGb: 9", 1)
 					}
@@ -1884,6 +1887,120 @@ func TestSaveHostCapacity(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestSaveProjectAdmission(t *testing.T) {
+	for _, action := range []string{"enable", "disable", "remove"} {
+		t.Run(action, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "daemon.yaml")
+			const seed = `machine: {id: fixture}
+orchestrator: {url: stub}
+projects:
+  - {id: p, repository: a, git: {sshKey: first}, extra: keep}
+  - {id: q, repository: b, git: {sshKey: second}, extra: other}
+`
+			mustWrite(t, path, []byte(seed), 0o600)
+			cfg, err := afclient.ReadDaemonYAML(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch action {
+			case "enable":
+				cfg.EnableProject("third")
+			case "disable":
+				cfg.DisableProject("q")
+			case "remove":
+				if !cfg.RemoveProject("b") {
+					t.Fatal("missing repository")
+				}
+			}
+			if err := afclient.WriteDaemonYAML(path, cfg); err != nil {
+				t.Fatal(err)
+			}
+			client, err := afclient.ReadDaemonYAML(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := LoadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if client.IsProjectEnabled("third") != (action == "enable") || client.IsProjectEnabled("q") != (action == "enable") || (client.FindRepository("b") >= 0) != (action != "remove") || len(loaded.Repositories) != len(client.Repositories) {
+				t.Fatalf("wrong membership after %s: %s", action, data)
+			}
+			for _, r := range loaded.Repositories {
+				if r.Git == nil || r.Git.SSHKey != map[string]string{"a": "first", "b": "second"}[r.Source] {
+					t.Errorf("git lost for %s", r.Source)
+				}
+			}
+			if !bytes.Contains(data, []byte("extra: keep")) || bytes.Contains(data, []byte("other")) != (action != "remove") || bytes.Contains(data, []byte("second")) != (action != "remove") {
+				t.Errorf("unexpected metadata after %s: %s", action, data)
+			}
+		})
+	}
+}
+
+func TestHostSaveValidation(t *testing.T) {
+	const header = "machine: {id: fixture}\norchestrator: {url: stub}\n"
+	for _, tc := range []struct{ name, seed, refuse string }{
+		{"primary", "projectAdmissionVersion: 2\nrepositories: [{id: first, projectId: p, source: a, primary: true}, {id: second, projectId: p, source: b}]\n", "repositories[1].primary"},
+		{"typed", "projects: [{id: p, repository: a, git: {sshKey: 001}}]\n", ""},
+		{"invalid", "capacity: {maxConcurrentScans: 0}\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "daemon.yaml")
+			seed := header + tc.seed
+			mustWrite(t, path, []byte(seed), 0o600)
+			cfg, err := afclient.ReadDaemonYAML(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "primary" {
+				cfg.Repositories[1].Primary = true
+			}
+			cfg.SetProjectAdmissionMode("all-routed")
+			err = afclient.WriteDaemonYAML(path, cfg)
+			data, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if tc.refuse != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.refuse) || string(data) != seed {
+					t.Fatalf("expected unchanged refusal at %s, got %v", tc.refuse, err)
+				}
+				return
+			}
+			if tc.name == "typed" && bytes.Count(data, []byte("sshKey: 001")) != 2 {
+				t.Fatalf("lost scalar: %s", data)
+			}
+			if err != nil || !bytes.Contains(data, []byte(tc.seed)) || !bytes.Contains(data, []byte("projectAdmissionMode: all-routed")) {
+				t.Fatalf("unrelated save: %v, %s", err, data)
+			}
+		})
+	}
+}
+
+func TestHostSemanticCheck(t *testing.T) {
+	const old = "localRuntime: {executionSecurity: {invalid: true}}\nbase: &base {capacity: {maxVCpuPerSession: 5}}\n<<: *base\nprojectAdmissionVersion: 2\nenabledProjectIds: [a]\nrepositories: [{id: ra, projectId: a, source: x/a, git: {sshKey: ga}}]\n"
+	want := afclient.DaemonYAML{ProjectAdmissionVersion: 2, ProjectAdmissionMode: "enumerated", EnabledProjectIDs: []string{"a"}, Repositories: []afclient.RepositoryEntry{{ID: "ra", ProjectID: "a", Source: "x/a"}}}
+	if err := checkHostSave([]byte(old), []byte("\n"+old), want); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ from, to, section string }{
+		{"5", "6", "capacity"},
+		{"ga", "gb", "repositories"},
+		{"true", "false", "localRuntime"},
+		{"[a]", "[a,b]", "enabledProjectIds"},
+	} {
+		err := checkHostSave([]byte(old), []byte(strings.Replace(old, tc.from, tc.to, 1)), want)
+		if err == nil || !strings.Contains(err.Error(), tc.section) || !strings.Contains(err.Error(), "please write this entry out") {
+			t.Errorf("%s: %v", tc.section, err)
 		}
 	}
 }

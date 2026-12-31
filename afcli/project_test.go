@@ -3,12 +3,17 @@ package afcli
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/daemon"
 )
 
 // ── mock configReaderWriter ───────────────────────────────────────────────────
@@ -869,5 +874,241 @@ func TestDaemonYAMLRemoveProject(t *testing.T) {
 	notRemoved := d.RemoveProject("github.com/x/y")
 	if notRemoved {
 		t.Error("expected false from RemoveProject for missing project")
+	}
+}
+
+func TestSaveProjectCommands(t *testing.T) {
+	const remote = "https://example.invalid/a.git"
+	const seed = `machine: {id: fixture}
+orchestrator: {url: stub}
+projectAdmissionVersion: 2
+enabledProjectIds: [p]
+projects:
+  - {id: p, repository: z, git: {sshKey: pz}, extra: pz}
+  - {id: p, repository: https://example.invalid/a.git, git: {sshKey: pa}, extra: pa}
+repositories:
+  - {id: second, projectId: p, source: z, git: {sshKey: rz}, extra: rz}
+  - {id: first, projectId: p, source: https://example.invalid/a.git, git: {sshKey: ra, credentialHelper: local}, extra: ra}
+`
+	for _, args := range [][]string{{"allow", "new", "--no-credentials"}, {"mode", "all-routed"}, {"credentials", remote}, {"remove", remote, "--yes"}} {
+		t.Run(args[0], func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "daemon.yaml")
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := newTestProjectCmd(&fileConfigRW{path: path}, "4\n", args); err != nil {
+				t.Fatal(err)
+			}
+			client, err := afclient.ReadDaemonYAML(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := daemon.LoadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var raw struct{ Projects, Repositories []map[string]any }
+			if err := yaml.Unmarshal(data, &raw); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]int{"allow": 3, "mode": 2, "credentials": 2, "remove": 1}[args[0]]
+			if len(client.Repositories) != want || len(loaded.Repositories) != want || client.AdmitsAnyRoutedProject() != (args[0] == "mode") {
+				t.Fatalf("wrong save: %s", data)
+			}
+			for section, entries := range map[string][]map[string]any{"projects": raw.Projects, "repositories": raw.Repositories} {
+				if len(entries) != want {
+					t.Fatalf("wrong %s: %s", section, data)
+				}
+				for _, row := range entries {
+					source := row["repository"]
+					if section == "repositories" {
+						source = row["source"]
+					}
+					if source == "new" {
+						continue
+					}
+					suffix := "z"
+					if source == remote {
+						suffix = "a"
+					}
+					tag := section[:1] + suffix
+					git, _ := row["git"].(map[string]any)
+					if git["sshKey"] != tag || row["extra"] != tag || (row["credentialHelper"] != nil) != (args[0] == "credentials" && source == remote) {
+						t.Errorf("wrong fields for %v: %v", source, row)
+					}
+				}
+			}
+			for _, r := range loaded.Repositories {
+				if r.Source == remote && (args[0] == "remove" || r.Git == nil || r.Git.CredentialHelper != "local") {
+					t.Errorf("wrong remote after %s", args[0])
+				}
+			}
+		})
+	}
+}
+
+func TestHostSaveMatrix(t *testing.T) {
+	const header = "machine: {id: fixture}\norchestrator: {url: stub}\n"
+	const limits = "capacity: {maxConcurrentSessions: 3}\nrepoKeeper:\n  enabled: yes # switch\n  maxDiskGb: 50.0 # limit\n"
+	const project = "{id: p, repository: p, git: {sshKey: 001}, extra: kept}"
+	const repo = "{id: 001, projectId: p, source: p, git: {sshKey: 001}, extra: kept, primary: true, pathId: opaque}"
+	const admission = "projectAdmissionVersion: 2\nenabledProjectIds: [p]\n"
+	setHost := func(path string, args ...string) error {
+		mock := &mockDaemon{setCapResp: &afclient.SetCapacityResponse{OK: true}}
+		_, err := newTestHostCmd(mock, append([]string{"set", "--config", path}, args...))
+		return err
+	}
+	for _, version := range []string{"legacy", "v2"} {
+		for _, change := range []string{"pause", "keeper", "mode", "add", "again", "credentials", "remove", "disable"} {
+			t.Run(version+"/"+change, func(t *testing.T) {
+				seed := header + limits + "projects: [" + project + "]\n"
+				if version == "v2" {
+					seed += admission + "repositories: [" + repo + "]\n"
+				}
+				path := filepath.Join(t.TempDir(), "daemon.yaml")
+				if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cfg, err := afclient.ReadDaemonYAML(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var want string
+				switch change {
+				case "pause":
+					err = setHost(path, "capacity.maxConcurrentSessions", "0")
+					want = strings.Replace(seed, "Sessions: 3", "Sessions: 0", 1)
+				case "keeper":
+					err = setHost(path, "repoKeeper.fetchIntervalSeconds", "30")
+					want = strings.Replace(seed, "# limit", "# limit\n  fetchIntervalSeconds: 30", 1)
+				default:
+					if change == "disable" {
+						cfg.DisableProject("p")
+						err = afclient.WriteDaemonYAML(path, cfg)
+					} else {
+						args := map[string][]string{"mode": {"mode", "all-routed"}, "add": {"allow", "new", "--no-credentials"}, "again": {"allow", "p", "--no-credentials"}, "credentials": {"credentials", "p"}, "remove": {"remove", "p", "--yes"}}
+						_, err = newTestProjectCmd(&fileConfigRW{path: path}, "4\n", args[change])
+					}
+					p, r, ids := project, repo, "p"
+					if version == "legacy" {
+						r = "{id: repo-e691b75c971d, projectId: p, source: p, git: {sshKey: 001}, extra: kept}"
+					}
+					switch change {
+					case "add":
+						p += ", {id: new, repository: new}"
+						r += ", {id: repo-22c1e94f29ee, projectId: new, source: new}"
+						ids += ", new"
+					case "remove":
+						p, r, ids = "", "", ""
+					case "disable":
+						p, ids = "", ""
+					case "credentials":
+						p = strings.Replace(p, "extra: kept", "extra: kept, credentialHelper: {kind: gh}", 1)
+						r = strings.Replace(r, "extra: kept", "extra: kept, credentialHelper: {kind: gh}", 1)
+					}
+					want = header + limits + "projectAdmissionVersion: 2\nenabledProjectIds: [" + ids + "]\nprojects: [" + p + "]\nrepositories: [" + r + "]\n"
+					if change == "mode" {
+						want += "projectAdmissionMode: all-routed\n"
+					}
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = afclient.ReadDaemonYAML(path); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = daemon.LoadConfig(path); err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var expected, actual map[string]any
+				if err = errors.Join(yaml.Unmarshal([]byte(want), &expected), yaml.Unmarshal(data, &actual)); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(expected, actual) {
+					t.Errorf("want %s got %s", want, data)
+				}
+				for _, line := range strings.SplitAfter(seed, "\n") {
+					if strings.Contains(want, line) && !bytes.Contains(data, []byte(line)) {
+						t.Errorf("changed %q in %s", line, data)
+					}
+				}
+				if bytes.Count(data, []byte("001")) != strings.Count(want, "001") {
+					t.Errorf("scalar spelling changed: %s", data)
+				}
+			})
+		}
+	}
+	for name, sections := range map[string]string{
+		"alias":     "base: &row " + project + "\nprojects: [*row]",
+		"anchor":    "projects: &rows [" + project + "]",
+		"merge":     "projects: [{<<: " + project + "}]",
+		"rootMerge": "<<: {projects: [" + project + "]}",
+		"ambiguous": "projects: [{id: p, repository: a}, {id: p, repository: a.git}]",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "daemon.yaml")
+			seed := header + limits + sections + "\n"
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := newTestProjectCmd(&fileConfigRW{path: path}, "", []string{"allow", "new", "--no-credentials"})
+			data, readErr := os.ReadFile(path)
+			if err == nil || !strings.Contains(err.Error(), "projects") || name != "ambiguous" && !strings.Contains(err.Error(), "please write this entry out") || readErr != nil || string(data) != seed {
+				t.Fatalf("expected unchanged refusal, got %v, %s", err, data)
+			}
+			if err = setHost(path, "capacity.maxConcurrentSessions", "0"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = daemon.LoadConfig(path); err != nil {
+				t.Fatal(err)
+			}
+			data, err = os.ReadFile(path)
+			if err != nil || string(data) != strings.Replace(seed, "Sessions: 3", "Sessions: 0", 1) {
+				t.Fatalf("pause: %v %s", err, data)
+			}
+		})
+	}
+}
+
+func TestCommandsUseDaemonSaveCheck(t *testing.T) {
+	const seed = "machine: {id: fixture}\norchestrator: {url: stub}\n"
+	path := filepath.Join(t.TempDir(), "daemon.yaml")
+	if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the actual registered reader and inject a validation error
+	// after it accepts the candidate, before the writer can rename it.
+	rejected := errors.New("candidate rejected")
+	var check func([]byte, []byte, afclient.DaemonYAML) error
+	check = afclient.RegisterDaemonSaveCheck(func(old, next []byte, want afclient.DaemonYAML) error {
+		if err := check(old, next, want); err != nil {
+			return err
+		}
+		return rejected
+	})
+	t.Cleanup(func() { afclient.RegisterDaemonSaveCheck(check) })
+	if check == nil {
+		t.Fatal("daemon reader missing")
+	}
+	for _, command := range []string{"project", "host"} {
+		var err error
+		if command == "project" {
+			_, err = newTestProjectCmd(&fileConfigRW{path: path}, "", []string{"mode", "all-routed"})
+		} else {
+			mock := &mockDaemon{setCapResp: &afclient.SetCapacityResponse{OK: true}}
+			_, err = newTestHostCmd(mock, []string{"set", "--config", path, "capacity.maxConcurrentSessions", "0"})
+		}
+		data, readErr := os.ReadFile(path)
+		if err == nil || !strings.Contains(err.Error(), rejected.Error()) || readErr != nil || string(data) != seed {
+			t.Fatalf("%s: expected validation refusal, got %v", command, err)
+		}
 	}
 }

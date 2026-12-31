@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/executioncell"
 	"github.com/RenseiAI/donmai/internal/statepath"
@@ -487,11 +488,8 @@ type RepositoryConfig struct {
 	Git       *ProjectGit `yaml:"git,omitempty"           json:"git,omitempty"`
 }
 
-// UnmarshalYAML accepts either the canonical `repository` key or the legacy
-// `repoUrl` key (legacy daemon.yaml files written by older versions of
-// `rensei project allow`). When the legacy key is found a one-line warning
-// is logged so operators know to rewrite the file; this back-compat shim is
-// scheduled for removal one release after the canonical writer ships.
+// UnmarshalYAML accepts the canonical repository key and legacy repoUrl.
+// LoadConfig reports deprecated spellings outside the byte-only decoder.
 //
 // The retired per-repository clone override is not decoded: files that still
 // carry the key keep loading and the value is ignored. LoadConfig logs one
@@ -514,11 +512,6 @@ func (p *ProjectConfig) UnmarshalYAML(node *yaml.Node) error {
 		p.Repository = raw.Repository
 	case raw.RepoURL != "":
 		p.Repository = raw.RepoURL
-		slog.Warn(
-			"daemon.yaml: legacy 'repoUrl' key on project entry; will be rewritten as 'repository' on next write",
-			"id", raw.ID,
-			"repoUrl", raw.RepoURL,
-		)
 	}
 	return nil
 }
@@ -845,40 +838,16 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("read daemon config %q: %w", path, err)
 	}
 
-	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("parse daemon config %q: %w", path, err)
+	cfg, authored, err := decodeHostConfig(data, path)
+	if err != nil {
+		return nil, err
 	}
-	// The retired clone override is not part of the typed schema, so its
-	// presence is detected on the raw document: one warning per process no
-	// matter how many entries still carry the key or how often the file
-	// is loaded.
 	warnOnceRetiredCloneStrategy(path, countRetiredCloneStrategyKeys(data))
-
-	// Decode authored presence with the same YAML rules as Config, including
-	// aliases and merge keys. Null, like omission, requests the default.
-	var authored struct {
-		Capacity struct {
-			MaxConcurrentScans    any  `yaml:"maxConcurrentScans"`
-			MaxConcurrentSessions *int `yaml:"maxConcurrentSessions"`
-		} `yaml:"capacity"`
-		AutoUpdate struct {
-			Channel *string `yaml:"channel"`
-		} `yaml:"autoUpdate"`
-	}
-	if err := yaml.Unmarshal(data, &authored); err != nil {
-		return nil, fmt.Errorf("parse daemon capacity %q: %w", path, err)
-	}
-	if value := authored.Capacity.MaxConcurrentScans; value != nil {
-		if n, ok := value.(int); !ok || n < 1 {
-			return nil, errors.New("capacity.maxConcurrentScans must be an integer >= 1")
+	for _, p := range authored.Projects {
+		if p.Repository == "" && p.RepoURL != "" {
+			slog.Warn("daemon.yaml: legacy 'repoUrl' key on project entry, use 'repository' instead")
 		}
 	}
-	cfg.autoUpdateChannelAuthored = authored.AutoUpdate.Channel != nil && strings.TrimSpace(*authored.AutoUpdate.Channel) != ""
-	if err := checkQuotaProbeHomesPresence(data); err != nil {
-		return nil, fmt.Errorf("invalid daemon config %q: %w", path, err)
-	}
-
 	// Apply env-var substitution on authToken.
 	if cfg.Orchestrator.AuthToken != "" {
 		cfg.Orchestrator.AuthToken = substituteEnvVars(cfg.Orchestrator.AuthToken)
@@ -886,14 +855,166 @@ func LoadConfig(path string) (*Config, error) {
 	if envTok := os.Getenv("DONMAI_DAEMON_TOKEN"); envTok != "" {
 		cfg.Orchestrator.AuthToken = envTok
 	}
-	if err := validateConfig(&cfg); err != nil {
-		return nil, fmt.Errorf("invalid daemon config %q: %w", path, err)
+	normalizeProjectContract(cfg)
+	applyDefaultsWithCapacityPresence(cfg, authored.Capacity.MaxConcurrentSessions != nil)
+	cfg.unknownFields = captureUnknownFields(data)
+	return cfg, nil
+}
+
+func init() {
+	afclient.RegisterDaemonSaveCheck(checkHostSave)
+}
+
+var yamlLineNumber = regexp.MustCompile(`line [0-9]+:`)
+
+// Decode each field separately. A custom unmarshaler may abort the whole
+// decode, masking unrelated changes even when both documents are invalid.
+func saveConfig(data []byte) (Config, map[string]string, error) {
+	var sections map[string]yaml.Node
+	var cfg Config
+	if err := yaml.Unmarshal(data, &sections); err != nil {
+		return cfg, nil, err
+	}
+	failed := map[string]string{}
+	value := reflect.ValueOf(&cfg).Elem()
+	for i := 0; i < value.NumField(); i++ {
+		field := value.Type().Field(i)
+		name, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+		node, ok := sections[name]
+		if !ok || !field.IsExported() {
+			continue
+		}
+		dst := value.Field(i)
+		if err := node.Decode(dst.Addr().Interface()); err != nil {
+			failed[name] = yamlLineNumber.ReplaceAllString(err.Error(), "")
+			switch name {
+			case "capacity", "repoKeeper", "projects", "repositories":
+				// The client checks the other fields of edited sections node by node.
+			default:
+				raw, encodeErr := yaml.Marshal(&node)
+				if encodeErr != nil {
+					return cfg, nil, encodeErr
+				}
+				failed[name] += string(raw)
+			}
+			dst.SetZero()
+		}
+	}
+	for i := range cfg.Projects {
+		p := &cfg.Projects[i]
+		if strings.TrimSpace(p.ID) == "" {
+			p.ID = afclient.DeriveProjectID(p.Repository)
+		}
+	}
+	if cfg.ProjectAdmissionVersion != ProjectAdmissionVersionV2 {
+		cfg.EnabledProjectIDs = append(cfg.EnabledProjectIDs, projectIDsFromRepositories(cfg.Projects)...)
+	}
+	cfg.EnabledProjectIDs = normalizeProjectIDs(cfg.EnabledProjectIDs)
+	cfg.ProjectAdmissionMode = normalizeProjectAdmissionMode(cfg.ProjectAdmissionMode)
+	cfg.Repositories = normalizeRepositories(cfg.Repositories, cfg.Projects)
+	for i := range cfg.Repositories {
+		cfg.Repositories[i].ID = strings.TrimSpace(cfg.Repositories[i].ID)
+	}
+	cfg.Projects = nil
+	return cfg, failed, nil
+}
+
+func checkHostSave(existing, out []byte, want afclient.DaemonYAML) error {
+	before, oldErrors, err := saveConfig(existing)
+	if err != nil {
+		return err
+	}
+	after, newErrors, err := saveConfig(out)
+	if err != nil {
+		return err
+	}
+	// Only the admission fields and the client-owned limits can be requested.
+	// Keep Git from the effective old resource, including on a legacy move.
+	before.ProjectAdmissionVersion = want.ProjectAdmissionVersion
+	before.ProjectAdmissionMode = want.ProjectAdmissionMode
+	if oldErrors["projects"] != "" || want.ProjectAdmissionVersion != 0 && want.ProjectAdmissionVersion != ProjectAdmissionVersionV2 {
+		// Only the client has a reliable reading of admission in these files.
+		before.EnabledProjectIDs = after.EnabledProjectIDs
+	} else {
+		before.EnabledProjectIDs = want.EnabledProjectIDs
+	}
+	if _, failed := oldErrors["capacity"]; !failed {
+		before.Capacity.MaxConcurrentSessions = want.Capacity.MaxConcurrentSessions
+		before.Capacity.PoolMaxDiskGb = want.Capacity.PoolMaxDiskGb
+	}
+	if _, failed := oldErrors["repoKeeper"]; !failed {
+		before.RepoKeeper = RepoKeeperConfig(want.RepoKeeper)
+	}
+	if oldErrors["projects"] == "" && oldErrors["repositories"] == "" {
+		byID := make(map[string]*ProjectGit, len(before.Repositories))
+		bySource := make(map[[2]string]*ProjectGit, len(before.Repositories))
+		for _, r := range before.Repositories {
+			byID[r.ID] = r.Git
+			bySource[[2]string{r.ProjectID, normalizeRepositorySource(r.Source)}] = r.Git
+		}
+		before.Repositories = make([]RepositoryConfig, 0, len(want.Repositories))
+		for _, r := range want.Repositories {
+			git, ok := byID[r.ID]
+			if !ok {
+				git = bySource[[2]string{r.ProjectID, normalizeRepositorySource(r.Source)}]
+			}
+			repo := RepositoryConfig{ID: r.ID, ProjectID: r.ProjectID, Source: r.Source, Primary: r.Primary, Git: git}
+			before.Repositories = append(before.Repositories, repo)
+		}
+	}
+	a, b := reflect.ValueOf(before), reflect.ValueOf(after)
+	for i := 0; i < a.NumField(); i++ {
+		field := a.Type().Field(i)
+		name, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+		if oldErrors[name] != newErrors[name] || field.IsExported() && !reflect.DeepEqual(a.Field(i).Interface(), b.Field(i).Interface()) {
+			return fmt.Errorf("%s would change: please write this entry out", name)
+		}
+	}
+	if _, _, err := decodeHostConfig(existing, "existing"); err != nil {
+		return nil
+	}
+	_, _, err = decodeHostConfig(out, "candidate")
+	return err
+}
+
+type authoredConfig struct {
+	Projects []struct {
+		Repository string `yaml:"repository"`
+		RepoURL    string `yaml:"repoUrl"`
+	}
+	Capacity struct {
+		MaxConcurrentScans    any  `yaml:"maxConcurrentScans"`
+		MaxConcurrentSessions *int `yaml:"maxConcurrentSessions"`
+	} `yaml:"capacity"`
+	AutoUpdate struct {
+		Channel *string `yaml:"channel"`
+	} `yaml:"autoUpdate"`
+}
+
+func decodeHostConfig(data []byte, path string) (*Config, *authoredConfig, error) {
+	var cfg Config
+	var authored authoredConfig
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, nil, fmt.Errorf("parse daemon config %q: %w", path, err)
+	}
+	if err := yaml.Unmarshal(data, &authored); err != nil {
+		return nil, nil, fmt.Errorf("parse daemon capacity %q: %w", path, err)
+	}
+	if value := authored.Capacity.MaxConcurrentScans; value != nil {
+		if n, ok := value.(int); !ok || n < 1 {
+			return nil, nil, errors.New("capacity.maxConcurrentScans must be an integer >= 1")
+		}
+	}
+	cfg.autoUpdateChannelAuthored = authored.AutoUpdate.Channel != nil && strings.TrimSpace(*authored.AutoUpdate.Channel) != ""
+	if err := checkQuotaProbeHomesPresence(data); err != nil {
+		return nil, nil, fmt.Errorf("invalid daemon config %q: %w", path, err)
 	}
 
-	normalizeProjectContract(&cfg)
-	applyDefaultsWithCapacityPresence(&cfg, authored.Capacity.MaxConcurrentSessions != nil)
-	cfg.unknownFields = captureUnknownFields(data)
-	return &cfg, nil
+	if err := validateConfig(&cfg); err != nil {
+		return nil, nil, fmt.Errorf("invalid daemon config %q: %w", path, err)
+	}
+
+	return &cfg, &authored, nil
 }
 
 // WriteConfig atomically writes cfg to path (tmp file + rename), creating
