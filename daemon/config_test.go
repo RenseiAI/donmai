@@ -1746,3 +1746,41 @@ func TestLoadConfig_QuotaProbeHomesRoundTripAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestScanLimitConfig(t *testing.T) {
+	if got := DefaultConfig().Capacity.MaxConcurrentScans; got != 1 {
+		t.Fatalf("default scan limit = %d, want 1", got)
+	}
+	path := filepath.Join(t.TempDir(), "daemon.yaml")
+	for value, want := range map[string]int{"": 1, "3": 3, "0": 0, "-1": 0, "1.5": 0, "2.5": 0, `"2"`: 0, "2e0": 0, "99999999999999999999999999": 0} {
+		body := "machine: {id: fixture}\norchestrator: {url: stub}\n"
+		if value != "" {
+			body += "capacity: {maxConcurrentScans: " + value + "}\n"
+		}
+		mustWrite(t, path, []byte(body), 0o600)
+		cfg, err := LoadConfig(path)
+		if want != 0 {
+			if err != nil || cfg.Capacity.MaxConcurrentScans != want {
+				t.Fatalf("value %q: want %d, error %v", value, want, err)
+			}
+			continue
+		}
+		if err == nil || ((value == "0" || value == "-1" || value == "1.5") && !strings.Contains(err.Error(), "capacity.maxConcurrentScans")) {
+			t.Errorf("value %q: %v", value, err)
+		}
+		edit, err := afclient.ReadDaemonYAML(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edit.SetProjectAdmissionMode(afclient.ProjectAdmissionModeEnumerated)
+		if err := afclient.WriteDaemonYAML(path, edit); err != nil {
+			t.Fatal(err)
+		}
+		if data, err := os.ReadFile(path); err != nil || !bytes.Contains(data, []byte("maxConcurrentScans: "+value)) {
+			t.Errorf("changed %s: %s", value, data)
+		}
+		if _, err := LoadConfig(path); err == nil {
+			t.Errorf("project save legalized %s", value)
+		}
+	}
+}

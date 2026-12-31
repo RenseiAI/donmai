@@ -404,6 +404,7 @@ type MachineConfig struct {
 
 // CapacityConfig is the resource envelope declared in daemon.yaml.
 type CapacityConfig struct {
+	MaxConcurrentScans    int                `yaml:"maxConcurrentScans,omitempty" json:"maxConcurrentScans"`
 	MaxConcurrentSessions int                `yaml:"maxConcurrentSessions"     json:"maxConcurrentSessions"`
 	MaxVCpuPerSession     int                `yaml:"maxVCpuPerSession"         json:"maxVCpuPerSession"`
 	MaxMemoryMbPerSession int                `yaml:"maxMemoryMbPerSession"     json:"maxMemoryMbPerSession"`
@@ -858,6 +859,7 @@ func LoadConfig(path string) (*Config, error) {
 	// aliases and merge keys. Null, like omission, requests the default.
 	var authored struct {
 		Capacity struct {
+			MaxConcurrentScans    any  `yaml:"maxConcurrentScans"`
 			MaxConcurrentSessions *int `yaml:"maxConcurrentSessions"`
 		} `yaml:"capacity"`
 		AutoUpdate struct {
@@ -866,6 +868,11 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if err := yaml.Unmarshal(data, &authored); err != nil {
 		return nil, fmt.Errorf("parse daemon capacity %q: %w", path, err)
+	}
+	if value := authored.Capacity.MaxConcurrentScans; value != nil {
+		if n, ok := value.(int); !ok || n < 1 {
+			return nil, errors.New("capacity.maxConcurrentScans must be an integer >= 1")
+		}
 	}
 	cfg.autoUpdateChannelAuthored = authored.AutoUpdate.Channel != nil && strings.TrimSpace(*authored.AutoUpdate.Channel) != ""
 	if err := checkQuotaProbeHomesPresence(data); err != nil {
@@ -1105,6 +1112,9 @@ func applyDefaultsWithCapacityPresence(c *Config, sessionLimitAuthored bool) {
 	}
 	if c.Kind == "" {
 		c.Kind = "LocalDaemon"
+	}
+	if c.Capacity.MaxConcurrentScans == 0 {
+		c.Capacity.MaxConcurrentScans = 1
 	}
 	if c.Capacity.MaxConcurrentSessions == 0 && !sessionLimitAuthored {
 		c.Capacity.MaxConcurrentSessions = 8
@@ -1654,6 +1664,7 @@ func DefaultConfig() *Config {
 			Region: "local",
 		},
 		Capacity: CapacityConfig{
+			MaxConcurrentScans:    1,
 			MaxConcurrentSessions: defaultMaxSessions(runtime.NumCPU()),
 			MaxVCpuPerSession:     4,
 			MaxMemoryMbPerSession: 8192,

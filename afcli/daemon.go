@@ -444,6 +444,10 @@ func newDaemonStatusCmd(factory daemonClientFactory, bin string) *cobra.Command 
 // writeDaemonStatusTable renders a simple ANSI status block for `donmai host status`.
 // Uses plain ANSI (not tui-components primitives — those arrive with the shared theming pass).
 func writeDaemonStatusTable(w io.Writer, r *afclient.DaemonStatusResponse) error {
+	scans := "unavailable"
+	if r.MaxConcurrentScans > 0 {
+		scans = fmt.Sprintf("%d / %d running, %d waiting", r.RunningScans, r.MaxConcurrentScans, r.WaitingScans)
+	}
 	statusColor := ansiColor(r.Status)
 	uptime := formatUptimeSeconds(r.UptimeSeconds)
 
@@ -455,6 +459,7 @@ func writeDaemonStatusTable(w io.Writer, r *afclient.DaemonStatusResponse) error
 		{"PID:", fmt.Sprintf("%d", r.PID)},
 		{"Uptime:", uptime},
 		{"Sessions:", fmt.Sprintf("%d / %d", r.ActiveSessions, r.MaxSessions)},
+		{"Code-survival scans:", scans},
 		{"Projects:", formatStatusProjectIDs(r)},
 		{"Process priority:", formatProcessPriorityStatus(r.ProcessPriority)},
 		{"Seat budget:", formatSeatBudgetStatus(r.SeatBudget)},
@@ -1483,13 +1488,17 @@ func newDaemonSetCmd(factory daemonClientFactory) *cobra.Command {
 			"The change is written atomically to ~/.donmai/daemon.yaml. Capacity keys\n" +
 			"reload the affected subsystem without a restart; repoKeeper.* keys are\n" +
 			"process-level and need a drain-aware restart to take effect, as does\n" +
-			"sessionScratch.derive.",
+			"sessionScratch.derive.\n\n" +
+			"Set capacity.maxConcurrentScans in daemon.yaml (default 1). The daemon reloads it automatically.",
 		Args:         cobra.ExactArgs(2),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			key := args[0]
 			value := args[1]
 
+			if key == "capacity.maxConcurrentScans" {
+				return errors.New("set capacity.maxConcurrentScans in daemon.yaml and the daemon will reload it automatically")
+			}
 			if _, ok := allowedCapacityKeys[key]; !ok {
 				return fmt.Errorf("unknown config key %q — supported keys: capacity.maxConcurrentSessions, capacity.poolMaxDiskGb, repoKeeper.enabled, repoKeeper.maxDiskGb, repoKeeper.fetchIntervalSeconds, repoKeeper.authorizationWindowSeconds, usagePing.enabled, usagePing.endpoint, sessionScratch.derive", key)
 			}

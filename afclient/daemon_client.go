@@ -70,6 +70,9 @@ func (c DaemonConfig) BaseURL() string {
 
 // DaemonStatusResponse is the response from GET /api/daemon/status.
 type DaemonStatusResponse struct {
+	MaxConcurrentScans int `json:"maxConcurrentScans,omitempty"`
+	RunningScans       int `json:"runningScans"`
+	WaitingScans       int `json:"waitingScans"`
 	// ProjectAdmissionVersion is 2 when project IDs are explicit and an empty
 	// set means serve no projects.
 	ProjectAdmissionVersion int `json:"projectAdmissionVersion,omitempty"`

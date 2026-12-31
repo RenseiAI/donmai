@@ -802,6 +802,7 @@ func TestDaemonStatusHumanOutput(t *testing.T) {
 	t.Parallel()
 
 	mock := &mockDaemon{statusResp: fixtureStatusResp()}
+	mock.statusResp.MaxConcurrentScans, mock.statusResp.RunningScans, mock.statusResp.WaitingScans = 2, 1, 3
 	buf, err := newTestHostCmd(mock, []string{"status"})
 	if err != nil {
 		t.Fatalf("execute: %v", err)
@@ -816,6 +817,7 @@ func TestDaemonStatusHumanOutput(t *testing.T) {
 		"Uptime:", "1h2m5s",
 		"Sessions:", "3 / 8",
 		"Projects:", "2 allowed",
+		"1 / 2 running, 3 waiting",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("status output missing %q; got:\n%s", want, out)
@@ -827,6 +829,9 @@ func TestDaemonStatusJSONOutput(t *testing.T) {
 	t.Parallel()
 
 	mock := &mockDaemon{statusResp: fixtureStatusResp()}
+	if err := json.Unmarshal([]byte(`{"maxConcurrentScans":2,"runningScans":1,"waitingScans":3}`), mock.statusResp); err != nil {
+		t.Fatal(err)
+	}
 	buf, err := newTestHostCmd(mock, []string{"status", "--json"})
 	if err != nil {
 		t.Fatalf("execute: %v", err)
@@ -834,6 +839,9 @@ func TestDaemonStatusJSONOutput(t *testing.T) {
 	var resp afclient.DaemonStatusResponse
 	if err := json.Unmarshal(buf.Bytes(), &resp); err != nil {
 		t.Fatalf("output not valid JSON: %v\n%s", err, buf.String())
+	}
+	if resp.MaxConcurrentScans != 2 || resp.RunningScans != 1 || resp.WaitingScans != 3 {
+		t.Error("missing JSON scan counts")
 	}
 	if resp.MachineID != "mac-studio-test" {
 		t.Errorf("machineId = %q, want %q", resp.MachineID, "mac-studio-test")
@@ -2154,6 +2162,38 @@ func TestHostStopHelpStatesTheLimits(t *testing.T) {
 	for _, want := range []string{"within a minute", "45 seconds", "10 seconds", "SIGKILL", "keep running", "donmai host drain"} {
 		if !strings.Contains(strings.Join(strings.Fields(long), " "), want) {
 			t.Errorf("host stop help does not say %q:\n%s", want, long)
+		}
+	}
+}
+
+func TestSharedScanSetting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon.yaml")
+	const original = "capacity: {maxConcurrentScans: 1}\n---\nextra: true\n"
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mock := &mockDaemon{setCapResp: &afclient.SetCapacityResponse{OK: true}}
+	_, err := newTestHostCmd(mock, []string{"set", "--config", path, "capacity.maxConcurrentScans", "2"})
+	data, readErr := os.ReadFile(path)
+	if err == nil || !strings.Contains(err.Error(), "capacity.maxConcurrentScans in daemon.yaml") || readErr != nil || string(data) != original || mock.setCapKey != "" {
+		t.Fatalf("expected file guidance without writes or notification, got %v, read %v, file %q, key %q", err, readErr, data, mock.setCapKey)
+	}
+}
+
+func TestHostSetPreservesScanLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon.yaml")
+	for _, value := range []string{"3", "2.5", "0"} {
+		line := "maxConcurrentScans: " + value
+		if err := os.WriteFile(path, []byte("capacity:\n  "+line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mock := &mockDaemon{setCapResp: &afclient.SetCapacityResponse{OK: true}}
+		if _, err := newTestHostCmd(mock, []string{"set", "--config", path, "capacity.poolMaxDiskGb", "8"}); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(data), line+"\n") || !strings.Contains(string(data), "poolMaxDiskGb: 8") {
+			t.Fatalf("expected %s alongside disk limit, got %q (%v)", line, data, err)
 		}
 	}
 }

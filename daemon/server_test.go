@@ -1306,3 +1306,50 @@ func TestServer_SessionsOwnershipAndPreflightBlockingJSON(t *testing.T) {
 		t.Fatalf("blockingSessions[0] = %+v, want {direct-sess, headless, mode_not_eligible}", entry)
 	}
 }
+
+func TestScanLimitStatus(t *testing.T) {
+	defer processScans.resize(1)
+	d, srv, cleanup := mustStartDaemonWith(t, func(opts *Options) {
+		cfg, err := LoadConfig(opts.ConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Capacity.MaxConcurrentScans = 2
+		if err := WriteConfig(opts.ConfigPath, cfg); err != nil {
+			t.Fatal(err)
+		}
+	})
+	defer cleanup()
+	q := &scanQueue{}
+	for range 3 {
+		processScans.enqueue(q)
+		defer processScans.release()
+	}
+	check := func(limit, running, waiting int) {
+		t.Helper()
+		var raw map[string]any
+		requireGet(t, srv.Addr(), "/api/daemon/status", &raw)
+		for key, want := range map[string]int{"maxConcurrentScans": limit, "runningScans": running, "waitingScans": waiting} {
+			if raw[key] != float64(want) {
+				t.Errorf("%s = %v, want %d", key, raw[key], want)
+			}
+		}
+	}
+	check(2, 2, 1)
+	var resp afclient.SetCapacityResponse
+	if code := requirePost(t, srv.Addr(), "/api/daemon/capacity", map[string]string{"key": "capacity.maxConcurrentScans", "value": "3"}, &resp); code != http.StatusBadRequest {
+		t.Errorf("scan limit accepted via capacity endpoint: %d", code)
+	}
+	check(2, 2, 1)
+	cfg := d.Config()
+	cfg.Capacity.MaxConcurrentScans = 3
+	d.onYamlChanged(cfg)
+	check(3, 3, 0)
+	cfg.Capacity.MaxConcurrentScans = 0
+	cfg.Capacity.MaxConcurrentSessions++
+	d.onYamlChanged(cfg)
+	check(3, 3, 0)
+	cfg.Capacity.MaxConcurrentScans = 1
+	d.onYamlChanged(cfg)
+	check(1, 3, 0)
+}

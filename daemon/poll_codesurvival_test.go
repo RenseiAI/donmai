@@ -292,3 +292,107 @@ func TestScanPollStopDuringHTTP(t *testing.T) {
 		})
 	}
 }
+
+func TestSharedScanTurns(t *testing.T) {
+	for _, action := range []string{"rotate", "stop running", "stop waiting"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				starts := make(chan string, 4)
+				release := make(chan struct{}, 4)
+				start := func(name string) *PollService {
+					opts := scanPollOptions("{" + survivalBatchJSON + "}")
+					opts.OnCodeSurvival = func(ctx context.Context, item worker.BatchWorkItem) error {
+						starts <- name + "/" + item.BatchJobID
+						select {
+						case <-release:
+						case <-ctx.Done():
+						}
+						return nil
+					}
+					p := NewPollService(opts)
+					p.Start()
+					synctest.Wait()
+					return p
+				}
+				a := start("a")
+				defer a.Stop()
+				b := start("b")
+				defer b.Stop()
+				check := func(want string) {
+					t.Helper()
+					synctest.Wait()
+					if len(starts) != 1 {
+						t.Fatalf("got %d starts, want only %s", len(starts), want)
+					}
+					if got := <-starts; got != want {
+						t.Fatalf("started %s, want %s", got, want)
+					}
+				}
+				check("a/first")
+				switch action {
+				case "rotate":
+					for _, want := range []string{"b/first", "a/second", "b/second"} {
+						release <- struct{}{}
+						check(want)
+					}
+				case "stop running":
+					a.Stop()
+					check("b/first")
+				case "stop waiting":
+					b.Stop()
+					synctest.Wait()
+					if len(starts) != 0 {
+						t.Fatal("stopping a waiter released the running slot")
+					}
+					release <- struct{}{}
+					check("a/second")
+				}
+			})
+		})
+	}
+}
+
+func TestSharedScanExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opts := scanPollOptions("{}")
+		release := make(chan struct{})
+		opts.OnCodeSurvival = func(context.Context, worker.BatchWorkItem) error { <-release; return nil }
+		a := NewPollService(opts)
+		a.dispatchCodeSurvival(t.Context(), worker.BatchWorkItem{}, time.Now().Add(time.Hour))
+		defer func() { close(release); a.scanWG.Wait() }()
+		synctest.Wait()
+		started := make(chan struct{}, 1)
+		warnings := make(chan string, 2)
+		opts.OnCodeSurvival = func(context.Context, worker.BatchWorkItem) error { started <- struct{}{}; return nil }
+		opts.LogWarn = func(format string, args ...any) { warnings <- fmt.Sprintf(format, args...) }
+		b := NewPollService(opts)
+		b.dispatchCodeSurvival(t.Context(), worker.BatchWorkItem{BatchJobID: "expired"}, time.Now().Add(time.Minute))
+		b.scanWG.Wait()
+		if len(started) != 0 || len(warnings) != 1 || !strings.Contains(<-warnings, "expired") {
+			t.Fatalf("expired claim started %d times or missing warning", len(started))
+		}
+	})
+}
+
+func TestScanLimitTwo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limiter := &scanLimiter{limit: 2}
+		opts := scanPollOptions("{" + survivalBatchJSON + "}")
+		started := make(chan struct{}, 4)
+		opts.OnCodeSurvival = func(ctx context.Context, _ worker.BatchWorkItem) error {
+			started <- struct{}{}
+			<-ctx.Done()
+			return nil
+		}
+		for range 2 {
+			p := NewPollService(opts)
+			p.scans = limiter
+			p.Start()
+			defer p.Stop()
+		}
+		synctest.Wait()
+		if _, running, waiting := limiter.status(); len(started) != 2 || running != 2 || waiting != 2 {
+			t.Fatalf("starts=%d running=%d waiting=%d", len(started), running, waiting)
+		}
+	})
+}
