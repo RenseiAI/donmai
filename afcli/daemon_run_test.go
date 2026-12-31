@@ -12,8 +12,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	afcreds "github.com/RenseiAI/donmai/afcli/credentials"
@@ -762,9 +764,12 @@ func TestStartTerminalReplayLoopsDrainsBothKinds(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	auth := workarea.ReceiverAuthorizationResolver(func(context.Context, string) (string, error) { return "", nil })
-	startTerminalReplayLoops(ctx, manager, auth)
+	wg := startTerminalReplayLoops(ctx, manager, auth)
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
 	// Both loops replay immediately on start; the standalone record must
 	// send on that first pass, well before the 5s interval matters.
 	deadline := time.Now().Add(testlimit.Hang)
@@ -774,7 +779,6 @@ func TestStartTerminalReplayLoopsDrainsBothKinds(t *testing.T) {
 	if sent.Load() != 1 {
 		t.Fatalf("standalone sends=%d, want 1 on the loops' first pass", sent.Load())
 	}
-	cancel()
 }
 
 // TestResolveQuotaProbeBinaries_CodexClaudePathLookup pins the PATH
@@ -928,4 +932,57 @@ func TestHostRunStartupErrorReleasesResources(t *testing.T) {
 			t.Fatalf("removed home should stay absent, stat returned %v", err)
 		}
 	}
+}
+
+func TestWaitForDaemonWorkersRefusedStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Go(func() { time.Sleep(6 * time.Second) })
+
+		start := time.Now()
+		waitForDaemonWorkers(&wg, false)
+		if elapsed := time.Since(start); elapsed != 6*time.Second {
+			t.Fatalf("refused start waited %v, want worker exit at 6s", elapsed)
+		}
+	})
+}
+
+func TestWaitForDaemonWorkersNormalStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var wg sync.WaitGroup
+		release := make(chan struct{})
+		wg.Go(func() { <-release })
+		defer func() {
+			close(release)
+			wg.Wait()
+		}()
+
+		start := time.Now()
+		done := make(chan time.Duration, 1)
+		go func() {
+			waitForDaemonWorkers(&wg, true)
+			done <- time.Since(start)
+		}()
+		select {
+		case elapsed := <-done:
+			if elapsed != 5*time.Second {
+				t.Fatalf("normal stop waited %v, want 5s", elapsed)
+			}
+		case <-time.After(6 * time.Second):
+			t.Fatal("normal stop still blocked after 6s")
+		}
+	})
+}
+
+func TestWaitForDaemonWorkersEarlyExit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Go(func() { time.Sleep(time.Second) })
+
+		start := time.Now()
+		waitForDaemonWorkers(&wg, true)
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Fatalf("normal stop waited %v, want worker exit at 1s", elapsed)
+		}
+	})
 }

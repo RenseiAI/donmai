@@ -264,6 +264,26 @@ func daemonProviderView(cfg Config, logger *slog.Logger) (*runner.ProviderView, 
 	})
 }
 
+func waitForDaemonWorkers(wg *sync.WaitGroup, started bool) {
+	// A refused start must leave no workers touching the caller's state.
+	if !started {
+		wg.Wait()
+		return
+	}
+
+	// Filesystem cleanup and log rotation can outlast cancellation.
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		slog.Warn("timed out waiting for daemon background workers to exit")
+	}
+}
+
 // newDaemonRunCmd constructs the `host run` subcommand. This is the
 // long-running entry point registered by the launchd plist / systemd unit.
 //
@@ -512,9 +532,11 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 			}
 			ctx, cancel := context.WithCancel(cmd.Context())
 			bgWG := startTerminalReplayLoops(ctx, leaseManager, terminalReceiverAuthorization(d))
-			// Cancel first, then join even if binding or daemon startup fails.
-			defer bgWG.Wait()
-			defer cancel()
+			started := false
+			defer func() {
+				cancel()
+				waitForDaemonWorkers(bgWG, started)
+			}()
 
 			bgWG.Go(func() {
 				leaseManager.RunTerminalLeaseReaper(ctx, workarea.ReaperOptions{
@@ -593,6 +615,7 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 				}
 				return fmt.Errorf("daemon start: %w", err)
 			}
+			started = true
 			srv.DaemonStarted()
 			_, _ = fmt.Fprintf(out, "[daemon] state -> %s\n", d.State())
 			// Print the worker id only after Start() completes registration so
