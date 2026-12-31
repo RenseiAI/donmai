@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/worktree"
 )
 
@@ -63,7 +64,7 @@ func TestOwnedGitNullHEADConnectivityWitness(t *testing.T) {
 	f := newBranchGitFixture(t)
 	tip := advanceOwnedRegistrationRemote(t, f)
 	head := ownedRegistrationFixture(t, f, "owned-null-head")
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	t.Cleanup(cancel)
 	out, err := f.run(ctx, "git", "-C", f.parent, "fetch", "origin", "--", "release/next")
 	if err == nil || !strings.Contains(string(out), "bad object worktrees/owned-null-head/HEAD") {
@@ -104,7 +105,7 @@ func TestBaseFetchExcludesOwnedRegistrationWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	t.Cleanup(cancel)
 	result := make(chan error, 1)
 	go func() {
@@ -208,7 +209,7 @@ func TestBaseFetchTimeoutWhileParentWriterHeld(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	t.Cleanup(cancel)
 	_, err = m.Provision(ctx, worktree.ProvisionSpec{
 		SessionID: "owned-timeout", Branch: "work/owned-timeout", BaseRef: "origin/release/next",
@@ -221,7 +222,7 @@ func TestBaseFetchTimeoutWhileParentWriterHeld(t *testing.T) {
 		t.Fatalf("timed-out fetch reached Git or retained its flight: fetches=%d", fetches.Load())
 	}
 	release()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for worktree.ParentLockRegistered(f.parent) {
 		if time.Now().After(deadline) {
 			t.Fatal("canceled parent reader retained the gate after writer release")

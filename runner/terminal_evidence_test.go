@@ -8,10 +8,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 )
 
@@ -142,7 +142,7 @@ func runEvidenceSession(t *testing.T, provider agent.Provider, workType string, 
 	}
 	qw := h.queuedWork("EVIDENCE")
 	qw.WorkType = workType
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -251,7 +251,7 @@ func TestTerminalEvidence_SentinelAbsentFromWire(t *testing.T) {
 	h.runner.registry = reg
 	qw := h.queuedWork("EVIDENCE-WIRE")
 	qw.WorkType = "research"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -381,7 +381,7 @@ func TestTerminalEvidence_SpawnFailureHasNullExitCodeWithPhase(t *testing.T) {
 	h.runner.registry = reg
 	qw := h.queuedWork("EVIDENCE-SPAWN")
 	qw.WorkType = "research"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err == nil || res == nil {
@@ -440,7 +440,7 @@ func TestTerminalEvidence_SpawnDeliveryRefusalKeepsCodeAndChannel(t *testing.T) 
 			h.runner.registry = reg
 			qw := h.queuedWork("EVIDENCE-REFUSAL")
 			qw.WorkType = "research"
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			res, err := h.runner.Run(ctx, qw)
 			if err == nil || res == nil {
@@ -507,7 +507,7 @@ func TestTerminalEvidence_SlowPolicyExtensionHasACode(t *testing.T) {
 			if err := h.runner.registry.Register(provider); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			res, err := h.runner.Run(ctx, h.queuedWork("EVIDENCE-SLOW-START"))
 			if !errors.Is(err, tc.cause) || res == nil {
@@ -584,7 +584,7 @@ func TestTerminalEvidence_PreStreamProviderResolveCarriesBoundedTail(t *testing.
 	h := newRunnerHarness(t)
 	qw := h.queuedWork("EVIDENCE-RESOLVE")
 	qw.ResolvedProfile.Provider = agent.ProviderName("nonexistent")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err == nil || res == nil {
@@ -716,7 +716,7 @@ func TestTerminalEvidence_ProviderErrorOnlyFillsTailWhenErrorEmpty(t *testing.T)
 	h.runner.registry = reg
 	qw := h.queuedWork("EVIDENCE-PROVIDER-ONLY")
 	qw.WorkType = "qa"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -779,7 +779,7 @@ func TestTerminalEvidence_FailedResultErrorsFillTail(t *testing.T) {
 	h.runner.registry = reg
 	qw := h.queuedWork("EVIDENCE-RESULT-ERRORS")
 	qw.WorkType = "qa"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -839,7 +839,7 @@ func TestTerminalEvidence_AssistantOnlyFillsTailWhenErrorEmpty(t *testing.T) {
 	h.runner.registry = reg
 	qw := h.queuedWork("EVIDENCE-ASSISTANT-ONLY")
 	qw.WorkType = "qa"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -881,7 +881,7 @@ func TestTerminalEvidence_MalformedSpawnTailWireBound(t *testing.T) {
 	h.runner.registry = reg
 	qw := h.queuedWork("EVIDENCE-MALFORMED-SPAWN")
 	qw.WorkType = "research"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err == nil || res == nil {

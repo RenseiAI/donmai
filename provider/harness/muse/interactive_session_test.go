@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestSpawn_Interactive_InputResizeTeardown proves the full interactive
@@ -51,7 +52,7 @@ exit 0
 	}
 
 	// Start: the InitEvent arrives once the PTY child is up.
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	select {
 	case ev, ok := <-h.Events():
 		if !ok {
@@ -71,7 +72,7 @@ exit 0
 	}
 	waitFor := func(want string) {
 		t.Helper()
-		limit := time.Now().Add(15 * time.Second)
+		limit := time.Now().Add(testlimit.Hang)
 		for {
 			body, err := os.ReadFile(filepath.Join(workdir, "input.txt"))
 			if err == nil && strings.Contains(string(body), want) {
@@ -108,7 +109,7 @@ exit 0
 	// Teardown: the terminal ResultEvent arrives and the stream closes.
 	// The child exits on its own after QUIT; Stop is idempotent cover.
 	gotResult := false
-	limit := time.After(20 * time.Second)
+	limit := time.After(testlimit.Hang)
 loop:
 	for !gotResult {
 		select {
@@ -140,7 +141,7 @@ loop:
 			if !ok {
 				drained = true
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("events channel never closed after teardown")
 		}
 	}
@@ -166,7 +167,7 @@ func TestSpawn_Interactive_ZeroGeometryFallsBackToDefaults(t *testing.T) {
 	if !ok || ic.InteractiveSession() == nil {
 		t.Fatal("handle has no live interactive surface")
 	}
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-h.Events():
@@ -206,7 +207,7 @@ func TestSpawn_Interactive_AmbientMetaKeyDoesNotReachPTYChild(t *testing.T) {
 
 	// Drain to the terminal ResultEvent: the fake TUI writes the dump,
 	// then exits on its own.
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-h.Events():

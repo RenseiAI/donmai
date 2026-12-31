@@ -7,9 +7,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 )
 
@@ -145,7 +145,7 @@ func TestRunLoop_PublishesSessionMCPBearerFileToRealSpawn(t *testing.T) {
 
 	qw := h.queuedWork("MCP-BEARER-ENV-SPAWN")
 	qw.McpAuthToken = "session-bearer-real-spawn"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {

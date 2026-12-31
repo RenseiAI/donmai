@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestCheckHostSessionLogin_RestrictedNativeHome(t *testing.T) {
@@ -81,7 +82,7 @@ printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}\n'
 	if err := CheckHostSessionLogin(ctx, busy); !errors.Is(err, agent.ErrProviderUnavailable) || !errors.Is(err, agent.ErrProbeUnfinished) {
 		t.Fatalf("timed-out login status not marked unfinished: %v", err)
 	}
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
+	if elapsed := time.Since(started); elapsed > testlimit.Hang {
 		t.Fatalf("login status held caller for %s", elapsed)
 	}
 }
@@ -93,7 +94,9 @@ func TestCheckHostSessionLogin_OwnLimitIsUnfinished(t *testing.T) {
 		t.Skip("owned process group requires unix")
 	}
 	t.Setenv("HOME", t.TempDir())
-	hung := writeFakeCLI(t, "synthetic-claude-hung", "exec sleep 60")
+	defer func(limit time.Duration) { hostLoginTimeout = limit }(hostLoginTimeout)
+	hostLoginTimeout = 500 * time.Millisecond
+	hung := writeFakeCLI(t, "synthetic-claude-hung", "exec sleep 600")
 	start := time.Now()
 	err := CheckHostSessionLogin(context.Background(), hung)
 	if !errors.Is(err, agent.ErrProbeUnfinished) || !errors.Is(err, agent.ErrProviderUnavailable) {

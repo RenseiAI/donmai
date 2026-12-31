@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeProviderRegistry is a minimal ProviderRegistry used to assert the
@@ -264,7 +265,7 @@ func TestHandleExplainRouting_LiveSessionEndToEnd(t *testing.T) {
 			Repository: "https://github.com/foo/rensei-smokes-alpha",
 		}},
 		MaxConcurrentSessions: 2,
-		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 30"},
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 	})
 	d.spawner = spawner
 	t.Cleanup(func() { _ = spawner.Drain(time.Second) })
@@ -289,7 +290,7 @@ func TestHandleExplainRouting_LiveSessionEndToEnd(t *testing.T) {
 	// AcceptWork returns the handle, so the recording is visible
 	// immediately. Brief poll for resilience against future ordering
 	// tweaks.
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if _, _, ok := d.RoutingTraces().Explain("sess-e2e-routing"); ok {
 			break

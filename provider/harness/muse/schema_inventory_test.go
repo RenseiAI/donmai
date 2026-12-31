@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // Schema inventory audit: this file accounts for every notification in
@@ -322,13 +323,13 @@ func TestRecordOnly_SpawnYieldsNamedEventThenTerminal(t *testing.T) {
 			fh.recordParams = tc.params
 			fh.mu.Unlock()
 
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true})
 			if err != nil {
 				t.Fatalf("Spawn: %v", err)
 			}
-			events := drainEvents(t, h.Events(), 10*time.Second)
+			events := drainEvents(t, h.Events(), testlimit.Hang)
 
 			recordIdx := -1
 			for i, ev := range events {
@@ -432,7 +433,7 @@ func TestRecordOnly_HandleLevelCoversSessionIdLess(t *testing.T) {
 				if !reflect.DeepEqual(gotRaw, wantRaw) {
 					t.Errorf("Raw=%v, want sent params %v", gotRaw, wantRaw)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("no event emitted")
 			}
 		})

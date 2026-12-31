@@ -9,10 +9,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/daemon"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runner"
 	"github.com/RenseiAI/donmai/runtime/statehome"
 )
@@ -70,7 +70,7 @@ func testHostRunFirstWizardComposition(t *testing.T, useDefault bool) {
 		args = append(args, "--config", path)
 	}
 	command.SetArgs(args)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	command.SetContext(ctx)
 	err = command.Execute()

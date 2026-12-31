@@ -16,9 +16,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/coder/websocket"
 )
 
@@ -108,41 +110,43 @@ const codexRolloutFlushRaceMessage = "failed to read session metadata from " +
 // backoff until the flush catches up.
 func TestAwaitAndNameLiveThreadWithRequest_TransientRolloutFlushRaceRetries(t *testing.T) {
 	t.Parallel()
-	await := func(context.Context, string, time.Duration) (json.RawMessage, error) {
-		return json.RawMessage(`{"thread":{"id":"thread-live"}}`), nil
-	}
-
-	const failCount = 3
-	var reads int32
-	request := func(_ context.Context, method string, params map[string]any, _ time.Duration) (json.RawMessage, error) {
-		switch method {
-		case "thread/name/set":
-			return json.RawMessage(`{}`), nil
-		case "thread/read":
-			if params["threadId"] != "thread-live" {
-				t.Fatalf("thread/read params = %#v", params)
-			}
-			n := atomic.AddInt32(&reads, 1)
-			if n <= failCount {
-				return nil, &RPCError{Method: "thread/read", Code: -32603, Message: codexRolloutFlushRaceMessage}
-			}
-			return json.RawMessage(`{"thread":{"id":"thread-live","name":"chief-of-staff"}}`), nil
-		default:
-			t.Fatalf("unexpected request method %q", method)
-			return nil, nil
+	synctest.Test(t, func(t *testing.T) {
+		await := func(context.Context, string, time.Duration) (json.RawMessage, error) {
+			return json.RawMessage(`{"thread":{"id":"thread-live"}}`), nil
 		}
-	}
 
-	retry := rolloutReadRetryPolicy{initialBackoff: time.Millisecond, capTotal: 200 * time.Millisecond}
-	_, err := awaitAndNameLiveThreadWithRequestAndRetry(
-		context.Background(), agent.Spec{SessionName: "chief-of-staff"}, await, request, time.Second, retry,
-	)
-	if err != nil {
-		t.Fatalf("awaitAndNameLiveThreadWithRequestAndRetry: %v", err)
-	}
-	if got := atomic.LoadInt32(&reads); got != failCount+1 {
-		t.Fatalf("thread/read attempts = %d, want %d", got, failCount+1)
-	}
+		const failCount = 3
+		var reads int32
+		request := func(_ context.Context, method string, params map[string]any, _ time.Duration) (json.RawMessage, error) {
+			switch method {
+			case "thread/name/set":
+				return json.RawMessage(`{}`), nil
+			case "thread/read":
+				if params["threadId"] != "thread-live" {
+					t.Fatalf("thread/read params = %#v", params)
+				}
+				n := atomic.AddInt32(&reads, 1)
+				if n <= failCount {
+					return nil, &RPCError{Method: "thread/read", Code: -32603, Message: codexRolloutFlushRaceMessage}
+				}
+				return json.RawMessage(`{"thread":{"id":"thread-live","name":"chief-of-staff"}}`), nil
+			default:
+				t.Fatalf("unexpected request method %q", method)
+				return nil, nil
+			}
+		}
+
+		retry := rolloutReadRetryPolicy{initialBackoff: time.Millisecond, capTotal: 200 * time.Millisecond}
+		_, err := awaitAndNameLiveThreadWithRequestAndRetry(
+			context.Background(), agent.Spec{SessionName: "chief-of-staff"}, await, request, time.Second, retry,
+		)
+		if err != nil {
+			t.Fatalf("awaitAndNameLiveThreadWithRequestAndRetry: %v", err)
+		}
+		if got := atomic.LoadInt32(&reads); got != failCount+1 {
+			t.Fatalf("thread/read attempts = %d, want %d", got, failCount+1)
+		}
+	})
 }
 
 // TestAwaitAndNameLiveThreadWithRequest_PersistentRolloutFlushRaceFailsAfterExhaustion
@@ -154,42 +158,44 @@ func TestAwaitAndNameLiveThreadWithRequest_TransientRolloutFlushRaceRetries(t *t
 // stays diagnosable.
 func TestAwaitAndNameLiveThreadWithRequest_PersistentRolloutFlushRaceFailsAfterExhaustion(t *testing.T) {
 	t.Parallel()
-	await := func(context.Context, string, time.Duration) (json.RawMessage, error) {
-		return json.RawMessage(`{"thread":{"id":"thread-live"}}`), nil
-	}
-
-	var reads int32
-	rolloutErr := &RPCError{Method: "thread/read", Code: -32603, Message: codexRolloutFlushRaceMessage}
-	request := func(_ context.Context, method string, _ map[string]any, _ time.Duration) (json.RawMessage, error) {
-		switch method {
-		case "thread/name/set":
-			return json.RawMessage(`{}`), nil
-		case "thread/read":
-			atomic.AddInt32(&reads, 1)
-			return nil, rolloutErr
-		default:
-			t.Fatalf("unexpected request method %q", method)
-			return nil, nil
+	synctest.Test(t, func(t *testing.T) {
+		await := func(context.Context, string, time.Duration) (json.RawMessage, error) {
+			return json.RawMessage(`{"thread":{"id":"thread-live"}}`), nil
 		}
-	}
 
-	retry := rolloutReadRetryPolicy{initialBackoff: time.Millisecond, capTotal: 10 * time.Millisecond}
-	_, err := awaitAndNameLiveThreadWithRequestAndRetry(
-		context.Background(), agent.Spec{SessionName: "chief-of-staff"}, await, request, time.Second, retry,
-	)
-	if err == nil {
-		t.Fatal("expected an error once retries are exhausted")
-	}
-	var rpc *RPCError
-	if !errors.As(err, &rpc) || rpc.Code != -32603 {
-		t.Fatalf("expected the final RPCError (code -32603) to surface, got %v", err)
-	}
-	if !strings.Contains(err.Error(), "attempts") {
-		t.Fatalf("expected the error to name the retry attempts made, got %v", err)
-	}
-	if got := atomic.LoadInt32(&reads); got < 2 {
-		t.Fatalf("expected more than one thread/read attempt before giving up, got %d", got)
-	}
+		var reads int32
+		rolloutErr := &RPCError{Method: "thread/read", Code: -32603, Message: codexRolloutFlushRaceMessage}
+		request := func(_ context.Context, method string, _ map[string]any, _ time.Duration) (json.RawMessage, error) {
+			switch method {
+			case "thread/name/set":
+				return json.RawMessage(`{}`), nil
+			case "thread/read":
+				atomic.AddInt32(&reads, 1)
+				return nil, rolloutErr
+			default:
+				t.Fatalf("unexpected request method %q", method)
+				return nil, nil
+			}
+		}
+
+		retry := rolloutReadRetryPolicy{initialBackoff: time.Millisecond, capTotal: 10 * time.Millisecond}
+		_, err := awaitAndNameLiveThreadWithRequestAndRetry(
+			context.Background(), agent.Spec{SessionName: "chief-of-staff"}, await, request, time.Second, retry,
+		)
+		if err == nil {
+			t.Fatal("expected an error once retries are exhausted")
+		}
+		var rpc *RPCError
+		if !errors.As(err, &rpc) || rpc.Code != -32603 {
+			t.Fatalf("expected the final RPCError (code -32603) to surface, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "attempts") {
+			t.Fatalf("expected the error to name the retry attempts made, got %v", err)
+		}
+		if got := atomic.LoadInt32(&reads); got < 2 {
+			t.Fatalf("expected more than one thread/read attempt before giving up, got %d", got)
+		}
+	})
 }
 
 // TestIsRolloutFlushRaceError_ConservativeMatch pins the deliberately narrow
@@ -491,7 +497,7 @@ func startFakeInteractiveWSAppServer(
 	}
 	go func() { _ = srv.Serve(listener) }()
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 	})
@@ -528,7 +534,7 @@ func TestDialInteractiveWebSocket_ResumeLargeReply(t *testing.T) {
 		_ = conn.Write(ctx, websocket.MessageText, body)
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	client, err := dialInteractiveWebSocket(ctx, socketPath)
 	if err != nil {
@@ -573,7 +579,7 @@ func TestDialInteractiveWebSocket_OversizeReplySurfacesTransportError(t *testing
 		_ = conn.Write(ctx, websocket.MessageText, body)
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	client, err := dialInteractiveWebSocket(ctx, socketPath)
 	if err != nil {

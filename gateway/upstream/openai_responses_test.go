@@ -11,6 +11,7 @@ import (
 
 	"github.com/RenseiAI/donmai/gateway/ir"
 	"github.com/RenseiAI/donmai/gateway/pool"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestOpenAIResponsesNativeRequestAndResponse(t *testing.T) {
@@ -58,7 +59,7 @@ func TestOpenAIResponsesStreamTerminals(t *testing.T) {
 			}))
 			t.Cleanup(ts.Close)
 			u := &OpenAIResponses{OpenAICompat: OpenAICompat{BaseURL: ts.URL}}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			t.Cleanup(cancel)
 			out, err := u.Invoke(ctx, ir.Request{Model: "m", Responses: &ir.ResponsesControls{}, Stream: true}, pool.Credential{Secret: "key"})
 			if err != nil {
@@ -88,7 +89,7 @@ func TestOpenAIResponsesStreamCancellation(t *testing.T) {
 	}))
 	t.Cleanup(ts.Close)
 	u := &OpenAIResponses{OpenAICompat: OpenAICompat{BaseURL: ts.URL}}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	t.Cleanup(cancel)
 	out, err := u.Invoke(ctx, ir.Request{Model: "m", Responses: &ir.ResponsesControls{}, Stream: true}, pool.Credential{})
 	if err != nil {
@@ -106,7 +107,7 @@ func TestOpenAIResponsesStreamCancellation(t *testing.T) {
 	}
 	select {
 	case <-observed:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("upstream context not canceled")
 	}
 }
@@ -169,7 +170,7 @@ func TestStreamSendHonorsCancellation(t *testing.T) {
 				if err == nil {
 					t.Fatal("cancelled stream reported success")
 				}
-			case <-time.After(time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("stream reader ignored cancellation while blocked on send")
 			}
 		})

@@ -7,6 +7,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -43,7 +44,7 @@ func TestShimBusinessResultPrecedesOwnerDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	var result agent.ResultEvent
-	timer := time.NewTimer(5 * time.Second)
+	timer := time.NewTimer(testlimit.Hang)
 	defer timer.Stop()
 	awaiting := true
 	for awaiting {
@@ -98,7 +99,7 @@ func TestShimBusinessResultPrecedesOwnerDrain(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("owner did not drain on controller close")
 	}
 }

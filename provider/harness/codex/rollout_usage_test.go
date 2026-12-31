@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 const (
@@ -255,7 +256,7 @@ func TestRolloutUsageCost_AbsentRecordsKeepPreviousCost(t *testing.T) {
 
 func drainTerminalResult(t *testing.T, h agent.Handle) agent.ResultEvent {
 	t.Helper()
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case ev, ok := <-h.Events():
@@ -304,8 +305,8 @@ func spawnInteractiveForUsageTestWithSpec(t *testing.T, bin, boundaryRoot, _ str
 	h, err := SpawnInteractive(context.Background(), Options{
 		CodexBin:                      bin,
 		configTempDir:                 boundaryRoot,
-		HandshakeTimeout:              10 * time.Second,
-		RPCTimeout:                    5 * time.Second,
+		HandshakeTimeout:              testlimit.Hang,
+		RPCTimeout:                    testlimit.Hang,
 		interactiveMCPInventoryRunner: inventoryRunnerFor(t, mcpServers),
 		interactiveAuthSeeder: func(_ context.Context, _ string, ownedHome string, _ interactiveCodexAuthProjection) error {
 			return os.WriteFile(filepath.Join(ownedHome, codexAuthFileName), []byte(`{"auth_mode":"apikey"}`), 0o600)
@@ -683,7 +684,7 @@ func TestOpenRolloutFile_RefusesNonRegularFiles(t *testing.T) {
 		if err == nil {
 			t.Fatal("FIFO opened as a rollout file; want refusal")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("openRolloutFile blocked on a FIFO for 5s; want immediate refusal")
 	}
 	// A FIFO planted where the thread's session file should be reads as
@@ -715,8 +716,8 @@ func TestRolloutUsageCost_ParentCycleTerminates(t *testing.T) {
 		if got == nil || *got != *want {
 			t.Fatalf("terminal cost = %+v with cyclic metadata present, want %+v", got, want)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("rolloutUsageCost did not return within 5s with a parent cycle in the sessions tree")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("rolloutUsageCost did not return with a parent cycle in the sessions tree")
 	}
 }
 

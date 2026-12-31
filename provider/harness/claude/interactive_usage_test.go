@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // The fake REPL writes the same on-disk usage sources as Claude, then waits
@@ -70,7 +71,7 @@ if mode not in ('missing', 'transcript', 'subagents', 'ambiguous'):
             os.mkfifo(sidecar)
 pathlib.Path(os.environ['TEST_USAGE_READY']).write_text(sid)
 PY
-exec sleep 30
+exec sleep 600
 `
 
 func TestSpawnInteractive_ExitUsageWithoutStop(t *testing.T) {
@@ -231,7 +232,7 @@ func TestSpawnInteractive_LiveUsageIncludesSidecarCost(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = h.Stop(context.Background()) })
-	deadline := time.NewTimer(10 * time.Second)
+	deadline := time.NewTimer(testlimit.Hang)
 	defer deadline.Stop()
 	poll := time.NewTicker(10 * time.Millisecond)
 	defer poll.Stop()
@@ -247,7 +248,7 @@ func TestSpawnInteractive_LiveUsageIncludesSidecarCost(t *testing.T) {
 	}
 	wrapper := h.(*interactiveHandle)
 	var tokenEv, costEv *agent.LlmCallEvent
-	liveDeadline := time.NewTimer(10 * time.Second)
+	liveDeadline := time.NewTimer(testlimit.Hang)
 	defer liveDeadline.Stop()
 collect:
 	for tokenEv == nil || costEv == nil {

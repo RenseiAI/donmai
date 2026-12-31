@@ -11,6 +11,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // claudeArgs mirrors the fixed headless argv the claude provider's
@@ -124,7 +125,7 @@ func spawnFakeCtx(ctx context.Context, t *testing.T, binary string, spec agent.S
 func collect(t *testing.T, h agent.Handle) []agent.Event {
 	t.Helper()
 	var got []agent.Event
-	hardTimeout := time.NewTimer(30 * time.Second)
+	hardTimeout := time.NewTimer(testlimit.Hang)
 	defer hardTimeout.Stop()
 	for {
 		select {
@@ -239,7 +240,7 @@ func TestHandle_NoTerminal_SyntheticErrorEvent(t *testing.T) {
 // child was waited or that the handle's parent owner finished.
 func naturalParentReaped(t *testing.T, h *Handle) {
 	t.Helper()
-	deadline := time.NewTimer(5 * time.Second)
+	deadline := time.NewTimer(testlimit.Hang)
 	defer deadline.Stop()
 	select {
 	case <-h.done:
@@ -254,7 +255,7 @@ func naturalParentReaped(t *testing.T, h *Handle) {
 func cleanupNaturalExitHandle(t *testing.T, h *Handle) {
 	t.Helper()
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		if err := h.Stop(ctx); err != nil {
 			t.Errorf("cleanup Stop: %v", err)
@@ -297,7 +298,7 @@ func TestHandle_NaturalTerminalEOFReapsAndKeepsInjection(t *testing.T) {
 		}
 	default:
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	if err := h.Inject(ctx, "follow-up turn"); err != nil {
 		t.Fatalf("Inject after natural parent reap: %v", err)
@@ -319,7 +320,7 @@ func TestHandle_CtxCancel_Stops(t *testing.T) {
 	path := filepath.Join(dir, "sleep-claude.sh")
 	script := "#!/bin/sh\n" +
 		`echo '{"type":"system","subtype":"init","session_id":"sx"}'` + "\n" +
-		"sleep 30\n"
+		"sleep 600\n"
 	if err := testexec.WriteFile(path, []byte(script), 0o600); err != nil { //nolint:gosec // test fixture
 		t.Fatalf("write: %v", err)
 	}
@@ -335,7 +336,7 @@ func TestHandle_CtxCancel_Stops(t *testing.T) {
 	// scheduler load can stretch shell-fork startup well beyond 3s.
 	select {
 	case <-h.Events():
-	case <-time.After(15 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("init event never arrived")
 	}
 
@@ -343,7 +344,7 @@ func TestHandle_CtxCancel_Stops(t *testing.T) {
 
 	// Events channel should close within a few seconds (SIGTERM grace + cleanup).
 	// Generous deadline because coverage instrumentation slows things down.
-	deadline := time.NewTimer(20 * time.Second)
+	deadline := time.NewTimer(testlimit.Hang)
 	defer deadline.Stop()
 	for {
 		select {

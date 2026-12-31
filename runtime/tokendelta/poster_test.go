@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // captureServer records every token-delta POST body it receives.
@@ -91,7 +93,7 @@ func TestPoster_FlushOn20Frames(t *testing.T) {
 	}
 
 	// The 20th frame triggers a flush; poll for it.
-	waitForFrames(t, srvCap, 20, 2*time.Second)
+	waitForFrames(t, srvCap, 20, testlimit.Hang)
 
 	bodies, auths := srvCap.snapshot()
 	if len(bodies) != 1 {
@@ -129,7 +131,7 @@ func TestPoster_FlushOnInterval(t *testing.T) {
 
 	p.Send(Frame{Index: 0, Text: "single"})
 
-	waitForFrames(t, srvCap, 1, 2*time.Second)
+	waitForFrames(t, srvCap, 1, testlimit.Hang)
 	bodies, _ := srvCap.snapshot()
 	if len(bodies) == 0 || len(bodies[0].Frames) != 1 {
 		t.Fatalf("expected one frame flushed on the interval, got %v", bodies)
@@ -157,7 +159,7 @@ func TestPoster_DoneFrameForcesFlush(t *testing.T) {
 	p.Send(Frame{Index: 0, Text: "hi"})
 	p.Send(Frame{Index: 1, Text: "", Done: true})
 
-	waitForFrames(t, srvCap, 2, 2*time.Second)
+	waitForFrames(t, srvCap, 2, testlimit.Hang)
 	bodies, _ := srvCap.snapshot()
 	total := 0
 	for _, b := range bodies {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // spawnHanging starts a session whose turn never completes, so the
@@ -46,7 +47,7 @@ func TestHandle_StopMidTurn(t *testing.T) {
 	h, fh := spawnHanging(context.Background(), t)
 
 	returnsWithin(t, 5*time.Second, "Stop", func() { _ = h.Stop(context.Background()) })
-	events := drainEvents(t, h.Events(), 5*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	for _, ev := range events {
 		if e, ok := ev.(agent.ErrorEvent); ok && e.Code == "serve_crashed" {
 			t.Errorf("operator Stop reported as serve crash: %q", e.Message)
@@ -75,7 +76,7 @@ func TestHandle_ContextCancelMidTurn(t *testing.T) {
 	h, _ := spawnHanging(ctx, t)
 	cancel()
 
-	events := drainEvents(t, h.Events(), 5*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	var codes []string
 	for _, ev := range events {
 		if e, ok := ev.(agent.ErrorEvent); ok {
@@ -93,7 +94,7 @@ func TestHandle_HostStreamClosedMidTurn(t *testing.T) {
 	h, fh := spawnHanging(context.Background(), t)
 	_ = fh.stdout.Close()
 
-	events := drainEvents(t, h.Events(), 5*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	sawCrash := false
 	for _, ev := range events {
 		if e, ok := ev.(agent.ErrorEvent); ok && e.Code == "serve_crashed" {
@@ -137,7 +138,7 @@ func TestHandle_DeliverNeverDrops(t *testing.T) {
 		h.deliver(notification{Method: "turn/completed", Params: json.RawMessage(`{}`)})
 	}()
 	got := 0
-	timer := time.NewTimer(5 * time.Second)
+	timer := time.NewTimer(testlimit.Hang)
 	defer timer.Stop()
 	for got < n+1 {
 		select {
@@ -174,7 +175,7 @@ func TestResolveApprovalMode_ReadOnlyIsTightenOnly(t *testing.T) {
 func TestHandle_ReadOnlyLaneThroughSpawn(t *testing.T) {
 	p, fh := newTestProvider(t, "single-turn")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{
 		Prompt:           "review this change",
@@ -187,7 +188,7 @@ func TestHandle_ReadOnlyLaneThroughSpawn(t *testing.T) {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if res, ok := terminalResult(events); !ok || !res.Success {
 		t.Errorf("terminal result missing or failed: %+v", res)
 	}
@@ -215,7 +216,7 @@ func TestHandle_ViewGapIsNotTheTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	terminals := 0
 	for _, ev := range events {
 		switch e := ev.(type) {

@@ -10,10 +10,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
@@ -45,7 +47,7 @@ func TestChatReadinessReporter_ChangeRefreshEnded(t *testing.T) {
 	if !c.maybeReport(context.Background(), idle) {
 		t.Fatal("first read did not initiate a POST")
 	}
-	if !c.waitIdle(10 * time.Second) {
+	if !c.waitIdle(testlimit.Hang) {
 		t.Fatal("background POST did not settle")
 	}
 	if n := len(posts); n != 0 {
@@ -54,7 +56,7 @@ func TestChatReadinessReporter_ChangeRefreshEnded(t *testing.T) {
 	if !c.maybeReport(context.Background(), idle) {
 		t.Fatal("retry of failed first post did not initiate")
 	}
-	if !c.waitIdle(10 * time.Second) {
+	if !c.waitIdle(testlimit.Hang) {
 		t.Fatal("background POST did not settle")
 	}
 	if n := len(posts); n != 1 {
@@ -72,7 +74,7 @@ func TestChatReadinessReporter_ChangeRefreshEnded(t *testing.T) {
 	if !c.maybeReport(context.Background(), idle) {
 		t.Fatal("refresh read did not initiate a POST after 60s")
 	}
-	if !c.waitIdle(10 * time.Second) {
+	if !c.waitIdle(testlimit.Hang) {
 		t.Fatal("background POST did not settle")
 	}
 	if n := len(posts); n != 2 {
@@ -83,7 +85,7 @@ func TestChatReadinessReporter_ChangeRefreshEnded(t *testing.T) {
 	if !c.maybeReport(context.Background(), busy) {
 		t.Fatal("change read did not initiate a POST on idle->busy")
 	}
-	if !c.waitIdle(10 * time.Second) {
+	if !c.waitIdle(testlimit.Hang) {
 		t.Fatal("background POST did not settle")
 	}
 	if n := len(posts); n != 3 {
@@ -156,7 +158,7 @@ func TestDispatchInteractive_PostsChatReadiness(t *testing.T) {
 
 	waitPosts := func(n int) [][]byte {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(testlimit.Hang)
 		for {
 			mu.Lock()
 			got := append([][]byte(nil), running...)
@@ -253,7 +255,7 @@ func TestDispatchInteractive_SamplesAlternateScreenBetweenTicks(t *testing.T) {
 
 	waitState := func(want string) {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(testlimit.Hang)
 		for {
 			mu.Lock()
 			found := false
@@ -280,7 +282,7 @@ func TestDispatchInteractive_SamplesAlternateScreenBetweenTicks(t *testing.T) {
 	sess.setAlternateScreen(true)
 	waitState("modal")
 	sess.setAlternateScreen(false)
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		mu.Lock()
 		got := append([]string(nil), states...)
@@ -301,99 +303,100 @@ func TestDispatchInteractive_SamplesAlternateScreenBetweenTicks(t *testing.T) {
 // Without the background POST the supervisor sits inside the HTTP call for
 // the full stall and the stop waits behind it.
 func TestDispatchInteractive_OperatorStopDuringStalledReadinessPost(t *testing.T) {
-	oldRefresh, oldSample := chatReadinessRefreshInterval, chatReadinessSampleInterval
-	chatReadinessRefreshInterval, chatReadinessSampleInterval = time.Hour, time.Hour
-	t.Cleanup(func() { chatReadinessRefreshInterval, chatReadinessSampleInterval = oldRefresh, oldSample })
+	synctest.Test(t, func(t *testing.T) {
+		oldRefresh, oldSample := chatReadinessRefreshInterval, chatReadinessSampleInterval
+		chatReadinessRefreshInterval, chatReadinessSampleInterval = time.Hour, time.Hour
+		t.Cleanup(func() { chatReadinessRefreshInterval, chatReadinessSampleInterval = oldRefresh, oldSample })
 
-	var mu sync.Mutex
-	var running int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		var body struct {
-			Status string `json:"status"`
-		}
-		if json.Unmarshal(b, &body) != nil || body.Status != "running" {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		mu.Lock()
-		running++
-		n := running
-		mu.Unlock()
-		if n > 1 {
-			select {
-			case <-r.Context().Done():
-			case <-time.After(5 * time.Second):
+		var mu sync.Mutex
+		var running int
+		srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			var body struct {
+				Status string `json:"status"`
 			}
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(srv.Close)
-
-	wtm, err := worktree.NewManager(worktree.Options{ParentDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := result.NewPoster(result.Options{PlatformURL: srv.URL, WorkerID: "wkr-chat-stall", AuthToken: "tok", HTTPClient: srv.Client(), BaseDelay: 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err := New(Options{Registry: NewRegistry(), WorktreeManager: wtm, Poster: p, HTTPClient: srv.Client(), MaxSessionDuration: -1, SkipBackstop: true, SkipSteering: true, SkipPostSession: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv(envAttachURL, "")
-	t.Setenv(envAttachToken, "")
-	nch := &fakeNoticeChannel{}
-	sess := liveRecordingInteractiveSession()
-	injectCh := make(chan heartbeat.InjectPayload, 8)
-	res := &Result{SessionID: "sess-chat-stall"}
-	done := make(chan error, 1)
-	pulser := newFakeInteractivePulser()
-	handle := &testNoticeChannelHandle{InteractiveCapable: &testInteractiveHandle{Handle: &fakeHandle{events: make(chan agent.Event)}, session: sess}, channel: nch}
-	qw := QueuedWork{QueuedWork: prompt.QueuedWork{SessionID: "sess-chat-stall", Mode: interactiveRunMode}}
-	go func() {
-		_, err := r.dispatchInteractive(context.Background(), handle, t.TempDir(), qw, res, &recordingSink{}, pulser, injectCh, agent.NoticeDeliveryHook)
-		done <- err
-	}()
-	returned := false
-	t.Cleanup(func() {
-		if !returned {
-			close(sess.done)
-			<-done
-		}
-	})
-
-	waitRunning := func(n int) {
-		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			mu.Lock()
-			got := running
-			mu.Unlock()
-			if got >= n {
+			if json.Unmarshal(b, &body) != nil || body.Status != "running" {
+				w.WriteHeader(http.StatusOK)
 				return
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for %d running posts; got %d", n, got)
+			mu.Lock()
+			running++
+			n := running
+			mu.Unlock()
+			if n > 1 {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+				}
 			}
-			time.Sleep(5 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		wtm, err := worktree.NewManager(worktree.Options{ParentDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	waitRunning(1)
-	injectCh <- heartbeat.InjectPayload{DeliveryID: "dlv-chat-stall", Text: "hello stalled"}
-	time.Sleep(200 * time.Millisecond)
-	start := time.Now()
-	close(pulser.lost)
-	select {
-	case <-done:
-		returned = true
-	case <-time.After(15 * time.Second):
-		t.Fatal("dispatch did not return after operator stop")
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("operator stop took %v with a stalled readiness receiver; want <2s", elapsed)
-	}
+		p, err := result.NewPoster(result.Options{PlatformURL: "http://platform", WorkerID: "wkr-chat-stall", AuthToken: "tok", HTTPClient: testlimit.Client(srv), BaseDelay: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := New(Options{Registry: NewRegistry(), WorktreeManager: wtm, Poster: p, HTTPClient: testlimit.Client(srv), MaxSessionDuration: -1, SkipBackstop: true, SkipSteering: true, SkipPostSession: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(envAttachURL, "")
+		t.Setenv(envAttachToken, "")
+		nch := &fakeNoticeChannel{}
+		sess := liveRecordingInteractiveSession()
+		injectCh := make(chan heartbeat.InjectPayload, 8)
+		res := &Result{SessionID: "sess-chat-stall"}
+		done := make(chan error, 1)
+		pulser := newFakeInteractivePulser()
+		handle := &testNoticeChannelHandle{InteractiveCapable: &testInteractiveHandle{Handle: &fakeHandle{events: make(chan agent.Event)}, session: sess}, channel: nch}
+		qw := QueuedWork{QueuedWork: prompt.QueuedWork{SessionID: "sess-chat-stall", Mode: interactiveRunMode}}
+		go func() {
+			_, err := r.dispatchInteractive(context.Background(), handle, t.TempDir(), qw, res, &recordingSink{}, pulser, injectCh, agent.NoticeDeliveryHook)
+			done <- err
+		}()
+		returned := false
+		t.Cleanup(func() {
+			if !returned {
+				close(sess.done)
+				<-done
+			}
+		})
+
+		waitRunning := func(n int) {
+			t.Helper()
+			deadline := time.Now().Add(testlimit.Hang)
+			for {
+				mu.Lock()
+				got := running
+				mu.Unlock()
+				if got >= n {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for %d running posts; got %d", n, got)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+		waitRunning(1)
+		injectCh <- heartbeat.InjectPayload{DeliveryID: "dlv-chat-stall", Text: "hello stalled"}
+		time.Sleep(200 * time.Millisecond)
+		start := time.Now()
+		close(pulser.lost)
+		select {
+		case <-done:
+			returned = true
+		case <-time.After(testlimit.Hang):
+			t.Fatal("dispatch did not return after operator stop")
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("operator stop took %v with a stalled readiness receiver; want <2s", elapsed)
+		}
+	})
 }
 
 // TestDispatchInteractive_RefreshesSoonAfterHookConsumption proves the
@@ -403,77 +406,78 @@ func TestDispatchInteractive_OperatorStopDuringStalledReadinessPost(t *testing.T
 // grid the first tick after the change is skipped and the receiver goes
 // ~2x the interval without an observation.
 func TestDispatchInteractive_RefreshesSoonAfterHookConsumption(t *testing.T) {
-	oldRefresh, oldSample := chatReadinessRefreshInterval, chatReadinessSampleInterval
-	chatReadinessRefreshInterval, chatReadinessSampleInterval = 2*time.Second, 100*time.Millisecond
-	t.Cleanup(func() { chatReadinessRefreshInterval, chatReadinessSampleInterval = oldRefresh, oldSample })
+	synctest.Test(t, func(t *testing.T) {
+		oldRefresh, oldSample := chatReadinessRefreshInterval, chatReadinessSampleInterval
+		chatReadinessRefreshInterval, chatReadinessSampleInterval = 2*time.Second, 100*time.Millisecond
+		t.Cleanup(func() { chatReadinessRefreshInterval, chatReadinessSampleInterval = oldRefresh, oldSample })
 
-	var mu sync.Mutex
-	var at []time.Time
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		var body struct {
-			Status string `json:"status"`
-		}
-		if json.Unmarshal(b, &body) == nil && body.Status == "running" {
-			mu.Lock()
-			at = append(at, time.Now())
-			mu.Unlock()
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(srv.Close)
-
-	wtm, err := worktree.NewManager(worktree.Options{ParentDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := result.NewPoster(result.Options{PlatformURL: srv.URL, WorkerID: "wkr-chat-gap", AuthToken: "tok", HTTPClient: srv.Client(), BaseDelay: 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err := New(Options{Registry: NewRegistry(), WorktreeManager: wtm, Poster: p, HTTPClient: srv.Client(), MaxSessionDuration: -1, SkipBackstop: true, SkipSteering: true, SkipPostSession: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv(envAttachURL, "")
-	t.Setenv(envAttachToken, "")
-	nch := &fakeNoticeChannel{}
-	sess := liveRecordingInteractiveSession()
-	injectCh := make(chan heartbeat.InjectPayload, 8)
-	res := &Result{SessionID: "sess-chat-gap"}
-	done := make(chan error, 1)
-	handle := &testNoticeChannelHandle{InteractiveCapable: &testInteractiveHandle{Handle: &fakeHandle{events: make(chan agent.Event)}, session: sess}, channel: nch}
-	qw := QueuedWork{QueuedWork: prompt.QueuedWork{SessionID: "sess-chat-gap", Mode: interactiveRunMode}}
-	go func() {
-		_, err := r.dispatchInteractive(context.Background(), handle, t.TempDir(), qw, res, &recordingSink{}, newFakeInteractivePulser(), injectCh, agent.NoticeDeliveryHook)
-		done <- err
-	}()
-	t.Cleanup(func() { close(sess.done); <-done })
-
-	waitPosts := func(n int) []time.Time {
-		t.Helper()
-		deadline := time.Now().Add(15 * time.Second)
-		for {
-			mu.Lock()
-			got := append([]time.Time(nil), at...)
-			mu.Unlock()
-			if len(got) >= n {
-				return got
+		var mu sync.Mutex
+		var at []time.Time
+		srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			var body struct {
+				Status string `json:"status"`
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for %d running posts; got %d", n, len(got))
+			if json.Unmarshal(b, &body) == nil && body.Status == "running" {
+				mu.Lock()
+				at = append(at, time.Now())
+				mu.Unlock()
 			}
-			time.Sleep(10 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		wtm, err := worktree.NewManager(worktree.Options{ParentDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	waitPosts(1)
-	injectCh <- heartbeat.InjectPayload{DeliveryID: "dlv-chat-gap", Text: "hello gap"}
-	waitPosts(2)
-	nch.setConsumed(true)
-	got := waitPosts(4)
-	if gap := got[3].Sub(got[2]); gap > 3*time.Second {
-		t.Fatalf("idle refresh gap after hook consumption = %v; want <=3s (2s interval + 1s tolerance)", gap)
-	}
+		p, err := result.NewPoster(result.Options{PlatformURL: "http://platform", WorkerID: "wkr-chat-gap", AuthToken: "tok", HTTPClient: testlimit.Client(srv), BaseDelay: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := New(Options{Registry: NewRegistry(), WorktreeManager: wtm, Poster: p, HTTPClient: testlimit.Client(srv), MaxSessionDuration: -1, SkipBackstop: true, SkipSteering: true, SkipPostSession: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(envAttachURL, "")
+		t.Setenv(envAttachToken, "")
+		nch := &fakeNoticeChannel{}
+		sess := liveRecordingInteractiveSession()
+		injectCh := make(chan heartbeat.InjectPayload, 8)
+		res := &Result{SessionID: "sess-chat-gap"}
+		done := make(chan error, 1)
+		handle := &testNoticeChannelHandle{InteractiveCapable: &testInteractiveHandle{Handle: &fakeHandle{events: make(chan agent.Event)}, session: sess}, channel: nch}
+		qw := QueuedWork{QueuedWork: prompt.QueuedWork{SessionID: "sess-chat-gap", Mode: interactiveRunMode}}
+		go func() {
+			_, err := r.dispatchInteractive(context.Background(), handle, t.TempDir(), qw, res, &recordingSink{}, newFakeInteractivePulser(), injectCh, agent.NoticeDeliveryHook)
+			done <- err
+		}()
+		t.Cleanup(func() { close(sess.done); <-done })
+
+		waitPosts := func(n int) []time.Time {
+			t.Helper()
+			deadline := time.Now().Add(testlimit.Hang)
+			for {
+				mu.Lock()
+				got := append([]time.Time(nil), at...)
+				mu.Unlock()
+				if len(got) >= n {
+					return got
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for %d running posts; got %d", n, len(got))
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		waitPosts(1)
+		injectCh <- heartbeat.InjectPayload{DeliveryID: "dlv-chat-gap", Text: "hello gap"}
+		waitPosts(2)
+		nch.setConsumed(true)
+		got := waitPosts(4)
+		if gap := got[3].Sub(got[2]); gap > 3*time.Second {
+			t.Fatalf("idle refresh gap after hook consumption = %v; want <=3s (2s interval + 1s tolerance)", gap)
+		}
+	})
 }
 
 // TestChatReadinessReporter_LostResponseCorrects pins the lost-response fix:
@@ -511,7 +515,7 @@ func TestChatReadinessReporter_LostResponseCorrects(t *testing.T) {
 	if !c.maybeReport(context.Background(), idle) {
 		t.Fatal("initial idle did not initiate a POST")
 	}
-	if !c.waitIdle(10 * time.Second) {
+	if !c.waitIdle(testlimit.Hang) {
 		t.Fatal("background POST did not settle")
 	}
 	if n := len(posts); n != 1 || posts[0] != "idle" {
@@ -520,7 +524,7 @@ func TestChatReadinessReporter_LostResponseCorrects(t *testing.T) {
 	if !c.maybeReport(context.Background(), busy) {
 		t.Fatal("busy change did not initiate a POST")
 	}
-	if !c.waitIdle(10 * time.Second) {
+	if !c.waitIdle(testlimit.Hang) {
 		t.Fatal("background POST did not settle")
 	}
 	// The busy POST failed after the receiver applied it: the watermark is
@@ -529,7 +533,7 @@ func TestChatReadinessReporter_LostResponseCorrects(t *testing.T) {
 	if !c.maybeReport(context.Background(), idle) {
 		t.Fatal("reverted idle after a lost busy response did not initiate a corrective POST")
 	}
-	if !c.waitIdle(10 * time.Second) {
+	if !c.waitIdle(testlimit.Hang) {
 		t.Fatal("background POST did not settle")
 	}
 	mu.Lock()
@@ -565,7 +569,7 @@ func TestChatReadinessReporter_PermanentErrorDoesNotStorm(t *testing.T) {
 	if !c.maybeReport(context.Background(), idle) {
 		t.Fatal("first read did not initiate a POST")
 	}
-	if !c.waitIdle(10 * time.Second) {
+	if !c.waitIdle(testlimit.Hang) {
 		t.Fatal("background POST did not settle")
 	}
 	mu.Lock()
@@ -601,7 +605,7 @@ func TestChatReadinessReporter_PermanentErrorDoesNotStorm(t *testing.T) {
 	if !c.maybeReport(context.Background(), idle) {
 		t.Fatal("refresh read did not initiate a POST after 60s")
 	}
-	if !c.waitIdle(10 * time.Second) {
+	if !c.waitIdle(testlimit.Hang) {
 		t.Fatal("background POST did not settle")
 	}
 	mu.Lock()
@@ -617,7 +621,7 @@ func TestChatReadinessReporter_PermanentErrorDoesNotStorm(t *testing.T) {
 	if !c.maybeReport(context.Background(), busy) {
 		t.Fatal("change read did not initiate a POST after a permanent rejection")
 	}
-	if !c.waitIdle(10 * time.Second) {
+	if !c.waitIdle(testlimit.Hang) {
 		t.Fatal("background POST did not settle")
 	}
 }
@@ -642,14 +646,14 @@ func TestChatReadinessReporter_TransientBackoff(t *testing.T) {
 	if !c.maybeReport(context.Background(), idle) {
 		t.Fatal("first read did not initiate a POST")
 	}
-	if !c.waitIdle(10 * time.Second) {
+	if !c.waitIdle(testlimit.Hang) {
 		t.Fatal("background POST did not settle")
 	}
 	// First failure corrects immediately on the next sample.
 	if !c.maybeReport(context.Background(), idle) {
 		t.Fatal("first transient failure did not allow an immediate corrective re-post")
 	}
-	if !c.waitIdle(10 * time.Second) {
+	if !c.waitIdle(testlimit.Hang) {
 		t.Fatal("background POST did not settle")
 	}
 	// Second consecutive failure backs off: the same instant stays quiet.
@@ -662,7 +666,7 @@ func TestChatReadinessReporter_TransientBackoff(t *testing.T) {
 	if !c.maybeReport(context.Background(), idle) {
 		t.Fatal("backed-off re-post did not fire after 1s")
 	}
-	if !c.waitIdle(10 * time.Second) {
+	if !c.waitIdle(testlimit.Hang) {
 		t.Fatal("background POST did not settle")
 	}
 	mu.Lock()
@@ -729,7 +733,7 @@ func TestDispatchInteractive_Permanent409DoesNotStorm(t *testing.T) {
 
 	// Wait for the initial POST, then sample for 1.5s at 50ms cadence: a
 	// storming reporter would emit ~30 unchanged re-POSTs in that window.
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		mu.Lock()
 		got := running

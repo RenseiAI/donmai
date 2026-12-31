@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/gateway"
@@ -20,6 +19,7 @@ import (
 	"github.com/RenseiAI/donmai/gateway/token"
 	"github.com/RenseiAI/donmai/gateway/translate"
 	"github.com/RenseiAI/donmai/gateway/upstream"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func bindResponses(t *testing.T, g *gateway.Gateway, session, key, url string, native bool) agent.EndpointBinding {
@@ -41,7 +41,7 @@ func bindResponses(t *testing.T, g *gateway.Gateway, session, key, url string, n
 
 func responseRequest(t *testing.T, b agent.EndpointBinding, body string) (int, string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.BaseURL+"/responses", strings.NewReader(body))
 	if err != nil {

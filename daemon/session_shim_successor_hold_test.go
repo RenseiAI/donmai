@@ -30,6 +30,7 @@ import (
 
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/internal/fakeclock"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -191,7 +192,7 @@ func newSuccessorFixture(t *testing.T, harnesses int) *successorFixture {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			_ = shim.Terminate(ctx)
 		})
@@ -485,7 +486,7 @@ func (f *successorFixture) assertServingAdopted(d *Daemon, live []int) {
 		if ctrl.ControllerID() != d.shimIdentity().controllerID {
 			t.Fatalf("%s: controller %q, want this successor", id, ctrl.ControllerID())
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		_, err = d.InspectAdoptedSessionShimSnapshot(ctx, id.OrgID, id.SessionID)
 		cancel()
 		if err != nil {
@@ -519,7 +520,7 @@ func (f *successorFixture) assertServingAdopted(d *Daemon, live []int) {
 	}
 	select {
 	case <-f.shims[last].TerminalDone():
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("%s: cancel after adoption did not reap", f.ids[last])
 	}
 }
@@ -676,7 +677,7 @@ func TestCancelDuringSuccessorHold(t *testing.T) {
 		}
 		select {
 		case <-f.shims[2].TerminalDone():
-		case <-time.After(10 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Error("cancel during hold did not reap the held harness")
 		}
 		if got := d.claimGateOccupancy(); got != 2 {
@@ -898,7 +899,7 @@ func TestStartupReadinessRetryPolicy(t *testing.T) {
 			var err error
 			select {
 			case err = <-result:
-			case <-time.After(30 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("readiness loop did not return")
 			}
 			elapsed := e.clock.Now().Sub(start)

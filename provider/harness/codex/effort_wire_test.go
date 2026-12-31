@@ -2,9 +2,9 @@ package codex
 
 import (
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestProvider_EffortWireKey drives Spawn and Resume against the fake
@@ -21,12 +21,12 @@ func TestProvider_EffortWireKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	_ = drainEvents(t, h.Events(), 5*time.Second)
+	_ = drainEvents(t, h.Events(), testlimit.Hang)
 	r, err := p.Resume(t.Context(), "thread-S", spec)
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
-	_ = drainEvents(t, r.Events(), 5*time.Second)
+	_ = drainEvents(t, r.Events(), testlimit.Hang)
 
 	turns := recordedParams(fs, "turn/start")
 	if len(turns) != 2 {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/activity"
 )
 
@@ -146,7 +147,7 @@ func appliedFakePi(t *testing.T, dir string) string {
 
 func waitForAppliedArgv(t *testing.T, path string) string {
 	t.Helper()
-	return waitForArgvRecord(t, path, 20*time.Second)
+	return waitForArgvRecord(t, path, testlimit.Hang)
 }
 
 // drainApplied reads until the first terminal event or close, like drain in
@@ -154,7 +155,7 @@ func waitForAppliedArgv(t *testing.T, path string) string {
 func drainApplied(t *testing.T, h agent.Handle) []agent.Event {
 	t.Helper()
 	var out []agent.Event
-	timeout := time.After(20 * time.Second)
+	timeout := time.After(testlimit.Hang)
 	for {
 		select {
 		case ev, ok := <-h.Events():
@@ -213,14 +214,14 @@ func TestAppliedEffort_SpawnHighCapturesTranslatedPin(t *testing.T) {
 			cwd := t.TempDir()
 			bin := appliedFakePi(t, dir)
 			p, err := New(Options{
-				PiBin: bin, HandshakeTimeout: 10 * time.Second, handshakeToken: testHandshakeToken,
+				PiBin: bin, HandshakeTimeout: testlimit.Hang, handshakeToken: testHandshakeToken,
 				VersionProbe: func(context.Context, string) (string, error) { return PinnedVersion, nil },
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			h, err := p.Spawn(ctx, tc.spec(cwd))
 			if err != nil {
@@ -293,14 +294,14 @@ func TestAppliedEffort_ResumeHighCapturesTranslatedPin(t *testing.T) {
 			cwd := t.TempDir()
 			bin := appliedFakePi(t, dir)
 			p, err := New(Options{
-				PiBin: bin, HandshakeTimeout: 10 * time.Second, handshakeToken: testHandshakeToken,
+				PiBin: bin, HandshakeTimeout: testlimit.Hang, handshakeToken: testHandshakeToken,
 				VersionProbe: func(context.Context, string) (string, error) { return PinnedVersion, nil },
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			h, err := p.Resume(ctx, "resume-cursor-applied", tc.spec(cwd))
 			if err != nil {
@@ -429,20 +430,20 @@ func TestAppliedEffort_FailedLaunchEmitsNothing(t *testing.T) {
 		"if [ \"$1\" = \"--version\" ]; then echo \"" + PinnedVersion + "\"; exit 0; fi\n" +
 		"for a in \"$@\"; do if [ \"$a\" = \"--list-models\" ]; then echo \"provider model\"; echo \"anthropic claude-opus-4-8\"; exit 0; fi; done\n" +
 		"cat <<'HANDSHAKE'\n" + badHandshake + "\nHANDSHAKE\n" +
-		"sleep 30\n"
+		"sleep 600\n"
 	bin := filepath.Join(dir, "fake-pi-bad-handshake.sh")
 	if err := testexec.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	p, err := New(Options{
-		PiBin: bin, HandshakeTimeout: 5 * time.Second, handshakeToken: testHandshakeToken,
+		PiBin: bin, HandshakeTimeout: testlimit.Hang, handshakeToken: testHandshakeToken,
 		VersionProbe: func(context.Context, string) (string, error) { return PinnedVersion, nil },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, nativeHighSpec(t.TempDir()))
 	if err == nil {
@@ -469,14 +470,14 @@ func TestAppliedEffort_LegacyAndResultUnchanged(t *testing.T) {
 	dir := t.TempDir()
 	bin := appliedFakePi(t, dir)
 	p, err := New(Options{
-		PiBin: bin, HandshakeTimeout: 10 * time.Second, handshakeToken: testHandshakeToken,
+		PiBin: bin, HandshakeTimeout: testlimit.Hang, handshakeToken: testHandshakeToken,
 		VersionProbe: func(context.Context, string) (string, error) { return PinnedVersion, nil },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, nativeHighSpec(t.TempDir()))
 	if err != nil {
@@ -505,7 +506,7 @@ func TestAppliedEffort_CancelledLaunchEmitsNothing(t *testing.T) {
 	dir := t.TempDir()
 	bin := appliedFakePi(t, dir)
 	p, err := New(Options{
-		PiBin: bin, HandshakeTimeout: 10 * time.Second, handshakeToken: testHandshakeToken,
+		PiBin: bin, HandshakeTimeout: testlimit.Hang, handshakeToken: testHandshakeToken,
 		VersionProbe: func(context.Context, string) (string, error) { return PinnedVersion, nil },
 	})
 	if err != nil {
@@ -588,14 +589,14 @@ func TestAppliedEffort_SpawnColonModelIDWithOmittedEffortReportsEmpty(t *testing
 	cwd := t.TempDir()
 	bin := appliedFakePi(t, dir)
 	p, err := New(Options{
-		PiBin: bin, HandshakeTimeout: 10 * time.Second, handshakeToken: testHandshakeToken,
+		PiBin: bin, HandshakeTimeout: testlimit.Hang, handshakeToken: testHandshakeToken,
 		VersionProbe: func(context.Context, string) (string, error) { return PinnedVersion, nil },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, colonSuffixedOmittedEffortSpec(cwd))
 	if err != nil {
@@ -639,14 +640,14 @@ func TestAppliedEffort_ResumeColonModelIDWithOmittedEffortReportsEmpty(t *testin
 	cwd := t.TempDir()
 	bin := appliedFakePi(t, dir)
 	p, err := New(Options{
-		PiBin: bin, HandshakeTimeout: 10 * time.Second, handshakeToken: testHandshakeToken,
+		PiBin: bin, HandshakeTimeout: testlimit.Hang, handshakeToken: testHandshakeToken,
 		VersionProbe: func(context.Context, string) (string, error) { return PinnedVersion, nil },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Resume(ctx, "resume-cursor-colon-id", colonSuffixedOmittedEffortSpec(cwd))
 	if err != nil {

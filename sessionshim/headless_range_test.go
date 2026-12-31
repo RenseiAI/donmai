@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -201,7 +202,7 @@ func TestAdoptQuarantinesARealHeadlessShimAsProtocolMismatch(t *testing.T) {
 	shim, registry, id := startHeadlessFixture(t, runner, 1)
 
 	for _, full := range []bool{false, true} {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		res, err := Adopt(ctx, AdoptOptions{Registry: registry, ControllerID: "released-daemon", RequireFullHostFrames: full})
 		cancel()
 		if err != nil {
@@ -444,7 +445,7 @@ func TestAdoptNeverAdoptsAHeadlessShimOnAnInteractiveRange(t *testing.T) {
 				id := Identity{OrgID: "org-legacy-headless", SessionID: "sess-legacy-headless"}
 				peer := startScriptedPeer(t, registry, id, tc.shape)
 
-				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 				defer cancel()
 				res, err := Adopt(ctx, AdoptOptions{Registry: registry, ControllerID: "released-daemon", RequireFullHostFrames: full})
 				if err != nil {
@@ -482,7 +483,7 @@ func TestHeadlessControllerNeverAdoptsAnInteractivePeer(t *testing.T) {
 		helloWorkload: WorkloadInteractive, helloMin: shimwire.V1, helloMax: shimwire.V6,
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	ctrl, err := Dial(ctx, peer.rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "headless-controller"})
 	if err == nil {
@@ -527,7 +528,7 @@ func TestControllerRefusesFramesOffItsProfile(t *testing.T) {
 		t.Helper()
 		select {
 		case <-c.Done():
-		case <-time.After(5 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("%s did not end the stream", what)
 		}
 		if cause := c.StreamEndCause(); !errors.Is(cause, shimwire.ErrMalformed) {

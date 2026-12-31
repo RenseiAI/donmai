@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/stagewire"
 )
 
@@ -189,11 +190,11 @@ func TestSpawn_PluginDirRidesSpawnResumeAndInject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	_ = drainUntilResult(t, h.Events(), 30*time.Second)
+	_ = drainUntilResult(t, h.Events(), testlimit.Hang)
 	if err := h.Inject(t.Context(), "follow up"); err != nil {
 		t.Fatalf("Inject: %v", err)
 	}
-	_ = drainUntilResult(t, h.Events(), 30*time.Second)
+	_ = drainUntilResult(t, h.Events(), testlimit.Hang)
 	if err := h.Stop(t.Context()); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
@@ -205,7 +206,7 @@ func TestSpawn_PluginDirRidesSpawnResumeAndInject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
-	_ = drainUntilResult(t, r.Events(), 30*time.Second)
+	_ = drainUntilResult(t, r.Events(), testlimit.Hang)
 	_ = r.Stop(t.Context())
 
 	raw, err := os.ReadFile(log) //nolint:gosec // G304: test-local.

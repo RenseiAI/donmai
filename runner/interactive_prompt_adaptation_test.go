@@ -11,10 +11,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/claude"
 	"github.com/RenseiAI/donmai/provider/harness/codex"
@@ -240,7 +240,7 @@ func TestRun_InteractiveInitialPromptUsesTypedClaudeAndCodexNativeAuthority(t *t
 				PlatformURL:     server.URL,
 				ResolvedProfile: ResolvedProfile{Provider: tt.providerName},
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			got, err := runner.Run(ctx, qw)
 			if err != nil {

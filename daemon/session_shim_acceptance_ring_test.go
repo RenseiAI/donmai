@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -147,7 +148,7 @@ func TestAcceptanceSeamEvictsTheRingAndRecoversThroughAGap(t *testing.T) {
 
 	// The eviction itself: the position a stale resume asks for is gone.
 	firstBuffered := uint64(0)
-	waitFor(t, 30*time.Second, "the acceptance burst to evict the head of the ring", func() bool {
+	waitFor(t, testlimit.Hang, "the acceptance burst to evict the head of the ring", func() bool {
 		firstBuffered = uint64(fixture.shim.Session().FirstBufferedSeq())
 		return firstBuffered > 1
 	})
@@ -236,7 +237,6 @@ func TestAcceptanceSeamEvictsTheRingAndRecoversThroughAGap(t *testing.T) {
 func TestAcceptanceRingReachesARealLaunchedShim(t *testing.T) {
 	armAcceptanceSeam(t)
 	f := newShimSpawnFixture(t)
-	f.daemon.opts.SessionShim.Orphan.Deadline = 30 * time.Second
 	spec := f.interactiveSpec("sess-acceptance-ring")
 	if _, err := f.daemon.spawner.AcceptWork(spec); err != nil {
 		t.Fatalf("AcceptWork: %v", err)

@@ -9,9 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // The command owns its exit codes, so exercise its real Cobra wiring in a
@@ -53,7 +54,7 @@ func TestArchRequireDiffCLI(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, self, "-test.run=^TestArchRequireDiffCLI$")
 			cmd.Dir = dir

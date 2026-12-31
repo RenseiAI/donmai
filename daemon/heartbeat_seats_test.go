@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/daemon/seatstate"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestHeartbeatService_SeatsOmittedWhenUnconfigured pins the additive
@@ -40,7 +41,7 @@ func TestHeartbeatService_SeatsOmittedWhenUnconfigured(t *testing.T) {
 		GetMaxCount:     func() int { return 4 },
 		GetStatus:       func() RegistrationStatus { return RegistrationIdle },
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := hs.sendOneResult(ctx); err != nil {
 		t.Fatalf("sendOneResult: %v", err)
@@ -104,7 +105,7 @@ func TestHeartbeatService_SeatsRoundTrip(t *testing.T) {
 		GetStatus:       func() RegistrationStatus { return RegistrationIdle },
 		GetSeatStates:   func() []seatstate.SeatReport { return reports },
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := hs.sendOneResult(ctx); err != nil {
 		t.Fatalf("sendOneResult: %v", err)
@@ -190,7 +191,7 @@ func TestHeartbeatService_SeatsEmptyReportsZero(t *testing.T) {
 		GetStatus:       func() RegistrationStatus { return RegistrationIdle },
 		GetSeatStates:   func() []seatstate.SeatReport { return []seatstate.SeatReport{} },
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := hs.sendOneResult(ctx); err != nil {
 		t.Fatalf("sendOneResult: %v", err)

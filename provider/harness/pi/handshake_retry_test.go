@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func requireUnixForHandshakeRetry(t *testing.T) {
@@ -306,15 +307,17 @@ func TestHandshakeTimeout_FloorRejectsUnsafe(t *testing.T) {
 func TestHandshakeRetry_BoundedByParentDeadline(t *testing.T) {
 	requireUnixForHandshakeRetry(t)
 	bin := buildRetryFakePi(t)
-	// Far beyond the parent deadline: without the ctx bound this Spawn
-	// would sit out the whole 5 s attempt timeout.
-	t.Setenv("FAKEPI_HANDSHAKE_DELAY_MS", "10000")
-	p := retryTestProvider(t, bin, 5*time.Second)
+	// The parent deadline passes while the child still starts: without the ctx
+	// bound this Spawn would sit out the whole attempt timeout.
+	t.Setenv("FAKEPI_HANDSHAKE_DELAY_MS", "600000")
+	p := retryTestProvider(t, bin, 10*testlimit.Hang)
+	ctx, expire := testlimit.Deadline(context.Background())
 	var spawns atomic.Int32
-	p.opts.afterChildStart = func() { spawns.Add(1) }
+	p.opts.afterChildStart = func() {
+		spawns.Add(1)
+		time.AfterFunc(100*time.Millisecond, expire)
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
 	start := time.Now()
 	h, err := p.Spawn(ctx, agent.Spec{Cwd: t.TempDir(), Prompt: "hi"})
 	elapsed := time.Since(start)
@@ -330,8 +333,8 @@ func TestHandshakeRetry_BoundedByParentDeadline(t *testing.T) {
 	if n := spawns.Load(); n != 1 {
 		t.Fatalf("spawn attempts = %d, want exactly 1 (no retry past the parent deadline)", n)
 	}
-	if elapsed >= 4*time.Second {
-		t.Fatalf("Spawn took %s with a 300 ms parent deadline — the gate outlived its parent", elapsed)
+	if elapsed >= testlimit.Hang {
+		t.Fatalf("Spawn took %s with a passed parent deadline — the gate outlived its parent", elapsed)
 	}
 }
 

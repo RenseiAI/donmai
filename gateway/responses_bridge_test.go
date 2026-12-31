@@ -14,6 +14,7 @@ import (
 
 	"github.com/RenseiAI/donmai/gateway"
 	"github.com/RenseiAI/donmai/gateway/costfeed"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // Documented OpenAI Chat Completions shapes, with the envelope metadata and
@@ -548,7 +549,7 @@ func TestGatewayResponsesRefusedDrainStopsOnClientCancel(t *testing.T) {
 				w.(http.Flusher).Flush()
 				tick := time.NewTicker(10 * time.Millisecond)
 				defer tick.Stop()
-				giveUp := time.After(5 * time.Second) // bounds the fixture if the reader never stops
+				giveUp := time.After(2 * testlimit.Hang) // bounds the fixture if the reader never stops
 				for sent := 0; ; sent++ {
 					if sent == 5 {
 						close(draining) // the refusal happened; the reader is draining now
@@ -571,7 +572,7 @@ func TestGatewayResponsesRefusedDrainStopsOnClientCancel(t *testing.T) {
 			g := startGateway(t, sink)
 			b := bindResponses(t, g, "drain-cancel", "key", ts.URL, tc.native)
 			baseline := settledGoroutines(0)
-			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.BaseURL+"/responses", strings.NewReader(`{"model":"fixture-model",`+userInput+`,"stream":true}`))
 			if err != nil {
@@ -588,7 +589,7 @@ func TestGatewayResponsesRefusedDrainStopsOnClientCancel(t *testing.T) {
 			}()
 			select {
 			case <-draining:
-			case <-time.After(3 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("the upstream never started streaming")
 			}
 			// Self-check: while it drains, the reader is visible to both probes,
@@ -599,10 +600,11 @@ func TestGatewayResponsesRefusedDrainStopsOnClientCancel(t *testing.T) {
 			if during := runtime.NumGoroutine(); during <= baseline {
 				t.Fatalf("goroutines during the drain = %d, want above the baseline %d", during, baseline)
 			}
+			cancel()
 			<-done
 			select {
 			case <-hungUp:
-			case <-time.After(3 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("the upstream request outlived the client")
 			}
 			if left := settledGoroutines(baseline); left > baseline {
@@ -621,7 +623,7 @@ func TestGatewayResponsesRefusedDrainStopsOnClientCancel(t *testing.T) {
 // settledGoroutines waits up to two seconds for the goroutine count to fall
 // to target (0 waits for it to stop changing) and returns the last count.
 func settledGoroutines(target int) int {
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	last := runtime.NumGoroutine()
 	for time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)

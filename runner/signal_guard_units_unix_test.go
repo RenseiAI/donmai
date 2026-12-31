@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestInstallSignalGuardCreatesRunnerOwnedDir pins the tighten-only
@@ -153,7 +154,7 @@ func TestWriteSignalGuardFileHoldsForkLock(t *testing.T) {
 		if err != nil {
 			t.Fatalf("writeSignalGuardFile: %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("writeSignalGuardFile did not complete after ForkLock was released")
 	}
 	// Nothing holds the file open for writing anymore, so it execs

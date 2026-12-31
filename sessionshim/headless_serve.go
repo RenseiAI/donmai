@@ -109,6 +109,9 @@ type HeadlessOptions struct {
 	// AfterFunc replaces time.AfterFunc for the orphan deadline; see
 	// Options.AfterFunc.
 	AfterFunc func(time.Duration, func()) OrphanTimer
+
+	// courtesyAfter is the same-package test seam on Shim of the same name.
+	courtesyAfter func(time.Duration) <-chan time.Time
 }
 
 // StartHeadless starts the headless profile: it takes ownership of an
@@ -142,6 +145,8 @@ func StartHeadless(opts HeadlessOptions) (*Shim, error) {
 		ProcessEpoch: opts.ProcessEpoch,
 		Now:          opts.Now,
 		AfterFunc:    opts.AfterFunc,
+
+		courtesyAfter: opts.courtesyAfter,
 	}
 	if opts.Logger != nil {
 		serveOpts.Logger = opts.Logger

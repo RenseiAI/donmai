@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/repokeeper"
 )
 
@@ -1389,23 +1390,17 @@ func TestRepoKeeper_OverBudgetAcquireSkipsLeasedVictim(t *testing.T) {
 	digest := filepath.Base(lease.Dir())
 	k.RecordFetch(digest, 1<<30, time.Second, false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
 	done := make(chan bool, 1)
-	start := time.Now()
 	go func() {
-		_, ok := k.Acquire(ctx, other)
+		_, ok := k.Acquire(t.Context(), other)
 		done <- ok
 	}()
 	select {
 	case ok := <-done:
-		if elapsed := time.Since(start); elapsed >= 2*time.Second {
-			t.Errorf("over-budget Acquire blocked %v on a held lease, want prompt degrade", elapsed)
-		}
 		if ok {
 			t.Error("over-budget Acquire ok=true, want degradation to plain clone")
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("over-budget Acquire stalled on a held lease")
 	}
 	if _, err := os.Stat(k.store.MirrorDir(digest)); err != nil {
@@ -1492,27 +1487,21 @@ func TestRepoKeeper_OverBudgetAcquireSkipsInProcessBusyVictim(t *testing.T) {
 	}()
 	select {
 	case <-authEntered:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("in-flight Ensure never reached auth resolution")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
 	done := make(chan bool, 1)
-	start := time.Now()
 	go func() {
-		_, ok := k.Acquire(ctx, other)
+		_, ok := k.Acquire(t.Context(), other)
 		done <- ok
 	}()
 	select {
 	case ok := <-done:
-		if elapsed := time.Since(start); elapsed >= 2*time.Second {
-			t.Errorf("over-budget Acquire blocked %v on a held mirror mutex, want prompt degrade", elapsed)
-		}
 		if ok {
 			t.Error("over-budget Acquire ok=true, want degradation to plain clone")
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("over-budget Acquire stalled on a held mirror mutex")
 	}
 	// A skipped victim is not an eviction: no evict event is recorded

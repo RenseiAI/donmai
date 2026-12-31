@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -35,7 +36,7 @@ func requireShell(t *testing.T) {
 func collectEvents(t *testing.T, h *Handle) []agent.Event {
 	t.Helper()
 	var out []agent.Event
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case ev, ok := <-h.Events():
@@ -131,7 +132,7 @@ func TestHandle_Inject_ReturnsErrUnsupported(t *testing.T) {
 	t.Parallel()
 	requireShell(t)
 
-	h, err := Spawn(context.Background(), "sh", []string{"-c", "sleep 5"}, agent.Spec{
+	h, err := Spawn(context.Background(), "sh", []string{"-c", "sleep 600"}, agent.Spec{
 		Cwd: t.TempDir(), Interactive: &agent.InteractiveSpec{},
 	}, ptyNoticeManifest())
 	if err != nil {
@@ -149,14 +150,14 @@ func TestHandle_Stop_Idempotent(t *testing.T) {
 	t.Parallel()
 	requireShell(t)
 
-	h, err := Spawn(context.Background(), "sh", []string{"-c", "sleep 30"}, agent.Spec{
+	h, err := Spawn(context.Background(), "sh", []string{"-c", "sleep 600"}, agent.Spec{
 		Cwd: t.TempDir(), Interactive: &agent.InteractiveSpec{},
 	}, ptyNoticeManifest())
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := h.Stop(ctx); err != nil {
 		t.Errorf("first Stop: %v", err)
@@ -173,7 +174,7 @@ func TestHandle_InteractiveSession_AndEmitMarker(t *testing.T) {
 	t.Parallel()
 	requireShell(t)
 
-	h, err := Spawn(context.Background(), "sh", []string{"-c", "sleep 5"}, agent.Spec{
+	h, err := Spawn(context.Background(), "sh", []string{"-c", "sleep 600"}, agent.Spec{
 		Cwd:         t.TempDir(),
 		Interactive: &agent.InteractiveSpec{Cols: 100, Rows: 40},
 	}, ptyNoticeManifest())
@@ -240,13 +241,13 @@ func TestSpawnWithCleanup_OwnsResourceAcrossEveryTerminalPath(t *testing.T) {
 
 	t.Run("explicit stop", func(t *testing.T) {
 		var calls atomic.Int32
-		h, err := SpawnWithCleanup(context.Background(), "sh", []string{"-c", "sleep 30"}, agent.Spec{
+		h, err := SpawnWithCleanup(context.Background(), "sh", []string{"-c", "sleep 600"}, agent.Spec{
 			Cwd: t.TempDir(), Interactive: &agent.InteractiveSpec{},
 		}, ptyNoticeManifest(), func() error { calls.Add(1); return nil })
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		if err := h.Stop(ctx); err != nil {
 			t.Fatal(err)
@@ -260,7 +261,7 @@ func TestSpawnWithCleanup_OwnsResourceAcrossEveryTerminalPath(t *testing.T) {
 	t.Run("context cancellation", func(t *testing.T) {
 		var calls atomic.Int32
 		ctx, cancel := context.WithCancel(context.Background())
-		h, err := SpawnWithCleanup(ctx, "sh", []string{"-c", "sleep 30"}, agent.Spec{
+		h, err := SpawnWithCleanup(ctx, "sh", []string{"-c", "sleep 600"}, agent.Spec{
 			Cwd: t.TempDir(), Interactive: &agent.InteractiveSpec{},
 		}, ptyNoticeManifest(), func() error { calls.Add(1); return nil })
 		if err != nil {
@@ -622,7 +623,7 @@ func TestHandle_HarnessPID_IsThePTYChild(t *testing.T) {
 	t.Parallel()
 	requireShell(t)
 
-	h, err := Spawn(context.Background(), "sh", []string{"-c", "sleep 5"}, agent.Spec{
+	h, err := Spawn(context.Background(), "sh", []string{"-c", "sleep 600"}, agent.Spec{
 		Cwd: t.TempDir(), Interactive: &agent.InteractiveSpec{},
 	}, ptyNoticeManifest())
 	if err != nil {

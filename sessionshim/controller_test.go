@@ -11,9 +11,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -156,7 +158,7 @@ func TestSelectedV3HeartbeatReceiptBypassesFullPublicEventBuffer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Heartbeat: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Heartbeat deadlocked behind the full public event buffer")
 	}
 	if err := <-peerDone; err != nil {
@@ -329,7 +331,7 @@ func TestEventBacklogAtBudgetStallsInsteadOfDropping(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stalled publish after draining = %v, want it to land", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("draining an event did not release the stalled publish")
 	}
 	if got := controller.backlog.queuedBytes(); got != budget {
@@ -361,50 +363,52 @@ func TestEventBacklogAtBudgetStallsInsteadOfDropping(t *testing.T) {
 // first assertion.
 func TestStalledConsumerIsNoLongerDroppedAtTheStallDeadline(t *testing.T) {
 	t.Parallel()
-	const stall = 60 * time.Millisecond
-	backlog := newTestBacklog(64, stall, nil) // dropBound = 2 * stall
-	var degraded atomic.Int64
-	backlog.report = func(state BacklogFlowState) {
-		if state.Degraded {
-			degraded.Add(1)
+	synctest.Test(t, func(t *testing.T) {
+		const stall = 60 * time.Millisecond
+		backlog := newTestBacklog(64, stall, nil) // dropBound = 2 * stall
+		var degraded atomic.Int64
+		backlog.report = func(state BacklogFlowState) {
+			if state.Degraded {
+				degraded.Add(1)
+			}
 		}
-	}
-	if err := backlog.push(ControllerEvent{Kind: EventHostFrame, Seq: 1, FrameBytes: make([]byte, 4096)}); err != nil {
-		t.Fatalf("oversized first event refused: %v", err)
-	}
-
-	start := time.Now()
-	pushed := make(chan error, 1)
-	go func() { pushed <- backlog.push(ControllerEvent{Kind: EventHostFrame, Seq: 2}) }()
-
-	// Well past the deadline the old behaviour dropped at, and short of the
-	// drop bound. The carrier must still be here.
-	select {
-	case err := <-pushed:
-		t.Fatalf("push returned %v after %s: the stall deadline is still dropping the carrier",
-			err, time.Since(start))
-	case <-time.After(3 * stall / 2):
-	}
-	if degraded.Load() == 0 {
-		t.Fatal("the stall crossed its deadline without ever being reported degraded: " +
-			"a held carrier that says nothing is indistinguishable from an idle one")
-	}
-
-	// The bound still exists: a consumer that never comes back is not held
-	// forever, because the reader is the only goroutine that can deliver a
-	// durable heartbeat receipt.
-	select {
-	case err := <-pushed:
-		if !errors.Is(err, ErrEventBacklogExceeded) {
-			t.Fatalf("push past the drop bound = %v, want ErrEventBacklogExceeded", err)
+		if err := backlog.push(ControllerEvent{Kind: EventHostFrame, Seq: 1, FrameBytes: make([]byte, 4096)}); err != nil {
+			t.Fatalf("oversized first event refused: %v", err)
 		}
-		if waited := time.Since(start); waited < 2*stall {
-			t.Fatalf("push failed closed after %s, want it held for the whole %s drop bound",
-				waited, 2*stall)
+
+		start := time.Now()
+		pushed := make(chan error, 1)
+		go func() { pushed <- backlog.push(ControllerEvent{Kind: EventHostFrame, Seq: 2}) }()
+
+		// Well past the deadline the old behaviour dropped at, and short of the
+		// drop bound. The carrier must still be here.
+		select {
+		case err := <-pushed:
+			t.Fatalf("push returned %v after %s: the stall deadline is still dropping the carrier",
+				err, time.Since(start))
+		case <-time.After(3 * stall / 2):
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("a consumer that never drained was never refused: the drop bound is unreachable")
-	}
+		if degraded.Load() == 0 {
+			t.Fatal("the stall crossed its deadline without ever being reported degraded: " +
+				"a held carrier that says nothing is indistinguishable from an idle one")
+		}
+
+		// The bound still exists: a consumer that never comes back is not held
+		// forever, because the reader is the only goroutine that can deliver a
+		// durable heartbeat receipt.
+		select {
+		case err := <-pushed:
+			if !errors.Is(err, ErrEventBacklogExceeded) {
+				t.Fatalf("push past the drop bound = %v, want ErrEventBacklogExceeded", err)
+			}
+			if waited := time.Since(start); waited < 2*stall {
+				t.Fatalf("push failed closed after %s, want it held for the whole %s drop bound",
+					waited, 2*stall)
+			}
+		case <-time.After(testlimit.Hang):
+			t.Fatal("a consumer that never drained was never refused: the drop bound is unreachable")
+		}
+	})
 }
 
 // TestStallDeadlineDegradationRecoversWhenTheConsumerReturns is the other half:
@@ -412,62 +416,64 @@ func TestStalledConsumerIsNoLongerDroppedAtTheStallDeadline(t *testing.T) {
 // status of a healthy host sees a degradation that is over.
 func TestStallDeadlineDegradationRecoversWhenTheConsumerReturns(t *testing.T) {
 	t.Parallel()
-	const stall = 60 * time.Millisecond
-	backlog := newTestBacklog(64, stall, nil)
-	states := make(chan BacklogFlowState, 8)
-	backlog.report = func(state BacklogFlowState) {
-		select {
-		case states <- state:
-		default:
+	synctest.Test(t, func(t *testing.T) {
+		const stall = 60 * time.Millisecond
+		backlog := newTestBacklog(64, stall, nil)
+		states := make(chan BacklogFlowState, 8)
+		backlog.report = func(state BacklogFlowState) {
+			select {
+			case states <- state:
+			default:
+			}
 		}
-	}
-	if err := backlog.push(ControllerEvent{Kind: EventHostFrame, Seq: 1, FrameBytes: make([]byte, 4096)}); err != nil {
-		t.Fatalf("oversized first event refused: %v", err)
-	}
-	pushed := make(chan error, 1)
-	go func() { pushed <- backlog.push(ControllerEvent{Kind: EventHostFrame, Seq: 2}) }()
+		if err := backlog.push(ControllerEvent{Kind: EventHostFrame, Seq: 1, FrameBytes: make([]byte, 4096)}); err != nil {
+			t.Fatalf("oversized first event refused: %v", err)
+		}
+		pushed := make(chan error, 1)
+		go func() { pushed <- backlog.push(ControllerEvent{Kind: EventHostFrame, Seq: 2}) }()
 
-	select {
-	case state := <-states:
-		if !state.Degraded {
-			t.Fatalf("first reported state = %+v, want a degradation", state)
-		}
-		if state.QueuedBytes <= 0 || state.Budget <= 0 {
-			t.Fatalf("degraded state = %+v, want the bytes in flight and the budget they are held against", state)
-		}
-		if state.StalledSince.IsZero() {
-			t.Fatalf("degraded state = %+v, want the instant the stall began", state)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("a stall past its deadline was never reported")
-	}
-
-	// The consumer comes back. The held push lands on the SAME carrier.
-	if _, ok := backlog.pop(); !ok {
-		t.Fatal("backlog closed while a push was held")
-	}
-	select {
-	case err := <-pushed:
-		if err != nil {
-			t.Fatalf("held push after the consumer returned = %v, want it to land", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("draining did not release the held push")
-	}
-	deadline := time.After(5 * time.Second)
-	for {
 		select {
 		case state := <-states:
 			if !state.Degraded {
-				if backlog.flowState().Degraded {
-					t.Fatal("recovery was reported while the backlog still reads degraded")
-				}
-				return
+				t.Fatalf("first reported state = %+v, want a degradation", state)
 			}
-		case <-deadline:
-			t.Fatal("the degradation was never reported as recovered")
+			if state.QueuedBytes <= 0 || state.Budget <= 0 {
+				t.Fatalf("degraded state = %+v, want the bytes in flight and the budget they are held against", state)
+			}
+			if state.StalledSince.IsZero() {
+				t.Fatalf("degraded state = %+v, want the instant the stall began", state)
+			}
+		case <-time.After(testlimit.Hang):
+			t.Fatal("a stall past its deadline was never reported")
 		}
-	}
+
+		// The consumer comes back. The held push lands on the SAME carrier.
+		if _, ok := backlog.pop(); !ok {
+			t.Fatal("backlog closed while a push was held")
+		}
+		select {
+		case err := <-pushed:
+			if err != nil {
+				t.Fatalf("held push after the consumer returned = %v, want it to land", err)
+			}
+		case <-time.After(testlimit.Hang):
+			t.Fatal("draining did not release the held push")
+		}
+		deadline := time.After(testlimit.Hang)
+		for {
+			select {
+			case state := <-states:
+				if !state.Degraded {
+					if backlog.flowState().Degraded {
+						t.Fatal("recovery was reported while the backlog still reads degraded")
+					}
+					return
+				}
+			case <-deadline:
+				t.Fatal("the degradation was never reported as recovered")
+			}
+		}
+	})
 }
 
 // TestEventBacklogDeadlineIsCumulativeNotPerPush is the pin for the hole a
@@ -484,63 +490,64 @@ func TestStallDeadlineDegradationRecoversWhenTheConsumerReturns(t *testing.T) {
 // `timer` declared in push and armed on first stall) turns this RED: the
 // dribbling consumer is never refused.
 //
-// The margins are deliberately wide, and the hand-off count is asserted. An
-// earlier version of this test used a tight 400ms deadline and could pass for
-// the WRONG reason under load — the ticker consumer starved past the deadline,
-// making it a STUCK consumer, which any implementation refuses. Requiring that
-// the consumer really did dribble is what makes the pin discriminate.
+// The time is simulated, and the hand-off count is asserted: a consumer that
+// starved past the deadline would be a STUCK consumer, which any implementation
+// refuses. Requiring that the consumer really did dribble is what makes the pin
+// discriminate.
 func TestEventBacklogDeadlineIsCumulativeNotPerPush(t *testing.T) {
 	t.Parallel()
-	const payload = 100
-	const stall = time.Second
-	const handOff = stall / 10
-	// Twenty events of headroom against ten hand-offs per deadline: the consumer
-	// takes about half a budget in a full deadline, so it never earns the reset
-	// however many individual pushes it releases.
-	budget := 20 * (eventBacklogOverheadBytes + payload)
-	backlog := newTestBacklog(budget, stall, nil)
+	synctest.Test(t, func(t *testing.T) {
+		const payload = 100
+		const stall = time.Second
+		const handOff = stall / 10
+		// Twenty events of headroom against ten hand-offs per deadline: the consumer
+		// takes about half a budget in a full deadline, so it never earns the reset
+		// however many individual pushes it releases.
+		budget := 20 * (eventBacklogOverheadBytes + payload)
+		backlog := newTestBacklog(budget, stall, nil)
 
-	var delivered atomic.Int64
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		ticker := time.NewTicker(handOff)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-ticker.C:
-				if _, ok := backlog.pop(); ok {
-					delivered.Add(1)
+		var delivered atomic.Int64
+		stop := make(chan struct{})
+		defer close(stop)
+		go func() {
+			ticker := time.NewTicker(handOff)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					if _, ok := backlog.pop(); ok {
+						delivered.Add(1)
+					}
 				}
 			}
-		}
-	}()
+		}()
 
-	deadline := time.After(20 * stall)
-	for seq := uint64(1); ; seq++ {
-		err := backlog.push(ControllerEvent{Kind: EventHostFrame, Seq: seq, FrameBytes: make([]byte, payload)})
-		if errors.Is(err, ErrEventBacklogExceeded) {
-			// It must have been refused for DRIBBLING, not for having starved
-			// into a stuck consumer that every implementation refuses.
-			if got := delivered.Load(); got < 3 {
-				t.Fatalf("refused after only %d hand-offs: the consumer starved rather than dribbled, "+
-					"so this run did not exercise the cumulative bound", got)
+		deadline := time.After(20 * stall)
+		for seq := uint64(1); ; seq++ {
+			err := backlog.push(ControllerEvent{Kind: EventHostFrame, Seq: seq, FrameBytes: make([]byte, payload)})
+			if errors.Is(err, ErrEventBacklogExceeded) {
+				// It must have been refused for DRIBBLING, not for having starved
+				// into a stuck consumer that every implementation refuses.
+				if got := delivered.Load(); got < 3 {
+					t.Fatalf("refused after only %d hand-offs: the consumer starved rather than dribbled, "+
+						"so this run did not exercise the cumulative bound", got)
+				}
+				return
 			}
-			return
+			if err != nil {
+				t.Fatalf("push %d = %v, want a stall or the cumulative refusal", seq, err)
+			}
+			select {
+			case <-deadline:
+				t.Fatalf("a consumer that never caught up was never refused after %d hand-offs: "+
+					"the stall deadline is a per-push idle timer, not a cumulative no-progress bound",
+					delivered.Load())
+			default:
+			}
 		}
-		if err != nil {
-			t.Fatalf("push %d = %v, want a stall or the cumulative refusal", seq, err)
-		}
-		select {
-		case <-deadline:
-			t.Fatalf("a consumer that never caught up was never refused after %d hand-offs: "+
-				"the stall deadline is a per-push idle timer, not a cumulative no-progress bound",
-				delivered.Load())
-		default:
-		}
-	}
+	})
 }
 
 // TestEventBacklogSaturatedConsumerKeepsItsCarrier is the pin for the other way
@@ -561,57 +568,56 @@ func TestEventBacklogDeadlineIsCumulativeNotPerPush(t *testing.T) {
 //
 // Restoring the emptiness test (`if len(b.queue) == 0 { b.stalledSince = ... }`
 // as the only reset) turns this RED at the first deadline.
-// It does not run in parallel, and its stall deadline is wider than the
-// mechanism needs. Both are about the CLOCK, not the property: the run hands
-// events over on a wall-clock cadence and asserts none was refused, so a test
-// goroutine descheduled past the deadline fails it for a reason that has
-// nothing to do with how progress is measured. The margin is what a loaded
-// -race run costs; the assertions are unchanged.
+//
+// The time is simulated: a goroutine that a busy machine stops cannot reach the
+// deadline, which would say nothing about how progress is measured.
 func TestEventBacklogSaturatedConsumerKeepsItsCarrier(t *testing.T) {
-	const payload = 100
-	const stall = 500 * time.Millisecond
-	const depth = 4
-	budget := depth * (eventBacklogOverheadBytes + payload)
-	backlog := newTestBacklog(budget, stall, nil)
-	event := func(seq uint64) ControllerEvent {
-		return ControllerEvent{Kind: EventHostFrame, Seq: seq, FrameBytes: make([]byte, payload)}
-	}
-
-	// Fill to the budget. Every push from here has to wait for a hand-off.
-	for seq := range uint64(depth) {
-		if err := backlog.push(event(seq + 1)); err != nil {
-			t.Fatalf("fill at %d: %v", seq, err)
+	synctest.Test(t, func(t *testing.T) {
+		const payload = 100
+		const stall = 500 * time.Millisecond
+		const depth = 4
+		budget := depth * (eventBacklogOverheadBytes + payload)
+		backlog := newTestBacklog(budget, stall, nil)
+		event := func(seq uint64) ControllerEvent {
+			return ControllerEvent{Kind: EventHostFrame, Seq: seq, FrameBytes: make([]byte, payload)}
 		}
-	}
 
-	// Run well past several deadlines, never letting the queue reach empty.
-	until := time.Now().Add(8 * stall)
-	seq := uint64(depth)
-	for time.Now().Before(until) {
-		seq++
-		landed := make(chan error, 1)
-		go func() { landed <- backlog.push(event(seq)) }()
-		time.Sleep(stall / 20)
-		if _, ok := backlog.pop(); !ok {
-			t.Fatal("backlog closed mid-run")
-		}
-		select {
-		case err := <-landed:
-			if err != nil {
-				t.Fatalf("a saturated consumer that drained %d events was refused: %v — "+
-					"progress is being measured as queue emptiness, which a saturating producer "+
-					"never allows however fast the consumer runs", seq-uint64(depth), err)
+		// Fill to the budget. Every push from here has to wait for a hand-off.
+		for seq := range uint64(depth) {
+			if err := backlog.push(event(seq + 1)); err != nil {
+				t.Fatalf("fill at %d: %v", seq, err)
 			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("hand-off did not release the stalled push")
 		}
-		if got := backlog.queuedBytes(); got == 0 {
-			t.Fatal("the queue reached empty: this run did not exercise a saturated backlog")
+
+		// Run well past several deadlines, never letting the queue reach empty.
+		until := time.Now().Add(8 * stall)
+		seq := uint64(depth)
+		for time.Now().Before(until) {
+			seq++
+			landed := make(chan error, 1)
+			go func() { landed <- backlog.push(event(seq)) }()
+			time.Sleep(stall / 20)
+			if _, ok := backlog.pop(); !ok {
+				t.Fatal("backlog closed mid-run")
+			}
+			select {
+			case err := <-landed:
+				if err != nil {
+					t.Fatalf("a saturated consumer that drained %d events was refused: %v — "+
+						"progress is being measured as queue emptiness, which a saturating producer "+
+						"never allows however fast the consumer runs", seq-uint64(depth), err)
+				}
+			case <-time.After(testlimit.Hang):
+				t.Fatal("hand-off did not release the stalled push")
+			}
+			if got := backlog.queuedBytes(); got == 0 {
+				t.Fatal("the queue reached empty: this run did not exercise a saturated backlog")
+			}
 		}
-	}
-	if drained := seq - uint64(depth); drained < uint64(4*depth) {
-		t.Fatalf("only %d events were handed over; the run was too short to cross a deadline", drained)
-	}
+		if drained := seq - uint64(depth); drained < uint64(4*depth) {
+			t.Fatalf("only %d events were handed over; the run was too short to cross a deadline", drained)
+		}
+	})
 }
 
 // TestEventBacklogDeadlineResetsWhenTheConsumerCatchesUp is the third case: the
@@ -620,57 +626,58 @@ func TestEventBacklogSaturatedConsumerKeepsItsCarrier(t *testing.T) {
 // behind minutes earlier.
 //
 // Deleting the reset in pop turns this RED at the second burst.
-// Not parallel, and widened, for the same reason as the saturated case above:
-// the bursts are paced against the deadline on the wall clock.
+// The time is simulated, as in the saturated case above.
 func TestEventBacklogDeadlineResetsWhenTheConsumerCatchesUp(t *testing.T) {
-	const payload = 100
-	const stall = 700 * time.Millisecond
-	budget := 2 * (eventBacklogOverheadBytes + payload)
-	backlog := newTestBacklog(budget, stall, nil)
-	event := func(seq uint64) ControllerEvent {
-		return ControllerEvent{Kind: EventHostFrame, Seq: seq, FrameBytes: make([]byte, payload)}
-	}
-
-	fillToBudgetAndStall := func(t *testing.T, first uint64) {
-		t.Helper()
-		for i := range uint64(2) {
-			if err := backlog.push(event(first + i)); err != nil {
-				t.Fatalf("fill at %d: %v", first+i, err)
-			}
+	synctest.Test(t, func(t *testing.T) {
+		const payload = 100
+		const stall = 700 * time.Millisecond
+		budget := 2 * (eventBacklogOverheadBytes + payload)
+		backlog := newTestBacklog(budget, stall, nil)
+		event := func(seq uint64) ControllerEvent {
+			return ControllerEvent{Kind: EventHostFrame, Seq: seq, FrameBytes: make([]byte, payload)}
 		}
-		landed := make(chan error, 1)
-		go func() { landed <- backlog.push(event(first + 2)) }()
-		// Let the stall establish, then catch the consumer fully up.
-		time.Sleep(stall / 2)
-		for range 2 {
+
+		fillToBudgetAndStall := func(t *testing.T, first uint64) {
+			t.Helper()
+			for i := range uint64(2) {
+				if err := backlog.push(event(first + i)); err != nil {
+					t.Fatalf("fill at %d: %v", first+i, err)
+				}
+			}
+			landed := make(chan error, 1)
+			go func() { landed <- backlog.push(event(first + 2)) }()
+			// Let the stall establish, then catch the consumer fully up.
+			time.Sleep(stall / 2)
+			for range 2 {
+				if _, ok := backlog.pop(); !ok {
+					t.Error("backlog closed mid-drain")
+					return
+				}
+			}
+			select {
+			case err := <-landed:
+				if err != nil {
+					t.Fatalf("push after the consumer caught up = %v, want it to land", err)
+				}
+			case <-time.After(testlimit.Hang):
+				t.Fatal("catching up did not release the stalled push")
+			}
+			// The pops above cleared the anchor; the released push then re-queued
+			// exactly one event, so drain it too.
 			if _, ok := backlog.pop(); !ok {
-				t.Error("backlog closed mid-drain")
-				return
+				t.Fatal("backlog closed before the queue emptied")
+			}
+			if got := backlog.queuedBytes(); got != 0 {
+				t.Fatalf("queued bytes after catching up = %d, want 0", got)
 			}
 		}
-		select {
-		case err := <-landed:
-			if err != nil {
-				t.Fatalf("push after the consumer caught up = %v, want it to land", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("catching up did not release the stalled push")
-		}
-		// The pops above cleared the anchor; the released push then re-queued
-		// exactly one event, so drain it too.
-		if _, ok := backlog.pop(); !ok {
-			t.Fatal("backlog closed before the queue emptied")
-		}
-		if got := backlog.queuedBytes(); got != 0 {
-			t.Fatalf("queued bytes after catching up = %d, want 0", got)
-		}
-	}
 
-	fillToBudgetAndStall(t, 1)
-	// Well past the original deadline. A cumulative bound that never reset would
-	// refuse the very first stall of the second burst.
-	time.Sleep(stall)
-	fillToBudgetAndStall(t, 10)
+		fillToBudgetAndStall(t, 1)
+		// Well past the original deadline. A cumulative bound that never reset would
+		// refuse the very first stall of the second burst.
+		time.Sleep(stall)
+		fillToBudgetAndStall(t, 10)
+	})
 }
 
 // TestEventBacklogStallDeadlineIsClampedToTheFloor pins the guard on the public
@@ -744,7 +751,7 @@ func TestEventBacklogAdmitsAnOversizedFrameAfterDraining(t *testing.T) {
 		if err != nil {
 			t.Fatalf("oversized push after draining = %v, want it admitted", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("oversized push was never admitted after the backlog drained")
 	}
 	event, ok := backlog.pop()
@@ -771,7 +778,7 @@ func TestEventBacklogStallAbortsWhenTheControllerCloses(t *testing.T) {
 		if !errors.Is(err, io.EOF) {
 			t.Fatalf("stalled push on close = %v, want io.EOF", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("closing the controller did not release the stalled push")
 	}
 }
@@ -910,7 +917,7 @@ func TestSelectedV3RejectsHeartbeatInterposedInsideLiveSnapshotPair(t *testing.T
 	}
 	select {
 	case <-controller.Done():
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("interposed Heartbeat did not terminate the malformed pair")
 	}
 	if !errors.Is(call.err, shimwire.ErrSnapshotMismatch) {
@@ -1151,7 +1158,7 @@ func TestFailClosedStreamDropNamesItsReason(t *testing.T) {
 	go func() { _ = writer.WriteVersion(shimwire.V3, shimwire.TypeHostFrame, secondBody) }()
 	select {
 	case <-controller.closing:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("fail-closed queue bound did not drop the connection")
 	}
 	<-controller.Done()

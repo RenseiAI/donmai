@@ -7,10 +7,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/executioncell"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 )
 
@@ -495,7 +495,7 @@ func TestRunAdmittedReconcilesAutonomousRepositoryAuthorityBeforeEarlyApply(t *t
 				t.Fatalf("PreflightHarness: %v", err)
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			result, err := h.runner.RunAdmitted(ctx, qw, admission)
 			spawnCalls, applied := provider.observation()

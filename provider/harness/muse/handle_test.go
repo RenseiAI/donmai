@@ -13,6 +13,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/agent/conformance"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestHandle_ConformsToTerminalEventContract wires the shared
@@ -22,14 +23,14 @@ import (
 func TestHandle_ConformsToTerminalEventContract(t *testing.T) {
 	p, _ := newTestProvider(t, "single-turn")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if err := conformance.CheckTerminalContract(events); err != nil {
 		t.Errorf("terminal-event contract violated: %v\nevents: %v", err, kindsOf(events))
 	}
@@ -42,7 +43,7 @@ func TestHandle_ConformsToTerminalEventContract(t *testing.T) {
 func TestHandle_SingleTurnResult(t *testing.T) {
 	p, fh := newTestProvider(t, "single-turn")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
@@ -52,7 +53,7 @@ func TestHandle_SingleTurnResult(t *testing.T) {
 		t.Fatal("SessionID is empty after Spawn")
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	res, ok := terminalResult(events)
 	if !ok {
 		t.Fatalf("no terminal ResultEvent; kinds=%v", kindsOf(events))
@@ -92,14 +93,14 @@ func TestHandle_SingleTurnResult(t *testing.T) {
 func TestHandle_MultiTurnToolCall(t *testing.T) {
 	p, _ := newTestProvider(t, "multi-turn")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "edit a file", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	var sawUse, sawResult, sawText bool
 	for _, ev := range events {
 		switch e := ev.(type) {
@@ -130,14 +131,14 @@ func TestHandle_MultiTurnToolCall(t *testing.T) {
 func TestHandle_Interrupt(t *testing.T) {
 	p, _ := newTestProvider(t, "interrupt")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "long task", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	res, ok := terminalResult(events)
 	if !ok {
 		t.Fatalf("no terminal ResultEvent; kinds=%v", kindsOf(events))
@@ -155,14 +156,14 @@ func TestHandle_Interrupt(t *testing.T) {
 func TestHandle_FailedTurn(t *testing.T) {
 	p, _ := newTestProvider(t, "failed")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	res, ok := terminalResult(events)
 	if !ok {
 		t.Fatalf("no terminal ResultEvent; kinds=%v", kindsOf(events))
@@ -185,14 +186,14 @@ func TestHandle_Resume(t *testing.T) {
 	p, fh := newTestProvider(t, "single-turn")
 	fh.sessionID = "22222222-2222-7222-8222-222222222222"
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Resume(ctx, "22222222-2222-7222-8222-222222222222", agent.Spec{Prompt: "continue", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if res, ok := terminalResult(events); !ok || !res.Success {
 		t.Errorf("resume terminal result missing or failed: %+v", res)
 	}
@@ -227,7 +228,7 @@ func TestHandle_ResumeGoneSession(t *testing.T) {
 	fh.resumeErr = &rpcError{Code: -32000, Message: "no such session"}
 	fh.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_, err := p.Resume(ctx, "33333333-3333-7333-8333-333333333333", agent.Spec{Prompt: "continue", Cwd: t.TempDir()})
 	if err == nil {
@@ -244,14 +245,14 @@ func TestHandle_ResumeGoneSession(t *testing.T) {
 func TestHandle_ViewGapRecovery(t *testing.T) {
 	p, fh := newTestProvider(t, "gap")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	var sawGap, sawRecovered bool
 	for _, ev := range events {
 		switch e := ev.(type) {
@@ -304,14 +305,14 @@ func TestHandle_ApprovalAllowThroughSpawn(t *testing.T) {
 	// allow choice) is what fails when the decision path is broken.
 	p, fh := newTestProvider(t, "approval")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "run echo", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if res, ok := terminalResult(events); !ok || !res.Success {
 		t.Errorf("terminal result missing or failed: %+v", res)
 	}
@@ -346,7 +347,7 @@ func TestHandle_ApprovalDeclineDecidesAbort(t *testing.T) {
 	fh.denyApproval = true
 	fh.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{
 		Prompt:           "run echo",
@@ -358,7 +359,7 @@ func TestHandle_ApprovalDeclineDecidesAbort(t *testing.T) {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if res, ok := terminalResult(events); !ok || !res.Success {
 		t.Errorf("terminal result missing or failed: %+v", res)
 	}
@@ -404,14 +405,14 @@ func TestHandle_ApprovalDeclineDecidesAbort(t *testing.T) {
 func TestHandle_UserInputRequestAnsweredWithReceipt(t *testing.T) {
 	p, fh := newTestProvider(t, "user-input")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if res, ok := terminalResult(events); !ok || !res.Success {
 		t.Errorf("terminal result missing or failed: %+v", res)
 	}
@@ -445,7 +446,7 @@ func TestHandle_InjectSteersRunningTurn(t *testing.T) {
 	// completes on its own races the steer against handle teardown.
 	p, fh := newTestProvider(t, "steer")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
@@ -453,7 +454,7 @@ func TestHandle_InjectSteersRunningTurn(t *testing.T) {
 	}
 
 	// Wait until the handle foregrounds the turn, then steer it.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		hh := h.(*Handle)
 		hh.turnMu.RLock()
@@ -475,7 +476,7 @@ func TestHandle_InjectSteersRunningTurn(t *testing.T) {
 		t.Fatalf("Inject: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if res, ok := terminalResult(events); !ok || !res.Success {
 		t.Errorf("terminal result missing or failed: %+v", res)
 	}
@@ -596,13 +597,13 @@ func firstTurnPayloadFromTextLine(t *testing.T, line string) firstTurnDiagnostic
 
 func TestHandle_StepUsage(t *testing.T) {
 	p, _ := newTestProvider(t, "step-usage")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	var total agent.CostData
 	calls, aggregates := 0, 0
 	for _, ev := range events {
@@ -659,13 +660,13 @@ func TestHandle_FirstTurnFailureEmitsShapeAndSuccessControlEmitsDebug(t *testing
 		logs, restore := captureAtDebug(t)
 		defer restore()
 		p, _ := newTestProvider(t, "failed")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true})
 		if err != nil {
 			t.Fatalf("Spawn: %v", err)
 		}
-		events := drainEvents(t, h.Events(), 10*time.Second)
+		events := drainEvents(t, h.Events(), testlimit.Hang)
 		res, ok := terminalResult(events)
 		if !ok || res.Success {
 			t.Fatalf("terminal result missing or unexpectedly successful: %+v", res)
@@ -725,13 +726,13 @@ func TestHandle_FirstTurnFailureEmitsShapeAndSuccessControlEmitsDebug(t *testing
 		logs, restore := captureAtDebug(t)
 		defer restore()
 		p, _ := newTestProvider(t, "single-turn")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true})
 		if err != nil {
 			t.Fatalf("Spawn: %v", err)
 		}
-		events := drainEvents(t, h.Events(), 10*time.Second)
+		events := drainEvents(t, h.Events(), testlimit.Hang)
 		res, ok := terminalResult(events)
 		if !ok || !res.Success {
 			t.Fatalf("terminal result missing or failed: %+v", res)
@@ -822,13 +823,13 @@ func TestHandle_FirstTurnDiagnosticExcludesSecretsAndStaysBounded(t *testing.T) 
 		fh.mu.Lock()
 		fh.failedMessage = hostErrSentinel
 		fh.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		h, err := p.Spawn(ctx, specWithSecrets(promptSentinel))
 		if err != nil {
 			t.Fatalf("Spawn: %v", err)
 		}
-		events := drainEvents(t, h.Events(), 10*time.Second)
+		events := drainEvents(t, h.Events(), testlimit.Hang)
 		if res, ok := terminalResult(events); !ok || res.Success {
 			t.Fatalf("terminal result missing or successful: %+v", res)
 		}
@@ -850,14 +851,14 @@ func TestHandle_FirstTurnDiagnosticExcludesSecretsAndStaysBounded(t *testing.T) 
 		logs, restore := captureAtDebug(t)
 		defer restore()
 		p, _ := newTestProvider(t, "single-turn")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		huge := strings.Repeat("x", 20000)
 		h, err := p.Spawn(ctx, agent.Spec{Prompt: huge, Cwd: t.TempDir(), Autonomous: true})
 		if err != nil {
 			t.Fatalf("Spawn: %v", err)
 		}
-		events := drainEvents(t, h.Events(), 10*time.Second)
+		events := drainEvents(t, h.Events(), testlimit.Hang)
 		if res, ok := terminalResult(events); !ok || !res.Success {
 			t.Fatalf("terminal result missing or failed: %+v", res)
 		}
@@ -905,13 +906,13 @@ func TestHandle_ResumeFirstTurnDiagnostic(t *testing.T) {
 
 	p, fh := newTestProvider(t, "failed")
 	fh.sessionID = "22222222-2222-7222-8222-222222222222"
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Resume(ctx, "22222222-2222-7222-8222-222222222222", agent.Spec{Prompt: "continue", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	res, ok := terminalResult(events)
 	if !ok || res.Success {
 		t.Fatalf("resume terminal result missing or successful: %+v", res)
@@ -1095,13 +1096,13 @@ func TestHandle_MalformedModelNeverEntersDiagnostic(t *testing.T) {
 			logs, restore := captureAtDebug(t)
 			defer restore()
 			p, _ := newTestProvider(t, "single-turn")
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Model: model, Cwd: t.TempDir(), Autonomous: true})
 			if err != nil {
 				t.Fatalf("Spawn with malformed model %q: %v", model, err)
 			}
-			events := drainEvents(t, h.Events(), 10*time.Second)
+			events := drainEvents(t, h.Events(), testlimit.Hang)
 			if res, ok := terminalResult(events); !ok || !res.Success {
 				t.Fatalf("terminal result missing or failed: %+v", res)
 			}
@@ -1128,13 +1129,13 @@ func TestHandle_MalformedModelNeverEntersDiagnostic(t *testing.T) {
 		logs, restore := captureAtDebug(t)
 		defer restore()
 		p, _ := newTestProvider(t, "single-turn")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Model: DefaultModel, Cwd: t.TempDir(), Autonomous: true})
 		if err != nil {
 			t.Fatalf("Spawn: %v", err)
 		}
-		events := drainEvents(t, h.Events(), 10*time.Second)
+		events := drainEvents(t, h.Events(), testlimit.Hang)
 		if res, ok := terminalResult(events); !ok || !res.Success {
 			t.Fatalf("terminal result missing or failed: %+v", res)
 		}
@@ -1160,13 +1161,13 @@ func TestHandle_MalformedModelNeverEntersDiagnostic(t *testing.T) {
 				logs, restore := captureAtDebug(t)
 				defer restore()
 				p, _ := newTestProvider(t, "single-turn")
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 				defer cancel()
 				h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Model: tc.model, Cwd: t.TempDir(), Autonomous: true})
 				if err != nil {
 					t.Fatalf("Spawn with overlong model: %v", err)
 				}
-				events := drainEvents(t, h.Events(), 10*time.Second)
+				events := drainEvents(t, h.Events(), testlimit.Hang)
 				if res, ok := terminalResult(events); !ok || !res.Success {
 					t.Fatalf("terminal result missing or failed: %+v", res)
 				}
@@ -1198,13 +1199,13 @@ func TestHandle_MalformedModelNeverEntersDiagnostic(t *testing.T) {
 		defer restore()
 		boundary := strings.Repeat("c", 128)
 		p, _ := newTestProvider(t, "single-turn")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Model: boundary, Cwd: t.TempDir(), Autonomous: true})
 		if err != nil {
 			t.Fatalf("Spawn: %v", err)
 		}
-		events := drainEvents(t, h.Events(), 10*time.Second)
+		events := drainEvents(t, h.Events(), testlimit.Hang)
 		if res, ok := terminalResult(events); !ok || !res.Success {
 			t.Fatalf("terminal result missing or failed: %+v", res)
 		}
@@ -1236,7 +1237,7 @@ func TestHandle_ResumeSyncFailureEmitsDiagnostic(t *testing.T) {
 	fh.mu.Lock()
 	fh.resumeErr = &rpcError{Code: -32000, Message: "SENTINEL-RESUME-SYNC-9f8a7b6c5d4e"}
 	fh.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_, err := p.Resume(ctx, "22222222-2222-7222-8222-222222222222", agent.Spec{Prompt: "continue", Cwd: t.TempDir(), Autonomous: true})
 	if err == nil {
@@ -1335,13 +1336,13 @@ func TestHandle_QueuedFirstTurnSurvivesStaleCompletionViaResume(t *testing.T) {
 	defer slog.SetDefault(prev)
 	p, fh := newTestProvider(t, "stale-queued-failure")
 	fh.sessionID = "22222222-2222-7222-8222-222222222222"
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Resume(ctx, "22222222-2222-7222-8222-222222222222", agent.Spec{Prompt: "continue", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	res, ok := terminalResult(events)
 	if !ok {
 		t.Fatalf("no terminal ResultEvent; kinds=%v", kindsOf(events))
@@ -1445,13 +1446,13 @@ func TestHandle_FirstTurnDiagnosticBoundsCounts(t *testing.T) {
 			servers[i].Name = fmt.Sprintf("srv-%05d", i)
 		}
 		p, _ := newTestProvider(t, "single-turn")
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true, MCPServers: servers})
 		if err != nil {
 			t.Fatalf("Spawn: %v", err)
 		}
-		events := drainEvents(t, h.Events(), 15*time.Second)
+		events := drainEvents(t, h.Events(), testlimit.Hang)
 		if res, ok := terminalResult(events); !ok || !res.Success {
 			t.Fatalf("terminal result missing or failed: %+v", res)
 		}
@@ -1477,13 +1478,13 @@ func TestHandle_FirstTurnDiagnosticCancelledAndQuota(t *testing.T) {
 		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 		defer slog.SetDefault(prev)
 		p, _ := newTestProvider(t, "interrupt")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true})
 		if err != nil {
 			t.Fatalf("Spawn: %v", err)
 		}
-		events := drainEvents(t, h.Events(), 10*time.Second)
+		events := drainEvents(t, h.Events(), testlimit.Hang)
 		if res, ok := terminalResult(events); !ok || res.Success {
 			t.Fatalf("interrupt terminal missing or successful: %+v", res)
 		}
@@ -1561,13 +1562,13 @@ func TestHandle_FirstTurnDiagnosticEmitsOnce(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	defer slog.SetDefault(prev)
 	p, _ := newTestProvider(t, "single-turn")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if res, ok := terminalResult(events); !ok || !res.Success {
 		t.Fatalf("terminal result missing or failed: %+v", res)
 	}
@@ -1610,14 +1611,14 @@ func TestHandle_ObserveReviewingThroughSpawn(t *testing.T) {
 			fh.reviewProtected = tc.prot
 			fh.mu.Unlock()
 
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true})
 			if err != nil {
 				t.Fatalf("Spawn: %v", err)
 			}
 
-			events := drainEvents(t, h.Events(), 10*time.Second)
+			events := drainEvents(t, h.Events(), testlimit.Hang)
 			var reviewing []agent.SystemEvent
 			for _, ev := range events {
 				sys, ok := ev.(agent.SystemEvent)
@@ -1668,14 +1669,14 @@ func TestHandle_ObserveReviewingThroughSpawn(t *testing.T) {
 func TestHandle_ObserveBranchChangedThroughSpawn(t *testing.T) {
 	p, _ := newTestProvider(t, "observe")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	var changed []agent.SystemEvent
 	for _, ev := range events {
 		sys, ok := ev.(agent.SystemEvent)
@@ -1716,14 +1717,14 @@ func TestHandle_ObserveBranchNullThroughSpawn(t *testing.T) {
 	fh.branchNull = true
 	fh.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	saw := false
 	for _, ev := range events {
 		if sys, ok := ev.(agent.SystemEvent); ok && sys.Subtype == "branch_changed" {
@@ -1745,14 +1746,14 @@ func TestHandle_ObserveBranchNullThroughSpawn(t *testing.T) {
 func TestHandle_ObserveMakesNoApprovalDecision(t *testing.T) {
 	p, fh := newTestProvider(t, "observe")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if res, ok := terminalResult(events); !ok || !res.Success {
 		t.Errorf("terminal result missing or failed: %+v", res)
 	}
@@ -1790,14 +1791,14 @@ func TestHandle_ObserveMakesNoApprovalDecision(t *testing.T) {
 func TestHandle_RequestedReviewingDecidesOnce(t *testing.T) {
 	p, fh := newTestProvider(t, "approval-requested-reviewing")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "run echo", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if res, ok := terminalResult(events); !ok || !res.Success {
 		t.Errorf("terminal result missing or failed: %+v", res)
 	}

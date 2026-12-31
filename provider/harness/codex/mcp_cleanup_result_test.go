@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // A successful turn whose final MCP config release fails must still deliver
@@ -281,7 +282,7 @@ func TestHandle_ContainedCleanupResultSurvivesWriterStopClientClose(t *testing.T
 			p.config.stopWriter = func() error {
 				go client.Stop(errors.New("codex app-server exited"))
 				<-client.Done()
-				deadline := time.Now().Add(5 * time.Second)
+				deadline := time.Now().Add(testlimit.Hang)
 				for time.Now().Before(deadline) {
 					p.handlesMu.Lock()
 					n := len(p.handles)
@@ -308,7 +309,7 @@ func TestHandle_ContainedCleanupResultSurvivesWriterStopClientClose(t *testing.T
 			h.handleNotification(notification{Method: "turn/completed", Params: json.RawMessage(`{"turn":{"id":"t","status":"completed"}}`)})
 			select {
 			case <-closed:
-			case <-time.After(10 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("client close callback never finished")
 			}
 			// The forwarder's own exit path.
@@ -426,7 +427,7 @@ func TestProvider_FinalReleaseHungServerSendsOnce(t *testing.T) {
 	if sends != 1 {
 		t.Fatalf("hung-server clear sends = %d, want exactly 1 (no fresh window per retry)", sends)
 	}
-	if elapsed > 5*time.Second {
+	if elapsed > testlimit.Hang {
 		t.Fatalf("hung-server release took %v, want within one shared budget (well under per-attempt windows stacked)", elapsed)
 	}
 	if _, err := p.acquireMCPConfig(context.Background(), map[string]any{}, t.TempDir()); err == nil {
@@ -524,7 +525,7 @@ func TestHandle_SuccessfulResultSurvivesCleanupFailureOverFakeServer(t *testing.
 				if strings.Contains(warning.Message, "was stopped") || !strings.Contains(warning.Message, "unconfirmed") {
 					t.Fatalf("uncontained warning must report shutdown unconfirmed, got %q", warning.Message)
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 				_, err := p.client.Request(ctx, "config/read", map[string]any{"includeLayers": true}, 5*time.Second)
 				cancel()
 				if err != nil {
@@ -709,7 +710,7 @@ func TestHandle_FullBufferDeliversTerminalKeepsHead(t *testing.T) {
 		h.handleNotification(notification{Method: "turn/completed", Params: json.RawMessage(`{"turn":{"id":"t","status":"completed"}}`)})
 	}()
 	var events []agent.Event
-	timeout := time.After(10 * time.Second)
+	timeout := time.After(testlimit.Hang)
 collect:
 	for {
 		select {

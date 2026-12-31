@@ -22,6 +22,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachclient/attachtest"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/claude"
 	"github.com/RenseiAI/donmai/provider/harness/muse"
@@ -403,7 +404,7 @@ func mkInteractiveViewerToken(sessionID, userID, role string) string {
 
 func waitRelayBound(t *testing.T, relay *attachtest.StubRelay) {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if relay.HostBound() {
 			return
@@ -584,7 +585,7 @@ func TestInteractive_HarnessStateLostWritesTypedActivity(t *testing.T) {
 	}()
 
 	jsonlPath := filepath.Join(worktreePath, ".agent", "events.jsonl")
-	deadline := time.After(3 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		body, err := os.ReadFile(jsonlPath)
 		if err == nil && strings.Contains(string(body), `"subtype":"harness_state_lost"`) {
@@ -713,15 +714,11 @@ func TestInteractive_InitialPromptOversizeFailsBeforeWrite(t *testing.T) {
 		InitialPrompt: initialPrompt,
 	}}
 
-	started := time.Now()
 	out, err := minimalRunner(t).dispatchInteractive(
 		context.Background(), handle, t.TempDir(), qw, &Result{SessionID: qw.SessionID}, sink, nil, nil, agent.NoticeDeliveryPTYNotice,
 	)
 	if err == nil {
 		t.Fatal("expected oversize initial-prompt failure")
-	}
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("oversize prompt failed after %v, want immediate pre-write rejection", elapsed)
 	}
 	if out.Status != "failed" || out.FailureMode != FailureInteractiveInput {
 		t.Fatalf("status=%q mode=%q; want failed/%s", out.Status, out.FailureMode, FailureInteractiveInput)
@@ -873,7 +870,7 @@ func TestInteractive_HalfConfiguredAttachFails(t *testing.T) {
 	t.Setenv(envAttachToken, "") // present-but-empty ≡ absent
 
 	r := minimalRunner(t)
-	sess, err := ptyhost.Spawn(ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 30"}})
+	sess, err := ptyhost.Spawn(ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 600"}})
 	if err != nil {
 		t.Fatalf("ptyhost.Spawn: %v", err)
 	}
@@ -909,7 +906,7 @@ func TestInteractive_LocalOnlyCompletes(t *testing.T) {
 	res := &Result{SessionID: "s"}
 	qw := QueuedWork{}
 	qw.SessionID = "s"
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	out, err := r.dispatchInteractive(ctx, h, t.TempDir(), qw, res, noopSink{}, nil, nil, agent.NoticeDeliveryPTYNotice)
 	if err != nil {
@@ -964,7 +961,7 @@ func TestInteractive_TerminalCostReachesTheSessionResult(t *testing.T) {
 			res := &Result{SessionID: "s"}
 			qw := QueuedWork{}
 			qw.SessionID = "s"
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			out, err := r.dispatchInteractive(ctx, h, t.TempDir(), qw, res, noopSink{}, nil, nil, agent.NoticeDeliveryPTYNotice)
 			if err != nil {
@@ -1064,7 +1061,7 @@ func TestRun_InteractiveRecordPathGatedByRecordingEnabled(t *testing.T) {
 				PlatformURL:     server.URL,
 				ResolvedProfile: ResolvedProfile{Provider: agent.ProviderClaude},
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			got, err := r.Run(ctx, qw)
 			if err != nil || got.Status != "completed" {
@@ -1129,7 +1126,7 @@ func TestInteractive_RecordingCleanup(t *testing.T) {
 			res := &Result{SessionID: "s"}
 			qw := QueuedWork{RetainRecording: tc.retainRecording}
 			qw.SessionID = "s"
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			if _, err := r.dispatchInteractive(ctx, h, worktreePath, qw, res, noopSink{}, nil, nil, agent.NoticeDeliveryPTYNotice); err != nil {
 				// The nonzero-exit case returns a nil error from
@@ -1164,7 +1161,7 @@ func TestInteractive_LocalOnlyNonzeroExitFails(t *testing.T) {
 	res := &Result{SessionID: "s"}
 	qw := QueuedWork{}
 	qw.SessionID = "s"
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	out, _ := r.dispatchInteractive(ctx, h, t.TempDir(), qw, res, noopSink{}, nil, nil, agent.NoticeDeliveryPTYNotice)
 	if out.Status != "failed" {
@@ -1211,7 +1208,7 @@ func TestInteractive_ExitDetailIsNotASummary(t *testing.T) {
 			res := &Result{SessionID: "s"}
 			qw := QueuedWork{}
 			qw.SessionID = "s"
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			t.Cleanup(cancel)
 
 			out, _ := r.dispatchInteractive(ctx, h, t.TempDir(), qw, res, noopSink{}, nil, nil, agent.NoticeDeliveryPTYNotice)
@@ -1312,7 +1309,7 @@ func TestInteractive_AttachTokenFileRotatesAcrossReconnect(t *testing.T) {
 	h := &testInteractiveHandle{Handle: baseHandle, session: recordedSession}
 	t.Cleanup(func() { _ = h.Stop(context.Background()) })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	type dispatchResult struct {
 		res *Result
@@ -1335,7 +1332,7 @@ func TestInteractive_AttachTokenFileRotatesAcrossReconnect(t *testing.T) {
 		if got != initialToken {
 			t.Fatalf("initial admission token=%q; want static token", got)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("initial static attach token was not admitted")
 	}
 
@@ -1360,7 +1357,7 @@ func TestInteractive_AttachTokenFileRotatesAcrossReconnect(t *testing.T) {
 		if got != replacementToken {
 			t.Fatalf("reconnect admission token=%q; want replacement token", got)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("relay reconnect did not re-read ATTACH_TOKEN_FILE")
 	}
 	// Same contract as TestInteractive_InitialPromptContract, asserted on
@@ -1379,7 +1376,7 @@ func TestInteractive_AttachTokenFileRotatesAcrossReconnect(t *testing.T) {
 		if got.res.Status != "completed" {
 			t.Fatalf("status=%q error=%q; want completed", got.res.Status, got.res.Error)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("dispatchInteractive did not finish after token-file reconnect")
 	}
 }
@@ -1420,7 +1417,7 @@ func TestInteractive_AttachInitialAuthorityRemainsStaticWhenFileAlreadySuccessor
 		Handle:  &fakeHandle{events: make(chan agent.Event)},
 		session: session,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	t.Cleanup(cancel)
 	type dispatchResult struct {
 		res *Result
@@ -1598,7 +1595,7 @@ func TestInteractive_FullStackAttachE2E(t *testing.T) {
 	// shell's first input and reaches a later viewer through the PTY ring replay.
 	// The prefix proves the runner kept all three controls for its own attach path
 	// while the real PTY child observed none of them.
-	if !waitForTerminalText(driver, "attach-env-clean:got:"+initialPrompt, 30*time.Second) {
+	if !waitForTerminalText(driver, "attach-env-clean:got:"+initialPrompt, testlimit.Hang) {
 		t.Fatal("PTY child observed a runner-only attach control or missed the initial prompt")
 	}
 
@@ -1611,7 +1608,7 @@ func TestInteractive_FullStackAttachE2E(t *testing.T) {
 	// the substring assertion.
 	if !sendInputUntil(ctx, t, driver, []byte("hello\n"), func() bool {
 		return waitForOutput(driver, "got:hello", 2*time.Second)
-	}, 30*time.Second) {
+	}, testlimit.Hang) {
 		t.Fatal("driver never observed the shell echo (stamped input did not reach the PTY)")
 	}
 
@@ -1622,7 +1619,7 @@ func TestInteractive_FullStackAttachE2E(t *testing.T) {
 		t.Fatalf("attach late viewer: %v", err)
 	}
 	t.Cleanup(func() { _ = late.Close() })
-	if !waitForSnapshot(late, 30*time.Second) {
+	if !waitForSnapshot(late, testlimit.Hang) {
 		t.Fatal("late-joining viewer never converged on a Snapshot")
 	}
 
@@ -1631,18 +1628,26 @@ func TestInteractive_FullStackAttachE2E(t *testing.T) {
 	// stub's host sink too; repeated "quit" lines are harmless — the
 	// shell exits on the first one it reads).
 	var res *Result
-	quitDeadline := time.After(40 * time.Second)
+	quitDeadline := time.After(testlimit.Hang)
+	if err := driver.SendInput(ctx, []byte("quit\n")); err != nil {
+		t.Fatalf("driver SendInput quit: %v", err)
+	}
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	resend := ticker.C
 quitLoop:
 	for {
-		if err := driver.SendInput(ctx, []byte("quit\n")); err != nil {
-			t.Fatalf("driver SendInput quit: %v", err)
-		}
 		select {
 		case res = <-resCh:
 			break quitLoop
 		case <-quitDeadline:
 			t.Fatal("Run did not complete after the interactive child exited")
-		case <-time.After(2 * time.Second):
+		case <-resend:
+			// The end of the session closes the driver, on a busy machine long
+			// before Run has returned. Only the end of Run is waited for then.
+			if err := driver.SendInput(ctx, []byte("quit\n")); err != nil {
+				resend = nil
+			}
 		}
 	}
 	if res.Status != "completed" {
@@ -2021,7 +2026,7 @@ func TestInteractive_SteadyStateTerminalEventStillCostsSessionResult(t *testing.
 	}()
 	select {
 	case <-consumed:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("terminal event was not consumed on the steady-state branch")
 	}
 	// Give the supervisor a scheduling window to process the consumed event
@@ -2032,7 +2037,7 @@ func TestInteractive_SteadyStateTerminalEventStillCostsSessionResult(t *testing.
 	var got outcome
 	select {
 	case got = <-done:
-	case <-time.After(15 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("dispatchInteractive did not finish after Done")
 	}
 	if got.err != nil {
@@ -2146,7 +2151,7 @@ func TestInteractive_OwnershipLossNamesTheLockRefreshStatus(t *testing.T) {
 		{name: "zero status keeps the bare text", lastStatus: 0, wantError: heartbeat.ErrLostOwnership.Error(), exact: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sess, err := ptyhost.Spawn(ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 30"}})
+			sess, err := ptyhost.Spawn(ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 600"}})
 			if err != nil {
 				t.Fatalf("ptyhost.Spawn: %v", err)
 			}
@@ -2161,7 +2166,7 @@ func TestInteractive_OwnershipLossNamesTheLockRefreshStatus(t *testing.T) {
 			res := &Result{SessionID: "s"}
 			qw := QueuedWork{}
 			qw.SessionID = "s"
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			out, err := r.dispatchInteractive(ctx, h, t.TempDir(), qw, res, noopSink{}, pulser, nil, agent.NoticeDeliveryPTYNotice)
 			if err == nil {

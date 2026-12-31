@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func sampleLlmSpan(n int) agent.LlmCallSpan {
@@ -85,7 +86,7 @@ func TestPoster_FlushesAtBatchThreshold(t *testing.T) {
 		if len(got) != 2 {
 			t.Fatalf("batch spans = %d, want 2", len(got))
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("batch threshold did not flush")
 	}
 	_ = p.Stop()
@@ -127,7 +128,7 @@ func TestPoster_TimerAndStopFlush(t *testing.T) {
 			}
 			select {
 			case <-posted:
-			case <-time.After(2 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("partial batch did not flush")
 			}
 			_ = p.Stop()
@@ -166,7 +167,7 @@ func TestPoster_BackpressureDropsWithoutBlocking(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("worker did not enter blocked request")
 	}
 	if !p.Send(sampleLlmSpan(2)) {
@@ -305,7 +306,7 @@ func TestPoster_CancelledRunContextStillDrainsOnStop(t *testing.T) {
 	_ = p.Stop()
 	select {
 	case <-posted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Stop did not drain after caller context cancellation")
 	}
 }
@@ -403,7 +404,7 @@ func TestPosterHangingTransportCancelled(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("hanging post returned %v; want context.Canceled", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("hanging post did not return within 5s of cancellation")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("hanging post did not return after cancellation")
 	}
 }

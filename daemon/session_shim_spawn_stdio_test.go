@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -76,7 +77,7 @@ func TestShimChildStdoutStderrLandInThePerSessionLogFile(t *testing.T) {
 
 	logPath := shimChildLogPath(registryDir, identity)
 	var got string
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		content, readErr := os.ReadFile(logPath)
 		if readErr == nil {

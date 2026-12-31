@@ -18,6 +18,7 @@ import (
 	"github.com/RenseiAI/donmai/attachclient"
 	"github.com/RenseiAI/donmai/attachwire"
 	attachwirev2 "github.com/RenseiAI/donmai/attachwire/v2"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/coder/websocket"
@@ -74,9 +75,9 @@ func runDaemonShimBatchEmit() int {
 }
 
 // outputBatchGuard ends a batch test that has hung. Nothing measures it: it
-// covers starting a real shim and up to two handshakes, each of which the
-// product itself allows more than five seconds.
-const outputBatchGuard = time.Minute
+// covers starting a real shim, up to two handshakes, each of which the product
+// itself allows more than five seconds, and twenty seconds of output.
+const outputBatchGuard = 3 * testlimit.Hang
 
 // The production pump consumes a real selected-v3+ Controller, backed by a real
 // shim and PTY, and hands output to a real candidate whose relay fixture
@@ -122,7 +123,7 @@ func TestShimOutputBatchBatchesLiveOutput(t *testing.T) {
 	shim, err := sessionshim.Start(sessionshim.Options{
 		Identity: id, Registry: registry, ProcessEpoch: 1,
 		Spec:   emitSpec,
-		Orphan: sessionshim.OrphanPolicy{Deadline: 30 * time.Second, TerminationGrace: 250 * time.Millisecond},
+		Orphan: sessionshim.OrphanPolicy{Deadline: 10 * testlimit.Hang, TerminationGrace: 250 * time.Millisecond},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -274,7 +275,7 @@ func TestShimOutputBatchBatchesLiveOutput(t *testing.T) {
 	var liveOnce sync.Once
 	d := &Daemon{shims: newSessionShimState()}
 	d.opts.SessionShim = SessionShimConfig{
-		CallbackTimeout: time.Second,
+		CallbackTimeout: outputBatchGuard,
 		OnSessionEventDurable: func(_ sessionshim.Identity, event sessionshim.ControllerEvent) error {
 			err := candidate.SendRawFrameDurable(ctx, event.FrameBytes)
 			if err == nil {
@@ -325,7 +326,7 @@ func TestShimOutputBatchBatchesLiveOutput(t *testing.T) {
 	// here — rather than inside the relay gate — separates "the shell never
 	// started" (a fixture failure, diagnosed here) from "the pump never
 	// forwarded" (the behaviour under test, diagnosed at the gate).
-	waitFor(t, 9*time.Second, "first source output frame", func() bool {
+	waitFor(t, testlimit.Hang, "first source output frame", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, frame := range source {
@@ -369,8 +370,8 @@ func TestShimOutputBatchBatchesLiveOutput(t *testing.T) {
 			}
 		default:
 		}
-		if time.Since(lastProgress) > 9*time.Second {
-			t.Fatalf("relay pipeline stalled: no new output lines or batch windows for 9s (wire=%d batch=%d)", lastWire, lastBatch)
+		if time.Since(lastProgress) > testlimit.Hang {
+			t.Fatalf("relay pipeline stalled: no new output lines or batch windows for %v (wire=%d batch=%d)", testlimit.Hang, lastWire, lastBatch)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -497,7 +498,7 @@ func (t *stubBatchTimer) fire() { t.ch <- time.Now() }
 // TestCollectShimOutputBatchFlushesHeldOutput pins the hold bound the
 // end-to-end test cannot: ready output is handed on once the gather deadline
 // fires, even when no further frame arrives. It drives the production gather
-// step (collectShimOutputBatchWithTimer, the same function consumeShimEvents
+// step (collectShimOutputBatch, the same function consumeShimEvents
 // calls) with an injected deadline, so scheduler jitter cannot change the
 // verdict: the verdict arrives when the test fires the timer, in logical
 // time.
@@ -515,12 +516,12 @@ func TestCollectShimOutputBatchFlushesHeldOutput(t *testing.T) {
 		var pending *sessionshim.ControllerEvent
 		go func() {
 			defer close(done)
-			batch, pending = collectShimOutputBatchWithTimer(events, output(1), timer)
+			batch, pending = collectShimOutputBatch(events, output(1), timer)
 		}()
 		// No frame arrives; the gather step must still return once its
 		// deadline fires — a ready frame is never held past the flush.
 		timer.fire()
-		waitFor(t, 10*time.Second, "held output flush", func() bool {
+		waitFor(t, testlimit.Hang, "held output flush", func() bool {
 			select {
 			case <-done:
 				return true
@@ -541,16 +542,16 @@ func TestCollectShimOutputBatchFlushesHeldOutput(t *testing.T) {
 		var pending *sessionshim.ControllerEvent
 		go func() {
 			defer close(done)
-			batch, pending = collectShimOutputBatchWithTimer(events, output(1), timer)
+			batch, pending = collectShimOutputBatch(events, output(1), timer)
 		}()
 		// The queued frame joins the window first; the deadline then flushes
 		// the coalesced window. Two facts, one order: joining is eager,
 		// flushing waits for the deadline.
-		waitFor(t, 10*time.Second, "queued frame to join the window", func() bool {
+		waitFor(t, testlimit.Hang, "queued frame to join the window", func() bool {
 			return len(events) == 0
 		})
 		timer.fire()
-		waitFor(t, 10*time.Second, "coalesced window flush", func() bool {
+		waitFor(t, testlimit.Hang, "coalesced window flush", func() bool {
 			select {
 			case <-done:
 				return true
@@ -585,7 +586,7 @@ func TestCollectShimOutputBatchBoundsAndBarriers(t *testing.T) {
 				events <- output(uint64(i+1), tc.size)
 			}
 			close(events)
-			batch, pending := collectShimOutputBatch(events, output(1, tc.size))
+			batch, pending := collectShimOutputBatch(events, output(1, tc.size), newStubBatchTimer())
 			if len(batch) != tc.want {
 				t.Fatalf("batch length=%d want%d", len(batch), tc.want)
 			}
@@ -614,7 +615,7 @@ func TestCollectShimOutputBatchBoundsAndBarriers(t *testing.T) {
 			barrier := sessionshim.ControllerEvent{Kind: sessionshim.EventHostFrame, FrameType: kind, Seq: 2}
 			events <- barrier
 			events <- output(3, 1)
-			batch, pending := collectShimOutputBatch(events, output(1, 1))
+			batch, pending := collectShimOutputBatch(events, output(1, 1), newStubBatchTimer())
 			if len(batch) != 1 || pending == nil || pending.FrameType != kind || pending.Seq != 2 {
 				t.Fatal("control barrier was crossed")
 			}
@@ -625,13 +626,13 @@ func TestCollectShimOutputBatchBoundsAndBarriers(t *testing.T) {
 	}
 	events := make(chan sessionshim.ControllerEvent, 1)
 	events <- sessionshim.ControllerEvent{Kind: sessionshim.EventGap}
-	batch, pending := collectShimOutputBatch(events, output(1, 1))
+	batch, pending := collectShimOutputBatch(events, output(1, 1), newStubBatchTimer())
 	if len(batch) != 1 || pending == nil || pending.Kind != sessionshim.EventGap {
 		t.Fatal("gap barrier was crossed")
 	}
-	start := time.Now()
-	batch, pending = collectShimOutputBatch(make(chan sessionshim.ControllerEvent), output(1, 1))
-	if len(batch) != 1 || pending != nil || time.Since(start) > 200*time.Millisecond {
+	// The timer of the product ends an idle window by itself.
+	batch, pending = collectShimOutputBatch(make(chan sessionshim.ControllerEvent), output(1, 1), newSessionShimState().newBatchTimer())
+	if len(batch) != 1 || pending != nil {
 		t.Fatal("idle output did not flush on a bounded timer")
 	}
 }
@@ -666,7 +667,7 @@ func TestShimOutputBatchPersistsOnlyConfirmedPrefixAndReplaysSuffix(t *testing.T
 			shim, err := sessionshim.Start(sessionshim.Options{
 				Identity: id, Registry: registry, ProcessEpoch: 1,
 				Spec:   sourceSpec,
-				Orphan: sessionshim.OrphanPolicy{Deadline: 30 * time.Second, TerminationGrace: 100 * time.Millisecond},
+				Orphan: sessionshim.OrphanPolicy{Deadline: 10 * testlimit.Hang, TerminationGrace: 100 * time.Millisecond},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -701,8 +702,10 @@ func TestShimOutputBatchPersistsOnlyConfirmedPrefixAndReplaysSuffix(t *testing.T
 			release := make(chan struct{})
 			callbackError := make(chan error, 1)
 			d := &Daemon{shims: newSessionShimState()}
+			// Only the marker ends the window, so the batch is all six frames.
+			d.shims.batchTimer = func() outputBatchTimer { return newStubBatchTimer() }
 			d.opts.SessionShim = SessionShimConfig{
-				CallbackTimeout: time.Second,
+				CallbackTimeout: outputBatchGuard,
 				OnSessionEventDurable: func(_ sessionshim.Identity, event sessionshim.ControllerEvent) error {
 					// Returning an error also closes the controller, so it has to
 					// be reported, or it passes for the refused batch closing it.

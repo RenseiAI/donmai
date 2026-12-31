@@ -19,6 +19,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/localqueue"
 	"github.com/RenseiAI/donmai/internal/localruntimeauth"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/result"
 )
 
@@ -48,7 +49,7 @@ func (f *localHTTPFixture) restart(t *testing.T) {
 	// not start again, so each try gets a new one.
 	var next *Daemon
 	var server *Server
-	for retryUntil := time.Now().Add(time.Second); ; time.Sleep(20 * time.Millisecond) {
+	for retryUntil := time.Now().Add(testlimit.Hang); ; time.Sleep(20 * time.Millisecond) {
 		next = New(options)
 		server = NewServer(next)
 		_, err = server.StartBeforeDaemon()

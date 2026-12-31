@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -25,7 +26,7 @@ func emitAndPersistV3Ack(t *testing.T, fixture *inProcessV4Fixture, value string
 	if err := fixture.controller.WriteInput([]byte(value + "\r")); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case event := <-fixture.controller.Events():
@@ -63,7 +64,7 @@ func TestSelectedV3ColdAdoptionDefaultsToShimPersistedAckPlusOne(t *testing.T) {
 	fixture.result.Close()
 	select {
 	case <-fixture.controller.Done():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("first controller did not close")
 	}
 	var coldPreparation AdoptionPreparation
@@ -94,7 +95,7 @@ func TestSelectedV3ColdAdoptionDefaultsToShimPersistedAckPlusOne(t *testing.T) {
 		if event.Kind != EventHostFrame || event.Seq <= acked {
 			t.Fatalf("cold replacement first event = %+v, want seq > %d", event, acked)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("cold replacement did not receive post-ack event")
 	}
 }
@@ -105,7 +106,7 @@ func TestSelectedV3ExternalCursorCannotRegressShimPersistedAck(t *testing.T) {
 	fixture.result.Close()
 	select {
 	case <-fixture.controller.Done():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("first controller did not close")
 	}
 	result, err := Adopt(context.Background(), AdoptOptions{
@@ -201,13 +202,13 @@ func TestSelectedV2HeartbeatRemainsWriteOnlyForReleasedBehavior(t *testing.T) {
 	shim, err := Start(Options{
 		Identity: Identity{OrgID: "org-v2-heartbeat", SessionID: "session-v2-heartbeat"},
 		Registry: registry, ProcessEpoch: 1, ProtocolMin: shimwire.V1, ProtocolMax: shimwire.V2,
-		Spec: ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 30"}}, Orphan: DefaultOrphanPolicy(),
+		Spec: ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 600"}}, Orphan: DefaultOrphanPolicy(),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 		_ = shim.Close()
@@ -217,8 +218,9 @@ func TestSelectedV2HeartbeatRemainsWriteOnlyForReleasedBehavior(t *testing.T) {
 		t.Fatalf("selected-v2 adoption = %+v, %v", result, err)
 	}
 	t.Cleanup(result.Close)
-	started := time.Now()
-	if err := result.Adopted[0].Heartbeat(0); err != nil || time.Since(started) > time.Second {
+	// A selected-v2 shim never answers a heartbeat, so one that waits for a
+	// receipt ends with an error.
+	if err := result.Adopted[0].Heartbeat(0); err != nil {
 		t.Fatalf("selected-v2 Heartbeat changed nonblocking behavior: %v", err)
 	}
 }
@@ -233,13 +235,13 @@ func TestSelectedV2IgnoresCorruptDurableAckSidecar(t *testing.T) {
 	shim, err := Start(Options{
 		Identity: id, Registry: registry, ProcessEpoch: 1,
 		ProtocolMin: shimwire.V1, ProtocolMax: shimwire.V2,
-		Spec: ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 30"}}, Orphan: DefaultOrphanPolicy(),
+		Spec: ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 600"}}, Orphan: DefaultOrphanPolicy(),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 		_ = shim.Close()
@@ -319,7 +321,7 @@ func TestSelectedV3RefusesNonExactAckModesAndAheadGeneration(t *testing.T) {
 			fixture.result.Close()
 			select {
 			case <-fixture.controller.Done():
-			case <-time.After(5 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("first controller did not close")
 			}
 			tc.mutate(fixture, record, path)
@@ -356,7 +358,7 @@ func TestSelectedV3ProofResumeFreezesHelloTailUntilMandatorySnapshot(t *testing.
 	fixture.result.Close()
 	select {
 	case <-fixture.controller.Done():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("first controller did not close")
 	}
 
@@ -394,7 +396,7 @@ func TestSelectedV3ProofResumeFreezesHelloTailUntilMandatorySnapshot(t *testing.
 		t.Fatalf("marker crossed Hello output barrier before mandatory Snapshot: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	result, err := controller.EmitSnapshot(ctx)
 	if err != nil || !result.InStream || len(result.Bytes) != 0 || result.AtSeq != uint64(helloTail) {
@@ -405,7 +407,7 @@ func TestSelectedV3ProofResumeFreezesHelloTailUntilMandatorySnapshot(t *testing.
 	}
 
 	var seen []ControllerEvent
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for len(seen) < 2 {
 		select {
 		case event := <-controller.Events():
@@ -458,7 +460,7 @@ func TestSelectedV3CommittedAckReleasesBarrierWhenReplyWriteIsLost(t *testing.T)
 		if err != nil {
 			t.Fatalf("durably committed ACK did not release local barrier: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("durably committed ACK left local barrier closed after reply loss")
 	}
 }
@@ -477,7 +479,7 @@ func startProofBarrierHeartbeatFixture(t *testing.T, carrierEpoch string) (*inPr
 	fixture.result.Close()
 	select {
 	case <-fixture.controller.Done():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("first controller did not close")
 	}
 	replacement, err := Adopt(context.Background(), AdoptOptions{
@@ -516,7 +518,7 @@ func TestSelectedV3EqualHeartbeatDoesNotReleaseProofBarrier(t *testing.T) {
 		t.Fatalf("equal/no-op Heartbeat released proof barrier: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if _, err := controller.EmitSnapshot(ctx); err != nil {
 		t.Fatalf("mandatory Snapshot after equal ACK: %v", err)
@@ -540,7 +542,7 @@ func TestSelectedV3FreshAheadHeartbeatFailsCandidateClosed(t *testing.T) {
 	}
 	select {
 	case <-controller.Done():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("ahead Heartbeat did not fail candidate closed")
 	}
 	select {
@@ -548,7 +550,7 @@ func TestSelectedV3FreshAheadHeartbeatFailsCandidateClosed(t *testing.T) {
 		if ok {
 			t.Fatalf("ahead Heartbeat leaked candidate event: %+v", event)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("failed candidate event stream did not close")
 	}
 	if err := <-markerDone; err != nil {
@@ -585,7 +587,7 @@ func TestSelectedV3AckPersistenceFailureDoesNotReleaseToCandidate(t *testing.T) 
 	restored = true
 	select {
 	case <-controller.Done():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("persistence failure did not close candidate")
 	}
 	select {
@@ -593,7 +595,7 @@ func TestSelectedV3AckPersistenceFailureDoesNotReleaseToCandidate(t *testing.T) 
 		if ok {
 			t.Fatalf("persistence failure leaked candidate event: %+v", event)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("failed candidate event stream did not close")
 	}
 	if err := <-markerDone; err != nil {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
@@ -33,7 +34,7 @@ func TestExactSessionShimContinuationRef(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = sh.Terminate(ctx)
 		_ = sh.Close()
@@ -75,7 +76,7 @@ func TestExactSessionShimContinuationRef(t *testing.T) {
 	if !d.SupportsAdoptedSessionShimContinuationFor(ref) {
 		t.Fatal("exact v5 source not advertised")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	checkpoint, err := d.InspectAdoptedSessionShimContinuationFor(ctx, ref, attachwire.ContinuationSchema)
 	if err != nil {

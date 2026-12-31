@@ -14,6 +14,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestName(t *testing.T) {
@@ -135,7 +136,7 @@ func TestSpawn_Interactive_RunsUnderPTY(t *testing.T) {
 		t.Errorf("Stop: %v", err)
 	}
 
-	deadline := time.After(10 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-h.Events():
@@ -198,7 +199,7 @@ func TestSpawn_Interactive_DeliversAdaptedPTYSeedExactly(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = h.Stop(context.Background()) })
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	var got []byte
 	for time.Now().Before(deadline) {
 		got, err = os.ReadFile(capture)

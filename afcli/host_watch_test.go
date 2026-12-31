@@ -13,10 +13,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/internal/views/hostwatch"
 )
 
@@ -220,8 +220,7 @@ func TestNewHostWatchClient_CarriesControlToken(t *testing.T) {
 // it before this test inspects output.
 func TestHostWatchPlainPipeRunsWithoutTTY(t *testing.T) {
 	if os.Getenv("DONMAI_TEST_HOST_WATCH_PIPE_CHILD") == "1" {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		defer cancel()
+		ctx := testlimit.DeadlineOnceWritten(os.Stdout, "fixture-model", "9.9.9-fixture")
 		// Embedder seam: when the handle child flag is set, supply the
 		// display handle through the command context exactly as an
 		// embedder would via its PreRunE.
@@ -464,7 +463,7 @@ func TestHostWatchLifecycleWiringProduction(t *testing.T) {
 	var _ hostwatch.HostActions = client
 	var _ hostWatchSource = client
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	opts := newHostWatchOptions(ctx, client, "", "all projects", true, false)
 	if opts.Actions == nil {

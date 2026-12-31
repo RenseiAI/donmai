@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -291,7 +292,7 @@ func TestPostHostBatchNetworkErrorFatal(t *testing.T) {
 	tokH := &tokenHolder{cur: "t", src: func(context.Context) (string, error) { return "t", nil }}
 	h := &host{cfg: HostConfig{}, log: discardLogger()}
 	// A closed server address → Do errors → exhausts retries → postFatal.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_, outcome, err := h.postHostBatch(ctx, "http://127.0.0.1:1/nope", tokH,
 		attachwire.HostFrameBatch{BatchID: "b1", FirstSeq: 1, LastSeq: 1})

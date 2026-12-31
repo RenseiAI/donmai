@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -43,7 +44,7 @@ func TestFailedShimLaunchKeepsTheChildLogAndStopsTheGuard(t *testing.T) {
 			EnableOwnership: true,
 			OrgID:           "test-org",
 			RegistryDir:     registryDir,
-			LaunchTimeout:   750 * time.Millisecond,
+			LaunchTimeout:   testlimit.Hang,
 		},
 	})
 	d.shimScope = hermeticShimScope()
@@ -52,9 +53,9 @@ func TestFailedShimLaunchKeepsTheChildLogAndStopsTheGuard(t *testing.T) {
 		EnabledProjectIDs:     []string{"p1"},
 		MaxConcurrentSessions: 2,
 		// A worker that writes some output and exits immediately without
-		// ever publishing a shim discovery record — awaitShimRecord times
-		// out and launchSessionShim returns an error without ever calling
-		// trackLaunchedShim. This is the shape the live stack fails in.
+		// ever publishing a shim discovery record — awaitShimRecord sees
+		// the dead process and launchSessionShim returns an error without ever
+		// calling trackLaunchedShim. This is the shape the live stack fails in.
 		WorkerCommand:     []string{"/bin/sh", "-c", "echo " + childOutput + "; exit 0"},
 		WorktreeParentDir: dir,
 	})
@@ -189,7 +190,7 @@ func TestStartupAdoptionStartsTheLogGuardForEachReAdoptedShim(t *testing.T) {
 			OrgID:          f.orgID,
 			RegistryDir:    f.registry,
 			Orphan: sessionshim.OrphanPolicy{
-				Deadline:          2 * time.Second,
+				Deadline:          10 * testlimit.Hang,
 				TerminationGrace:  500 * time.Millisecond,
 				PropagationMargin: 0,
 			},
@@ -213,7 +214,7 @@ func TestStartupAdoptionStartsTheLogGuardForEachReAdoptedShim(t *testing.T) {
 	}
 	_ = appendFD.Close()
 
-	waitFor(t, 5*time.Second, "the re-adopted session's log guard to redact the injected secret", func() bool {
+	waitFor(t, testlimit.Hang, "the re-adopted session's log guard to redact the injected secret", func() bool {
 		content, readErr := os.ReadFile(logPath)
 		if readErr != nil {
 			return false

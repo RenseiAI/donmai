@@ -42,6 +42,10 @@ var transcriptEvidencePerAttemptCapBytes int64 = 256 * 1024
 // production budget.
 var transcriptEvidenceIOTimeout = 800 * time.Millisecond
 
+// transcriptEvidenceAfter times transcriptEvidenceIOTimeout. A variable so
+// tests let the deadline pass for the operation they block, and for no other.
+var transcriptEvidenceAfter = time.After
+
 // transcriptEvidenceLstat validates the declared path without following a
 // final symlink. A variable so tests can prove the fail-closed branches.
 var transcriptEvidenceLstat = os.Lstat
@@ -242,7 +246,7 @@ func transcriptEvidenceCallWithTimeout(fn func() error) error {
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(transcriptEvidenceIOTimeout):
+	case <-transcriptEvidenceAfter(transcriptEvidenceIOTimeout):
 		return fmt.Errorf("transcript evidence I/O timed out")
 	}
 }
@@ -267,7 +271,7 @@ func transcriptEvidenceValueWithTimeout[T any](fn func() (T, error)) (T, error) 
 	select {
 	case r := <-done:
 		return r.v, r.err
-	case <-time.After(transcriptEvidenceIOTimeout):
+	case <-transcriptEvidenceAfter(transcriptEvidenceIOTimeout):
 		var zero T
 		return zero, fmt.Errorf("transcript evidence I/O timed out")
 	}

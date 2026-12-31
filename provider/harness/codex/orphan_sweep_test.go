@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -93,7 +94,7 @@ func spawnSweepFixtureProcess(t *testing.T) *exec.Cmd {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix-only fixture (uses /bin/sleep); the sweep's own process-identity gate is unix-only too")
 	}
-	cmd := exec.Command("sleep", "30")
+	cmd := exec.Command("sleep", "600")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start fixture process: %v", err)
 	}
@@ -437,7 +438,7 @@ func TestSweepOrphans_TerminatesAndReclaimsWhenIdentityAndBinaryMatch(t *testing
 
 	report := SweepOrphans(context.Background(), SweepOptions{
 		Root: root, MinAge: time.Hour, BinaryHint: "sleep",
-		TerminationGrace: 200 * time.Millisecond, // keep the suite fast; production default is 5s.
+		TerminationGrace: testlimit.Hang,
 	})
 	if report.Terminated != 1 || report.Reclaimed != 1 {
 		t.Fatalf("report = %+v, want Terminated=1 Reclaimed=1", report)
@@ -955,7 +956,7 @@ func TestSweepOrphans_ManifestLessIdleHomeLosesOnlyReconstructibleEntries(t *tes
 func TestSweepOrphans_BoundsTotalWallClockNotJustEntryCount(t *testing.T) {
 	const (
 		entries = 8
-		grace   = 500 * time.Millisecond
+		grace   = testlimit.Hang / 4
 	)
 	bin := buildSweepFixtureBinary(t, "codex")
 	root := t.TempDir()
@@ -964,7 +965,7 @@ func TestSweepOrphans_BoundsTotalWallClockNotJustEntryCount(t *testing.T) {
 		if err := os.Mkdir(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		child := startSweepFixtureBinary(t, bin, "60")
+		child := startSweepFixtureBinary(t, bin, "600")
 		persistDonmaiOwnerManifest(dir, donmaiOwnerManifest{
 			OwnerPID:      fakeDeadPID(t),
 			ChildIdentity: mustProcessIdentity(t, child.Process.Pid),
@@ -980,9 +981,9 @@ func TestSweepOrphans_BoundsTotalWallClockNotJustEntryCount(t *testing.T) {
 	})
 	elapsed := time.Since(start)
 
-	// Unbounded shape: entries * 2 * grace = 8s. Bounded shape: one entry's
+	// Unbounded shape: entries * 2 * grace = 4 min. Bounded shape: one entry's
 	// grace window at most, then the budget check stops the sweep.
-	if elapsed > 3*time.Second {
+	if elapsed > testlimit.Hang {
 		t.Fatalf("sweep took %s for %d entries at a %s grace (report %+v) — total wall clock is bounded only by entry count, not by time",
 			elapsed, entries, grace, report)
 	}
@@ -995,9 +996,8 @@ func TestSweepOrphans_BoundsTotalWallClockNotJustEntryCount(t *testing.T) {
 // ctx entirely still passes it. The bound has to hold INSIDE a single
 // entry too.
 //
-// One entry, a production-sized 5s grace, and a 300ms budget: a sweep that
-// only checks its budget between entries blocks for the full 2 x grace = 10s
-// before it ever looks. The fixture is the same genuine un-reaped child as
+// One entry, a grace of an hour, and a 300ms budget: a sweep that only checks
+// its budget between entries blocks for the full 2 x grace before it ever looks. The fixture is the same genuine un-reaped child as
 // above — signalled, then a zombie the identity check keeps calling alive —
 // so awaitDeath really cannot confirm death and really does run out its
 // window.
@@ -1008,7 +1008,7 @@ func TestSweepOrphans_TerminationWaitHonoursTheWallClockBudget(t *testing.T) {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	child := startSweepFixtureBinary(t, bin, "60")
+	child := startSweepFixtureBinary(t, bin, "600")
 	persistDonmaiOwnerManifest(dir, donmaiOwnerManifest{
 		OwnerPID:      fakeDeadPID(t),
 		ChildIdentity: mustProcessIdentity(t, child.Process.Pid),
@@ -1019,11 +1019,11 @@ func TestSweepOrphans_TerminationWaitHonoursTheWallClockBudget(t *testing.T) {
 	start := time.Now()
 	report := SweepOrphans(context.Background(), SweepOptions{
 		Root: root, MinAge: time.Hour, UnverifiedMinAge: time.Hour,
-		BinaryHint: "codex", TerminationGrace: 5 * time.Second, MaxDuration: 300 * time.Millisecond,
+		BinaryHint: "codex", TerminationGrace: time.Hour, MaxDuration: 300 * time.Millisecond,
 	})
 	elapsed := time.Since(start)
 
-	if elapsed > 2*time.Second {
+	if elapsed > testlimit.Hang {
 		t.Fatalf("a single entry blocked the sweep for %s against a 300ms budget (report %+v) — the termination wait does not observe ctx",
 			elapsed, report)
 	}

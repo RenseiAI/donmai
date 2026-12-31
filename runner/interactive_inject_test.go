@@ -15,6 +15,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/result"
@@ -68,7 +69,7 @@ func (c *noticeRetryClock) waitArmed(t *testing.T) {
 	t.Helper()
 	select {
 	case <-c.resets:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("retry timer was never re-armed — the supervisor did not hold the notice")
 	}
 }
@@ -78,7 +79,7 @@ func (c *noticeRetryClock) fire(t *testing.T) {
 	t.Helper()
 	select {
 	case c.ch <- time.Now():
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("supervisor never consumed the retry tick")
 	}
 }
@@ -142,7 +143,7 @@ func (p *fakeInteractivePulser) deadLettered() []deadLetterRecord {
 // the reason, or fails.
 func (p *fakeInteractivePulser) waitDeadLettered(t *testing.T, deliveryID string) string {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		for _, got := range p.deadLettered() {
 			if got.deliveryID == deliveryID {
@@ -166,7 +167,7 @@ func (p *fakeInteractivePulser) acked() []string {
 // waitAcked polls until deliveryID has been acked, or fails.
 func (p *fakeInteractivePulser) waitAcked(t *testing.T, deliveryID string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		for _, got := range p.acked() {
 			if got == deliveryID {
@@ -310,7 +311,7 @@ func (d *interactiveDispatch) finish(t *testing.T) {
 		close(d.session.done)
 		select {
 		case <-d.done:
-		case <-time.After(10 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Error("dispatchInteractive did not return after the session ended")
 		}
 	})
@@ -320,7 +321,7 @@ func (d *interactiveDispatch) finish(t *testing.T) {
 // timeout, or immediately if it overshoots) and returns them.
 func (d *interactiveDispatch) waitWrites(t *testing.T, n int) [][]byte {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		writes := d.session.recordedWrites()
 		switch {
@@ -414,7 +415,7 @@ func spawnRawKeys(t *testing.T) (*ptyhost.Session, agent.InteractiveSubscription
 		t.Fatalf("ptyhost.Spawn(raw key reader): %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = sess.Stop(ctx)
 	})
@@ -423,7 +424,7 @@ func spawnRawKeys(t *testing.T) (*ptyhost.Session, agent.InteractiveSubscription
 		t.Fatalf("Subscribe: %v", err)
 	}
 	t.Cleanup(func() { _ = sub.Close() })
-	if !waitForTerminalOutput(sub, rawKeysReady, 30*time.Second) {
+	if !waitForTerminalOutput(sub, rawKeysReady, testlimit.Hang) {
 		t.Fatal("the raw-mode key reader never signalled readiness")
 	}
 	return sess, sub
@@ -481,7 +482,7 @@ func TestInteractiveNotice_SubmitByteDistinguishesReturnFromCtrlJ(t *testing.T) 
 			if !written {
 				t.Fatal("the raw-mode reader refused the notice at an idle prompt")
 			}
-			if !waitForTerminalOutput(sub, tc.wantMarker, 30*time.Second) {
+			if !waitForTerminalOutput(sub, tc.wantMarker, testlimit.Hang) {
 				t.Fatalf("the raw-mode reader never reported %q", tc.wantMarker)
 			}
 			if tc.wantSubmit {
@@ -755,7 +756,7 @@ func TestInteractive_SurfaceThatCannotNotifyIsDeadLetteredNotHeld(t *testing.T) 
 	close(sess.done)
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("dispatchInteractive did not return")
 	}
 }
@@ -993,7 +994,7 @@ func runInteractiveInjectViaRunLoop(t *testing.T, supportsInjection bool, channe
 		if waitForTerminalOutput(sub, "got:"+ping, 3*time.Second) {
 			t.Fatalf("the inject was typed into a session whose harness declares %q", channel)
 		}
-		waitFor(t, 30*time.Second, "the dead letter never reached the platform", func() bool {
+		waitFor(t, testlimit.Hang, "the dead letter never reached the platform", func() bool {
 			_, dead := platform.injectReports()
 			return len(dead) > 0
 		})
@@ -1184,7 +1185,7 @@ func (c *fakeNoticeChannel) retractCount() int {
 // waitOffers blocks until the channel has taken exactly n offers.
 func (c *fakeNoticeChannel) waitOffers(t *testing.T, n int) []fakeOffer {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		got := c.offered()
 		switch {

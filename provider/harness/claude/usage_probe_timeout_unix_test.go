@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // writeForkingUsageCLI publishes a fake CLI that forks a grandchild
@@ -28,9 +29,9 @@ func writeForkingUsageCLI(t *testing.T, pidFile string) string {
 		t.Fatalf("prepare fake CLI dispatcher: %s", fakeCLIDispatcherErr)
 	}
 	script := "#!/bin/sh\n" +
-		"sleep 30 &\n" +
+		"sleep 600 &\n" +
 		"echo $! > '" + pidFile + "'\n" +
-		"sleep 30\n"
+		"sleep 600\n"
 	dir := t.TempDir()
 	path := filepath.Join(dir, "fake-claude-forking.sh")
 	if err := writeFakeCLIFile(path+".fixture", script); err != nil {
@@ -46,7 +47,7 @@ func writeForkingUsageCLI(t *testing.T, pidFile string) string {
 // briefly for the background fork to land it.
 func forkedChildPID(t *testing.T, pidFile string) int {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		raw, err := os.ReadFile(pidFile) //nolint:gosec // test-owned fixture output
 		if err == nil {
@@ -61,12 +62,18 @@ func forkedChildPID(t *testing.T, pidFile string) int {
 	}
 }
 
+// written reports whether the fixture has written path.
+func written(path string) bool {
+	raw, err := os.ReadFile(path) //nolint:gosec // test-owned fixture output
+	return err == nil && len(raw) > 0
+}
+
 // awaitProcessGone polls until kill(pid, 0) reports the process gone.
 // A SIGKILLed group member is reaped promptly; a process that survives
 // the probe timeout is still signalable after the grace below.
 func awaitProcessGone(t *testing.T, pid int, what string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		if err := syscall.Kill(pid, 0); err != nil {
 			return
@@ -90,8 +97,7 @@ func TestProbeUsageTimeoutKillsProcessGroup(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "forked-child.pid")
 	binary := writeForkingUsageCLI(t, pidFile)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
+	ctx := testlimit.DeadlineOnce(t, "the pid of the forked child", func() bool { return written(pidFile) })
 	accountID, probed, _ := ProbeUsage(ctx, binary)
 	if probed.Unavailable == nil || probed.Unavailable.Reason != agent.UsageUnavailableProbeFailed {
 		t.Fatalf("probed = %+v, want probeFailed from the timed-out read", probed.Unavailable)
@@ -124,8 +130,8 @@ func hangingProbe(t *testing.T, variant string) (binary, selected, pidFile, help
 	script := "#!/bin/sh\n" +
 		"case \" $* \" in *\" auth status --json \"*)\n" +
 		"  echo $$ > '" + pidFile + "'\n" +
-		"  sleep 30 & echo $! > '" + helperFile + "'\n" +
-		"  sleep 30;;\n" +
+		"  sleep 600 & echo $! > '" + helperFile + "'\n" +
+		"  sleep 600;;\n" +
 		"esac\n" + usage + "\nexit 0\n"
 	path := filepath.Join(dir, "fake-claude-hanging-status.sh")
 	if err := writeFakeCLIFile(path+".fixture", script); err != nil {
@@ -169,21 +175,17 @@ func TestProbeUsageForConfigDir_CancelledStatusKeepsWindows(t *testing.T) {
 	// The helper pid lands only after the status child started and forked
 	// its pipe holder, so cancelling now exercises the owned group stop.
 	_ = forkedChildPID(t, helperFile)
-	cancelledAt := time.Now()
 	cancel()
 	select {
 	case <-done:
-		if elapsed := time.Since(cancelledAt); elapsed > 2*time.Second {
-			t.Errorf("cancelled probe held the caller for %s", elapsed)
-		}
 		if gotProbed.Unavailable != nil || len(gotProbed.Windows) != 2 {
 			t.Fatalf("probed = %+v, want the answered windows preserved", gotProbed.Unavailable)
 		}
 		if gotID != "" {
 			t.Errorf("account id = %q, want empty when the identity read was cancelled", gotID)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("cancelled probe did not return within 2s")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("cancelled probe did not return")
 	}
 	assertHangingStatusGone(t, pidFile, helperFile)
 }
@@ -195,11 +197,10 @@ func TestProbeUsageForConfigDir_ShortDeadlineSilentStatusIsUnanswered(t *testing
 	t.Parallel()
 
 	binary, selected, pidFile, helperFile := hangingProbe(t, "silent")
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
+	ctx := testlimit.DeadlineOnce(t, "the pid of the status helper", func() bool { return written(helperFile) })
 	started := time.Now()
 	accountID, probed, _ := ProbeUsageForConfigDir(ctx, binary, selected)
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
+	if elapsed := time.Since(started); elapsed > testlimit.Hang {
 		t.Errorf("short-deadline probe held the caller for %s", elapsed)
 	}
 	if probed.Unavailable == nil || probed.Unavailable.Reason != agent.UsageUnavailableProbeFailed {

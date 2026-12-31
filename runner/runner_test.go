@@ -19,6 +19,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runtime/worktree"
@@ -123,7 +124,7 @@ func TestRun_HappyPath_StubProvider(t *testing.T) {
 	h := newRunnerHarness(t)
 	qw := h.queuedWork("REN-HAPPY-1")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	res, err := h.runner.Run(ctx, qw)
@@ -178,7 +179,7 @@ func TestRun_RepositoryFreeUsesEmptyWorkarea(t *testing.T) {
 	qw.Ref = "main"
 	qw.Branch = "existing-branch-metadata"
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -234,7 +235,7 @@ func TestRun_RepositoryFreeDisablesVCRecovery(t *testing.T) {
 		"stub.injectUnsupported": true,
 		"stub.progressTicks":     0,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -277,7 +278,7 @@ func TestRun_UnknownProvider_FailsFast(t *testing.T) {
 	qw := h.queuedWork("REN-PROV-1")
 	qw.ResolvedProfile.Provider = agent.ProviderName("nonexistent")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	res, err := h.runner.Run(ctx, qw)
@@ -296,7 +297,7 @@ func TestRun_ValidationFailure(t *testing.T) {
 	qw := h.queuedWork("REN-VAL-1")
 	qw.PlatformURL = ""
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	res, err := h.runner.Run(ctx, qw)
@@ -373,7 +374,7 @@ func TestRun_PostsToPlatform(t *testing.T) {
 	}
 	qw.Repository = bareRepo
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := r.Run(ctx, qw)
 	if err != nil {
@@ -529,7 +530,7 @@ func TestRun_CancellationStillPostsTerminalResult(t *testing.T) {
 	select {
 	case <-started:
 		cancel()
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		cancel()
 		t.Fatal("Run did not reach lock refresh before cancellation")
 	}
@@ -540,7 +541,7 @@ func TestRun_CancellationStillPostsTerminalResult(t *testing.T) {
 	}
 	select {
 	case got = <-resultCh:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Run did not return after cancellation")
 	}
 	if !errors.Is(got.err, context.Canceled) {
@@ -686,7 +687,7 @@ func TestRun_ExplicitBaseCarriesProvisionTimeSHA(t *testing.T) {
 	qw.Repository = bareRepo
 	qw.BaseRef = "main"
 	qw.Branch = "work/session"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := r.Run(ctx, qw)
 	if err != nil {
@@ -777,7 +778,7 @@ func TestRun_OmitsBaseSHAWithoutExplicitBase(t *testing.T) {
 			} else {
 				qw.Repository = bareRepo
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			res, err := r.Run(ctx, qw)
 			if err != nil {

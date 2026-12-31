@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func internalAcquireSpec(root string, index int) AcquireSpec {
@@ -400,7 +402,7 @@ func TestIndependentReleaseCallbacksDoNotHoldStoreLocks(t *testing.T) {
 	}()
 	select {
 	case <-allEntered:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("independent provider callbacks did not enter concurrently")
 	}
 	close(release)
@@ -455,7 +457,7 @@ func TestReaperAndReplayerLoopsCancelUnderClockContention(t *testing.T) {
 
 	select {
 	case <-bothScanned:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("background loops did not reach the contended logical clock")
 	}
 	cancel()
@@ -584,7 +586,7 @@ func holdLogicalClockLock(t *testing.T, store *LeaseStore) func() {
 	case <-locked:
 	case err := <-done:
 		t.Fatalf("hold logical clock lock: %v", err)
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out acquiring logical clock lock")
 	}
 
@@ -598,7 +600,7 @@ func holdLogicalClockLock(t *testing.T, store *LeaseStore) func() {
 				if err != nil {
 					t.Errorf("release logical clock lock: %v", err)
 				}
-			case <-time.After(time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Error("timed out releasing logical clock lock")
 			}
 		})
@@ -609,7 +611,7 @@ func waitForLoopExit(t *testing.T, name string, done <-chan struct{}) {
 	t.Helper()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("%s did not stop promptly", name)
 	}
 }

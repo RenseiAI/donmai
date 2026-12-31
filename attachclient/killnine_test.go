@@ -12,6 +12,7 @@ import (
 
 	"github.com/RenseiAI/donmai/attachclient/attachtest"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // launchRelay re-execs the test binary as the stub relay subprocess bound to
@@ -43,7 +44,7 @@ func launchRelay(t *testing.T, addr string) (boundAddr string, kill func()) {
 	}()
 	select {
 	case boundAddr = <-ready:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		_ = cmd.Process.Kill()
 		t.Fatal("relay subprocess did not signal readiness")
 	}
@@ -95,14 +96,10 @@ func TestKillNineReconnectAndConverge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("attach viewer 1: %v", err)
 	}
-	pre := collect(v1, 30, 3*time.Second)
+	hasSnapshot := func(frames []attachwire.Frame) bool { return sawType(frames, attachwire.TypeSnapshot) }
+	pre := collect(v1, hasSnapshot)
 	_ = v1.Close()
-	var preMax uint64
-	for _, f := range pre {
-		if f.Seq > preMax {
-			preMax = f.Seq
-		}
-	}
+	preMax := maxSeq(pre)
 	if preMax == 0 {
 		t.Fatal("viewer 1 observed no seq-bearing frames before the kill")
 	}
@@ -112,38 +109,29 @@ func TestKillNineReconnectAndConverge(t *testing.T) {
 	_, kill2 := launchRelay(t, addr)
 	defer kill2()
 
-	// Give the client time to reconnect (backoff ≤ 100ms) to the restarted relay.
-	time.Sleep(900 * time.Millisecond)
-
-	// Viewer #2 attaches to the restarted relay; then post-kill frames stream.
+	// Viewer #2 attaches to the restarted relay. Its Snapshot comes from the client,
+	// which has reconnected then; after it, post-kill frames stream.
 	v2tok := mkViewerToken(testSessionID, "user-2", "vjti-2", "viewer")
 	v2, err := attachtest.AttachViewer(ctx, wsURL, v2tok, attachwire.RoleViewer, nil)
 	if err != nil {
 		t.Fatalf("attach viewer 2: %v", err)
 	}
 	defer func() { _ = v2.Close() }()
+	frames := collect(v2, hasSnapshot)
+	if !hasSnapshot(frames) {
+		t.Fatal("viewer 2 never received a Snapshot (snapshot+tail convergence after ring loss)")
+	}
 	for i := 0; i < 5; i++ {
 		sess.PushOutput([]byte("post"))
 	}
-
-	frames := collect(v2, 60, 4*time.Second)
+	_, head, err := sess.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames = append(frames, collect(v2, func(frames []attachwire.Frame) bool { return maxSeq(frames) >= uint64(head) })...)
 	assertSeqMonotonic(t, frames)
-
-	var sawSnapshot bool
-	var maxSeq uint64
-	for _, f := range frames {
-		if f.Type == attachwire.TypeSnapshot {
-			sawSnapshot = true
-		}
-		if f.Seq > maxSeq {
-			maxSeq = f.Seq
-		}
-	}
-	if !sawSnapshot {
-		t.Error("viewer 2 never received a Snapshot (snapshot+tail convergence after ring loss)")
-	}
-	if maxSeq <= preMax {
-		t.Errorf("no forward progress after reconnect: viewer 2 max seq %d <= pre-kill max %d", maxSeq, preMax)
+	if got := maxSeq(frames); got <= preMax || got < uint64(head) {
+		t.Errorf("no forward progress after reconnect: viewer 2 max seq %d, pre-kill max %d, host head %d", got, preMax, head)
 	}
 
 	sess.PushExit(0)
@@ -152,7 +140,7 @@ func TestKillNineReconnectAndConverge(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunHost returned %v, want nil after kill/reconnect/exit", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("RunHost did not return after Exit")
 	}
 }

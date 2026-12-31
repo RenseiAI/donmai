@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
@@ -831,7 +832,7 @@ func TestPostWelcomeTransientRetryRepreparesAgainstAdvancedGeneration(t *testing
 	id := Identity{OrgID: "org-reprepare", SessionID: "sess-post-welcome-loss"}
 	shim := startInProcessShim(t, reg, dir, id, 1)
 	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cleanupCancel()
 		if err := shim.Terminate(cleanupCtx); err != nil {
 			t.Errorf("terminate post-Welcome fixture shim: %v", err)
@@ -939,7 +940,7 @@ func TestPostWelcomeStalledRetryIsAbandonedAndServedAgain(t *testing.T) {
 	id := Identity{OrgID: "org-reprepare", SessionID: "sess-post-welcome-stall"}
 	shim := startInProcessShim(t, reg, dir, id, 1)
 	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cleanupCancel()
 		if err := shim.Terminate(cleanupCtx); err != nil {
 			t.Errorf("terminate post-Welcome stall fixture shim: %v", err)
@@ -1274,7 +1275,7 @@ func TestHandshakeWiresTheRealBoundsIntoTheResolver(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read the published record: %v", err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			ctrl, dialErr := Dial(ctx, rec, test.options())
 			if dialErr == nil {

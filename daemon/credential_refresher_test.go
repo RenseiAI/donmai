@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestCredentialRefresher_ValidationRefusalIsAtomicAndVisible(t *testing.T) {
@@ -99,7 +101,7 @@ func testRefresherOptions(t *testing.T, url, workerID, jwt string) CredentialRef
 }
 
 func TestCredentialRefresher_ReloadReregistrationKeepsNewestProjection(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	entered := make(chan string, 2)
 	releaseAlpha := make(chan struct{})
@@ -173,7 +175,7 @@ func TestCredentialRefresher_ReloadReregistrationKeepsNewestProjection(t *testin
 }
 
 func TestCredentialRefresher_CanceledReloadLeavesQueuedOperation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	var registerMu sync.Mutex
 	registerCount := 0
@@ -245,7 +247,7 @@ func TestCredentialRefresher_CanceledReloadLeavesQueuedOperation(t *testing.T) {
 }
 
 func TestCredentialRefresher_CallbackCanQueueNewerProjection(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	seen := make(chan string, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -325,7 +327,7 @@ func TestCredentialRefresher_ProjectUpdatePreservesRegistrationAuthority(t *test
 }
 
 func TestDaemonStopJoinsValidationBeforePublishingTerminalState(t *testing.T) {
-	controlCtx, cancelControl := context.WithTimeout(context.Background(), 2*time.Second)
+	controlCtx, cancelControl := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancelControl()
 	enteredValidation := make(chan struct{})
 	releaseValidation := make(chan struct{})
@@ -436,7 +438,7 @@ func TestDaemonStopJoinsValidationBeforePublishingTerminalState(t *testing.T) {
 }
 
 func TestCredentialRefresher_DeclareSessionShimSerializesCanceledReload(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	enteredDeclaration := make(chan struct{})
 	releaseDeclaration := make(chan struct{})
@@ -1109,7 +1111,7 @@ func TestCredentialRefresher_RotateRegistrationTokenFailedKeepsConcurrentUpdate(
 
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("rotation did not reach the wire")
 	}
 
@@ -1123,7 +1125,7 @@ func TestCredentialRefresher_RotateRegistrationTokenFailedKeepsConcurrentUpdate(
 		if err == nil {
 			t.Fatal("rotation of a refused token succeeded; want the error surfaced")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("rotation did not return")
 	}
 
@@ -1194,7 +1196,7 @@ func TestCredentialRefresher_RotateRegistrationTokenWaitsForInflightReregister(t
 
 	select {
 	case <-reregisterEntered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("re-registration did not reach the wire")
 	}
 
@@ -1225,7 +1227,7 @@ func TestCredentialRefresher_RotateRegistrationTokenWaitsForInflightReregister(t
 		if err != nil {
 			t.Fatalf("re-registration: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("re-registration did not return")
 	}
 	select {
@@ -1235,7 +1237,7 @@ func TestCredentialRefresher_RotateRegistrationTokenWaitsForInflightReregister(t
 		if res.WorkerID != "wkr_after" {
 			t.Errorf("rotation worker = %q, want the re-registered identity re-presented", res.WorkerID)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("rotation did not return")
 	}
 
@@ -1299,7 +1301,7 @@ func TestCredentialRefresher_RotateRegistrationTokenHidesUnprovenGeneration(t *t
 
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("rotation did not reach the wire")
 	}
 	if token, _ := r.Registration(); token != "rsp_live_x" {
@@ -1311,7 +1313,7 @@ func TestCredentialRefresher_RotateRegistrationTokenHidesUnprovenGeneration(t *t
 		if err != nil {
 			t.Fatalf("rotation: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("rotation did not return")
 	}
 	if token, _ := r.Registration(); token != "rsp_live_rotated" {
@@ -1372,7 +1374,7 @@ func TestCredentialRefresher_RotateRegistrationTokenSuccessKeepsConcurrentUpdate
 
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("rotation did not reach the wire")
 	}
 	// A newer generation lands while the prove round trip is in flight.
@@ -1385,7 +1387,7 @@ func TestCredentialRefresher_RotateRegistrationTokenSuccessKeepsConcurrentUpdate
 		if err == nil {
 			t.Fatal("rotation succeeded over a concurrent update; want the race reported")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("rotation did not return")
 	}
 	if token, _ := r.Registration(); token != "rsk_live_concurrent" {
@@ -1614,7 +1616,7 @@ func TestCredentialRefresher_RotateRegistrationTokenAdoptRefusalKeepsConcurrentU
 
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("rotation did not reach local validation")
 	}
 	// A newer generation lands while the rotation is inside adopt, before
@@ -1628,7 +1630,7 @@ func TestCredentialRefresher_RotateRegistrationTokenAdoptRefusalKeepsConcurrentU
 		if err == nil {
 			t.Fatal("rotation refused by the local validator succeeded; want the error surfaced")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("rotation did not return")
 	}
 

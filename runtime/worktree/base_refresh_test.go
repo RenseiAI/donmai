@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/worktree"
 )
 
@@ -299,7 +300,7 @@ func TestBaseFetchLeaderCancellationDoesNotFailWaiters(t *testing.T) {
 			ParentRepoPath: parent, BaseRef: "origin/main",
 		})
 	}()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for !worktree.BaseFetchFlightRegistered(parent, "main") {
 		if time.Now().After(deadline) {
 			t.Fatal("leader never registered a base fetch flight")

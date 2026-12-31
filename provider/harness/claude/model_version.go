@@ -20,9 +20,12 @@ import (
 const (
 	sonnet5ModelID        = "claude-sonnet-5"
 	sonnet5MinimumVersion = "2.1.197"
-	modelVersionTimeout   = 3 * time.Second
 	modelVersionOutputMax = 128
 )
+
+// modelVersionTimeout is a var so that a test can keep it away from what it
+// proves.
+var modelVersionTimeout = 3 * time.Second
 
 // Claude Code normally prints "X.Y.Z (Claude Code)". A bare X.Y.Z is also
 // accepted. Extra lines, warnings, prereleases, and build suffixes are

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/shell"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
@@ -140,14 +141,14 @@ func TestStoppedSessionArchivesEvidenceBeforeTeardown(t *testing.T) {
 	select {
 	case <-gate:
 		cancel()
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		cancel()
 		t.Fatal("Run did not reach provider spawn before cancellation")
 	}
 	var got runResult
 	select {
 	case got = <-done:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Run did not return after cancellation")
 	}
 	if got.res == nil || got.res.Status != "stopped" {
@@ -205,7 +206,7 @@ func TestCompletedSessionCreatesNoEvidenceAttempt(t *testing.T) {
 	h.runner.registry = reg
 	qw := h.queuedWork("EVIDENCE-COMPLETED-FREE")
 	qw.WorkType = "research"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -481,14 +482,14 @@ func runStoppedEvidenceSession(t *testing.T, r *Runner, platformURL, repository 
 	select {
 	case <-gate:
 		cancel()
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		cancel()
 		t.Fatal("Run did not reach provider spawn before cancellation")
 	}
 	var got runResult
 	select {
 	case got = <-done:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Run did not return after cancellation")
 	}
 	if got.res == nil || got.res.Status != "stopped" {
@@ -766,7 +767,7 @@ func TestLateLeaseFailurePreservesEvidenceViaRun(t *testing.T) {
 	qw.SessionID = "test-session-LATE-LEASE-FAILURE"
 	qw.Repository = makeBareRepo(t)
 	qw.WorkType = "research"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := r.Run(ctx, qw)
 	if err == nil {
@@ -872,14 +873,14 @@ func runRetentionStoppedSession(t *testing.T, r *Runner, platformURL, repository
 	select {
 	case <-gate:
 		cancel()
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		cancel()
 		t.Fatal("Run did not reach provider spawn before cancellation")
 	}
 	var got runResult
 	select {
 	case got = <-done:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Run did not return after cancellation")
 	}
 	if got.res == nil || got.res.Status != "stopped" {
@@ -1195,7 +1196,7 @@ func TestInteractiveLateLeaseFailurePreservesEvidenceViaRun(t *testing.T) {
 	qw.Repository = makeBareRepo(t)
 	qw.Mode = prompt.InteractiveRunMode
 	qw.WorkType = "development"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := r.Run(ctx, qw)
 	if err == nil {

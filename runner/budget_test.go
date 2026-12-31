@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	spanruntime "github.com/RenseiAI/donmai/runtime/span"
@@ -607,23 +609,25 @@ func TestBudgetEnforcer_DurationCap(t *testing.T) {
 }
 
 // TestBudgetEnforcer_WithDurationCap_DerivedContext asserts that the
-// derived context fires its Done channel after the cap elapses (in
-// real time — using a tiny cap so the test runs quickly).
+// derived context fires its Done channel after the cap elapses, in
+// simulated time.
 func TestBudgetEnforcer_WithDurationCap_DerivedContext(t *testing.T) {
 	t.Parallel()
-	enf := NewBudgetEnforcer(&prompt.StageBudget{MaxDurationSeconds: 1}, time.Now())
-	parent := context.Background()
-	ctx, cancel := enf.WithDurationCap(parent)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		enf := NewBudgetEnforcer(&prompt.StageBudget{MaxDurationSeconds: 1}, time.Now())
+		parent := context.Background()
+		ctx, cancel := enf.WithDurationCap(parent)
+		defer cancel()
 
-	select {
-	case <-ctx.Done():
-		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			t.Fatalf("expected DeadlineExceeded, got %v", ctx.Err())
+		select {
+		case <-ctx.Done():
+			if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Fatalf("expected DeadlineExceeded, got %v", ctx.Err())
+			}
+		case <-time.After(testlimit.Hang):
+			t.Fatalf("derived ctx never fired Done for 1s budget")
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatalf("derived ctx never fired Done within 3s for 1s budget")
-	}
+	})
 }
 
 // TestBudgetEnforcer_WithDurationCap_NoCapPassesThroughCancel asserts
@@ -631,18 +635,20 @@ func TestBudgetEnforcer_WithDurationCap_DerivedContext(t *testing.T) {
 // the parent cancellation (i.e. callers can defer cancel safely).
 func TestBudgetEnforcer_WithDurationCap_NoCapPassesThroughCancel(t *testing.T) {
 	t.Parallel()
-	enf := NewBudgetEnforcer(&prompt.StageBudget{MaxSubAgents: subAgentCap(5)}, time.Now())
-	parent, parentCancel := context.WithCancel(context.Background())
-	ctx, cancel := enf.WithDurationCap(parent)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		enf := NewBudgetEnforcer(&prompt.StageBudget{MaxSubAgents: subAgentCap(5)}, time.Now())
+		parent, parentCancel := context.WithCancel(context.Background())
+		ctx, cancel := enf.WithDurationCap(parent)
+		defer cancel()
 
-	parentCancel()
-	select {
-	case <-ctx.Done():
-		// expected
-	case <-time.After(time.Second):
-		t.Fatalf("derived ctx did not propagate parent cancel")
-	}
+		parentCancel()
+		select {
+		case <-ctx.Done():
+			// expected
+		case <-time.After(testlimit.Hang):
+			t.Fatalf("derived ctx did not propagate parent cancel")
+		}
+	})
 }
 
 // TestBudgetEnforcer_SubAgentTerminalPhasesDoNotCount asserts that only
@@ -1090,7 +1096,7 @@ func TestRun_PreStreamBudgetExpiryReportsBudgetExceeded(t *testing.T) {
 		// Unclonable: fails fast without network, with a live context so
 		// the failure is a clone error rather than a deadline.
 		qw.Repository = filepath.Join(t.TempDir(), "does-not-exist.git")
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		res, _ := r.Run(ctx, qw)
 		if res.Status != "failed" || res.FailureMode != FailureWorktreeProvision {

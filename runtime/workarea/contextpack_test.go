@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func testPackDoc(t *testing.T, path, content string) ContextDocumentV1 {
@@ -450,7 +452,7 @@ func TestMaterializeContextPackMarkerFIFORefusesWithoutBlocking(t *testing.T) {
 		if !errors.As(err, &packErr) {
 			t.Fatalf("FIFO refusal is not a pack error: %v", err)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("materialization blocked opening FIFO")
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/RenseiAI/donmai/attachclient"
 	"github.com/RenseiAI/donmai/attachwire"
 	attachwirev2 "github.com/RenseiAI/donmai/attachwire/v2"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -1088,7 +1089,7 @@ func TestDaemonStartAuthOnlyOrderingBeforeAdoptionHeartbeatAndPoll(t *testing.T)
 	var redirectRefusals atomic.Int32
 	orchestratorHTTPClient := &http.Client{
 		Transport: orchestratorTransport,
-		Timeout:   3 * time.Second,
+		Timeout:   testlimit.Hang,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			redirectRefusals.Add(1)
 			return http.ErrUseLastResponse
@@ -1141,7 +1142,7 @@ func TestDaemonStartAuthOnlyOrderingBeforeAdoptionHeartbeatAndPoll(t *testing.T)
 	}
 	t.Cleanup(func() { _ = d.Stop(context.Background()) })
 	satelliteClaimGate := d.PollClaimGate()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		seenPoll := false
@@ -1668,7 +1669,7 @@ func TestForwardedCursorWaitsForExactShimPersistenceReceipt(t *testing.T) {
 		if sequence != 42 {
 			t.Fatalf("persistence request sequence = %d, want 42", sequence)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("cursor persistence was not requested")
 	}
 	if got := d.SessionShimForwardedSeq(id.OrgID, id.SessionID); got != 0 {

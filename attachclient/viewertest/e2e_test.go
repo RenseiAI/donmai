@@ -17,6 +17,7 @@ import (
 	"github.com/RenseiAI/donmai/attachclient/attachtest"
 	"github.com/RenseiAI/donmai/attachclient/viewertest"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 )
 
@@ -40,7 +41,7 @@ func TestFixtureEndToEnd(t *testing.T) {
 		t.Fatalf("spawn fixture: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = sess.Stop(ctx)
 	})
@@ -72,7 +73,7 @@ func TestFixtureEndToEnd(t *testing.T) {
 		cancel()
 		select {
 		case <-done:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Error("RunHost did not return after cancel")
 		}
 	})
@@ -89,7 +90,7 @@ func TestFixtureEndToEnd(t *testing.T) {
 	drv := viewertest.NewDriver(v)
 
 	// ---- ON START: primary screen contract ---------------------------------
-	joinCtx, jc := context.WithTimeout(ctx, 10*time.Second)
+	joinCtx, jc := context.WithTimeout(ctx, testlimit.Hang)
 	defer jc()
 	// Poll to a settled primary screen (the join snapshot may briefly precede the
 	// fixture's first paint).
@@ -108,7 +109,7 @@ func TestFixtureEndToEnd(t *testing.T) {
 	})
 
 	// ---- AFTER 'a': alt-screen enter contract ------------------------------
-	altCtx, ac := context.WithTimeout(ctx, 10*time.Second)
+	altCtx, ac := context.WithTimeout(ctx, testlimit.Hang)
 	defer ac()
 	alt, err := drv.SendInputAndAwait(altCtx, []byte{'a'}, func(s attachwire.Screen) bool {
 		return viewertest.IsAltScreen(s) && viewertest.CellText(s, 1, 2) == "A"
@@ -125,7 +126,7 @@ func TestFixtureEndToEnd(t *testing.T) {
 	})
 
 	// ---- AFTER 'q': alt-screen exit contract (primary restored + cursor) ----
-	exitCtx, ec := context.WithTimeout(ctx, 10*time.Second)
+	exitCtx, ec := context.WithTimeout(ctx, testlimit.Hang)
 	defer ec()
 	back, err := drv.SendInputAndAwait(exitCtx, []byte{'q'}, func(s attachwire.Screen) bool {
 		return !viewertest.IsAltScreen(s) && viewertest.RowText(s, 0) == "FIXTURE-PRIMARY"
@@ -200,7 +201,7 @@ func buildFixture(t *testing.T) string {
 
 func waitBound(t *testing.T, relay *attachtest.StubRelay) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if relay.HostBound() {
 			return

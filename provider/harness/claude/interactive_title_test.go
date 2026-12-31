@@ -12,6 +12,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
 	"github.com/RenseiAI/donmai/attachwire/sanitize"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeClaudeIdleTitle stands in for the real CLI's terminal handling: it draws
@@ -66,7 +67,7 @@ func TestSpawn_Interactive_SessionNameTitleNeverReachesTheViewerScreen(t *testin
 	// Raw host leg: read until the title has arrived in full.
 	wantTitle := []byte("\x1b]0;\xe2\x9c\xb3 " + name + "\x07")
 	var raw []byte
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for !bytes.Contains(raw, wantTitle) {
 		select {
 		case f, ok := <-sub.Frames():
@@ -92,7 +93,7 @@ func TestSpawn_Interactive_SessionNameTitleNeverReachesTheViewerScreen(t *testin
 
 	select {
 	case <-sess.Done():
-	case <-time.After(15 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for the fake claude to exit")
 	}
 	_ = h.Stop(context.Background())

@@ -18,6 +18,7 @@ import (
 
 	"github.com/RenseiAI/donmai/attachwire"
 	attachwirev2 "github.com/RenseiAI/donmai/attachwire/v2"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/coder/websocket"
 )
 
@@ -72,7 +73,7 @@ func TestContinuationUploadChunksAndBoundedRetry(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(attachwire.ContinuationChunkAck{NextOffset: next, Complete: next == chunk.Total})
 	}))
 	defer server.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := uploadContinuation(ctx, server.Client(), server.URL+"/v2/rooms/room", attachwire.ContinuationRequest{UploadGrant: continuationTestGrant(), Schema: attachwire.ContinuationSchema, RequestID: "request_1"}, 3, encoded); err != nil {
 		t.Fatal(err)
@@ -180,13 +181,13 @@ func TestContinuationWSSPositiveAdvertisement(t *testing.T) {
 				if !supported && len(subscribe.ContinuationSchemas) != 0 {
 					t.Fatal("legacy host advertised support")
 				}
-			case <-time.After(3 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("host did not subscribe")
 			}
 			cancel()
 			select {
 			case <-finished:
-			case <-time.After(3 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("host did not release connection")
 			}
 		})
@@ -258,7 +259,7 @@ func TestContinuationControlStartsOOBAndKeepsCanonicalPicture(t *testing.T) {
 		if chunk.RequestID != "capture" || chunk.HostEpoch != 3 {
 			t.Fatal("request/epoch binding changed")
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("optional metadata did not reach OOB upload")
 	}
 	source.mu.Lock()
@@ -368,7 +369,7 @@ func TestContinuationV2SubscribeAdvertisesActualSource(t *testing.T) {
 		if len(subscribe.ContinuationSchemas) != 1 || subscribe.ContinuationSchemas[0] != attachwire.ContinuationSchema {
 			t.Fatal("actual v2 source was not advertised")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("v2 capability advertisement missing")
 	}
 
@@ -380,7 +381,7 @@ func TestContinuationV2SubscribeAdvertisesActualSource(t *testing.T) {
 	close(ready)
 	select {
 	case <-uploaded:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("v2 optional request did not reach OOB upload")
 	}
 	if legacyCalls.Load() != 1 {
@@ -450,7 +451,7 @@ func TestContinuationUploadCancellation(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("upload did not reach transport")
 	}
 	cancel()
@@ -459,7 +460,7 @@ func TestContinuationUploadCancellation(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancellation=%v", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("upload ignored cancellation")
 	}
 }

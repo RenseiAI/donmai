@@ -4,9 +4,9 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/claude"
 	"github.com/RenseiAI/donmai/provider/harness/codex"
 	"github.com/RenseiAI/donmai/provider/harness/muse"
@@ -109,7 +109,7 @@ func TestRun_SystemRoleReachesSpawnIntact(t *testing.T) {
 			qw.SystemPromptOverride = role
 			qw.Repository = makeBareRepo(t)
 			qw.ResolvedProfile.Provider = h.name
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			got, err := run.Run(ctx, qw)
 			cancel()
 			if err != nil {

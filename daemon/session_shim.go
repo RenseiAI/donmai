@@ -1772,6 +1772,13 @@ type sessionShimState struct {
 	// instantly or never — which is why nothing about the window could be
 	// tested at all.
 	clock atomic.Pointer[sessionShimClock]
+	// askClock, when set, times the questions of a successor hold instead of the
+	// real clock. Nil in every production daemon.
+	askClock atomic.Pointer[sessionShimAskClock]
+	// batchTimer and keepaliveAfter, when set, stand in for the real timers of an
+	// output window and of the orphan keepalive. Nil in every production daemon.
+	batchTimer     func() outputBatchTimer
+	keepaliveAfter func(time.Duration) <-chan time.Time
 	// pendingHolds are released sessions this successor holds but has not
 	// adopted; successorHold is the startup hold renewing them. Both guarded
 	// by mu. See session_shim_successor_hold.go.
@@ -1872,6 +1879,9 @@ type sessionShimState struct {
 	// discoveryClock is a test seam for the clock the discovery wait measures its
 	// liveness and workspace-preparation bounds on. Nil uses time.Now.
 	discoveryClock func() time.Time
+	// reconcileAfter is a test seam for the timer between two reconciliation
+	// attempts. Nil uses a real timer.
+	reconcileAfter func(time.Duration) <-chan time.Time
 	// relayDrainClock is a test seam for the clock the startup pass bounds and
 	// spaces its relay re-dials on. Nil uses real time.
 	relayDrainClock *sessionShimRelayDrainClock
@@ -2095,6 +2105,41 @@ type sessionShimClock struct {
 // before the goroutines that read it start.
 func (s *sessionShimState) setSessionShimClock(now func() time.Time, after func(time.Duration) <-chan time.Time) {
 	s.clock.Store(&sessionShimClock{now: now, after: after})
+}
+
+// sessionShimAskClock is the injectable clock of the questions a successor hold
+// asks its shims. It is apart from sessionShimClock: the answers come from real
+// processes, also when a test advances the retry loops by hand.
+type sessionShimAskClock struct {
+	// pause stands in for time.After between two answers.
+	pause func(time.Duration) <-chan time.Time
+	// limit stands in for context.WithTimeout around one question.
+	limit func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+}
+
+// askPause waits for the next answer of several shims.
+func (s *sessionShimState) askPause(wait time.Duration) <-chan time.Time {
+	if clock := s.askClock.Load(); clock != nil {
+		return clock.pause(wait)
+	}
+	return time.After(wait)
+}
+
+// askLimit bounds one question to a shim.
+func (s *sessionShimState) askLimit(ctx context.Context) (context.Context, context.CancelFunc) {
+	if clock := s.askClock.Load(); clock != nil {
+		return clock.limit(ctx, sessionshim.DefaultKeepAliveTimeout)
+	}
+	return context.WithTimeout(ctx, sessionshim.DefaultKeepAliveTimeout)
+}
+
+// askTimeout is the bound of one exchange inside a question. An injected clock
+// ends the question itself.
+func (s *sessionShimState) askTimeout() time.Duration {
+	if s.askClock.Load() != nil {
+		return 24 * time.Hour
+	}
+	return sessionshim.DefaultKeepAliveTimeout
 }
 
 // setDeclaringComposition arms (or disarms) the founding-declaration window

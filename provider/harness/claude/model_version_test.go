@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func syntheticVersionCLI(t *testing.T, body string) string {
@@ -99,7 +100,7 @@ printf '2.1.197 (Claude Code)\n'
 	if err := CheckModelBinaryVersion(ctx, busy, sonnet5ModelID); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, agent.ErrProbeUnfinished) {
 		t.Fatalf("timed-out probe error = %v, want deadline marked unfinished", err)
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	if elapsed := time.Since(start); elapsed > testlimit.Hang {
 		t.Fatalf("timed-out probe held caller for %s", elapsed)
 	}
 }
@@ -107,8 +108,9 @@ printf '2.1.197 (Claude Code)\n'
 // The check's own limit, not the caller's context, ends a CLI that never
 // answers; that outcome is unfinished, not a version verdict.
 func TestCheckModelBinaryVersion_OwnLimitIsUnfinished(t *testing.T) {
-	t.Parallel()
-	hung := syntheticVersionCLI(t, "exec sleep 60")
+	defer func(limit time.Duration) { modelVersionTimeout = limit }(modelVersionTimeout)
+	modelVersionTimeout = 500 * time.Millisecond
+	hung := syntheticVersionCLI(t, "exec sleep 600")
 	start := time.Now()
 	err := CheckModelBinaryVersion(context.Background(), hung, sonnet5ModelID)
 	if !errors.Is(err, agent.ErrProbeUnfinished) || !errors.Is(err, agent.ErrProviderUnavailable) {

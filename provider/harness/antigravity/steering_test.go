@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -339,10 +340,18 @@ func TestResume_RacesTheOldSession(t *testing.T) {
 func TestSteeringStubOrder_ConformanceTiers(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t, nil)
+	// The suite asks for the prompt of the event contract first. The second is
+	// the one of the session it steers, and only that turn has to stay open.
+	var prompts atomic.Int32
 	report, err := conformance.Run(context.Background(), conformance.Subject{
-		Provider:     f.provider,
-		BaseSpec:     f.spec("resume", "unused"),
-		EchoPrompt:   func(nonce string) string { return "hold " + nonce },
+		Provider: f.provider,
+		BaseSpec: f.spec("resume", "unused"),
+		EchoPrompt: func(nonce string) string {
+			if prompts.Add(1) == 2 {
+				return "hold " + nonce
+			}
+			return "show " + nonce
+		},
 		ProbeTimeout: testTimeout,
 		ResumeProvider: func(context.Context) (agent.HarnessProvider, error) {
 			return New(Options{ClientInfo: testClient, BinaryPath: f.program, StopGrace: f.provider.stopGrace})

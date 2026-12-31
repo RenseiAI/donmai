@@ -12,6 +12,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/gateway"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	endpAnthropic "github.com/RenseiAI/donmai/provider/endpoint/anthropic"
 	endpGoogle "github.com/RenseiAI/donmai/provider/endpoint/google"
 	endpLocal "github.com/RenseiAI/donmai/provider/endpoint/local"
@@ -61,7 +62,7 @@ func TestHeadlessChildEnv_CarriesNoCredentialValue(t *testing.T) {
 
 	p, err := New(Options{
 		PiBin:            fake,
-		HandshakeTimeout: 30 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
 		VersionProbe:     func(context.Context, string) (string, error) { return PinnedVersion, nil },
 	})
 	if err != nil {
@@ -70,7 +71,7 @@ func TestHeadlessChildEnv_CarriesNoCredentialValue(t *testing.T) {
 	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
 
 	workdir := t.TempDir()
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	spawnErr := make(chan error, 1)
 	go func() {
@@ -90,8 +91,8 @@ func TestHeadlessChildEnv_CarriesNoCredentialValue(t *testing.T) {
 	// proves the child was exec'd with the production argv+env (the two
 	// writes race, so wait for both). Read the credential file BEFORE Stop
 	// reaps the session (Stop removes it).
-	_ = waitForArgvRecord(t, filepath.Join(dir, "argv"), 20*time.Second)
-	envRaw := waitForArgvRecord(t, filepath.Join(dir, "child-env"), 20*time.Second)
+	_ = waitForArgvRecord(t, filepath.Join(dir, "argv"), testlimit.Hang)
+	envRaw := waitForArgvRecord(t, filepath.Join(dir, "child-env"), testlimit.Hang)
 	// below triggers Stop through the handshake gate's ctx.Done branch.
 	var credPath string
 	for _, entry := range strings.Split(envRaw, "\n") {
@@ -123,7 +124,7 @@ func TestHeadlessChildEnv_CarriesNoCredentialValue(t *testing.T) {
 		if err == nil {
 			t.Fatal("Spawn against a handshake-silent fake unexpectedly succeeded")
 		}
-	case <-time.After(20 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Spawn did not return after context cancellation")
 	}
 
@@ -622,7 +623,7 @@ func TestHeadlessSpawn_GatewayBearerAbsentFromChildEnv(t *testing.T) {
 
 	p, err := New(Options{
 		PiBin:            fake,
-		HandshakeTimeout: 30 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
 		VersionProbe:     func(context.Context, string) (string, error) { return PinnedVersion, nil },
 	})
 	if err != nil {
@@ -631,7 +632,7 @@ func TestHeadlessSpawn_GatewayBearerAbsentFromChildEnv(t *testing.T) {
 	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
 
 	workdir := t.TempDir()
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	spawnErr := make(chan error, 1)
 	go func() {
@@ -653,8 +654,8 @@ func TestHeadlessSpawn_GatewayBearerAbsentFromChildEnv(t *testing.T) {
 		spawnErr <- err
 	}()
 
-	_ = waitForArgvRecord(t, filepath.Join(dir, "argv"), 20*time.Second)
-	envRaw := waitForArgvRecord(t, filepath.Join(dir, "child-env"), 20*time.Second)
+	_ = waitForArgvRecord(t, filepath.Join(dir, "argv"), testlimit.Hang)
+	envRaw := waitForArgvRecord(t, filepath.Join(dir, "child-env"), testlimit.Hang)
 	var credPath string
 	for _, entry := range strings.Split(envRaw, "\n") {
 		if strings.HasPrefix(entry, credentialFileEnvVar+"=") {
@@ -681,7 +682,7 @@ func TestHeadlessSpawn_GatewayBearerAbsentFromChildEnv(t *testing.T) {
 		if err == nil {
 			t.Fatal("Spawn against a handshake-silent fake unexpectedly succeeded")
 		}
-	case <-time.After(20 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Spawn did not return after context cancellation")
 	}
 

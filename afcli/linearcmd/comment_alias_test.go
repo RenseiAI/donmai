@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestLinearCommentCanonicalVisibility(t *testing.T) {
@@ -178,7 +180,7 @@ func TestLinearCommentSpellingsInheritedFlagsAndCancellation(t *testing.T) {
 			case <-started:
 			case err := <-result:
 				t.Fatalf("command ended before HTTP: %v", err)
-			case <-time.After(3 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("comment request never reached fixture")
 			}
 			cancel()
@@ -187,7 +189,7 @@ func TestLinearCommentSpellingsInheritedFlagsAndCancellation(t *testing.T) {
 				if !errors.Is(err, context.Canceled) || preRuns.Load() != 1 || strings.Contains(output.String(), `"id"`) {
 					t.Fatalf("cancellation/pre-run changed: err=%v preRuns=%d output=%q", err, preRuns.Load(), output.String())
 				}
-			case <-time.After(3 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("comment command ignored cancellation")
 			}
 		})

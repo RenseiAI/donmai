@@ -30,10 +30,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
 	attachwirev2 "github.com/RenseiAI/donmai/attachwire/v2"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/coder/websocket"
 )
 
@@ -49,7 +49,7 @@ func v2BoundaryServer(t *testing.T, assert func(context.Context, *websocket.Conn
 			return
 		}
 		defer conn.CloseNow() //nolint:errcheck
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		if _, _, err := readV2TestFrame(ctx, conn); err != nil {
 			serverErr <- fmt.Errorf("read subscribe: %w", err)
@@ -99,7 +99,7 @@ func TestFreshDialAcceptsCarrierBoundaryAheadOfLocalDurableAck(t *testing.T) {
 		return nil
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	candidate, err := DialV2HostCandidate(ctx, V2HostConfig{
 		AttachURL: v2BoundaryURL(server),
@@ -148,7 +148,7 @@ func TestFreshDialRefusesLocalDurableAckAheadOfCarrierBoundary(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { dialed = true }))
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_, err := DialV2HostCandidate(ctx, V2HostConfig{
 		AttachURL: v2BoundaryURL(server),
@@ -219,7 +219,7 @@ func TestFreshDialCarrierAheadWithControllerGapStartsAtTheSignedBoundary(t *test
 		return nil
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	candidate, err := DialV2HostCandidate(ctx, V2HostConfig{
 		AttachURL: v2BoundaryURL(server),
@@ -267,7 +267,7 @@ func TestActiveResumeKeepsItsOwnCursorAgainstALowerSignedBoundary(t *testing.T) 
 			return
 		}
 		defer conn.CloseNow() //nolint:errcheck
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		if _, _, err := readV2TestFrame(ctx, conn); err != nil {
 			serverErr <- fmt.Errorf("read subscribe: %w", err)
@@ -304,7 +304,7 @@ func TestActiveResumeKeepsItsOwnCursorAgainstALowerSignedBoundary(t *testing.T) 
 	}))
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	candidate, err := DialV2HostCandidate(ctx, V2HostConfig{
 		AttachURL:   v2BoundaryURL(server),

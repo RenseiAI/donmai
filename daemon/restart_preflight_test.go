@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -718,7 +719,7 @@ func TestUpdateHandlerTransfersLifecycleLeaseBeforeSuccessResponse(t *testing.T)
 	}
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("prepared update did not initiate")
 	}
 	d.lifecycleMu.Lock()
@@ -736,10 +737,10 @@ func TestUpdateHandlerTransfersLifecycleLeaseBeforeSuccessResponse(t *testing.T)
 	close(release)
 	select {
 	case <-finished:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("prepared update did not finish")
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for d.State() != StateDraining && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -768,7 +769,7 @@ func TestRestartPreflightSettlesSpawnReservationBeforeSnapshot(t *testing.T) {
 	d.spawner.mu.Unlock()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("preflight did not continue after reservation settled")
 	}
 }
@@ -1008,7 +1009,7 @@ func TestManualUpdateRefusalRestoresAdmissionState(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				done := make(chan error, 1)
 				go func() { done <- d.DrainWithMode(ctx, afclient.DrainModeDirectOwned, 0) }()
-				deadline := time.Now().Add(2 * time.Second)
+				deadline := time.Now().Add(testlimit.Hang)
 				for d.DrainMode() != afclient.DrainModeDirectOwned && time.Now().Before(deadline) {
 					time.Sleep(5 * time.Millisecond)
 				}

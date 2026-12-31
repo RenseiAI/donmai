@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/coder/websocket"
 )
 
@@ -39,7 +40,7 @@ func runCodexFakePTYClientCreatesThread() int {
 	if remote == "" {
 		return 4
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -57,7 +58,6 @@ func runCodexFakePTYClientCreatesThread() int {
 	// (bare --remote, no resume verb) creates the thread as before.
 	for _, a := range os.Args {
 		if a == "resume" {
-			_, _, _ = conn.Read(ctx)
 			return 0
 		}
 	}
@@ -143,8 +143,8 @@ func TestSpawnInteractive_NamedPlatformSessionCleansUpOnNaturalExit(t *testing.T
 	h, err := SpawnInteractive(context.Background(), Options{
 		CodexBin:                      self,
 		configTempDir:                 boundaryRoot,
-		HandshakeTimeout:              10 * time.Second,
-		RPCTimeout:                    5 * time.Second,
+		HandshakeTimeout:              testlimit.Hang,
+		RPCTimeout:                    testlimit.Hang,
 		interactiveMCPInventoryRunner: inventoryRunnerFor(t, mcpServers),
 		// Fakes the environment-auth projection with a direct file write —
 		// the real seeder execs `codex login`, which this suite's fake
@@ -165,7 +165,7 @@ func TestSpawnInteractive_NamedPlatformSessionCleansUpOnNaturalExit(t *testing.T
 		t.Fatalf("bootstrap app-server socket directory is not live right after spawn: %v", err)
 	}
 
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	gotResult := false
 	for !gotResult {
 		select {

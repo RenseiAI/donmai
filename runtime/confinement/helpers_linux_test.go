@@ -19,6 +19,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // stageThreadEnv makes the stage in the test binary try to change threads
@@ -338,7 +340,7 @@ func (l *countingListener) accepted() int32 { return l.count.Load() }
 // reached reports whether the listener accepted a connection, waiting
 // briefly: a dial that completed may be accepted just after it returns.
 func (l *countingListener) reached() bool {
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for l.accepted() == 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}

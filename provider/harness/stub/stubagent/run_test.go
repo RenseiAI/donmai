@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // recordingSleeper stands in for the clock so a scenario's timing is decided
@@ -288,10 +290,11 @@ func TestRunCooperativeStop(t *testing.T) {
 					if got.code != tc.wantCode {
 						t.Errorf("exit code = %d, want %d", got.code, tc.wantCode)
 					}
-				case <-time.After(5 * time.Second):
+				case <-time.After(testlimit.Hang):
 					t.Fatal("Run did not return after a stop it declared it would answer")
 				}
 			} else {
+				testlimit.Wait(t, "the stop notice", func() bool { return strings.Contains(out.String(), tc.wantNotice) })
 				select {
 				case <-done:
 					t.Fatal("Run returned after a stop the scenario declared it would ignore")
@@ -307,7 +310,7 @@ func TestRunCooperativeStop(t *testing.T) {
 				cancel()
 				select {
 				case <-done:
-				case <-time.After(5 * time.Second):
+				case <-time.After(testlimit.Hang):
 					t.Fatal("Run did not return after its context ended")
 				}
 			}
@@ -350,7 +353,7 @@ func TestRunReturnsWithAStopChannelThatNeverFires(t *testing.T) {
 		if got.code != 0 {
 			t.Errorf("exit code = %d, want 0", got.code)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Run did not return after its script finished while a stop channel was wired")
 	}
 	if got := out.String(); got != "and done\n" {
@@ -402,7 +405,11 @@ func TestRunOutputRateDoesNotStarveTheStopNotice(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// 100 characters at 20 bytes/second: ~5s of pacing debt after the line.
+	// The pacing debt after the line lasts until the context ends.
+	pace := func(ctx context.Context, _ time.Duration) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	long := strings.Repeat("x", 100)
 	scenario := mustParse(t, `{"version":1,"outputRate":20,"hangFor":"forever",`+
 		`"steps":[{"print":"`+long+`"}],"stop":{"mode":"ignore"}}`)
@@ -410,12 +417,12 @@ func TestRunOutputRateDoesNotStarveTheStopNotice(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = Run(ctx, scenario, Options{Stdout: &out, Stop: signals})
+		_, _ = Run(ctx, scenario, Options{Stdout: &out, Stop: signals, Sleep: pace})
 	}()
 
 	// Wait for the line itself to be out, so the run is inside its pacing debt
 	// when the signal arrives — the exact window the bug lived in.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for !strings.Contains(out.String(), long) {
 		if time.Now().After(deadline) {
 			t.Fatalf("throttled line never reached the buffer; got:\n%s", out.String())
@@ -424,10 +431,10 @@ func TestRunOutputRateDoesNotStarveTheStopNotice(t *testing.T) {
 	}
 	signals <- syscall.SIGTERM
 
-	noticeBy := time.Now().Add(2 * time.Second)
+	noticeBy := time.Now().Add(testlimit.Hang)
 	for !strings.Contains(out.String(), "mode=ignore") {
 		if time.Now().After(noticeBy) {
-			t.Fatalf("stop notice did not appear within 2s while a %d-byte line was pacing at 20 B/s; "+
+			t.Fatalf("stop notice did not appear while a %d-byte line was pacing at 20 B/s; "+
 				"the throttle is holding the write lock across its wait", len(long))
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -436,7 +443,7 @@ func TestRunOutputRateDoesNotStarveTheStopNotice(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Run did not return after its context ended")
 	}
 }

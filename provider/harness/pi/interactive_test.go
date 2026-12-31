@@ -15,6 +15,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestSpawn_Interactive_InjectRequiresTrustedDurableReceipt(t *testing.T) {
@@ -280,7 +281,7 @@ func newFakeInteractivePiProvider(t *testing.T, script string) *Provider {
 // reads them.
 func awaitPTYExit(t *testing.T, h agent.Handle) {
 	t.Helper()
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-h.Events():
@@ -844,7 +845,7 @@ func TestSpawn_Interactive_StopTerminatesChildOrphanFree(t *testing.T) {
 		t.Fatalf("Stop: %v", err)
 	}
 	// After Stop the events channel must close promptly (the child was reaped).
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-h.Events():
@@ -980,7 +981,7 @@ func TestSpawn_Interactive_RealBinary_StateDirGuardRefusesAndSessionContinues(t 
 	}
 	t.Cleanup(func() { _ = h.Stop(context.Background()) })
 
-	deadline := time.After(40 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for len(stub.recordedTurns()) < 2 {
 		select {
 		case <-deadline:

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
@@ -93,11 +94,11 @@ func TestControllerRejectsRawPeerSnapshotResultWithoutAuthoritativeDisposition(t
 					if event.Kind != EventExit || event.Exit != *tc.exit {
 						t.Fatalf("first event = %+v, want Exit %+v", event, *tc.exit)
 					}
-				case <-time.After(5 * time.Second):
+				case <-time.After(testlimit.Hang):
 					t.Fatal("timed out waiting for ordered Exit observation")
 				}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			if _, err := controller.EmitSnapshot(ctx); !errors.Is(err, shimwire.ErrSnapshotMismatch) {
 				t.Fatalf("EmitSnapshot = %v, want ErrSnapshotMismatch", err)
@@ -253,7 +254,7 @@ func dialRawSnapshotPeer(
 			if err != nil {
 				t.Errorf("raw snapshot peer: %v", err)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Error("raw snapshot peer did not finish")
 		}
 	})

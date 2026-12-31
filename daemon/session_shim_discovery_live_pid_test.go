@@ -36,8 +36,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -213,62 +215,64 @@ func TestAwaitShimRecordWaitsWhileTheLaunchedProcessLives(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			withShortShimDiscoveryGrace(t, 2, 5*time.Millisecond)
-			dir := t.TempDir()
-			registry, err := sessionshim.NewRegistry(dir)
-			if err != nil {
-				t.Fatalf("NewRegistry: %v", err)
-			}
-			id := sessionshim.Identity{OrgID: "org-live", SessionID: "session-live"}
-			launch := sessionshim.Launch{Identity: id, RegistryDir: dir, ProcessEpoch: 1}
-			if tc.publishAfter > 0 {
-				rec := validShimDiscoveryRecord(dir, id, launch.ProcessEpoch, started, "shim-live")
-				putErr := make(chan error, 1)
-				timer := time.AfterFunc(tc.publishAfter, func() { putErr <- registry.Put(rec) })
-				t.Cleanup(func() {
-					if !timer.Stop() {
-						if err := <-putErr; err != nil {
-							t.Errorf("Put late record: %v", err)
+			synctest.Test(t, func(t *testing.T) {
+				withShortShimDiscoveryGrace(t, 2, 5*time.Millisecond)
+				dir := t.TempDir()
+				registry, err := sessionshim.NewRegistry(dir)
+				if err != nil {
+					t.Fatalf("NewRegistry: %v", err)
+				}
+				id := sessionshim.Identity{OrgID: "org-live", SessionID: "session-live"}
+				launch := sessionshim.Launch{Identity: id, RegistryDir: dir, ProcessEpoch: 1}
+				if tc.publishAfter > 0 {
+					rec := validShimDiscoveryRecord(dir, id, launch.ProcessEpoch, started, "shim-live")
+					putErr := make(chan error, 1)
+					timer := time.AfterFunc(tc.publishAfter, func() { putErr <- registry.Put(rec) })
+					t.Cleanup(func() {
+						if !timer.Stop() {
+							if err := <-putErr; err != nil {
+								t.Errorf("Put late record: %v", err)
+							}
 						}
-					}
+					})
+				}
+				process := &fakeShimLaunchProcess{}
+				if tc.aliveFor > 0 {
+					process.aliveUntil = time.Now().Add(tc.aliveFor)
+				}
+
+				ctx, cancel := context.WithTimeout(context.Background(), tc.launchBound)
+				defer cancel()
+				start := time.Now()
+				rec, err := awaitShimRecord(ctx, shimDiscoveryWait{
+					registry: registry, id: id, launch: launch, started: started,
+					process: process, liveBound: tc.liveBound,
 				})
-			}
-			process := &fakeShimLaunchProcess{}
-			if tc.aliveFor > 0 {
-				process.aliveUntil = time.Now().Add(tc.aliveFor)
-			}
+				elapsed := time.Since(start)
 
-			ctx, cancel := context.WithTimeout(context.Background(), tc.launchBound)
-			defer cancel()
-			start := time.Now()
-			rec, err := awaitShimRecord(ctx, shimDiscoveryWait{
-				registry: registry, id: id, launch: launch, started: started,
-				process: process, liveBound: tc.liveBound,
+				if elapsed > tc.maxElapsed {
+					t.Fatalf("the wait took %s, want it decided within %s", elapsed, tc.maxElapsed)
+				}
+				switch {
+				case tc.wantRecord && err != nil:
+					t.Fatalf("awaitShimRecord did not adopt the record: %v", err)
+				case tc.wantRecord && rec.PID != started.PID:
+					t.Fatalf("awaitShimRecord returned %+v, want the launch's own record", rec)
+				case !tc.wantRecord && err == nil:
+					t.Fatalf("awaitShimRecord returned a record (%+v) for a launch that published none", rec)
+				}
+				if got := errors.Is(err, errShimDiscoveryAbandonedLiveProcess); got != tc.wantAbandonedLive {
+					t.Fatalf("errors.Is(err, errShimDiscoveryAbandonedLiveProcess) = %v, want %v (err: %v)",
+						got, tc.wantAbandonedLive, err)
+				}
+				_, stops, reaps := process.counts()
+				if stops != 0 {
+					t.Fatalf("the discovery wait stopped the process itself %d times; stopping is the caller's decision", stops)
+				}
+				if tc.aliveFor > 0 && reaps == 0 {
+					t.Fatal("a process that exited during the wait was never reaped by the probe that observed it")
+				}
 			})
-			elapsed := time.Since(start)
-
-			if elapsed > tc.maxElapsed {
-				t.Fatalf("the wait took %s, want it decided within %s", elapsed, tc.maxElapsed)
-			}
-			switch {
-			case tc.wantRecord && err != nil:
-				t.Fatalf("awaitShimRecord did not adopt the record: %v", err)
-			case tc.wantRecord && rec.PID != started.PID:
-				t.Fatalf("awaitShimRecord returned %+v, want the launch's own record", rec)
-			case !tc.wantRecord && err == nil:
-				t.Fatalf("awaitShimRecord returned a record (%+v) for a launch that published none", rec)
-			}
-			if got := errors.Is(err, errShimDiscoveryAbandonedLiveProcess); got != tc.wantAbandonedLive {
-				t.Fatalf("errors.Is(err, errShimDiscoveryAbandonedLiveProcess) = %v, want %v (err: %v)",
-					got, tc.wantAbandonedLive, err)
-			}
-			_, stops, reaps := process.counts()
-			if stops != 0 {
-				t.Fatalf("the discovery wait stopped the process itself %d times; stopping is the caller's decision", stops)
-			}
-			if tc.aliveFor > 0 && reaps == 0 {
-				t.Fatal("a process that exited during the wait was never reaped by the probe that observed it")
-			}
 		})
 	}
 }
@@ -296,23 +300,25 @@ func TestAwaitShimRecordWithoutAProcessControlKeepsTheOldBound(t *testing.T) {
 		{name: "no live bound", process: &fakeShimLaunchProcess{}, bound: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-			defer cancel()
-			start := time.Now()
-			_, err := awaitShimRecord(ctx, shimDiscoveryWait{
-				registry: registry, id: id, launch: launch,
-				started: sessionshim.ProcessIdentity{PID: 4242, StartedAt: 111},
-				process: tc.process, liveBound: tc.bound,
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+				defer cancel()
+				start := time.Now()
+				_, err := awaitShimRecord(ctx, shimDiscoveryWait{
+					registry: registry, id: id, launch: launch,
+					started: sessionshim.ProcessIdentity{PID: 4242, StartedAt: 111},
+					process: tc.process, liveBound: tc.bound,
+				})
+				if err == nil {
+					t.Fatal("awaitShimRecord succeeded for a launch that never published a record")
+				}
+				if errors.Is(err, errShimDiscoveryAbandonedLiveProcess) {
+					t.Fatalf("a wait with no liveness knowledge claimed the process was alive: %v", err)
+				}
+				if elapsed := time.Since(start); elapsed > 3*time.Second {
+					t.Fatalf("the wait took %s; with no liveness control it must end on the launch bound", elapsed)
+				}
 			})
-			if err == nil {
-				t.Fatal("awaitShimRecord succeeded for a launch that never published a record")
-			}
-			if errors.Is(err, errShimDiscoveryAbandonedLiveProcess) {
-				t.Fatalf("a wait with no liveness knowledge claimed the process was alive: %v", err)
-			}
-			if elapsed := time.Since(start); elapsed > 3*time.Second {
-				t.Fatalf("the wait took %s; with no liveness control it must end on the launch bound", elapsed)
-			}
 		})
 	}
 }
@@ -324,47 +330,49 @@ func TestAwaitShimRecordWithoutAProcessControlKeepsTheOldBound(t *testing.T) {
 // still alive, it ends as an abandoned live process, which is what makes the
 // caller stop it.
 func TestAwaitShimRecordAbandonsALiveProcessHoldingAForeignRecord(t *testing.T) {
-	withShortShimDiscoveryGrace(t, 2, 5*time.Millisecond)
-	dir := t.TempDir()
-	registry, err := sessionshim.NewRegistry(dir)
-	if err != nil {
-		t.Fatalf("NewRegistry: %v", err)
-	}
-	id := sessionshim.Identity{OrgID: "org-foreign", SessionID: "session-foreign"}
-	launch := sessionshim.Launch{Identity: id, RegistryDir: dir, ProcessEpoch: 1}
-	started := sessionshim.ProcessIdentity{PID: 4242, StartedAt: 111}
-	foreign := validShimDiscoveryRecord(dir, id, launch.ProcessEpoch,
-		sessionshim.ProcessIdentity{PID: started.PID, StartedAt: started.StartedAt + 1}, "shim-foreign")
-	// Late, so this exercises the extended wait rather than the ordinary poll:
-	// inside the launch clock a record present for this identity is adopted as it
-	// always was, and it is Dial that then refuses a stale incarnation.
-	putErr := make(chan error, 1)
-	timer := time.AfterFunc(150*time.Millisecond, func() { putErr <- registry.Put(foreign) })
-	t.Cleanup(func() {
-		if !timer.Stop() {
-			if err := <-putErr; err != nil {
-				t.Errorf("Put foreign record: %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		withShortShimDiscoveryGrace(t, 2, 5*time.Millisecond)
+		dir := t.TempDir()
+		registry, err := sessionshim.NewRegistry(dir)
+		if err != nil {
+			t.Fatalf("NewRegistry: %v", err)
+		}
+		id := sessionshim.Identity{OrgID: "org-foreign", SessionID: "session-foreign"}
+		launch := sessionshim.Launch{Identity: id, RegistryDir: dir, ProcessEpoch: 1}
+		started := sessionshim.ProcessIdentity{PID: 4242, StartedAt: 111}
+		foreign := validShimDiscoveryRecord(dir, id, launch.ProcessEpoch,
+			sessionshim.ProcessIdentity{PID: started.PID, StartedAt: started.StartedAt + 1}, "shim-foreign")
+		// Late, so this exercises the extended wait rather than the ordinary poll:
+		// inside the launch clock a record present for this identity is adopted as it
+		// always was, and it is Dial that then refuses a stale incarnation.
+		putErr := make(chan error, 1)
+		timer := time.AfterFunc(150*time.Millisecond, func() { putErr <- registry.Put(foreign) })
+		t.Cleanup(func() {
+			if !timer.Stop() {
+				if err := <-putErr; err != nil {
+					t.Errorf("Put foreign record: %v", err)
+				}
 			}
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		process := &fakeShimLaunchProcess{}
+		start := time.Now()
+		_, err = awaitShimRecord(ctx, shimDiscoveryWait{
+			registry: registry, id: id, launch: launch, started: started,
+			process: process, liveBound: 30 * time.Second,
+		})
+		if err == nil {
+			t.Fatal("awaitShimRecord adopted a record from a different incarnation")
+		}
+		if !errors.Is(err, errShimDiscoveryAbandonedLiveProcess) {
+			t.Fatalf("a live process abandoned over a foreign record was not classified as abandoned-live: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("the wait took %s; a foreign record is decidable immediately", elapsed)
 		}
 	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	process := &fakeShimLaunchProcess{}
-	start := time.Now()
-	_, err = awaitShimRecord(ctx, shimDiscoveryWait{
-		registry: registry, id: id, launch: launch, started: started,
-		process: process, liveBound: 30 * time.Second,
-	})
-	if err == nil {
-		t.Fatal("awaitShimRecord adopted a record from a different incarnation")
-	}
-	if !errors.Is(err, errShimDiscoveryAbandonedLiveProcess) {
-		t.Fatalf("a live process abandoned over a foreign record was not classified as abandoned-live: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Fatalf("the wait took %s; a foreign record is decidable immediately", elapsed)
-	}
 }
 
 // TestAwaitShimRecordLogsAnUnprobeableProcessOnceParLaunch pins the log volume,
@@ -373,35 +381,38 @@ func TestAwaitShimRecordAbandonsALiveProcessHoldingAForeignRecord(t *testing.T) 
 // would emit thousands of identical lines across one live bound and bury the two
 // lines that carry the actual disposition.
 func TestAwaitShimRecordLogsAnUnprobeableProcessOnceParLaunch(t *testing.T) {
-	withShortShimDiscoveryGrace(t, 2, 5*time.Millisecond)
-	dir := t.TempDir()
-	registry, err := sessionshim.NewRegistry(dir)
-	if err != nil {
-		t.Fatalf("NewRegistry: %v", err)
-	}
-	id := sessionshim.Identity{OrgID: "org-unprobeable", SessionID: "session-unprobeable"}
-	launch := sessionshim.Launch{Identity: id, RegistryDir: dir, ProcessEpoch: 1}
-	process := &fakeShimLaunchProcess{aliveErr: errors.New("kern.proc.pid: device error")}
-
+	// Outside the bubble: package log keeps writing to it after the test.
 	buf, restore := captureSlog(t)
 	defer restore()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	_, err = awaitShimRecord(ctx, shimDiscoveryWait{
-		registry: registry, id: id, launch: launch,
-		started: sessionshim.ProcessIdentity{PID: 4242, StartedAt: 111},
-		process: process, liveBound: 400 * time.Millisecond,
+	synctest.Test(t, func(t *testing.T) {
+		withShortShimDiscoveryGrace(t, 2, 5*time.Millisecond)
+		dir := t.TempDir()
+		registry, err := sessionshim.NewRegistry(dir)
+		if err != nil {
+			t.Fatalf("NewRegistry: %v", err)
+		}
+		id := sessionshim.Identity{OrgID: "org-unprobeable", SessionID: "session-unprobeable"}
+		launch := sessionshim.Launch{Identity: id, RegistryDir: dir, ProcessEpoch: 1}
+		process := &fakeShimLaunchProcess{aliveErr: errors.New("kern.proc.pid: device error")}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		_, err = awaitShimRecord(ctx, shimDiscoveryWait{
+			registry: registry, id: id, launch: launch,
+			started: sessionshim.ProcessIdentity{PID: 4242, StartedAt: 111},
+			process: process, liveBound: 400 * time.Millisecond,
+		})
+		if !errors.Is(err, errShimDiscoveryAbandonedLiveProcess) {
+			t.Fatalf("an unprobeable process must be treated as alive and abandoned as such, got: %v", err)
+		}
+		probes, _, _ := process.counts()
+		if probes < 5 {
+			t.Fatalf("the wait probed only %d times; this test needs many polls to be meaningful", probes)
+		}
+		if got := strings.Count(string(buf.snapshot()), "could not probe the launched process"); got != 1 {
+			t.Fatalf("the unprobeable-process warning was logged %d times across %d probes, want exactly 1", got, probes)
+		}
 	})
-	if !errors.Is(err, errShimDiscoveryAbandonedLiveProcess) {
-		t.Fatalf("an unprobeable process must be treated as alive and abandoned as such, got: %v", err)
-	}
-	probes, _, _ := process.counts()
-	if probes < 5 {
-		t.Fatalf("the wait probed only %d times; this test needs many polls to be meaningful", probes)
-	}
-	if got := strings.Count(string(buf.snapshot()), "could not probe the launched process"); got != 1 {
-		t.Fatalf("the unprobeable-process warning was logged %d times across %d probes, want exactly 1", got, probes)
-	}
 }
 
 // TestStopAbandonedShimLaunchStopsAndReaps pins the daemon-side half: an
@@ -520,9 +531,9 @@ func TestLaunchSessionShimAbandonsImmediatelyWhenTheWorkerDies(t *testing.T) {
 	withShortShimDiscoveryGrace(t, 2, 5*time.Millisecond)
 	f := newShimSpawnFixture(t)
 	// A deliberately LONG launch clock: if the daemon did not notice the exit it
-	// would hold this accept for the full ten seconds (and then extend it), so
-	// the elapsed assertion below is what discriminates.
-	f.daemon.opts.SessionShim.LaunchTimeout = 10 * time.Second
+	// would hold this accept for all of it (and then extend it), so the elapsed
+	// assertion below is what discriminates.
+	f.daemon.opts.SessionShim.LaunchTimeout = 10 * testlimit.Hang
 	// TEST-ONLY: exit almost immediately, without publishing anything.
 	f.daemon.spawner.opts.BaseEnv[envDaemonShimHelperNeverPublishMS] = "1"
 	process := f.captureLaunchProcess(t)
@@ -534,7 +545,7 @@ func TestLaunchSessionShimAbandonsImmediatelyWhenTheWorkerDies(t *testing.T) {
 	if err == nil {
 		t.Fatalf("AcceptWork succeeded (%+v) for a worker that exited without publishing", handle)
 	}
-	if elapsed > 8*time.Second {
+	if elapsed > testlimit.Hang {
 		t.Fatalf("AcceptWork took %s for a worker that exited immediately; the dead pid must end the wait "+
 			"rather than serve out the launch clock", elapsed)
 	}

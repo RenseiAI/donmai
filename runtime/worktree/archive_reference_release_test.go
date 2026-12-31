@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
 )
@@ -54,7 +55,7 @@ func TestArchiveReleaseRecordsReferenceOnLease(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, time.Second); err != nil {
+	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	released, err := manager.TerminalLease(lease.LeaseID)
@@ -109,7 +110,7 @@ func TestArchiveReleaseWithoutReferenceStillReleases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, time.Second); err != nil {
+	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	released, err := manager.TerminalLease(lease.LeaseID)

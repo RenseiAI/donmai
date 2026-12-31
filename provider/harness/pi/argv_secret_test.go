@@ -10,6 +10,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // argvSecretSentinel is the canary credential every test in this file injects
@@ -41,7 +42,7 @@ func fakeArgvRecorderPi(t *testing.T, dir string) string {
 		"else ps -o args= -p $$ > " + shQuote(argvPath) + "\n" +
 		"fi\n" +
 		"env > " + shQuote(envPath) + "\n" +
-		"sleep 30\n"
+		"sleep 600\n"
 	path := filepath.Join(dir, "fake-pi-argv-recorder.sh")
 	if err := testexec.WriteFile(path, []byte(script), 0o700); err != nil { //nolint:gosec // test fixture
 		t.Fatalf("write fake pi: %v", err)
@@ -94,7 +95,7 @@ func TestHeadlessChildArgv_CarriesNoCredential(t *testing.T) {
 
 	p, err := New(Options{
 		PiBin:            fake,
-		HandshakeTimeout: 30 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
 		VersionProbe:     func(context.Context, string) (string, error) { return PinnedVersion, nil },
 	})
 	if err != nil {
@@ -102,7 +103,7 @@ func TestHeadlessChildArgv_CarriesNoCredential(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	spawnErr := make(chan error, 1)
 	go func() {
@@ -114,8 +115,8 @@ func TestHeadlessChildArgv_CarriesNoCredential(t *testing.T) {
 		spawnErr <- err
 	}()
 
-	argv := waitForArgvRecord(t, filepath.Join(dir, "argv"), 20*time.Second)
-	envRaw := waitForArgvRecord(t, filepath.Join(dir, "child-env"), 20*time.Second)
+	argv := waitForArgvRecord(t, filepath.Join(dir, "argv"), testlimit.Hang)
+	envRaw := waitForArgvRecord(t, filepath.Join(dir, "child-env"), testlimit.Hang)
 	// Read the session credential file while the session is live (Stop
 	// removes it).
 	var delivered string
@@ -140,7 +141,7 @@ func TestHeadlessChildArgv_CarriesNoCredential(t *testing.T) {
 		if err == nil {
 			t.Fatal("Spawn against a handshake-silent fake unexpectedly succeeded")
 		}
-	case <-time.After(20 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Spawn did not return after context cancellation")
 	}
 

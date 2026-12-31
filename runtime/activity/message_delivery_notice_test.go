@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/activity"
 )
 
@@ -43,7 +44,7 @@ func postOne(t *testing.T, ev agent.Event) string {
 
 	p.Send(context.Background(), ev)
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) && captured.Load() == nil {
 		time.Sleep(5 * time.Millisecond)
 	}

@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // strictReasoningEffortVocabulary is the pinned closed vocabulary the
@@ -76,13 +76,13 @@ func TestValidateEffort_RejectsUnsupportedExplicit(t *testing.T) {
 func TestSpawn_EffortUltra_PreservedThroughStrictHost(t *testing.T) {
 	p, fh := newTestProvider(t, "single-turn")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: agent.EffortLevel("ultra")})
 	if err != nil {
 		t.Fatalf("Spawn with ultra effort: %v", err)
 	}
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if res, ok := terminalResult(events); !ok || !res.Success {
 		t.Fatalf("terminal result missing or failed: %+v", res)
 	}
@@ -116,13 +116,13 @@ func TestSpawn_EffortUltra_PreservedThroughStrictHost(t *testing.T) {
 func TestSpawn_EffortNone_PreservedThroughStrictHost(t *testing.T) {
 	p, fh := newTestProvider(t, "single-turn")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: agent.EffortLevel("none")})
 	if err != nil {
 		t.Fatalf("Spawn with none effort: %v", err)
 	}
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if res, ok := terminalResult(events); !ok || !res.Success {
 		t.Fatalf("terminal result missing or failed: %+v", res)
 	}
@@ -148,13 +148,13 @@ func TestSpawn_ControlUnset_OmittedAndResumeValid(t *testing.T) {
 	p, fh := newTestProvider(t, "single-turn")
 	fh.sessionID = "22222222-2222-7222-8222-222222222222"
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn control: %v", err)
 	}
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if res, ok := terminalResult(events); !ok || !res.Success {
 		t.Fatalf("control terminal result missing or failed: %+v", res)
 	}
@@ -180,7 +180,7 @@ func TestSpawn_ControlUnset_OmittedAndResumeValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resume control: %v", err)
 	}
-	events2 := drainEvents(t, h2.Events(), 10*time.Second)
+	events2 := drainEvents(t, h2.Events(), testlimit.Hang)
 	if res, ok := terminalResult(events2); !ok || !res.Success {
 		t.Fatalf("resume terminal result missing or failed: %+v", res)
 	}
@@ -200,7 +200,7 @@ func TestSpawn_ControlUnset_OmittedAndResumeValid(t *testing.T) {
 func TestSpawn_UnsupportedEffort_FailsExplicitly(t *testing.T) {
 	p, _ := newTestProvider(t, "single-turn")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	for _, effort := range []agent.EffortLevel{"default", "bogus"} {
 		_, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: effort})
@@ -230,7 +230,7 @@ func TestSpawn_UnsupportedEffort_FailsExplicitly(t *testing.T) {
 func TestResume_UnsupportedEffort_FailsExplicitly(t *testing.T) {
 	p, _ := newTestProvider(t, "single-turn")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	const resumeID = "22222222-2222-7222-8222-222222222222"
 	for _, effort := range []agent.EffortLevel{"bogus", "default"} {
@@ -262,7 +262,7 @@ func TestResume_UnsupportedEffort_FailsExplicitly(t *testing.T) {
 func TestSpawn_Interactive_UnsupportedEffort_FailsExplicitly(t *testing.T) {
 	p := newFakeInteractiveProvider(t, `echo "tui up"`)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	for _, effort := range []agent.EffortLevel{"bogus", "default"} {
 		_, err := p.Spawn(ctx, agent.Spec{

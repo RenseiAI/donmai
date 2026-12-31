@@ -9,9 +9,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // quotaReportCapture is a fake daemon usage route: it records every
@@ -211,7 +211,7 @@ func TestRunner_ReportQuotaEventReachesSessionReporter(t *testing.T) {
 	r.registerQuotaReporter("sess-9", quotaTestProvider{name: agent.ProviderClaude})
 	defer r.releaseQuotaReporter("sess-9")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	r.reportQuotaEvent(ctx, "sess-9", quotaTestUpdate(3))
 	r.reportQuotaEvent(ctx, "sess-9", agent.AssistantTextEvent{Text: "nope"})

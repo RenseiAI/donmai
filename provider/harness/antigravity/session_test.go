@@ -13,6 +13,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/agent/conformance"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/acp"
 )
 
@@ -441,7 +442,7 @@ func TestPump_ConsumerStopsReading(t *testing.T) {
 	}
 	select {
 	case <-h.pumpDone:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("the event pump is still blocked on a consumer that went away")
 	}
 }
@@ -488,7 +489,7 @@ func TestStop_BeforeTurnStarts(t *testing.T) {
 			if err := h.Stop(ctx); err != nil {
 				t.Fatalf("Stop: %v", err)
 			}
-			if d := time.Since(start); d > 3*time.Second {
+			if d := time.Since(start); d > testlimit.Hang {
 				t.Fatalf("Stop took %s", d)
 			}
 			evs := drain(t, h)

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -477,7 +478,7 @@ func TestStopRefusesOtherLifecycleWorkAtOnce(t *testing.T) {
 			if err != nil || got.status != http.StatusConflict || !strings.Contains(body.Message+body.Cause, tc.want) {
 				t.Errorf("%s: status %d, body %s, error %v; want a conflict that says %q", tc.name, got.status, got.body, err, tc.want)
 			}
-		case <-time.After(20 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Errorf("%s: no answer while the stop waits", tc.name)
 		}
 	}

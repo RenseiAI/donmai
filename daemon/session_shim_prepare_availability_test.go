@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/sessionshim"
@@ -307,13 +306,6 @@ func TestAnUnansweredPreparationIsBoundedAndCostsOneLineageOnly(t *testing.T) {
 	d.shims.adoptionComplete = true
 	d.opts.SessionShim.HostID = "host-prepare-availability"
 	d.opts.SessionShim.RequireAuthoritativeSnapshot = true
-	// The bounded ladder dials the harness up to three times and spends 600ms
-	// of backoff doing it; the fixture's two-second deadline would reap the
-	// harness mid-ladder and hide the recovery under test behind a dead socket.
-	// Kept short all the same: the lineage this test cannot prepare is left for
-	// its own orphan clock to reap, exactly as the corpus requires, and every
-	// second of that is a live harness competing with the rest of the suite.
-	d.opts.SessionShim.Orphan.Deadline = 6 * time.Second
 	enableHostedFullHostFramesForTest(t, d, f.orgID)
 	probe := &dynamicPublicationProbe{}
 	probe.carrierEpoch.Store(40)
@@ -407,7 +399,6 @@ func TestAConvertingBranchRefusalIsTerminalOnTheFirstAttempt(t *testing.T) {
 	d.shims.adoptionComplete = true
 	d.opts.SessionShim.HostID = "host-prepare-conflict"
 	d.opts.SessionShim.RequireAuthoritativeSnapshot = true
-	d.opts.SessionShim.Orphan.Deadline = 6 * time.Second
 	enableHostedFullHostFramesForTest(t, d, f.orgID)
 	probe := &dynamicPublicationProbe{}
 	probe.carrierEpoch.Store(40)
@@ -467,7 +458,6 @@ func TestASpentPrepareBoundStopsTheLaunchedWorker(t *testing.T) {
 	d.shims.adoptionComplete = true
 	d.opts.SessionShim.HostID = "host-prepare-bound-stop"
 	d.opts.SessionShim.RequireAuthoritativeSnapshot = true
-	d.opts.SessionShim.Orphan.Deadline = 6 * time.Second
 	enableHostedFullHostFramesForTest(t, d, f.orgID)
 	probe := &dynamicPublicationProbe{}
 	probe.carrierEpoch.Store(40)

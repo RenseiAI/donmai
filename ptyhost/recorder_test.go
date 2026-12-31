@@ -6,9 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/attachwire/sanitize"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // corpusEntry returns the named fixture from the shared §9 conformance
@@ -48,7 +48,7 @@ func TestRecorderCastRoundTrip(t *testing.T) {
 	if err := s.Resize(90, 30, 0, 0); err != nil {
 		t.Fatalf("Resize: %v", err)
 	}
-	waitDone(t, s, 10*time.Second)
+	waitDone(t, s, testlimit.Hang)
 
 	data, err := os.ReadFile(path)
 	if err != nil {

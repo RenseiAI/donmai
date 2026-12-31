@@ -435,6 +435,7 @@ func (h *sessionShimSuccessorHold) options(rec sessionshim.Record) sessionshim.H
 	h.d.shims.mu.RUnlock()
 	return sessionshim.HoldOptions{
 		KeepAliveOptions: sessionshim.KeepAliveOptions{
+			Timeout:        h.d.shims.askTimeout(),
 			ExpectedShimID: rec.ShimID, ExpectedProcessEpoch: rec.ProcessEpoch,
 		},
 		HolderID: h.holder, HolderGeneration: generation,
@@ -467,7 +468,7 @@ func (h *sessionShimSuccessorHold) holdAnswering(records []sessionshim.Record, i
 	for range records {
 		select {
 		case <-answered:
-			pause = time.After(sessionShimSilentPause)
+			pause = h.d.shims.askPause(sessionShimSilentPause)
 		case <-pause:
 			h.passOver()
 			return
@@ -595,7 +596,7 @@ func (h *sessionShimSuccessorHold) askOne(rec sessionshim.Record, initial, keepP
 		h.drop(id, errors.New("this daemon has ended it"))
 		return
 	}
-	ctx, cancel := context.WithTimeout(h.ctx, sessionshim.DefaultKeepAliveTimeout)
+	ctx, cancel := h.d.shims.askLimit(h.ctx)
 	defer cancel()
 	free, ok := h.turn(ctx, id)
 	if !ok {

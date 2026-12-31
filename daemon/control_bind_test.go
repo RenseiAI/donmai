@@ -4,7 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestResolveControlBind(t *testing.T) {
@@ -82,7 +83,7 @@ func TestServerStartHonorsEmbeddedLoopbackPort(t *testing.T) {
 		t.Fatalf("Server.Start(): %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 		<-errCh

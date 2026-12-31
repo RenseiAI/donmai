@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/fakeclock"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -29,6 +31,50 @@ func (h *heldPastWindowCounter) predicate(context.Context, sessionshim.Identity)
 	return h.answer()
 }
 
+// heldUntil is a composing layer that lets a lineage go at a time of the clock.
+type heldUntil struct {
+	clock   *fakeclock.Clock
+	release time.Time
+	refused atomic.Int64
+}
+
+func (h *heldUntil) predicate(context.Context, sessionshim.Identity) bool {
+	if h.clock.Now().Before(h.release) {
+		return true
+	}
+	h.refused.Add(1)
+	return false
+}
+
+// idle is the runOnClock condition while the release and the end of the shim both
+// fall into one backoff, in which only the keepalive asks the predicate.
+//
+// A keepalive that has asked is over, or it extends once more and waits again. The
+// pause lets the second one be seen; a slow machine can only miss it.
+func (h *heldUntil) idle(f *readoptFixture) func() bool {
+	const pause = 100 * time.Millisecond
+	var asked time.Time
+	return func() bool {
+		switch waiting := h.clock.Pending(); {
+		case h.clock.Now().Before(h.release), waiting >= 3:
+			asked = time.Time{}
+			return waiting == 3 // The shim's deadline, the keepalive and the backoff.
+		case waiting == 2:
+			if h.refused.Load() == 0 {
+				return false
+			}
+			if asked.IsZero() {
+				asked = time.Now()
+			}
+			return time.Since(asked) >= pause
+		default:
+			// The shim withdraws its record last. Only the backoff waits.
+			_, err := f.registry.Get(f.id)
+			return waiting == 1 && err != nil
+		}
+	}
+}
+
 func alwaysLive(context.Context, sessionshim.Identity) bool { return true }
 
 // TestHeldPastWindowKeepsTheKeepaliveArmedPastWindowEnd is the headline pin,
@@ -41,11 +87,10 @@ func alwaysLive(context.Context, sessionshim.Identity) bool { return true }
 // Held past the window, the daemon keeps retrying with the keepalive armed, and
 // the lineage is re-adopted alive with no terminal evidence.
 //
-// It runs on the real clock and not in parallel: the thing under test is a
-// real shim's real orphan timer. The margins match the window keepalive pin's:
-// several keepalives per deadline, because CI runs this beside other real
-// shims under -race.
+// The shim is a real one, and its orphan timer runs on the daemon's clock.
 func TestHeldPastWindowKeepsTheKeepaliveArmedPastWindowEnd(t *testing.T) {
+	t.Parallel()
+	clock := fakeclock.New(time.Unix(1_800_000_000, 0))
 	const (
 		orphanDeadline   = 3 * time.Second
 		window           = 2 * time.Second
@@ -55,6 +100,7 @@ func TestHeldPastWindowKeepsTheKeepaliveArmedPastWindowEnd(t *testing.T) {
 	var exhausted atomic.Int64
 	held := &heldPastWindowCounter{answer: func() bool { return true }}
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
+		shared: clock,
 		policy: SessionShimReadoptionPolicy{
 			Mode: ReadoptionLineageLive, Backoff: backoff, BackoffCap: backoff,
 			Window: window, KeepaliveInterval: 500 * time.Millisecond,
@@ -73,14 +119,18 @@ func TestHeldPastWindowKeepsTheKeepaliveArmedPastWindowEnd(t *testing.T) {
 		onWindowExhausted: func(context.Context, sessionshim.Identity) { exhausted.Add(1) },
 	})
 	lost := f.lostEntry(t)
-	f.waitForOrphanArmed(t, 5*time.Second)
+	f.waitForOrphanArmed(t, testlimit.Hang)
 
-	started := time.Now()
-	if got := f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 0); got != readoptionSucceeded {
+	started := clock.Now()
+	var got sessionShimReadoptionDisposition
+	f.runOnClock(t, clock, windowIdle(clock), func() {
+		got = f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 0)
+	})
+	if got != readoptionSucceeded {
 		t.Fatalf("disposition = %d, want readoptionSucceeded (%d): a held lineage was given up at window end",
 			got, readoptionSucceeded)
 	}
-	if elapsed := time.Since(started); elapsed < (returnsOnAttempt-1)*backoff {
+	if elapsed := clock.Now().Sub(started); elapsed < (returnsOnAttempt-1)*backoff {
 		t.Fatalf("re-adoption finished after %s, want at least %s of backoffs so the pin proves the keepalive outlived the window",
 			elapsed, (returnsOnAttempt-1)*backoff)
 	}
@@ -400,17 +450,20 @@ func TestContinuedWindowEndsOnTheFirstAttemptAfterTheHoldEnds(t *testing.T) {
 // own deadline and the loop finds the lineage gone. A keepalive that asked
 // LineageLive alone would hold the released harness through the whole backoff.
 //
-// Real clock, not parallel: the subject is a real shim's real orphan timer.
+// The shim is a real one, and its orphan timer runs on the daemon's clock.
 func TestContinuedKeepaliveStopsOnTheFirstTickAfterTheHoldEnds(t *testing.T) {
+	t.Parallel()
 	const (
 		orphanDeadline = 3 * time.Second
 		window         = 2 * time.Second
 		backoff        = 9 * time.Second // > orphanDeadline: only the keepalive holds the harness
 		releaseAfter   = 2500 * time.Millisecond
 	)
-	var held atomic.Bool
-	held.Store(true)
+	clock := fakeclock.New(time.Unix(1_800_000_000, 0))
+	started := clock.Now()
+	held := &heldUntil{clock: clock, release: started.Add(releaseAfter)}
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
+		shared: clock,
 		policy: SessionShimReadoptionPolicy{
 			Mode: ReadoptionLineageLive, Backoff: backoff, BackoffCap: backoff,
 			Window: window, KeepaliveInterval: 500 * time.Millisecond,
@@ -420,17 +473,18 @@ func TestContinuedKeepaliveStopsOnTheFirstTickAfterTheHoldEnds(t *testing.T) {
 		},
 		adoption:       refusingCarrier(),
 		lineageLive:    alwaysLive,
-		heldPastWindow: func(context.Context, sessionshim.Identity) bool { return held.Load() },
+		heldPastWindow: held.predicate,
 	})
 	lost := f.lostEntry(t)
-	f.waitForOrphanArmed(t, 5*time.Second)
-	started := time.Now()
-	release := time.AfterFunc(releaseAfter, func() { held.Store(false) })
-	t.Cleanup(func() { release.Stop() })
+	f.waitForOrphanArmed(t, testlimit.Hang)
 
-	if got := f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 0); got != readoptionLineageGone {
+	var got sessionShimReadoptionDisposition
+	f.runOnClock(t, clock, held.idle(f), func() {
+		got = f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 0)
+	})
+	if got != readoptionLineageGone {
 		t.Fatalf("disposition = %d after %s, want readoptionLineageGone (%d): the keepalive kept a released lineage's harness alive through the backoff",
-			got, time.Since(started), readoptionLineageGone)
+			got, clock.Now().Sub(started), readoptionLineageGone)
 	}
 }
 

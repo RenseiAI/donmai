@@ -6,9 +6,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/internal/linear"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // ─── mock Linear ──────────────────────────────────────────────────────────────
@@ -245,7 +247,7 @@ func TestRun_CtxCancellation(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Errorf("Run returned %v, want context.Canceled", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Run did not return after ctx cancellation")
 	}
 }
@@ -397,37 +399,38 @@ func TestRun_BothModes_Once(t *testing.T) {
 // Once=false and ctx is cancelled after a few ticks.
 func TestRun_TickerLoop(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var callCount atomic.Int64
 
-	var callCount atomic.Int64
+		lin := &mockLinear{}
+		// Override ListIssuesByProject via a custom mock.
+		customLin := &countingLinear{counter: &callCount, issues: []linear.Issue{}}
+		q := newMockQueue()
 
-	lin := &mockLinear{}
-	// Override ListIssuesByProject via a custom mock.
-	customLin := &countingLinear{counter: &callCount, issues: []linear.Issue{}}
-	q := newMockQueue()
+		_ = lin // unused — use countingLinear instead
 
-	_ = lin // unused — use countingLinear instead
+		cfg := baseConfig()
+		cfg.Once = false
+		cfg.ScanInterval = 10 * time.Millisecond
+		cfg.Projects = []string{"TestProject"}
 
-	cfg := baseConfig()
-	cfg.Once = false
-	cfg.ScanInterval = 10 * time.Millisecond
-	cfg.Projects = []string{"TestProject"}
+		r, err := NewRunner(cfg, customLin, q, nil)
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
 
-	r, err := NewRunner(cfg, customLin, q, nil)
-	if err != nil {
-		t.Fatalf("NewRunner: %v", err)
-	}
+		ctx, cancel := context.WithTimeout(context.Background(), 55*time.Millisecond)
+		defer cancel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Millisecond)
-	defer cancel()
+		if err := r.Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Run returned %v, want DeadlineExceeded", err)
+		}
 
-	if err := r.Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("Run returned %v, want DeadlineExceeded", err)
-	}
-
-	// With 10ms ticker and 55ms timeout we expect at least 3 scans.
-	if n := callCount.Load(); n < 3 {
-		t.Errorf("ListIssuesByProject called %d times, want ≥3", n)
-	}
+		// With 10ms ticker and 55ms timeout we expect at least 3 scans.
+		if n := callCount.Load(); n < 3 {
+			t.Errorf("ListIssuesByProject called %d times, want ≥3", n)
+		}
+	})
 }
 
 // countingLinear counts ListIssuesByProject calls.

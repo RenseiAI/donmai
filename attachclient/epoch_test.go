@@ -13,6 +13,7 @@ import (
 
 	"github.com/RenseiAI/donmai/attachclient/attachtest"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/coder/websocket"
 )
 
@@ -48,7 +49,7 @@ func authorityConfirmingResize(t *testing.T) attachwire.Frame {
 func cancelHostAndWaitUnbound(t *testing.T, relay *attachtest.StubRelay, cancel context.CancelFunc) {
 	t.Helper()
 	cancel()
-	if !waitFor(func() bool { return !relay.HostBound() }, 3*time.Second) {
+	if !waitFor(func() bool { return !relay.HostBound() }, testlimit.Hang) {
 		t.Fatalf("incumbent host remained bound as %q after cancellation", relay.HostJTI())
 	}
 }
@@ -87,7 +88,7 @@ func TestEpochStaleSameEpochRetriesWithBoundedBackoff(t *testing.T) {
 			BackoffMin:            floor,
 			BackoffMax:            ceiling,
 			EpochStaleMaxRetries:  8,
-			EpochStaleRetryWindow: time.Second,
+			EpochStaleRetryWindow: time.Hour,
 			FinalScreenWindow:     100 * time.Millisecond,
 			UpgradeProbeInterval:  time.Hour,
 			epochStaleSleep: func(ctx context.Context, delay time.Duration) error {
@@ -115,7 +116,7 @@ func TestEpochStaleSameEpochRetriesWithBoundedBackoff(t *testing.T) {
 			}
 		case err := <-doneB:
 			t.Fatalf("same-epoch client terminated instead of retrying: %v", err)
-		case <-time.After(3 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("timed out waiting for bounded epoch-stale retries")
 		}
 	}
@@ -126,7 +127,7 @@ func TestEpochStaleSameEpochRetriesWithBoundedBackoff(t *testing.T) {
 	// Once the half-open incumbent is gone, the next bounded retry rebinds B.
 	cancelHostAndWaitUnbound(t, relay, cancelA)
 	releaseSleep <- struct{}{}
-	if !waitFor(func() bool { return relay.HostJTI() == "host-B" }, 3*time.Second) {
+	if !waitFor(func() bool { return relay.HostJTI() == "host-B" }, testlimit.Hang) {
 		t.Fatalf("bound host jti = %q, want host-B after incumbent release", relay.HostJTI())
 	}
 	if relay.Head() != 0 {
@@ -195,13 +196,13 @@ func TestRingMissClearsOlderEpochStaleBudget(t *testing.T) {
 	case <-retryEntered:
 	case err := <-doneB:
 		t.Fatalf("same-epoch client terminated before recovery: %v", err)
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("same-epoch client did not enter recovery")
 	}
 	releaseAll.Store(true)
 	cancelHostAndWaitUnbound(t, relay, cancelA)
 	releaseRetry <- struct{}{}
-	if !waitFor(func() bool { return relay.HostJTI() == "host-B" }, 3*time.Second) {
+	if !waitFor(func() bool { return relay.HostJTI() == "host-B" }, testlimit.Hang) {
 		t.Fatalf("bound host jti = %q, want host-B", relay.HostJTI())
 	}
 	before := len(sessB.SubscribeSeqs())
@@ -213,7 +214,7 @@ func TestRingMissClearsOlderEpochStaleBudget(t *testing.T) {
 	relay.SendToHost(mustFrame(t, attachwire.ControlError{
 		Code: attachwire.CodeRingMiss, Message: "relay ring lost", Retryable: false,
 	}))
-	if !waitFor(func() bool { return len(sessB.SubscribeSeqs()) > before }, 3*time.Second) {
+	if !waitFor(func() bool { return len(sessB.SubscribeSeqs()) > before }, testlimit.Hang) {
 		t.Fatalf("client did not re-subscribe after ring miss (subscribeSeqs=%v)", sessB.SubscribeSeqs())
 	}
 	select {
@@ -271,7 +272,7 @@ func TestShortAdmittedCarrierDoesNotResetEpochBudget(t *testing.T) {
 	case <-retryDelays:
 	case err := <-doneB:
 		t.Fatalf("client stopped before first retry: %v", err)
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("client did not enter first stale retry")
 	}
 	// Dial/backoff time advances beyond StableWindow BEFORE B is admitted. It
@@ -279,18 +280,18 @@ func TestShortAdmittedCarrierDoesNotResetEpochBudget(t *testing.T) {
 	nowNanos.Store(baseNow.Add(31 * time.Second).UnixNano())
 	cancelHostAndWaitUnbound(t, relay, cancelA)
 	releaseRetry <- struct{}{}
-	if !waitFor(func() bool { return relay.HostJTI() == "host-B" }, 3*time.Second) {
+	if !waitFor(func() bool { return relay.HostJTI() == "host-B" }, testlimit.Hang) {
 		t.Fatalf("bound host jti = %q, want host-B", relay.HostJTI())
 	}
 	relay.SendToHost(authorityConfirmingResize(t))
-	if !waitFor(func() bool { return len(sessB.Resizes()) == 1 }, 3*time.Second) {
+	if !waitFor(func() bool { return len(sessB.Resizes()) == 1 }, testlimit.Hang) {
 		t.Fatal("B did not receive the authority-confirming inbound frame")
 	}
 
 	// A genuine epoch-6 successor immediately ends B's newly admitted carrier.
 	_, _, cancelC := runHostEpoch(t, relay, 6, "host-C")
 	defer cancelC()
-	if !waitFor(func() bool { return relay.HostJTI() == "host-C" }, 3*time.Second) {
+	if !waitFor(func() bool { return relay.HostJTI() == "host-C" }, testlimit.Hang) {
 		t.Fatalf("bound host jti = %q, want host-C", relay.HostJTI())
 	}
 	select {
@@ -298,7 +299,7 @@ func TestShortAdmittedCarrierDoesNotResetEpochBudget(t *testing.T) {
 		releaseRetry <- struct{}{}
 	case err := <-doneB:
 		t.Fatalf("client stopped before its second configured retry: %v", err)
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("client did not enter second stale retry")
 	}
 
@@ -309,7 +310,7 @@ func TestShortAdmittedCarrierDoesNotResetEpochBudget(t *testing.T) {
 		if !errors.Is(err, ErrEpochStale) {
 			t.Fatalf("budget-exhausted client returned %v, want ErrEpochStale", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("client neither exhausted its budget nor exposed a forbidden third retry")
 	}
 }
@@ -362,16 +363,16 @@ func TestStableAuthorityConfirmedCarrierResetsEpochBudget(t *testing.T) {
 	case <-retryDelays:
 	case err := <-doneB:
 		t.Fatalf("client stopped before first retry: %v", err)
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("client did not enter initial stale retry")
 	}
 	cancelHostAndWaitUnbound(t, relay, cancelA)
 	releaseRetry <- struct{}{}
-	if !waitFor(func() bool { return relay.HostJTI() == "host-B" }, 3*time.Second) {
+	if !waitFor(func() bool { return relay.HostJTI() == "host-B" }, testlimit.Hang) {
 		t.Fatalf("bound host jti = %q, want host-B", relay.HostJTI())
 	}
 	relay.SendToHost(authorityConfirmingResize(t))
-	if !waitFor(func() bool { return len(sessB.Resizes()) == 1 }, 3*time.Second) {
+	if !waitFor(func() bool { return len(sessB.Resizes()) == 1 }, testlimit.Hang) {
 		t.Fatal("B did not receive the authority-confirming inbound frame")
 	}
 
@@ -380,7 +381,7 @@ func TestStableAuthorityConfirmedCarrierResetsEpochBudget(t *testing.T) {
 	nowNanos.Store(baseNow.Add(31 * time.Second).UnixNano())
 	_, _, cancelC := runHostEpoch(t, relay, 6, "host-C")
 	defer cancelC()
-	if !waitFor(func() bool { return relay.HostJTI() == "host-C" }, 3*time.Second) {
+	if !waitFor(func() bool { return relay.HostJTI() == "host-C" }, testlimit.Hang) {
 		t.Fatalf("bound host jti = %q, want host-C", relay.HostJTI())
 	}
 	select {
@@ -389,7 +390,7 @@ func TestStableAuthorityConfirmedCarrierResetsEpochBudget(t *testing.T) {
 		cancelB()
 	case err := <-doneB:
 		t.Fatalf("stable confirmed carrier did not reset the old epoch budget: %v", err)
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("stable confirmed carrier produced neither a fresh retry nor a terminal result")
 	}
 }
@@ -442,7 +443,7 @@ func TestWSSAuthorityConfirmationRequiresInboundFrame(t *testing.T) {
 				t.Fatalf("withDefaults: %v", defaultsErr)
 			}
 			h := &host{cfg: cfg, log: cfg.Logger}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			res, _ := h.runWSS(ctx, tok, claims, time.Time{})
 			if !res.progressed {
@@ -513,13 +514,13 @@ func TestEpochStaleDegradedCarrierRetriesAndRebinds(t *testing.T) {
 	case <-retryEntered:
 	case err := <-doneB:
 		t.Fatalf("degraded same-epoch client terminated instead of retrying: %v", err)
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("degraded carrier did not enter epoch-stale recovery")
 	}
 	releaseAllRetries.Store(true)
 	cancelHostAndWaitUnbound(t, relay, cancelA)
 	releaseRetry <- struct{}{}
-	if !waitFor(func() bool { return relay.HostJTI() == "host-B-degraded" }, 3*time.Second) {
+	if !waitFor(func() bool { return relay.HostJTI() == "host-B-degraded" }, testlimit.Hang) {
 		t.Fatalf("bound host jti = %q, want host-B-degraded", relay.HostJTI())
 	}
 }
@@ -540,7 +541,7 @@ func TestUpgradeProbePropagatesSuccessorAuthority(t *testing.T) {
 	}
 	tokH := &tokenHolder{cur: mkHostToken(testSessionID, 5, "current", true), src: h.validatedToken}
 	result := make(chan error, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	go h.upgradeProbe(ctx, tokH, result)
 
@@ -588,7 +589,7 @@ func TestEpochStaleRetryBudgetExhaustionIsTerminal(t *testing.T) {
 		if !errors.Is(err, ErrEpochStale) {
 			t.Fatalf("budget-exhausted client returned %v, want ErrEpochStale", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("epoch-stale recovery did not stop at its configured retry budget")
 	}
 }
@@ -627,7 +628,7 @@ func TestEpochHigherGrantConfirmsNewerProcess(t *testing.T) {
 	currentGrant.Store(6)
 	_, _, cancelC := runHostEpoch(t, relay, 6, "host-C")
 	defer cancelC()
-	if !waitFor(func() bool { return relay.HostJTI() == "host-C" }, 3*time.Second) {
+	if !waitFor(func() bool { return relay.HostJTI() == "host-C" }, testlimit.Hang) {
 		t.Fatalf("bound host jti = %q, want host-C", relay.HostJTI())
 	}
 	select {
@@ -635,7 +636,7 @@ func TestEpochHigherGrantConfirmsNewerProcess(t *testing.T) {
 		if !errors.Is(err, ErrEpochStale) {
 			t.Fatalf("superseded host A returned %v, want ErrEpochStale", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("superseded host A did not stop after the grant rail advanced")
 	}
 }
@@ -692,7 +693,7 @@ func TestDegradedRefreshNeverUsesSuccessorGrant(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	err := RunHost(ctx, HostConfig{
 		AttachURL: strings.Replace(srv.URL, "http://", "ws://", 1) + basePath,

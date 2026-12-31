@@ -8,10 +8,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func speedEndpoint(company agent.Company, proto agent.WireProtocol, host agent.ServingHost) *agent.EndpointBinding {
@@ -107,7 +107,7 @@ func TestSpawn_RefusesUnsupportedSpeed(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, err := New(Options{
-		PiBin: bin, HandshakeTimeout: 2 * time.Second, handshakeToken: testHandshakeToken,
+		PiBin: bin, HandshakeTimeout: testlimit.Hang, handshakeToken: testHandshakeToken,
 		VersionProbe: func(context.Context, string) (string, error) { return PinnedVersion, nil },
 	})
 	if err != nil {

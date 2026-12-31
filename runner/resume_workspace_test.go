@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/result"
@@ -181,7 +182,7 @@ func TestRunnerResumeWorkspaceEndToEnd(t *testing.T) {
 				ExpectedBranchTip:    fix.pushedTipSHA,
 			},
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		res, err := r.Run(ctx, qw)
 		if err != nil {
@@ -234,7 +235,7 @@ func TestRunnerResumeWorkspaceEndToEnd(t *testing.T) {
 				PredecessorBranch:    fix.missingBranch,
 			},
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		res, err := r.Run(ctx, qw)
 		if !errors.Is(err, worktree.ErrResumeBranchMissing) {
@@ -286,7 +287,7 @@ func TestRunnerResumeWorkspaceEndToEnd(t *testing.T) {
 				WorkspacePolicy:      string(conversation.WorkspacePolicyCleanBase),
 			},
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		res, err := r.Run(ctx, qw)
 		if err != nil {
@@ -348,7 +349,7 @@ func TestRunnerResumeWorkspaceEndToEnd(t *testing.T) {
 				WorkspacePolicy:      "force-reuse",
 			},
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		res, err := r.Run(ctx, qw)
 		if !errors.Is(err, worktree.ErrInvalidWorkspacePolicy) {

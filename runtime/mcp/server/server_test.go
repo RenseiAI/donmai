@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fixtureRepo writes a tiny Go repo the engine can index and returns its root.
@@ -122,7 +124,7 @@ func TestCallTool_WaitsForWarmupThenCtxCancel(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("callTool did not return after context cancel (warm-wait hung)")
 	}
 }

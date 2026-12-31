@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/activity"
 )
 
@@ -56,7 +57,7 @@ func TestCodexNotificationsPostTypedActivities(t *testing.T) {
 				if got.Kind != tc.kind || got.Content != "native observation" {
 					t.Fatalf("activity = %+v", got)
 				}
-			case <-time.After(2 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("notification dropped before activity POST")
 			}
 		})

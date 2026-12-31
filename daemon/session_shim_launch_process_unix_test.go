@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -29,7 +30,7 @@ func assertShimChildReaped(t *testing.T, pid int) {
 	var status syscall.WaitStatus
 	// One retry window: the reap is synchronous on the abandon path, but a child
 	// that exited on its own can take a moment to be reported.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		wpid, err := syscall.Wait4(pid, &status, syscall.WNOHANG, nil)
 		switch {
@@ -55,7 +56,7 @@ func TestShimLaunchProcessAliveReapsAnExitedChild(t *testing.T) {
 		command   []string
 		wantAlive bool
 	}{
-		{name: "a running child is alive", command: []string{"/bin/sh", "-c", "sleep 30"}, wantAlive: true},
+		{name: "a running child is alive", command: []string{"/bin/sh", "-c", "sleep 600"}, wantAlive: true},
 		{name: "an exited child is not alive", command: []string{"/bin/sh", "-c", "exit 0"}},
 	}
 	for _, tc := range tests {
@@ -81,7 +82,7 @@ func TestShimLaunchProcessAliveReapsAnExitedChild(t *testing.T) {
 
 			if !tc.wantAlive {
 				// Give the child time to actually exit before probing.
-				deadline := time.Now().Add(5 * time.Second)
+				deadline := time.Now().Add(testlimit.Hang)
 				for {
 					alive, aliveErr := process.Alive()
 					if aliveErr != nil {
@@ -148,7 +149,7 @@ func TestShimLaunchProcessStopAndReapClassifiesARefusedSignal(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.Command("/bin/sh", "-c", "sleep 60") //nolint:gosec // G204: literal test command
+			cmd := exec.Command("/bin/sh", "-c", "sleep 600") //nolint:gosec // G204: literal test command
 			configureShimProcess(cmd)
 			if err := cmd.Start(); err != nil {
 				t.Fatalf("Start: %v", err)
@@ -234,13 +235,13 @@ func TestShimLaunchProcessStopAndReapEndsTheGroup(t *testing.T) {
 			// addresses -pid rather than pid. It dies on SIGTERM together with the
 			// leader, so the stop must still wait out its exit.
 			name:   "a member that obeys SIGTERM",
-			script: `sleep 60 & : > "$1"; sleep 60`,
+			script: `sleep 600 & : > "$1"; sleep 600`,
 		},
 		{
 			// The leader obeys SIGTERM and is reaped at once; the member ignores it.
 			// Only a SIGKILL decided by the group, not by the leader, ends it.
 			name:   "a member that ignores SIGTERM",
-			script: `(trap "" TERM; : > "$1"; exec sleep 60) & exec sleep 60`,
+			script: `(trap "" TERM; : > "$1"; exec sleep 600) & exec sleep 600`,
 		},
 	}
 	for _, tc := range tests {
@@ -263,7 +264,7 @@ func TestShimLaunchProcessStopAndReapEndsTheGroup(t *testing.T) {
 			t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
 			// The member's disposition must be in place before the stop, or the
 			// SIGTERM can arrive first and the case proves nothing.
-			readyDeadline := time.Now().Add(5 * time.Second)
+			readyDeadline := time.Now().Add(testlimit.Hang)
 			for {
 				if _, statErr := os.Stat(ready); statErr == nil {
 					break

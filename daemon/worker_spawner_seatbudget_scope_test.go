@@ -9,6 +9,7 @@ import (
 
 	"github.com/RenseiAI/donmai/daemon/seatbudget"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -128,7 +129,7 @@ func TestStartShimProcess_ScopeRefusalSurfacesTheManagerMessage(t *testing.T) {
 	// The wrapper exits at once, but the child's stderr write races the
 	// reader: poll briefly for the refusal line rather than asserting on
 	// a single immediate read.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		if tail := redactAndReadShimChildLogTail(shimChildLogPath(launch.RegistryDir, launch.Identity)); strings.Contains(tail, refusal) {
 			break

@@ -13,6 +13,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeHostActions is a test HostActions: it records calls and returns
@@ -744,7 +745,7 @@ func TestModel_ProductionClientDispatchesActions(t *testing.T) {
 	client.SetControlToken(token)
 	var _ HostActions = client
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	m := New(Options{
 		Source:        NewSource(client, nil, ""),

@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestOnYamlChanged_ModeOnlyReload(t *testing.T) {
@@ -94,7 +96,7 @@ func TestOnYamlChanged_LaterFullRegistrationUsesReloadedProjects(t *testing.T) {
 }
 
 func TestOnYamlChanged_ModeOnlyEditRegistersWithoutRestart(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	requests := make(chan RegisterRequest, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -179,7 +181,7 @@ func TestDaemonStart_ExplicitZeroSessionLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer stopCancel()
 		if err := d.Stop(stopCtx); err != nil {
 			t.Errorf("stop: %v", err)
@@ -229,7 +231,7 @@ func TestOnYamlChanged_UpdatesProjects(t *testing.T) {
 func TestOnYamlChanged_AdoptsRotatedRegistrationToken(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	var mu sync.Mutex
 	var proveAuth []string
@@ -334,7 +336,7 @@ func TestOnYamlChanged_AdoptsRotatedRegistrationToken(t *testing.T) {
 func TestOnYamlChanged_PureTokenRotationReregisters(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	requests := make(chan string, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -565,7 +567,7 @@ func TestOnYamlChanged_RefusedTokenLeavesRegistrationUntouched(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			t.Cleanup(cancel)
 			var mu sync.Mutex
 			requests := 0
@@ -622,7 +624,7 @@ func TestOnYamlChanged_RefusedTokenLeavesRegistrationUntouched(t *testing.T) {
 func TestOnYamlChanged_ControlPlaneRefusalMakesNoRegistrationRequest(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	var mu sync.Mutex
 	registerCount := 0
@@ -825,7 +827,7 @@ func TestOnYamlChanged_ConcurrentReloadsSerialize(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			// #nosec G101 -- test fixture tokens
 			h := newWatcherRotationHarness(t, "Bearer rsp_live_t1")
@@ -838,7 +840,7 @@ func TestOnYamlChanged_ConcurrentReloadsSerialize(t *testing.T) {
 			}()
 			select {
 			case <-h.entered:
-			case <-time.After(5 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("first rotation did not reach the wire")
 			}
 			secondDone := make(chan struct{})
@@ -853,12 +855,12 @@ func TestOnYamlChanged_ConcurrentReloadsSerialize(t *testing.T) {
 			close(h.release)
 			select {
 			case <-firstDone:
-			case <-time.After(10 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("first reload did not return")
 			}
 			select {
 			case <-secondDone:
-			case <-time.After(10 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("second reload did not return")
 			}
 			if err := d.credentials.WaitReregister(ctx); err != nil {
@@ -883,7 +885,7 @@ func TestOnYamlChanged_ConcurrentReloadsSerialize(t *testing.T) {
 func TestOnYamlChanged_NoRegistrationBeforeProof(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	// #nosec G101 -- test fixture tokens
 	h := newWatcherRotationHarness(t, "Bearer rsp_live_rotated")
@@ -900,7 +902,7 @@ func TestOnYamlChanged_NoRegistrationBeforeProof(t *testing.T) {
 	}()
 	select {
 	case <-h.entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("rotation did not reach the wire")
 	}
 	// Give an early (pre-proof) publish a chance to (incorrectly) reach the
@@ -915,7 +917,7 @@ func TestOnYamlChanged_NoRegistrationBeforeProof(t *testing.T) {
 	close(h.release)
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("reload did not return")
 	}
 	if err := d.credentials.WaitReregister(ctx); err != nil {

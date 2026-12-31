@@ -14,6 +14,7 @@ import (
 
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	antigravityprovider "github.com/RenseiAI/donmai/provider/harness/antigravity"
 	codexprovider "github.com/RenseiAI/donmai/provider/harness/codex"
 	"github.com/RenseiAI/donmai/runner"
@@ -154,7 +155,7 @@ func TestDaemon_SpawnerStartedListener_RecordsDecision(t *testing.T) {
 		// assertion window — the listener runs on the Started edge,
 		// but keeping the session live makes the test less timing-
 		// sensitive.
-		WorkerCommand: []string{"/bin/sh", "-c", "sleep 30"},
+		WorkerCommand: []string{"/bin/sh", "-c", "sleep 600"},
 	})
 	d.spawner = spawner
 	t.Cleanup(func() { _ = spawner.Drain(time.Second) })
@@ -180,7 +181,7 @@ func TestDaemon_SpawnerStartedListener_RecordsDecision(t *testing.T) {
 	// before returning); the recording is therefore visible
 	// immediately. We poll briefly anyway to keep the test resilient
 	// against any future ordering tweak.
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if _, _, ok := d.RoutingTraces().Explain("sess-listener-1"); ok {
 			break

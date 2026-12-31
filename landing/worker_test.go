@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/landing/strategies"
 )
 
@@ -118,7 +119,7 @@ func TestWorkerProcessEntryFinalizeHangBounded(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("ProcessEntry did not return — ProcessTimeout failed to bound a hanging Finalize")
 	}
 	if result.Status != ProcessError {
@@ -814,7 +815,7 @@ func TestWorkerStartProcessesQueueThenStops(t *testing.T) {
 	// Stop after the queue drains: override sleep to Stop on the first empty poll.
 	w.sleep = func(context.Context, time.Duration) { w.Stop() }
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := w.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)

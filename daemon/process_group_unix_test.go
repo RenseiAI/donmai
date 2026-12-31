@@ -13,11 +13,13 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestSpawner_ForceKillSessionProcessTree(t *testing.T) {
 	grandchildPIDPath := filepath.Join(t.TempDir(), "grandchild.pid")
-	command := fmt.Sprintf("sleep 30 & echo $! > %q; wait", grandchildPIDPath)
+	command := fmt.Sprintf("sleep 600 & echo $! > %q; wait", grandchildPIDPath)
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 1,
@@ -64,7 +66,7 @@ func TestSpawner_ForceKillSessionProcessTree(t *testing.T) {
 
 func TestSpawner_ForceKillSessionLeavesSiblingProcessTreeAlive(t *testing.T) {
 	pidDir := t.TempDir()
-	command := `sleep 30 & echo $! > "$PID_DIR/$DONMAI_SESSION_ID.pid"; wait`
+	command := `sleep 600 & echo $! > "$PID_DIR/$DONMAI_SESSION_ID.pid"; wait`
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 2,
@@ -128,7 +130,7 @@ func TestSpawner_ForceKillSessionLeavesSiblingProcessTreeAlive(t *testing.T) {
 func waitPIDFile(t *testing.T, path string) int {
 	t.Helper()
 	var pid int
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		raw, readErr := os.ReadFile(path)
 		if readErr == nil {
@@ -151,7 +153,7 @@ func TestSpawner_ReapsPipeSilentDescendantAfterLeaderExit(t *testing.T) {
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 1,
 		WorkerCommand: []string{"/bin/sh", "-c", fmt.Sprintf(
-			`sleep 30 >/dev/null 2>&1 & echo $! > %q; exit 0`, childPath,
+			`sleep 600 >/dev/null 2>&1 & echo $! > %q; exit 0`, childPath,
 		)},
 	})
 	ended := sessionEnds(s)
@@ -226,7 +228,7 @@ func TestSpawner_DrainEscalatesTERMIgnoringProcessTree(t *testing.T) {
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 1,
 		WorkerCommand: []string{"/bin/sh", "-c", fmt.Sprintf(
-			`trap '' TERM; sleep 30 & echo $! > %q; wait`, childPath,
+			`trap '' TERM; sleep 600 & echo $! > %q; wait`, childPath,
 		)},
 	})
 	ended := sessionEnds(s)
@@ -257,7 +259,7 @@ func TestSpawner_DrainEscalatesTERMIgnoringProcessTree(t *testing.T) {
 
 func waitFile(t *testing.T, path string) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(path); err == nil {
 			return

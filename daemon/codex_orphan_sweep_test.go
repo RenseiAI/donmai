@@ -9,6 +9,8 @@ import (
 	"time"
 
 	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // newTestDaemonForSweep builds a daemon the way every other daemon_test.go
@@ -258,7 +260,7 @@ func TestDaemonCodexOrphanSweepLoopTicksAndStopsWithContext(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("sweep loop did not return after its context was cancelled")
 	}
 	settled := calls.Load()

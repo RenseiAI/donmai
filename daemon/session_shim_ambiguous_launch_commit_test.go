@@ -42,6 +42,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -104,11 +105,10 @@ type ambiguousLaunchFixture struct {
 	discharge chan bool
 }
 
-// testAmbiguousCallbackTimeout keeps every bound derived from the callback
-// timeout test-sized. The release's wait for terminal proof is sized from it,
-// and the fixture's default is the 60s launch timeout, which would put a
-// two-minute bound on a test; shrinking the ONE unit moves all of them.
-const testAmbiguousCallbackTimeout = 200 * time.Millisecond
+// testAmbiguousCallbackTimeout sizes every bound derived from the callback
+// timeout, the release's wait for terminal proof among them. Nothing here waits
+// one out: each of these waits ends with the event it is for.
+const testAmbiguousCallbackTimeout = testlimit.Hang
 
 func newAmbiguousLaunchFixture(t *testing.T, hostID string) *ambiguousLaunchFixture {
 	return newAmbiguousLaunchFixtureWithCallbackTimeout(t, hostID, testAmbiguousCallbackTimeout)
@@ -195,7 +195,7 @@ func (f *ambiguousLaunchFixture) awaitDischarge(t *testing.T) bool {
 	t.Helper()
 	// Generously above the discharge's own derived bound, so a timeout here
 	// means the goroutine never ran rather than that it was merely slow.
-	wait := 4 * acceptanceClearDeadlineFor(f.daemon.sessionShimConfig().callbackTimeout())
+	wait := testlimit.Hang + acceptanceClearDeadlineFor(f.daemon.sessionShimConfig().callbackTimeout())
 	select {
 	case ok := <-f.discharge:
 		return ok
@@ -599,7 +599,7 @@ func TestAmbiguousLaunchReleaseDoesNotHoldTheAcceptGoroutine(t *testing.T) {
 	// wait it is parked in was NOT on the accept goroutine.
 	select {
 	case <-entered:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("the detached discharge never reached its reconcile")
 	}
 

@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // inProcessRunner is the ADR-2026-10-07 D1 Option C shape: the runner is
@@ -124,7 +126,7 @@ func startInProcessHeadless(t *testing.T, runner *inProcessRunner) (*Shim, *Regi
 		t.Fatalf("StartHeadless with an in-process runner: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 		_ = shim.Close()
@@ -161,7 +163,7 @@ func TestHeadlessInProcessRunnerProvesItsHarnessGroupReaped(t *testing.T) {
 		t.Parallel()
 		runner := newInProcessRunner(t, "/bin/sleep", "60")
 		shim, registry, id := startInProcessHeadless(t, runner)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		if err := shim.Terminate(ctx); err != nil {
 			t.Fatalf("Terminate: %v", err)
@@ -189,7 +191,7 @@ func TestHeadlessInProcessRunnerProvesItsHarnessGroupReaped(t *testing.T) {
 func TestHeadlessReapProofIsNeverAssumed(t *testing.T) {
 	t.Parallel()
 
-	runner := newInProcessRunner(t, "/bin/sh", "-c", "sleep 60 & exit 0")
+	runner := newInProcessRunner(t, "/bin/sh", "-c", "sleep 600 & exit 0")
 	_, registry, id := startInProcessHeadless(t, runner)
 	tomb := waitForHeadlessTombstone(t, registry, id)
 	if tomb.Cause != HeadlessExitCompleted {

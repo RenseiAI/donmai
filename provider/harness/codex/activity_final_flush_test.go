@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/activityrelay"
 )
 
@@ -16,7 +17,7 @@ import (
 // collecting harness-lifecycle moments. It fails on timeout.
 func drainActivityFinalFlushResult(t *testing.T, h *activityHandle) (moments []string, terminal *agent.ResultEvent) {
 	t.Helper()
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case ev, ok := <-h.Events():
@@ -89,8 +90,8 @@ func TestSpawnInteractive_ActivityStopFlushReachesTerminal(t *testing.T) {
 	h, err := SpawnInteractive(context.Background(), Options{
 		CodexBin:                      bin,
 		configTempDir:                 boundaryRoot,
-		HandshakeTimeout:              10 * time.Second,
-		RPCTimeout:                    5 * time.Second,
+		HandshakeTimeout:              testlimit.Hang,
+		RPCTimeout:                    testlimit.Hang,
 		interactiveMCPInventoryRunner: inventoryRunnerFor(t, mcpServers),
 		interactiveAuthSeeder: func(_ context.Context, _ string, ownedHome string, _ interactiveCodexAuthProjection) error {
 			return os.WriteFile(filepath.Join(ownedHome, codexAuthFileName), []byte(`{"auth_mode":"apikey"}`), 0o600)

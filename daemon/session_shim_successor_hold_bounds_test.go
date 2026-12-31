@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/internal/fakeclock"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -123,7 +124,7 @@ func TestSuccessorHoldStopsAtTheHoldCeiling(t *testing.T) {
 			for i, s := range f.shims {
 				select {
 				case <-s.TerminalDone():
-				case <-time.After(10 * time.Second):
+				case <-time.After(testlimit.Hang):
 					t.Fatalf("harness %d still running after its hold ceiling", i)
 				}
 			}
@@ -872,7 +873,7 @@ func TestHeldSessionsListAndStopOverHTTPDuringStartup(t *testing.T) {
 		}
 		select {
 		case <-f.shims[2].TerminalDone():
-		case <-time.After(10 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Error("stop over HTTP did not reap the held harness")
 		}
 		if got := len(list()); got != 2 {
@@ -996,7 +997,7 @@ func TestSuccessorHoldSurvivesAFalseLineageAnswer(t *testing.T) {
 				if tc.persistent {
 					select {
 					case <-f.shims[0].TerminalDone():
-					case <-time.After(10 * time.Second):
+					case <-time.After(testlimit.Hang):
 						t.Error("a lineage that really ended was still held")
 					}
 				}
@@ -1041,7 +1042,7 @@ func TestLegacyShimCeilingSurvivesSuccessorRestarts(t *testing.T) {
 		// Drive this successor's plain keepalives (the path a shim that
 		// predates holds takes) until it stops extending.
 		for renewals := 0; ; renewals++ {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			h.keepAliveLegacy(ctx, rec, renewals == 0, h.holdCeiling(rec))
 			cancel()
 			if pendingCount(d) == 0 || reaped(f.shims[0]) {
@@ -1060,7 +1061,7 @@ func TestLegacyShimCeilingSurvivesSuccessorRestarts(t *testing.T) {
 	}
 	select {
 	case <-f.shims[0].TerminalDone():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("legacy harness still running %s after the chain began, past the %s threshold",
 			f.clock.Now().Sub(start), successorReleaseThreshold)
 	}

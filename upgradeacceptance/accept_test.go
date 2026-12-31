@@ -22,6 +22,7 @@ import (
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/daemon"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/pi"
 	heartbeat "github.com/RenseiAI/donmai/runtime/heartbeat"
 	stepheartbeat "github.com/RenseiAI/donmai/runtime/stepheartbeat"
@@ -375,7 +376,7 @@ func TestFakeHarnessTriggerVerdicts(t *testing.T) {
 // pi RPC line protocol on stdio and returns the turn's assistant text.
 func fakeHarnessTurnText(t *testing.T, bin string, env ...string) string {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin) //nolint:gosec // bin is the fake harness this test built.
 	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir()}, env...)
@@ -804,7 +805,7 @@ func prepareRestart(t *testing.T, d *daemon.Daemon) (*afclient.DaemonRestartPref
 		t.Fatalf("control server Start: %v", err)
 	}
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	return afclient.NewDaemonClientFromURL("http://" + srv.Addr()).PrepareRestartContext(ctx)
 }
@@ -893,7 +894,7 @@ func TestBearerExpiresWhileNoDaemonRuns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("heartbeat New: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := p.Start(ctx); err != nil {
 		t.Fatalf("heartbeat Start: %v", err)
@@ -963,7 +964,7 @@ func TestDaemonReturnsBeforeBearerExpires(t *testing.T) {
 	if err != nil {
 		t.Fatalf("step-heartbeat New: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := p.Start(ctx); err != nil {
 		t.Fatalf("heartbeat Start: %v", err)
@@ -976,7 +977,7 @@ func TestDaemonReturnsBeforeBearerExpires(t *testing.T) {
 
 	waitUntil := func(what string, cond func() bool) {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(testlimit.Hang)
 		for !cond() {
 			if time.Now().After(deadline) {
 				t.Fatalf("%s never happened (strikes=%d)", what, p.Strikes())

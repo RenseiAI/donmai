@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/tempown"
 )
 
@@ -45,14 +46,14 @@ func TestDaemonTempJanitorLoopTicksAndStopsWithContext(t *testing.T) {
 		d.runTempJanitorLoop(ctx, 5*time.Millisecond)
 		close(done)
 	}()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for calls.Load() < 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("janitor loop did not stop with its context")
 	}
 	if calls.Load() < 2 {

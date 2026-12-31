@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // streamStubDataSource is a DataSource stub specifically for session stream
@@ -299,8 +300,8 @@ func TestSessionStreamTerminatesOnCompleted(t *testing.T) {
 		if err != nil {
 			t.Fatalf("execute: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("stream did not terminate within 2s on completed status")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("stream did not terminate on completed status")
 	}
 }
 
@@ -367,8 +368,8 @@ func TestSessionStreamContextCancellation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expected nil error on context cancel, got %v", err)
 		}
-	case <-time.After(1 * time.Second):
-		t.Fatal("stream did not exit within 1s of context cancellation")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("stream did not exit after context cancellation")
 	}
 }
 

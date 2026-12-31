@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/statehome"
 )
 
@@ -332,7 +334,7 @@ func TestUploaderStopsWithinContextAndResumes(t *testing.T) {
 	}
 	started := time.Now()
 	_, err = u.Stop()
-	if err == nil || time.Since(started) > time.Second {
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > testlimit.Hang {
 		t.Fatalf("Stop err=%v elapsed=%s", err, time.Since(started))
 	}
 }

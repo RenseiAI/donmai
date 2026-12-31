@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -445,7 +446,7 @@ func (l *heldShimLaunch) release(t *testing.T, name string) {
 // guard, and an accept that ends early fails at once with the daemon's error.
 func (l *heldShimLaunch) waitFor(t *testing.T, what string, ready func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for !ready() {
 		select {
 		case <-l.done:
@@ -463,7 +464,7 @@ func (l *heldShimLaunch) result(t *testing.T) (*SessionHandle, error) {
 	t.Helper()
 	select {
 	case <-l.done:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("AcceptWork did not return")
 	}
 	return l.handle, l.err
@@ -495,7 +496,6 @@ func TestLaunchSessionShimEndToEndSlowCloneReachesActiveAndSurfacesPreparingWork
 		cfg.CallbackTimeout = 30 * time.Second
 		cfg.WorkspacePrepStallTimeout = stallBound
 		cfg.WorkspacePrepMaxTimeout = 10 * time.Minute
-		cfg.Orphan.Deadline = 30 * time.Second
 	})
 	logs, restore := captureSlog(t)
 	defer restore()

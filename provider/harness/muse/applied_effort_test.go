@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/activity"
 )
 
@@ -103,7 +104,7 @@ func postAppliedThroughRealPoster(t *testing.T, ev agent.Event) (contextPair, co
 func TestAppliedEffort_SpawnHighCapturesHigh(t *testing.T) {
 	p, fh := newTestProvider(t, "single-turn")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: agent.EffortHigh})
 	if err != nil {
@@ -114,7 +115,7 @@ func TestAppliedEffort_SpawnHighCapturesHigh(t *testing.T) {
 		t.Fatalf("turn/start reasoningEffort = %q present=%v, want high", got, present)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	applied, ok := appliedEventOf(events)
 	if !ok {
 		t.Fatalf("no applied_reasoning_effort event; kinds=%v", kindsOf(events))
@@ -154,7 +155,7 @@ func TestAppliedEffort_ResumeHighCapturesHigh(t *testing.T) {
 	p, fh := newTestProvider(t, "single-turn")
 	fh.sessionID = "22222222-2222-7222-8222-222222222222"
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Resume(ctx, "22222222-2222-7222-8222-222222222222", agent.Spec{Prompt: "continue", Cwd: t.TempDir(), Autonomous: true, Effort: agent.EffortHigh})
 	if err != nil {
@@ -165,7 +166,7 @@ func TestAppliedEffort_ResumeHighCapturesHigh(t *testing.T) {
 		t.Fatalf("resumed turn/start reasoningEffort = %q present=%v, want high", got, present)
 	}
 
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	applied, ok := appliedEventOf(events)
 	if !ok {
 		t.Fatalf("no applied_reasoning_effort on resume; kinds=%v", kindsOf(events))
@@ -205,7 +206,7 @@ func TestAppliedEffort_ResumeHighCapturesHigh(t *testing.T) {
 // unset effort sends no request tier and reports not-configured.
 func TestAppliedEffort_AbsentReportsNotConfigured(t *testing.T) {
 	p, fh := newTestProvider(t, "single-turn")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {
@@ -214,7 +215,7 @@ func TestAppliedEffort_AbsentReportsNotConfigured(t *testing.T) {
 	if _, present := turnStartEffortParam(t, fh); present {
 		t.Errorf("absent effort sent a reasoningEffort tier, want omitted")
 	}
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	applied, ok := appliedEventOf(events)
 	if !ok {
 		t.Fatalf("no applied event for absent effort; kinds=%v", kindsOf(events))
@@ -246,7 +247,7 @@ func TestAppliedEffort_NoneAndUltraReportAppliedTiers(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, fh := newTestProvider(t, "single-turn")
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: tc.effort})
 			if err != nil {
@@ -255,7 +256,7 @@ func TestAppliedEffort_NoneAndUltraReportAppliedTiers(t *testing.T) {
 			if got, present := turnStartEffortParam(t, fh); !present || got != tc.wire {
 				t.Fatalf("turn/start reasoningEffort = %q present=%v, want %q", got, present, tc.wire)
 			}
-			events := drainEvents(t, h.Events(), 10*time.Second)
+			events := drainEvents(t, h.Events(), testlimit.Hang)
 			applied, ok := appliedEventOf(events)
 			if !ok {
 				t.Fatalf("no applied event for effort %q; kinds=%v", tc.effort, kindsOf(events))
@@ -282,7 +283,7 @@ func TestAppliedEffort_UnsupportedRefusedAtSpawn(t *testing.T) {
 	for _, effort := range []agent.EffortLevel{"default", "turbo"} {
 		t.Run(string(effort), func(t *testing.T) {
 			p, _ := newTestProvider(t, "single-turn")
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			if _, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: effort}); err == nil {
 				t.Fatalf("Spawn with effort %q succeeded, want refusal", effort)
@@ -291,7 +292,7 @@ func TestAppliedEffort_UnsupportedRefusedAtSpawn(t *testing.T) {
 			}
 			// Resume refuses the same way: both doors share the admission guard.
 			rp, _ := newTestProvider(t, "single-turn")
-			rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			rctx, rcancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer rcancel()
 			if _, err := rp.Resume(rctx, "22222222-2222-7222-8222-222222222222", agent.Spec{Prompt: "continue", Cwd: t.TempDir(), Autonomous: true, Effort: effort}); err == nil {
 				t.Fatalf("Resume with effort %q succeeded, want refusal", effort)
@@ -307,7 +308,7 @@ func TestAppliedEffort_UnsupportedRefusedAtSpawn(t *testing.T) {
 // as minimal through the real poster.
 func TestAppliedEffort_MinimalRidesWireSpelling(t *testing.T) {
 	p, fh := newTestProvider(t, "single-turn")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: agent.EffortLevel("minimal")})
 	if err != nil {
@@ -316,7 +317,7 @@ func TestAppliedEffort_MinimalRidesWireSpelling(t *testing.T) {
 	if got, present := turnStartEffortParam(t, fh); !present || got != "minimal" {
 		t.Fatalf("turn/start reasoningEffort = %q present=%v, want minimal", got, present)
 	}
-	events := drainEvents(t, h.Events(), 10*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	applied, ok := appliedEventOf(events)
 	if !ok {
 		t.Fatalf("no applied event for minimal; kinds=%v", kindsOf(events))
@@ -381,7 +382,7 @@ func TestAppliedEffort_AllTiersSpawnCapturesApplied(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, fh := newTestProvider(t, "single-turn")
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: tc.effort})
 			if err != nil {
@@ -390,7 +391,7 @@ func TestAppliedEffort_AllTiersSpawnCapturesApplied(t *testing.T) {
 			if got, present := turnStartEffortParam(t, fh); !present || got != tc.wire {
 				t.Fatalf("turn/start reasoningEffort = %q present=%v, want %q", got, present, tc.wire)
 			}
-			events := drainEvents(t, h.Events(), 10*time.Second)
+			events := drainEvents(t, h.Events(), testlimit.Hang)
 			applied, ok := appliedEventOf(events)
 			if !ok {
 				t.Fatalf("no applied_reasoning_effort event for %q; kinds=%v", tc.wire, kindsOf(events))
@@ -430,7 +431,7 @@ func TestAppliedEffort_AllTiersResumeCapturesApplied(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p, fh := newTestProvider(t, "single-turn")
 			fh.sessionID = "22222222-2222-7222-8222-222222222222"
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			h, err := p.Resume(ctx, "22222222-2222-7222-8222-222222222222", agent.Spec{Prompt: "continue", Cwd: t.TempDir(), Autonomous: true, Effort: tc.effort})
 			if err != nil {
@@ -439,7 +440,7 @@ func TestAppliedEffort_AllTiersResumeCapturesApplied(t *testing.T) {
 			if got, present := turnStartEffortParam(t, fh); !present || got != tc.wire {
 				t.Fatalf("resumed turn/start reasoningEffort = %q present=%v, want %q", got, present, tc.wire)
 			}
-			events := drainEvents(t, h.Events(), 10*time.Second)
+			events := drainEvents(t, h.Events(), testlimit.Hang)
 			applied, ok := appliedEventOf(events)
 			if !ok {
 				t.Fatalf("no applied_reasoning_effort on resume for %q; kinds=%v", tc.wire, kindsOf(events))
@@ -466,11 +467,11 @@ func TestAppliedEffort_HostRejectionEmitsNothing(t *testing.T) {
 
 	spec := agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: agent.EffortHigh}
 	plan := NewSpawnPlan(spec, t.TempDir())
-	h := newHandle(nil, spec, plan, HandleOptions{RPCTimeout: 2 * time.Second})
+	h := newHandle(nil, spec, plan, HandleOptions{RPCTimeout: testlimit.Hang})
 	h.client = NewClient(stdinW, stdoutR)
 	h.setSessionID("11111111-1111-7111-8111-111111111111")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	start := time.Now()
 	err := h.startTurn(ctx, plan.PromptInput)
@@ -494,7 +495,7 @@ func TestAppliedEffort_HostRejectionEmitsNothing(t *testing.T) {
 	fh2.mu.Lock()
 	fh2.turnStartErr = &rpcError{Code: -32000, Message: "overloaded"}
 	fh2.mu.Unlock()
-	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+	sctx, scancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer scancel()
 	sstart := time.Now()
 	if _, err := p.Spawn(sctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: agent.EffortHigh}); err == nil {
@@ -515,11 +516,11 @@ func TestAppliedEffort_MalformedAckEmitsNothing(t *testing.T) {
 
 	spec := agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: agent.EffortHigh}
 	plan := NewSpawnPlan(spec, t.TempDir())
-	h := newHandle(nil, spec, plan, HandleOptions{RPCTimeout: 2 * time.Second})
+	h := newHandle(nil, spec, plan, HandleOptions{RPCTimeout: testlimit.Hang})
 	h.client = NewClient(stdinW, stdoutR)
 	h.setSessionID("11111111-1111-7111-8111-111111111111")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := h.startTurn(ctx, plan.PromptInput); err == nil {
 		t.Fatal("startTurn succeeded on a malformed ack, want error")
@@ -557,11 +558,11 @@ func TestAppliedEffort_MalformedStatusEmitsNothing(t *testing.T) {
 
 			spec := agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: agent.EffortHigh}
 			plan := NewSpawnPlan(spec, t.TempDir())
-			h := newHandle(nil, spec, plan, HandleOptions{RPCTimeout: 2 * time.Second})
+			h := newHandle(nil, spec, plan, HandleOptions{RPCTimeout: testlimit.Hang})
 			h.client = NewClient(stdinW, stdoutR)
 			h.setSessionID("11111111-1111-7111-8111-111111111111")
 
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			if err := h.startTurn(ctx, plan.PromptInput); err == nil {
 				t.Fatal("startTurn succeeded on a malformed status ack, want error")
@@ -582,7 +583,7 @@ func TestAppliedEffort_MalformedStatusEmitsNothing(t *testing.T) {
 			fh2.mu.Lock()
 			tc.set(fh2)
 			fh2.mu.Unlock()
-			sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+			sctx, scancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer scancel()
 			if _, err := p.Spawn(sctx, agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: agent.EffortHigh}); err == nil {
 				t.Error("Spawn succeeded on a malformed status ack, want error")
@@ -640,7 +641,7 @@ func TestAppliedEffort_CancelledContextEmitsNothing(t *testing.T) {
 
 	spec := agent.Spec{Prompt: "do work", Cwd: t.TempDir(), Autonomous: true, Effort: agent.EffortHigh}
 	plan := NewSpawnPlan(spec, t.TempDir())
-	h := newHandle(nil, spec, plan, HandleOptions{RPCTimeout: 5 * time.Second})
+	h := newHandle(nil, spec, plan, HandleOptions{RPCTimeout: testlimit.Hang})
 	h.client = NewClient(stdinW, stdoutR)
 	h.setSessionID("11111111-1111-7111-8111-111111111111")
 

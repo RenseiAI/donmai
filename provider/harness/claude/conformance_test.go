@@ -7,6 +7,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/agent/conformance"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeSuccessCLI writes a minimal /bin/sh script emitting the canonical
@@ -31,19 +32,15 @@ func fakeSuccessCLI(t *testing.T) string {
 			`printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1}\n'`+"\n")
 }
 
-// drainAllWithIdle collects events from ch until it closes, ctx-independent
-// idle elapses with no new event, or the overall deadline fires — whichever
-// comes first. clijsonl's Handle keeps the channel open after the
-// subprocess exits (closed by Stop), so an idle gap is how the test
-// observes "the reader has emitted everything it will" without requiring
-// an explicit Stop() race.
-func drainAllWithIdle(t *testing.T, ch <-chan agent.Event, idle, deadline time.Duration) []agent.Event {
+// drainAll collects the events of ch up to the terminal one and what follows
+// that within a short while. clijsonl's Handle keeps the channel open after the
+// subprocess exits (closed by Stop), so only a quiet moment shows that nothing
+// comes after the terminal event.
+func drainAll(t *testing.T, ch <-chan agent.Event) []agent.Event {
 	t.Helper()
 	var got []agent.Event
-	overall := time.NewTimer(deadline)
-	defer overall.Stop()
-	idleTimer := time.NewTimer(idle)
-	defer idleTimer.Stop()
+	hang := time.After(testlimit.Hang)
+	var quiet <-chan time.Time
 	for {
 		select {
 		case ev, ok := <-ch:
@@ -51,14 +48,14 @@ func drainAllWithIdle(t *testing.T, ch <-chan agent.Event, idle, deadline time.D
 				return got
 			}
 			got = append(got, ev)
-			if !idleTimer.Stop() {
-				<-idleTimer.C
+			switch ev.(type) {
+			case agent.ResultEvent, agent.ErrorEvent:
+				quiet = time.After(time.Second)
 			}
-			idleTimer.Reset(idle)
-		case <-idleTimer.C:
+		case <-quiet:
 			return got
-		case <-overall.C:
-			t.Fatalf("drainAllWithIdle: deadline exceeded; collected %d events so far", len(got))
+		case <-hang:
+			t.Fatalf("drainAll: no terminal event; collected %d events so far", len(got))
 			return got
 		}
 	}
@@ -86,14 +83,7 @@ func TestProvider_Spawn_ConformsToTerminalEventContract(t *testing.T) {
 	}
 	defer func() { _ = h.Stop(t.Context()) }()
 
-	// Idle window generously sized (not 2s): under a full-suite -race
-	// parallel run, fork/exec scheduling for the fake CLI subprocess can
-	// be delayed well past a short window by CPU contention from dozens
-	// of concurrently-running tests — a short idle can elapse before the
-	// FIRST event ever arrives, reporting a false "no terminal event"
-	// (reproduced: this test and the opencode D-1 regression test both
-	// flaked this way in the same full -race run, then passed on rerun).
-	events := drainAllWithIdle(t, h.Events(), 5*time.Second, 45*time.Second)
+	events := drainAll(t, h.Events())
 	if err := conformance.CheckTerminalContract(events); err != nil {
 		t.Errorf("terminal-event contract violated: %v", err)
 	}
@@ -132,7 +122,7 @@ func TestSpawn_GenerationIDWithoutUsage(t *testing.T) {
 					if _, ok := event.(agent.ResultEvent); ok {
 						t.Fatal("terminal event arrived without response id")
 					}
-				case <-time.After(10 * time.Second):
+				case <-time.After(testlimit.Hang):
 					t.Fatal("response id did not arrive")
 				}
 			}

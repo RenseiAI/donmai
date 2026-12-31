@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // drain consumes the events channel until close or the supplied
@@ -158,7 +159,7 @@ func Test_Behaviors(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Spawn: %v", err)
 			}
-			got := drain(t, h, 2*time.Second)
+			got := drain(t, h, testlimit.Hang)
 			if len(got) != len(tc.want) {
 				t.Fatalf("event-kind sequence mismatch:\n  got:  %v\n  want: %v", got, tc.want)
 			}
@@ -178,13 +179,13 @@ func Test_DefaultBehaviorIsSucceedWithPR(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	kinds := drain(t, h, 2*time.Second)
+	kinds := drain(t, h, testlimit.Hang)
 	if len(kinds) == 0 || kinds[len(kinds)-1] != agent.EventResult {
 		t.Fatalf("default behavior should terminate in EventResult, got %v", kinds)
 	}
@@ -196,14 +197,14 @@ func Test_BehaviorFromEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	spec := agent.Spec{Env: map[string]string{behaviorEnvKey: string(BehaviorFailOnClone)}}
 	h, err := p.Spawn(ctx, spec)
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	kinds := drain(t, h, 2*time.Second)
+	kinds := drain(t, h, testlimit.Hang)
 	want := []agent.EventKind{agent.EventInit, agent.EventError}
 	if len(kinds) != len(want) {
 		t.Fatalf("DONMAI_STUB_MODE not honored: got %v want %v", kinds, want)
@@ -221,7 +222,7 @@ func Test_UnknownBehaviorFallsBackToDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	spec := agent.Spec{
 		ProviderConfig: map[string]any{behaviorConfigKey: "not-a-real-behavior"},
@@ -230,7 +231,7 @@ func Test_UnknownBehaviorFallsBackToDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	kinds := drain(t, h, 2*time.Second)
+	kinds := drain(t, h, testlimit.Hang)
 	if len(kinds) == 0 || kinds[len(kinds)-1] != agent.EventResult {
 		t.Fatalf("unknown behavior should fall back to succeed-with-pr; got %v", kinds)
 	}
@@ -314,7 +315,7 @@ func Test_ResumeEmitsResumeSequence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Resume(ctx, "stub-session-existing", agent.Spec{
 		ProviderConfig: map[string]any{behaviorConfigKey: string(BehaviorSucceedWithPR)},

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/conversation"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -141,7 +142,7 @@ func TestSuccessfulSendPostsActivityThenStatus(t *testing.T) {
 	p.Send(context.Background(), agent.AssistantTextEvent{Text: "thinking"})
 	p.Send(context.Background(), agent.AssistantTextEvent{Text: "more thinking"})
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if actHits.Load() >= 2 && statusHits.Load() == 1 {
 			break
@@ -198,7 +199,7 @@ func TestInitialPromptDeliveredPostsGenericContextActivity(t *testing.T) {
 	var body []byte
 	select {
 	case body = <-requestBody:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("activity request was not received")
 	}
 	if bytes.Contains(body, []byte(privatePrompt)) {
@@ -271,7 +272,7 @@ func TestUnauthorizedTriggersCredentialRefresh(t *testing.T) {
 
 	p.Send(context.Background(), agent.AssistantTextEvent{Text: "hi"})
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if attempts.Load() >= 2 {
 			break
@@ -318,7 +319,7 @@ func TestServerErrorsRetryThenDrop(t *testing.T) {
 
 	p.Send(context.Background(), agent.AssistantTextEvent{Text: "test"})
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if hits.Load() >= 3 {
 			break
@@ -955,7 +956,11 @@ func TestEventMappingTable(t *testing.T) {
 
 			p.Send(context.Background(), tc.event)
 
-			deadline := time.Now().Add(500 * time.Millisecond)
+			limit := 500 * time.Millisecond
+			if tc.wantSent {
+				limit = testlimit.Hang
+			}
+			deadline := time.Now().Add(limit)
 			for time.Now().Before(deadline) && hits.Load() == 0 {
 				time.Sleep(5 * time.Millisecond)
 			}
@@ -1100,7 +1105,7 @@ func TestToolOutputTruncation(t *testing.T) {
 				Content:  content,
 			})
 
-			deadline := time.Now().Add(2 * time.Second)
+			deadline := time.Now().Add(testlimit.Hang)
 			for time.Now().Before(deadline) && captured.Load() == nil {
 				time.Sleep(5 * time.Millisecond)
 			}
@@ -1211,7 +1216,7 @@ func TestProviderNameAndToolUseFieldsRoundTrip(t *testing.T) {
 		IsError:   false,
 	})
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		n := len(bodies)
@@ -1304,7 +1309,7 @@ func TestToolResultWithoutPairedUseHasZeroDuration(t *testing.T) {
 		Content:   "oops",
 	})
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) && captured.Load() == nil {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -1350,7 +1355,7 @@ func TestContextUsageNoticePostsContextWithoutZeroFill(t *testing.T) {
 	var body []byte
 	select {
 	case body = <-requestBody:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("activity request was not received")
 	}
 	var wire struct {
@@ -1592,7 +1597,7 @@ func postToolCall(t *testing.T, use agent.ToolUseEvent, result agent.ToolResultE
 	t.Cleanup(func() { _ = p.Stop() })
 	p.Send(context.Background(), use)
 	p.Send(context.Background(), result)
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		n := len(bodies)
@@ -1677,7 +1682,7 @@ func TestRunningNudgeCarriesTheResumeOutcome(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = p.Stop() })
 	p.Send(context.Background(), agent.AssistantTextEvent{Text: "thinking"})
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) && !carried.Load() {
 		time.Sleep(10 * time.Millisecond)
 	}

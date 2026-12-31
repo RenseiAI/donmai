@@ -10,11 +10,11 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestLoadConfig_FileNotExist(t *testing.T) {
@@ -141,7 +141,7 @@ func TestDaemonStart_UsesAuthoredZeroCapacity(t *testing.T) {
 				t.Fatalf("foreground Start: %v", err)
 			}
 			t.Cleanup(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 				defer cancel()
 				if err := d.Stop(ctx); err != nil {
 					t.Errorf("foreground Stop: %v", err)
@@ -1638,7 +1638,7 @@ func TestDaemonStart_KeepFailedWorktreesStatesWorkerEnv(t *testing.T) {
 				t.Fatalf("foreground Start: %v", err)
 			}
 			t.Cleanup(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 				defer cancel()
 				if err := d.Stop(ctx); err != nil {
 					t.Errorf("foreground Stop: %v", err)
@@ -1696,7 +1696,7 @@ func TestDaemonStart_MaxToolOutputBytesStatesWorkerEnv(t *testing.T) {
 				t.Fatalf("foreground Start: %v", err)
 			}
 			t.Cleanup(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 				defer cancel()
 				if err := d.Stop(ctx); err != nil {
 					t.Errorf("foreground Stop: %v", err)

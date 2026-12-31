@@ -18,7 +18,7 @@ func TestRunnerOnHarnessProcessGroupHookReceivesSpawnedPGID(t *testing.T) {
 	t.Parallel()
 
 	//nolint:gosec // G204: fixed test-only argv
-	cmd := exec.Command("/bin/sleep", "30")
+	cmd := exec.Command("/bin/sleep", "600")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start child: %v", err)

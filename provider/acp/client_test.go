@@ -333,6 +333,9 @@ func TestRequestTimeout(t *testing.T) {
 			t.Fatalf("%s: error %v, want DeadlineExceeded", tc.mode, err)
 		}
 	}
+	if err := p.SetMode(ctxT(t), s.SessionID, "answer-late"); err != nil {
+		t.Fatalf("answer-late: %v", err)
+	}
 	deadline := time.Now().Add(testTimeout)
 	for p.Stats().LateResponses != 1 {
 		if time.Now().After(deadline) {

@@ -15,6 +15,8 @@ import (
 	"time"
 
 	mcpserver "github.com/RenseiAI/donmai/runtime/mcp/server"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // newGitFixtureRepo writes and commits a small multi-file Go repo the code
@@ -71,7 +73,7 @@ func newTestHandlerFixture(t *testing.T, factory Factory, poolCfg PoolConfig, ha
 		t.Fatalf("NewPool() error = %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = pool.Close(ctx)
 	})
@@ -439,9 +441,10 @@ func TestHandlerMalformedRequest(t *testing.T) {
 
 func TestHandlerBusyAtMaxConcurrency(t *testing.T) {
 	t.Parallel()
+	caller := newBlockingToolCaller()
 	factory := newFakeFactory()
-	factory.delay = 200 * time.Millisecond
-	f := newTestHandlerFixture(t, factory, PoolConfig{MaxWorkareas: 4}, HandlerConfig{MaxConcurrentCalls: 1})
+	factory.caller = caller
+	f := newTestHandlerFixture(t, factory, PoolConfig{MaxWorkareas: 4}, HandlerConfig{MaxConcurrentCalls: 1, RequestTimeout: 10 * testlimit.Hang})
 	binding := validBinding()
 	token := f.sign(t, f.claimsFor(binding, "invocation-1"))
 	body := marshalCallRequest(t, callRequest{
@@ -453,12 +456,14 @@ func TestHandlerBusyAtMaxConcurrency(t *testing.T) {
 		result mcpserver.ToolResult
 	}
 	results := make(chan result, 2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			resp, r, _ := f.post(t, token, body)
-			results <- result{resp.StatusCode, r}
-		}()
+	post := func() {
+		resp, r, _ := f.post(t, token, body)
+		results <- result{resp.StatusCode, r}
 	}
+	go post()
+	testlimit.Receive(t, "the first call", caller.entered)
+	post() // while the first call runs
+	close(caller.unblock)
 	var busyCount int
 	for i := 0; i < 2; i++ {
 		r := <-results
@@ -555,7 +560,7 @@ func TestHandlerHealthzReadyz(t *testing.T) {
 		t.Errorf("/readyz status = %d, want 200 while the pool is open", resp.StatusCode)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := f.pool.Close(ctx); err != nil {
 		t.Fatalf("pool.Close() error = %v", err)
@@ -624,7 +629,7 @@ func TestHandlerSoftTimeoutKeepsLeaseAndSlotUntilCallFinishes(t *testing.T) {
 
 	select {
 	case <-caller.entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("underlying Call never started")
 	}
 
@@ -652,7 +657,7 @@ func TestHandlerSoftTimeoutKeepsLeaseAndSlotUntilCallFinishes(t *testing.T) {
 
 	// Once the underlying call actually finishes, the slot and lease are
 	// released: admission recovers.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		_, r, _ := f.post(t, otherToken, otherBody)
 		busyAgain := r.IsError && len(r.Content) == 1 && r.Content[0].Text == "code_intel_host_busy"

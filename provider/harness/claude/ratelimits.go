@@ -41,6 +41,9 @@ const (
 // the CLI to start, which takes far longer on a busy machine.
 const UsageProbeTimeout = 30 * time.Second
 
+// usageProbeLimit is a var so that a test can keep it away from what it proves.
+var usageProbeLimit = UsageProbeTimeout
+
 // claudeWindowMeta is the fixed metadata for one account-wide window.
 type claudeWindowMeta struct {
 	kind         agent.UsageWindowKind

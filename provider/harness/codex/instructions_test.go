@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestTranslateInstructionsReportsNativeFields(t *testing.T) {
@@ -157,13 +157,13 @@ func TestHandle_RealWireEmitsInitThenSettings(t *testing.T) {
 
 	spec := denySpec(agent.SandboxWorkspaceWrite, "Read(~/.ssh/**)")
 	spec.Cwd, spec.Model, spec.Effort = "/tmp/wt", "gpt-5.6-sol", agent.EffortHigh
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, spec)
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	got := drainEvents(t, h.Events(), 5*time.Second)
+	got := drainEvents(t, h.Events(), testlimit.Hang)
 	kinds := kindsOf(got)
 	if len(got) < 3 || kinds[0] != agent.EventInit || kinds[1] != agent.EventSystem || kinds[2] != agent.EventEffectiveSettings {
 		t.Fatalf("kinds = %v; want init, deny notice, effective_settings first", kinds)

@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestDaemonClientRestoreWorkareaOutlivesOrdinaryTransportTimeout(t *testing.T) {
@@ -68,7 +70,7 @@ func TestDaemonClientRestoreWorkareaContextPreservesCallerCancellation(t *testin
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("restore cancellation error = %v, want context.Canceled", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("restore ignored caller cancellation")
 	}
 	close(release)

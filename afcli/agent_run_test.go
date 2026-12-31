@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/conversation"
 
 	"github.com/spf13/cobra"
@@ -64,7 +65,7 @@ func TestOperationalPayloadRawPollThroughRealDetailHTTPIsLossless(t *testing.T) 
 			d := daemon.New(daemon.Options{
 				ConfigPath: filepath.Join(tmp, "daemon.yaml"), JWTPath: filepath.Join(tmp, "daemon.jwt"),
 				HTTPHost: "127.0.0.1", HTTPPort: 0, SkipWizard: true, SkipRegistration: true,
-				SpawnerOptions: daemon.SpawnerOptions{WorkerCommand: []string{"/bin/sh", "-c", "sleep 2"}},
+				SpawnerOptions: daemon.SpawnerOptions{WorkerCommand: []string{"/bin/sh", "-c", "sleep 600"}},
 			})
 			if err := d.Start(context.Background()); err != nil {
 				t.Fatal(err)
@@ -89,7 +90,8 @@ func TestOperationalPayloadRawPollThroughRealDetailHTTPIsLossless(t *testing.T) 
 			if _, err := d.AcceptWorkWithDetail(daemon.SessionSpec{SessionID: variant.id, ProjectID: "wire-project", Repository: "github.com/foo/bar"}, detail); err != nil {
 				t.Fatal(err)
 			}
-			fetched, err := fetchSessionDetail(context.Background(), &http.Client{Timeout: 2 * time.Second}, "http://"+srv.Addr(), variant.id, "")
+			t.Cleanup(func() { d.StopSession(variant.id) })
+			fetched, err := fetchSessionDetail(context.Background(), &http.Client{Timeout: testlimit.Hang}, "http://"+srv.Addr(), variant.id, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -212,7 +214,7 @@ func runResolvedRepositoryCloneFixture(t *testing.T, raw string, projects func(s
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	res, err := run.Run(ctx, queued)
 	if err != nil {
@@ -541,7 +543,7 @@ func TestFetchSessionDetail_HappyPath(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	got, err := fetchSessionDetail(context.Background(), &http.Client{Timeout: 2 * time.Second}, srv.URL, "sess-1", "")
+	got, err := fetchSessionDetail(context.Background(), &http.Client{Timeout: testlimit.Hang}, srv.URL, "sess-1", "")
 	if err != nil {
 		t.Fatalf("fetchSessionDetail: %v", err)
 	}
@@ -565,7 +567,7 @@ func TestFetchSessionDetail_BearerTokenAttached(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := fetchSessionDetail(context.Background(), &http.Client{Timeout: 2 * time.Second}, srv.URL, "sess-auth", token)
+	_, err := fetchSessionDetail(context.Background(), &http.Client{Timeout: testlimit.Hang}, srv.URL, "sess-auth", token)
 	if err != nil {
 		t.Fatalf("fetchSessionDetail: %v", err)
 	}
@@ -585,7 +587,7 @@ func TestFetchSessionDetail_NoTokenNoAuthHeader(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := fetchSessionDetail(context.Background(), &http.Client{Timeout: 2 * time.Second}, srv.URL, "sess-loopback", "")
+	_, err := fetchSessionDetail(context.Background(), &http.Client{Timeout: testlimit.Hang}, srv.URL, "sess-loopback", "")
 	if err != nil {
 		t.Fatalf("fetchSessionDetail: %v", err)
 	}
@@ -637,7 +639,7 @@ func TestFetchSessionDetail_NotFound(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := fetchSessionDetail(context.Background(), &http.Client{Timeout: 2 * time.Second}, srv.URL, "missing", "")
+	_, err := fetchSessionDetail(context.Background(), &http.Client{Timeout: testlimit.Hang}, srv.URL, "missing", "")
 	if err == nil {
 		t.Fatal("expected error for 404")
 	}
@@ -667,7 +669,7 @@ func TestFetchSessionDetail_TransientThenSucceeds(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	got, err := fetchSessionDetail(context.Background(), &http.Client{Timeout: 2 * time.Second}, srv.URL, "sess-2", "")
+	got, err := fetchSessionDetail(context.Background(), &http.Client{Timeout: testlimit.Hang}, srv.URL, "sess-2", "")
 	if err != nil {
 		t.Fatalf("expected recovery, got %v", err)
 	}
@@ -716,7 +718,7 @@ func TestAgentRunCredentialCacheRefreshesFromDaemon(t *testing.T) {
 // failure returns an error after exhausting retries.
 func TestFetchSessionDetail_DaemonUnreachable(t *testing.T) {
 	// Use 127.0.0.1:1 — typically unreachable.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_, err := fetchSessionDetail(ctx, &http.Client{Timeout: 200 * time.Millisecond}, "http://127.0.0.1:1", "sess", "")
 	if err == nil {
@@ -2194,7 +2196,7 @@ func TestPostSessionRunning_PostsRunningWithBearer(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	postSessionRunning(context.Background(), &http.Client{Timeout: 2 * time.Second},
+	postSessionRunning(context.Background(), &http.Client{Timeout: testlimit.Hang},
 		quietLogger(), srv.URL, "sess-run-1", "wkr_run", token)
 
 	if want := "/api/sessions/sess-run-1/status"; gotPath != want {
@@ -2225,7 +2227,7 @@ func TestPostSessionRunning_EmptyPlatformURLIsNoop(t *testing.T) {
 	defer srv.Close()
 
 	// Empty platformURL — must short-circuit before building any request.
-	postSessionRunning(context.Background(), &http.Client{Timeout: 2 * time.Second},
+	postSessionRunning(context.Background(), &http.Client{Timeout: testlimit.Hang},
 		quietLogger(), "  ", "sess-noop", "wkr", "tok")
 
 	if called.Load() {
@@ -2243,7 +2245,7 @@ func TestPostSessionRunning_NoTokenNoAuthHeader(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	postSessionRunning(context.Background(), &http.Client{Timeout: 2 * time.Second},
+	postSessionRunning(context.Background(), &http.Client{Timeout: testlimit.Hang},
 		quietLogger(), srv.URL, "sess-noauth", "wkr", "")
 
 	if hadAuth {
@@ -2260,7 +2262,7 @@ func TestPostSessionRunning_Non2xxIsSwallowed(_ *testing.T) {
 	defer srv.Close()
 
 	// Must return cleanly (no panic, no error surface) on a 5xx.
-	postSessionRunning(context.Background(), &http.Client{Timeout: 2 * time.Second},
+	postSessionRunning(context.Background(), &http.Client{Timeout: testlimit.Hang},
 		quietLogger(), srv.URL, "sess-5xx", "wkr", "tok")
 }
 
@@ -2283,7 +2285,7 @@ func TestPostSessionRunning_RetriesTransientFailuresUntilSuccess(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	postSessionRunning(context.Background(), &http.Client{Timeout: 2 * time.Second},
+	postSessionRunning(context.Background(), &http.Client{Timeout: testlimit.Hang},
 		quietLogger(), srv.URL, "sess-retry", "wkr", "tok")
 
 	if got := posts.Load(); got != 3 {
@@ -2316,7 +2318,7 @@ func TestPostSessionRunning_ExhaustedRetriesLogsWarning(t *testing.T) {
 
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	postSessionRunning(context.Background(), &http.Client{Timeout: 2 * time.Second},
+	postSessionRunning(context.Background(), &http.Client{Timeout: testlimit.Hang},
 		logger, srv.URL, "sess-exhausted", "wkr", "tok")
 
 	if got := posts.Load(); got != 3 {
@@ -2337,7 +2339,7 @@ func TestPostSessionRunning_ClientErrorFailsFast(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	postSessionRunning(context.Background(), &http.Client{Timeout: 2 * time.Second},
+	postSessionRunning(context.Background(), &http.Client{Timeout: testlimit.Hang},
 		quietLogger(), srv.URL, "sess-404", "wkr", "tok")
 
 	if got := posts.Load(); got != 1 {
@@ -2358,7 +2360,7 @@ func TestPostSessionRunning_FirstAttemptFailureWordingIsHonest(t *testing.T) {
 
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	postSessionRunning(context.Background(), &http.Client{Timeout: 2 * time.Second},
+	postSessionRunning(context.Background(), &http.Client{Timeout: testlimit.Hang},
 		logger, srv.URL, "sess-wording", "wkr", "tok")
 
 	out := buf.String()
@@ -2407,7 +2409,7 @@ func TestPostSessionRunning_ConflictAfterRetryMeansEarlierAttemptLanded(t *testi
 
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	postSessionRunning(context.Background(), &http.Client{Timeout: 2 * time.Second},
+	postSessionRunning(context.Background(), &http.Client{Timeout: testlimit.Hang},
 		logger, srv.URL, "sess-conflict-landed", "wkr", "tok")
 
 	if got := posts.Load(); got != 2 {
@@ -2445,7 +2447,7 @@ func TestPostSessionRunning_ConflictOnFirstAttemptStaysAFailure(t *testing.T) {
 
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	postSessionRunning(context.Background(), &http.Client{Timeout: 2 * time.Second},
+	postSessionRunning(context.Background(), &http.Client{Timeout: testlimit.Hang},
 		logger, srv.URL, "sess-conflict-first", "wkr", "tok")
 
 	if got := posts.Load(); got != 1 {
@@ -2487,7 +2489,7 @@ func TestPostSessionRunning_CancelAbortsBackoffAndStopsPosting(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
 	done := make(chan struct{})
 	go func() {
-		postSessionRunning(ctx, &http.Client{Timeout: 2 * time.Second},
+		postSessionRunning(ctx, &http.Client{Timeout: testlimit.Hang},
 			logger, srv.URL, "sess-cancel", "wkr", "tok")
 		close(done)
 	}()
@@ -2495,7 +2497,7 @@ func TestPostSessionRunning_CancelAbortsBackoffAndStopsPosting(t *testing.T) {
 	// Wait for the first attempt to reach the server, then cancel the run.
 	select {
 	case <-firstSeen:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("first running post never reached the test server")
 	}
 	cancel()
@@ -2505,7 +2507,7 @@ func TestPostSessionRunning_CancelAbortsBackoffAndStopsPosting(t *testing.T) {
 	// blowing well past this guard.
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("backoff was not aborted by context cancellation — postSessionRunning kept waiting")
 	}
 
@@ -2917,7 +2919,7 @@ func TestPostSessionRunning_CarriesTheResumeOutcome(t *testing.T) {
 	defer srv.Close()
 	conversation.SetStatusOutcome("sess-run-resumed", &conversation.StatusOutcome{Mode: conversation.ModeNative, Reasons: []conversation.Reason{}, ConversationID: "thread-1"})
 	defer conversation.SetStatusOutcome("sess-run-resumed", nil)
-	postSessionRunning(context.Background(), &http.Client{Timeout: 2 * time.Second},
+	postSessionRunning(context.Background(), &http.Client{Timeout: testlimit.Hang},
 		quietLogger(), srv.URL, "sess-run-resumed", "wkr_run", "")
 	if got.ResumeOutcome == nil || got.ResumeOutcome.Mode != conversation.ModeNative || got.ResumeOutcome.ConversationID != "thread-1" {
 		t.Fatalf("resumeOutcome = %+v, want native on thread-1", got.ResumeOutcome)

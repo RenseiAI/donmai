@@ -11,10 +11,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/agent/conformance"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // The response bodies under testdata/conformance are SYNTHETIC. They were not
@@ -90,7 +92,14 @@ type replayServer struct {
 func newReplayServer(t *testing.T, pick func(req replayRequest, n int) string) *replayServer {
 	t.Helper()
 	rs := &replayServer{seen: make(chan replayRequest, 32)}
-	rs.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	rs.Server = httptest.NewServer(rs.handler(t, pick))
+	t.Cleanup(rs.Close)
+	return rs
+}
+
+// handler answers each request with the fixture that pick names.
+func (rs *replayServer) handler(t *testing.T, pick func(req replayRequest, n int) string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("x-goog-api-key"); got != "fixture-key" {
 			t.Errorf("x-goog-api-key = %q, want the configured key", got)
 		}
@@ -110,9 +119,7 @@ func newReplayServer(t *testing.T, pick func(req replayRequest, n int) string) *
 		default:
 		}
 		writeJSON(w, fixtureBody(t, pick(req, n), req.lastTurnText()))
-	}))
-	t.Cleanup(rs.Close)
-	return rs
+	})
 }
 
 func newFixtureProvider(t *testing.T, endpoint string) *Provider {
@@ -133,62 +140,67 @@ func echoOnly(replayRequest, int) string { return "echo_final.json" }
 // a check that starts passing must have its row updated, and a check that
 // starts failing fails this test.
 func TestConformance_SharedSuite(t *testing.T) {
-	srv := newReplayServer(t, echoOnly)
-	provider := newFixtureProvider(t, srv.URL)
+	synctest.Test(t, func(t *testing.T) {
+		rs := &replayServer{seen: make(chan replayRequest, 32)}
+		provider, err := New(Options{APIKey: "fixture-key", Endpoint: "https://gemini.example", HTTPClient: testlimit.Client(rs.handler(t, echoOnly))})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
 
-	report, err := conformance.Run(t.Context(), conformance.Subject{
-		Provider: provider,
-		BaseSpec: agent.Spec{Cwd: t.TempDir(), Model: DefaultModel},
-		EchoPrompt: func(nonce string) string {
-			return "Reply with exactly this token: " + nonce + "\nThen wait for further instructions."
-		},
-		// The loop keeps its event channel open after the terminal result so
-		// a steering message can continue the conversation; each probe
-		// therefore runs until this bound, and Stop closes the session.
-		ProbeTimeout: 2 * time.Second,
-		Adaptation: &conformance.AdaptationFixture{
-			Spec: agent.Spec{
-				Prompt:       "do the work",
-				Model:        DefaultModel,
-				AllowedTools: []string{"Read", "Bash"},
-				Env:          map[string]string{"GEMINI_API_KEY": "fixture-secret-value"},
+		report, err := conformance.Run(t.Context(), conformance.Subject{
+			Provider: provider,
+			BaseSpec: agent.Spec{Cwd: t.TempDir(), Model: DefaultModel},
+			EchoPrompt: func(nonce string) string {
+				return "Reply with exactly this token: " + nonce + "\nThen wait for further instructions."
 			},
-			SecretValues: []string{"fixture-secret-value"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	t.Log("\n" + report.Text())
+			// The loop keeps its event channel open after the terminal result so
+			// a steering message can continue the conversation; each probe
+			// therefore runs until this bound, and Stop closes the session.
+			ProbeTimeout: 2 * time.Second,
+			Adaptation: &conformance.AdaptationFixture{
+				Spec: agent.Spec{
+					Prompt:       "do the work",
+					Model:        DefaultModel,
+					AllowedTools: []string{"Read", "Bash"},
+					Env:          map[string]string{"GEMINI_API_KEY": "fixture-secret-value"},
+				},
+				SecretValues: []string{"fixture-secret-value"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		t.Log("\n" + report.Text())
 
-	want := map[conformance.CheckID]conformance.Status{
-		conformance.IDSingleInit:          conformance.StatusPass,
-		conformance.IDTerminalContract:    conformance.StatusPass,
-		conformance.IDCompleteText:        conformance.StatusPass,
-		conformance.IDChannelCloses:       conformance.StatusFail,
-		conformance.IDStopIdempotent:      conformance.StatusPass,
-		conformance.IDNoticeMechanism:     conformance.StatusPass,
-		conformance.IDNoticeBuildDrives:   conformance.StatusPass,
-		conformance.IDNoticeLiveDelivery:  conformance.StatusPass,
-		conformance.IDResumeContinues:     conformance.StatusNotApplicable,
-		conformance.IDResumeHistoryLoaded: conformance.StatusNotApplicable,
-		conformance.IDReceiptPlanValid:    conformance.StatusPass,
-		conformance.IDReceiptModeProfiles: conformance.StatusPass,
-		conformance.IDReceiptSecretFree:   conformance.StatusPass,
-	}
-	for id, status := range want {
-		got, ok := report.Result(id)
-		if !ok {
-			t.Errorf("check %s missing from the report", id)
-			continue
+		want := map[conformance.CheckID]conformance.Status{
+			conformance.IDSingleInit:          conformance.StatusPass,
+			conformance.IDTerminalContract:    conformance.StatusPass,
+			conformance.IDCompleteText:        conformance.StatusPass,
+			conformance.IDChannelCloses:       conformance.StatusFail,
+			conformance.IDStopIdempotent:      conformance.StatusPass,
+			conformance.IDNoticeMechanism:     conformance.StatusPass,
+			conformance.IDNoticeBuildDrives:   conformance.StatusPass,
+			conformance.IDNoticeLiveDelivery:  conformance.StatusPass,
+			conformance.IDResumeContinues:     conformance.StatusNotApplicable,
+			conformance.IDResumeHistoryLoaded: conformance.StatusNotApplicable,
+			conformance.IDReceiptPlanValid:    conformance.StatusPass,
+			conformance.IDReceiptModeProfiles: conformance.StatusPass,
+			conformance.IDReceiptSecretFree:   conformance.StatusPass,
 		}
-		if got.Status != status {
-			t.Errorf("check %s = %s (%s), want %s", id, got.Status, got.Reason, status)
+		for id, status := range want {
+			got, ok := report.Result(id)
+			if !ok {
+				t.Errorf("check %s missing from the report", id)
+				continue
+			}
+			if got.Status != status {
+				t.Errorf("check %s = %s (%s), want %s", id, got.Status, got.Reason, status)
+			}
 		}
-	}
-	if len(report.Results) != len(want) {
-		t.Errorf("report has %d results, the pinned table has %d: a check was added or removed", len(report.Results), len(want))
-	}
+		if len(report.Results) != len(want) {
+			t.Errorf("report has %d results, the pinned table has %d: a check was added or removed", len(report.Results), len(want))
+		}
+	})
 }
 
 // TestFixture_ToolRoundTrip drives a function call through the loop: the
@@ -325,7 +337,7 @@ func TestFixture_OneShotStructuredCompletion(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	schema := json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}`)
 	got, err := agent.SpawnComplete(ctx, newFixtureProvider(t, srv.URL), agent.OneShotRequest{

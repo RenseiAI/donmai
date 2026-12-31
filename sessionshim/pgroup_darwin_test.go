@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestProcessGroupMemberCountTreatsZombiesAsUnproved pins darwin's member
@@ -44,7 +46,7 @@ func TestProcessGroupMemberCountTreatsZombiesAsUnproved(t *testing.T) {
 	}
 	pid := exited.Process.Pid
 	t.Cleanup(func() { _ = exited.Wait() })
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
 		if err == nil && kp != nil && kp.Proc.P_stat == darwinZombie {

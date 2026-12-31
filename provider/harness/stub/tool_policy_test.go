@@ -12,6 +12,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub/stubagent"
 )
 
@@ -246,7 +247,7 @@ func writeEnvRecorderBinary(t *testing.T, variable, path string) string {
 // assertion; polling a short deadline is what keeps this from being a sleep.
 func waitForFile(t *testing.T, path string) []byte {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		data, err := os.ReadFile(path) //nolint:gosec // test-owned temp path
 		if err == nil && len(data) > 0 {

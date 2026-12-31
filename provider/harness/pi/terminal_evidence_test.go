@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // buildEvidenceFakePi compiles testdata/fakepi for evidence tests. It mirrors
@@ -40,7 +41,7 @@ func buildEvidenceFakePi(t *testing.T) string {
 func drainToTerminal(t *testing.T, h agent.Handle) []agent.Event {
 	t.Helper()
 	var out []agent.Event
-	timeout := time.After(10 * time.Second)
+	timeout := time.After(testlimit.Hang)
 	for {
 		select {
 		case ev, ok := <-h.Events():
@@ -78,7 +79,7 @@ func TestTerminalEvidence_HeadlessProductionEntry_TranscriptSurvivesWorkareaRemo
 
 	p, err := New(Options{
 		PiBin:            bin,
-		HandshakeTimeout: 20 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
 		VersionProbe:     func(context.Context, string) (string, error) { return PinnedVersion, nil },
 	})
 	if err != nil {
@@ -179,7 +180,7 @@ printf '{"type":"message","id":"last-line","message":{"role":"assistant","conten
 	}
 	select {
 	case <-flusher.ActivityFlushed():
-	case <-time.After(20 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for the interactive final flush")
 	}
 	descs, err := capable.TerminalTranscripts()
@@ -355,7 +356,7 @@ func TestTerminalEvidence_HeadlessReusedWorkareaExcludesPrevious(t *testing.T) {
 	t.Setenv("FAKEPI_REPLY", "reused turn done")
 	p, err := New(Options{
 		PiBin:            bin,
-		HandshakeTimeout: 20 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
 		VersionProbe:     func(context.Context, string) (string, error) { return PinnedVersion, nil },
 	})
 	if err != nil {
@@ -443,7 +444,7 @@ printf '{"type":"message","id":"last-line","message":{"role":"assistant","conten
 	}
 	select {
 	case <-flusher.ActivityFlushed():
-	case <-time.After(20 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for the interactive final flush")
 	}
 	descs, err := capable.TerminalTranscripts()
@@ -503,7 +504,7 @@ func TestTerminalEvidence_HeadlessBaselineIncompleteRefuses(t *testing.T) {
 	t.Setenv("FAKEPI_REPLY", "incomplete turn done")
 	p, err := New(Options{
 		PiBin:            bin,
-		HandshakeTimeout: 20 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
 		VersionProbe:     func(context.Context, string) (string, error) { return PinnedVersion, nil },
 		afterChildStart:  restore,
 	})
@@ -584,7 +585,7 @@ tool_line final FINAL_TOOL
 	}
 	select {
 	case <-flusher.ActivityFlushed():
-	case <-time.After(20 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for the interactive final flush")
 	}
 	if descs, err := capable.TerminalTranscripts(); err == nil || len(descs) != 0 {
@@ -610,7 +611,7 @@ func TestTerminalEvidence_HeadlessConcurrentOverlapRefuses(t *testing.T) {
 		t.Helper()
 		p, err := New(Options{
 			PiBin:            bin,
-			HandshakeTimeout: 20 * time.Second,
+			HandshakeTimeout: testlimit.Hang,
 			VersionProbe:     func(context.Context, string) (string, error) { return PinnedVersion, nil },
 		})
 		if err != nil {
@@ -660,6 +661,7 @@ func TestTerminalEvidence_InteractiveConcurrentOverlapRefuses(t *testing.T) {
 		t.Skip("pty spawn tests are unix-only")
 	}
 	workdir := t.TempDir()
+	bothLive := filepath.Join(t.TempDir(), "both-live")
 	scriptFor := func(name string) string {
 		return `
 dir=""
@@ -669,7 +671,7 @@ while [ $# -gt 0 ]; do
 done
 live="$dir/2099-01-01T00-00-00-000Z_` + name + `.jsonl"
 printf '{"type":"message","id":"` + name + `","message":{"role":"assistant","content":[{"type":"text","text":"` + name + `"}]}}\n' >> "$live"
-sleep 5
+while [ ! -e "` + bothLive + `" ]; do sleep 0.1; done
 `
 	}
 	pA := newFakeInteractivePiProvider(t, scriptFor("live-A"))
@@ -690,6 +692,9 @@ sleep 5
 		t.Fatalf("Spawn B: %v", err)
 	}
 	t.Cleanup(func() { _ = hB.Stop(context.Background()) })
+	if err := os.WriteFile(bothLive, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for name, h := range map[string]agent.Handle{"A": hA, "B": hB} {
 		flusher, ok := h.(agent.InteractiveActivityFlusher)
 		if !ok {
@@ -697,12 +702,10 @@ sleep 5
 		}
 		select {
 		case <-flusher.ActivityFlushed():
-		case <-time.After(20 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("handle %s timed out waiting for the interactive final flush", name)
 		}
 	}
-	// Stopping reaps the sleepers so the test does not wait out the full
-	// sleep; the flush already happened on Done.
 	_ = hA.Stop(context.Background())
 	_ = hB.Stop(context.Background())
 	for name, h := range map[string]agent.Handle{"A": hA, "B": hB} {
@@ -837,7 +840,7 @@ func TestTerminalEvidence_SequentialStopReleasesLease(t *testing.T) {
 		t.Helper()
 		p, err := New(Options{
 			PiBin:            bin,
-			HandshakeTimeout: 20 * time.Second,
+			HandshakeTimeout: testlimit.Hang,
 			VersionProbe:     func(context.Context, string) (string, error) { return PinnedVersion, nil },
 		})
 		if err != nil {
@@ -925,7 +928,7 @@ func TestTerminalEvidence_DelayedFirstCollectionAfterSequential(t *testing.T) {
 		t.Helper()
 		p, err := New(Options{
 			PiBin:            bin,
-			HandshakeTimeout: 20 * time.Second,
+			HandshakeTimeout: testlimit.Hang,
 			VersionProbe:     func(context.Context, string) (string, error) { return PinnedVersion, nil },
 		})
 		if err != nil {
@@ -981,7 +984,7 @@ func TestTerminalEvidence_InteractiveStopJoinsFlush(t *testing.T) {
 sleep 0.2
 tool_line final FINAL_TOOL
 printf '{"type":"message","id":"last-line","message":{"role":"assistant","content":[{"type":"text","text":"` + lastLine + `"}]}}\n' >> "$live"
-sleep 5
+sleep 600
 `
 	p := newFakeInteractivePiProvider(t, script)
 	h, err := p.Spawn(context.Background(), agent.Spec{
@@ -996,7 +999,7 @@ sleep 5
 	if w, ok := h.(*interactiveStateLossHandle); ok {
 		root = w.stateRoot
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		found := false
 		if root != "" {

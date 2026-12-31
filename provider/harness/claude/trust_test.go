@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestTrustBoundaryDirs_OnlyTheAuthorizedBoundaryIsSeeded proves the trust
@@ -657,7 +658,7 @@ func trustSeededFor(t *testing.T, cfgHome, dir string) bool {
 	t.Helper()
 	// The seed lands milliseconds after Spawn returns; poll briefly rather
 	// than asserting on a single read.
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	clean := filepath.Clean(dir)
 	resolved, _ := filepath.EvalSymlinks(clean)
 	for time.Now().Before(deadline) {

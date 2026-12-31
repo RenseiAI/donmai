@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeOllama is a lightweight httptest server that mimics the subset
@@ -196,7 +197,7 @@ func TestSpawn_streamsToTerminalEvent(t *testing.T) {
 	}
 	defer func() { _ = h.Stop(t.Context()) }()
 
-	got := drain(t, h.Events(), 5*time.Second)
+	got := drain(t, h.Events(), testlimit.Hang)
 	wantKinds := []agent.EventKind{
 		agent.EventInit,
 		agent.EventAssistantText,
@@ -271,7 +272,7 @@ func TestSpawn_midStreamErrorChunk(t *testing.T) {
 		t.Fatalf("Spawn: %v", err)
 	}
 	defer func() { _ = h.Stop(t.Context()) }()
-	got := drain(t, h.Events(), 5*time.Second)
+	got := drain(t, h.Events(), testlimit.Hang)
 	if len(got) < 3 {
 		t.Fatalf("expected at least 3 events (init, text, error), got %v", kinds(got))
 	}
@@ -298,7 +299,7 @@ func TestSpawn_eofWithoutTerminalEmitsSpawnNoResult(t *testing.T) {
 		t.Fatalf("Spawn: %v", err)
 	}
 	defer func() { _ = h.Stop(t.Context()) }()
-	got := drain(t, h.Events(), 5*time.Second)
+	got := drain(t, h.Events(), testlimit.Hang)
 	last := got[len(got)-1]
 	er, ok := last.(agent.ErrorEvent)
 	if !ok {
@@ -328,7 +329,7 @@ func TestStop_cancelsInFlightRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := h.Stop(stopCtx); err != nil {
 		t.Fatalf("Stop: %v", err)
@@ -337,7 +338,7 @@ func TestStop_cancelsInFlightRequest(t *testing.T) {
 	// want to make sure the goroutine doesn't leak.
 	close(srv.hold)
 	// Events channel should be closed.
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-h.Events():

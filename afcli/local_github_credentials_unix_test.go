@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestStoredGitHubCLIRefusesMissingBinaryAndCancelledContext(t *testing.T) {
@@ -44,9 +46,9 @@ func TestStoredGitHubCLIRefusesUnsafeCredentialLocators(t *testing.T) {
 func TestStoredGitHubCLIStopsOnlyOwnedDescendants(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	localGitHubFakeCLI(t, home, "printf '%s\\n' \"$$\" > \"$HOME/owned-leader-pid\"\nsleep 30 &\nprintf '%s\\n' \"$!\" > \"$HOME/owned-child-pid\"\nprintf 'native-child-token\\n'")
+	localGitHubFakeCLI(t, home, "printf '%s\\n' \"$$\" > \"$HOME/owned-leader-pid\"\nsleep 600 &\nprintf '%s\\n' \"$!\" > \"$HOME/owned-child-pid\"\nprintf 'native-child-token\\n'")
 	t.Setenv("PATH", filepath.Join(home, ".local", "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	token, err := storedGitHubCLIToken(ctx)
 	if err != nil || token != "native-child-token" {
@@ -92,7 +94,7 @@ func TestStoredGitHubCLIStopsOnlyOwnedDescendants(t *testing.T) {
 func TestStoredGitHubCLITimeoutRefusesAndQuiesces(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	localGitHubFakeCLI(t, home, "printf 'timeout-secret-token\\n'\nsleep 30")
+	localGitHubFakeCLI(t, home, "printf 'timeout-secret-token\\n'\nsleep 600")
 	t.Setenv("PATH", filepath.Join(home, ".local", "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()

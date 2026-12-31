@@ -7,9 +7,9 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestMain doubles the test binary as a fake MCP stdio server: when
@@ -17,6 +17,8 @@ import (
 // JSON-RPC on stdin/stdout instead of running tests. This exercises the
 // real subprocess dial path without external fixtures.
 func TestMain(m *testing.M) {
+	// No test here waits for a default bound. One that did would exceed its own.
+	httpClientTimeout, httpCloseTimeout = 10*testlimit.Hang, 10*testlimit.Hang
 	if os.Getenv("MCP_FAKE_STDIO_SERVER") == "1" {
 		runFakeStdioServer()
 		os.Exit(0)
@@ -96,7 +98,7 @@ func runFakeStdioServer() {
 
 func TestStdioClient_EndToEnd(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	c, err := Dial(ctx, agent.MCPServerConfig{
@@ -137,7 +139,7 @@ func TestStdioClient_ChildEnvSanitized(t *testing.T) {
 	t.Setenv("ATTACH_URL", "wss://parent.invalid/v1/rooms/room-1")
 
 	report := t.TempDir() + "/env-report.txt"
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	c, err := Dial(ctx, agent.MCPServerConfig{
 		Name:    "fake-stdio-env",
@@ -174,7 +176,7 @@ func TestStdioClient_MissingCommandRejected(t *testing.T) {
 
 func TestStdioClient_ServerDiesMidCall(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	// A "server" that exits immediately: the handshake call must fail with

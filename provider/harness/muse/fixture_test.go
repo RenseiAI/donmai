@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeHost is a goroutine-driven fake `muse serve` host that runs
@@ -774,7 +775,7 @@ func terminalResult(events []agent.Event) (agent.ResultEvent, bool) {
 
 func (fh *fakeHost) waitDecided(t *testing.T) {
 	t.Helper()
-	timer := time.NewTimer(10 * time.Second)
+	timer := time.NewTimer(testlimit.Hang)
 	defer timer.Stop()
 	select {
 	case <-fh.decided:

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestCrossPackageFrameRoundTrip is the T10 cross-package invariant test: it
@@ -59,7 +60,7 @@ func TestCrossPackageFrameRoundTrip(t *testing.T) {
 		t.Fatalf("Spawn: %v", err)
 	}
 	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = s.Stop(ctx)
 	}()

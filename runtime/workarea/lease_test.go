@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 )
 
@@ -370,7 +371,7 @@ func TestOutboxRetainsImmutableBytesAndReceiverAffinityAcrossRestart(t *testing.
 	}
 	var gotKey string
 	var gotBody []byte
-	considered, err := reopened.ReplayTerminalResults(context.Background(), 1, time.Second, func(_ context.Context, key string, replay []byte) error {
+	considered, err := reopened.ReplayTerminalResults(context.Background(), 1, testlimit.Hang, func(_ context.Context, key string, replay []byte) error {
 		gotKey = key
 		gotBody = append([]byte(nil), replay...)
 		return nil

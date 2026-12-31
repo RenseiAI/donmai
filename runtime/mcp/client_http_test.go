@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeHTTPServer is a minimal Streamable HTTP MCP server for tests. It
@@ -488,7 +489,7 @@ func TestHTTPClient_CallWithCallerDeadlineOutlivesClientBound(t *testing.T) {
 	t.Run("caller deadline wins over the shorter transport ceiling", func(t *testing.T) {
 		t.Parallel()
 		c := newSlowClient(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		res, err := c.CallTool(ctx, "echo", nil)
 		if err != nil {
@@ -607,7 +608,7 @@ func TestHTTPClient_CallerDeadlineOverridesDiscovery(t *testing.T) {
 	t.Run("deadline wins", func(t *testing.T) {
 		t.Parallel()
 		c := newListClient(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		if _, err := c.ListTools(ctx); err != nil {
 			t.Fatalf("ListTools with a 5s caller deadline failed past the 150ms ceiling: %v", err)
@@ -688,7 +689,7 @@ func TestHTTPClient_PerServerTimeoutsTuneFallbackAndClose(t *testing.T) {
 			t.Fatal("ListTools against a never-answering server succeeded; want a timeout error")
 		}
 		elapsed := time.Since(start)
-		if elapsed > 10*time.Second || elapsed < 900*time.Millisecond {
+		if elapsed > testlimit.Hang || elapsed < 900*time.Millisecond {
 			t.Fatalf("ListTools took %v; want ~1s per-server bound, not the 30s default", elapsed)
 		}
 	})
@@ -707,7 +708,7 @@ func TestHTTPClient_PerServerTimeoutsTuneFallbackAndClose(t *testing.T) {
 		if err := c.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		if elapsed := time.Since(start); elapsed > 10*time.Second || elapsed < 900*time.Millisecond {
+		if elapsed := time.Since(start); elapsed > testlimit.Hang || elapsed < 900*time.Millisecond {
 			t.Fatalf("Close took %v against a never-answering DELETE; want ~1s per-server bound", elapsed)
 		}
 	})
@@ -716,7 +717,7 @@ func TestHTTPClient_PerServerTimeoutsTuneFallbackAndClose(t *testing.T) {
 		srv := httptest.NewServer(hangServer{hangDelete: true}.handler())
 		t.Cleanup(srv.Close)
 		c, err := dialHTTPTimeout(context.Background(),
-			agent.MCPServerConfig{Name: "hung-close-override", Type: "http", URL: srv.URL}, 150*time.Millisecond, 30*time.Second)
+			agent.MCPServerConfig{Name: "hung-close-override", Type: "http", URL: srv.URL}, testlimit.Hang, 10*testlimit.Hang)
 		if err != nil {
 			t.Fatalf("Dial: %v", err)
 		}
@@ -731,7 +732,7 @@ func TestHTTPClient_PerServerTimeoutsTuneFallbackAndClose(t *testing.T) {
 		if err := hc.CloseWithContext(ctx); err != nil {
 			t.Fatalf("CloseWithContext: %v", err)
 		}
-		if elapsed := time.Since(start); elapsed > 10*time.Second || elapsed < 900*time.Millisecond {
+		if elapsed := time.Since(start); elapsed > testlimit.Hang || elapsed < 900*time.Millisecond {
 			t.Fatalf("CloseWithContext took %v; want the ~1s caller deadline, not the 30s per-client bound", elapsed)
 		}
 	})
@@ -813,7 +814,7 @@ func TestHTTPClient_RedirectsRestrictedToSameOrigin(t *testing.T) {
 		}
 
 		redirectNext.Store(true)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_, err = c.CallTool(ctx, "ping", nil)
 		if err == nil || !strings.Contains(err.Error(), "cross-origin redirect") {

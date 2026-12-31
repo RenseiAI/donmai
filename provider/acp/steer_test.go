@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/acp"
 )
 
@@ -91,7 +92,7 @@ func TestSteer_RefusedOnceTheTurnIsAnswered(t *testing.T) {
 	turn := promptAsync(context.Background(), pa.client, "s1", "turn")
 	answerTurn(pa, pa.recv())
 	<-reached
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	err := pa.client.Steer(ctx, acp.PromptRequest{SessionID: "s1", Prompt: text("late")})
 	cancel()
 	close(release)
@@ -145,7 +146,7 @@ func TestSteer_RecheckedWhenTheTurnIsAnsweredWhileAdmitting(t *testing.T) {
 	pa.initialize(`{}`)
 	turn := promptAsync(context.Background(), pa.client, "s1", "turn")
 	tm := pa.recv()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	steered := steerAsync(ctx, pa.client, "s1", "steer")
 	<-admitted

@@ -3,10 +3,10 @@ package codex
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/agent/conformance"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestHandle_ConformsToTerminalEventContract wires the shared
@@ -20,14 +20,14 @@ import (
 func TestHandle_ConformsToTerminalEventContract(t *testing.T) {
 	p, _ := newTestProvider(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: "/tmp/wt", Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	events := drainEvents(t, h.Events(), 5*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if err := conformance.CheckTerminalContract(events); err != nil {
 		t.Errorf("terminal-event contract violated: %v\nevents: %v", err, kindsOf(events))
 	}

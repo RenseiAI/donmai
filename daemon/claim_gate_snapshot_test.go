@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/executioncell"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/rulesetsnapshot"
 )
 
@@ -394,7 +395,7 @@ func TestFailStatic_TTLExpired_ClaimRefusesTyped(t *testing.T) {
 	// can land mid-way through t.TempDir cleanup and fail the test with
 	// "directory not empty" — the flake this test exhibited under parallel
 	// load, where the kicked goroutine was still in flight at cleanup time.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for hits.Load() == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("expired refusal did not start a background fetch")
@@ -552,13 +553,13 @@ func mustGenerateTestKey(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
 // poll interval to observe) and issue no further claims once released.
 func drainSnapshotBackgroundIO(t *testing.T, stateDir string, hits *atomic.Int64) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	var last int64 = -1
 	lastChange := time.Now()
 	for {
 		now := time.Now()
 		if now.After(deadline) {
-			t.Fatalf("background snapshot refresh did not settle within 10s (hits=%d)", hits.Load())
+			t.Fatalf("background snapshot refresh did not settle (hits=%d)", hits.Load())
 		}
 		if got := hits.Load(); got != last {
 			last = got
@@ -585,6 +586,15 @@ func snapshotTmpPresent(dir string) bool {
 		}
 	}
 	return false
+}
+
+// patientTransport waits for an answer however long that takes: the snapshot
+// client's own limit on a fetch would otherwise end a blocked one on a slow
+// machine.
+type patientTransport struct{}
+
+func (patientTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return http.DefaultTransport.RoundTrip(req.WithContext(context.WithoutCancel(req.Context())))
 }
 
 // TestFailStatic_ExpiredRefusalKicksBackgroundRefreshWithoutBlocking proves
@@ -616,6 +626,7 @@ func TestFailStatic_ExpiredRefusalKicksBackgroundRefreshWithoutBlocking(t *testi
 	stateDir := t.TempDir()
 	client, err := rulesetsnapshot.NewClient(rulesetsnapshot.Config{
 		Endpoint: srv.URL, TrustedKeys: map[string]ed25519.PublicKey{"ksk_test": pub},
+		HTTPClient:    &http.Client{Transport: patientTransport{}},
 		StatePath:     filepath.Join(stateDir, "snap.json"),
 		DegradedAfter: 10 * time.Second, RefuseAfter: time.Minute,
 	})
@@ -632,9 +643,18 @@ func TestFailStatic_ExpiredRefusalKicksBackgroundRefreshWithoutBlocking(t *testi
 	admission, cell := snapshotBoundAdmission(t, "pool-expire-noblock")
 	detail := snapshotDetail(t, "request-expire-noblock", cell, admission)
 
-	start := time.Now()
-	_, err = d.AcceptWorkWithDetail(SessionSpec{SessionID: detail.SessionID, ProjectID: "p1"}, detail)
-	elapsed := time.Since(start)
+	refused := make(chan error, 1)
+	go func() {
+		_, err := d.AcceptWorkWithDetail(SessionSpec{SessionID: detail.SessionID, ProjectID: "p1"}, detail)
+		refused <- err
+	}()
+	// The fetch is still blocked, so a claim that waited for it would not return.
+	select {
+	case err = <-refused:
+	case <-time.After(testlimit.Hang):
+		close(release)
+		t.Fatal("the expired claim waited for the blocked fetch")
+	}
 	if err == nil {
 		close(release)
 		t.Fatal("claim against an expired snapshot was accepted")
@@ -644,11 +664,7 @@ func TestFailStatic_ExpiredRefusalKicksBackgroundRefreshWithoutBlocking(t *testi
 		close(release)
 		t.Fatalf("error = %v, want an *rulesetsnapshot.ExpiredError in its chain", err)
 	}
-	if elapsed > 2*time.Second {
-		close(release)
-		t.Fatalf("expired claim took %s, want a non-blocking refusal well before the blocked fetch completes", elapsed)
-	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for hits.Load() == 0 {
 		if time.Now().After(deadline) {
 			close(release)
@@ -688,6 +704,7 @@ func TestFailStatic_ConcurrentExpiredClaimsCoalesceToOneFetch(t *testing.T) {
 	stateDir := t.TempDir()
 	client, err := rulesetsnapshot.NewClient(rulesetsnapshot.Config{
 		Endpoint: srv.URL, TrustedKeys: map[string]ed25519.PublicKey{"ksk_test": pub},
+		HTTPClient:    &http.Client{Transport: patientTransport{}},
 		StatePath:     filepath.Join(stateDir, "snap.json"),
 		DegradedAfter: 10 * time.Second, RefuseAfter: time.Minute,
 	})
@@ -730,7 +747,7 @@ func TestFailStatic_ConcurrentExpiredClaimsCoalesceToOneFetch(t *testing.T) {
 			t.Fatalf("caller %d: error = %v, want an *rulesetsnapshot.ExpiredError in its chain", i, r.err)
 		}
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for hits.Load() == 0 {
 		if time.Now().After(deadline) {
 			close(release)
@@ -785,6 +802,7 @@ func TestFailStatic_ExpiredRecoversAfterBackgroundRefresh(t *testing.T) {
 	stateDir := t.TempDir()
 	client, err := rulesetsnapshot.NewClient(rulesetsnapshot.Config{
 		Endpoint: srv.URL, TrustedKeys: map[string]ed25519.PublicKey{"ksk_test": pub},
+		HTTPClient:    &http.Client{Transport: patientTransport{}},
 		StatePath:     filepath.Join(stateDir, "snap.json"),
 		DegradedAfter: 10 * time.Second, RefuseAfter: time.Minute,
 	})
@@ -811,7 +829,7 @@ func TestFailStatic_ExpiredRecoversAfterBackgroundRefresh(t *testing.T) {
 		close(release)
 		t.Fatalf("error = %v, want an *rulesetsnapshot.ExpiredError in its chain", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for hits.Load() == 0 {
 		if time.Now().After(deadline) {
 			close(release)
@@ -822,7 +840,7 @@ func TestFailStatic_ExpiredRecoversAfterBackgroundRefresh(t *testing.T) {
 
 	serveFresh.Store(true)
 	close(release)
-	deadline = time.Now().Add(10 * time.Second)
+	deadline = time.Now().Add(testlimit.Hang)
 	for {
 		cur, _, ok := client.Current()
 		if ok && cur.Revision == 2 {

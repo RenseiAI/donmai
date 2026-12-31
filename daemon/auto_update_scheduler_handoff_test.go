@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -41,7 +42,7 @@ func TestAutoUpdateSchedulerHandoffRefusesExpiredFreshPermission(t *testing.T) {
 		now = base.Add(24 * time.Hour)
 		return &UpdateResult{Updated: true, Version: "9.9.9", Reason: "update-applied"}, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
 	s.ctx = ctx
@@ -98,7 +99,7 @@ func TestAutoUpdateSchedulerHandoffRefusesExpiredCachedPermission(t *testing.T) 
 		now = holdUntil.Add(time.Second)
 		return &UpdateResult{Updated: true, Version: "9.9.9", Reason: "update-applied"}, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
 	s.ctx = ctx
@@ -144,7 +145,7 @@ func TestAutoUpdateSchedulerHandoffRestartsWhileHoldRemainsValid(t *testing.T) {
 		now = base.Add(time.Second)
 		return &UpdateResult{Updated: true, Version: "9.9.9", Reason: "update-applied"}, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
 	s.ctx = ctx

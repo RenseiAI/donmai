@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runtime/workarea"
@@ -243,7 +244,7 @@ func TestShimSeatKilledAfterPersistReplaysExactBytesOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	considered, err := recovered.ReplayStandaloneTerminalOutbox(context.Background(), 8, 5*time.Second, livePoster.TerminalStatusSender(queued.SessionID))
+	considered, err := recovered.ReplayStandaloneTerminalOutbox(context.Background(), 8, testlimit.Hang, livePoster.TerminalStatusSender(queued.SessionID))
 	if err != nil || considered != 1 {
 		t.Fatalf("considered=%d err=%v", considered, err)
 	}
@@ -251,7 +252,7 @@ func TestShimSeatKilledAfterPersistReplaysExactBytesOnce(t *testing.T) {
 		t.Fatalf("replayed bytes differ: got %d sends", acceptedCount.Load())
 	}
 	// A forced second replay sends nothing: the record is delivered.
-	considered, err = recovered.ReplayStandaloneTerminalOutbox(context.Background(), 8, 5*time.Second, livePoster.TerminalStatusSender(queued.SessionID))
+	considered, err = recovered.ReplayStandaloneTerminalOutbox(context.Background(), 8, testlimit.Hang, livePoster.TerminalStatusSender(queued.SessionID))
 	if err != nil || considered != 0 {
 		t.Fatalf("second replay considered=%d err=%v", considered, err)
 	}
@@ -427,14 +428,14 @@ func TestShimSeatPersistsStoppedTerminalStatus(t *testing.T) {
 	select {
 	case <-gate.ch:
 		cancel()
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		cancel()
 		t.Fatal("Run did not reach provider spawn before cancellation")
 	}
 	var got runResult
 	select {
 	case got = <-done:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Run did not return after cancellation")
 	}
 	if got.res == nil || got.res.Status != "stopped" {

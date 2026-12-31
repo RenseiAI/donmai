@@ -10,6 +10,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/interview"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 )
 
@@ -46,7 +47,7 @@ func TestARefusedMessageIsNotAcknowledged(t *testing.T) {
 					assertOutcomes(t, server)
 					return
 				}
-				waitFor(t, 10*time.Second, "the server to settle every message", func() bool { return len(server.outcomes()) == len(tc.outcomes) })
+				waitFor(t, testlimit.Hang, "the server to settle every message", func() bool { return len(server.outcomes()) == len(tc.outcomes) })
 			}
 			res, err := l.run(t)
 			if err != nil {

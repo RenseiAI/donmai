@@ -7,9 +7,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 )
@@ -124,7 +124,7 @@ func TestWorkTypeRoleRunnerPushedWithoutPR(t *testing.T) {
 	qw.AuthToken = ""
 	qw.WorkType, qw.WorkTypeRole = "chief-of-staff", "inflight"
 	qw.BaseRef, qw.Ref, qw.Branch = "main", "", "work/role"
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {

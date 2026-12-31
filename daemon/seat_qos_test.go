@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/daemon/seatqos"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -232,7 +233,7 @@ func TestStartShimProcess_SeatQoS_ClampsTheLaunchedWorker(t *testing.T) {
 			t.Fatalf("startShimProcess(%s) returned pid 0", class)
 		}
 		logPath := shimChildLogPath(registryDir, identity)
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(testlimit.Hang)
 		for {
 			content, readErr := os.ReadFile(logPath)
 			if readErr == nil {

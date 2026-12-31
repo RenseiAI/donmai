@@ -12,10 +12,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // realCatalogListing is real `pi --list-models zai` output (captured against
@@ -236,7 +236,7 @@ func TestSpawn_NativeRouting_CatalogPreflightAllowsKnownModel(t *testing.T) {
 		stdinOverride:    &syncBuffer{},
 		stdoutOverride:   pr,
 		handshakeToken:   testHandshakeToken,
-		HandshakeTimeout: 2 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
 		CatalogProbe: func(_ context.Context, _, _, _, _, _ string) (string, error) {
 			return realCatalogListing, nil
 		},

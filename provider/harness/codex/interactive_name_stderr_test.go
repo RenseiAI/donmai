@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/coder/websocket"
 )
 
@@ -263,7 +264,7 @@ func (h *fakeNamedAppServerHub) name() string {
 // codexFakeNamedAppServerOpts is the fixed Options every test in this file
 // drives startNamedInteractiveAppServer with: short timeouts so a stuck
 // fixture fails the test instead of hanging the suite.
-var codexFakeNamedAppServerOpts = Options{HandshakeTimeout: 2 * time.Second, RPCTimeout: 2 * time.Second}
+var codexFakeNamedAppServerOpts = Options{HandshakeTimeout: testlimit.Hang, RPCTimeout: testlimit.Hang}
 
 func codexAssertStderrExcerpt(t *testing.T, err error, wantContains string) {
 	t.Helper()
@@ -346,7 +347,7 @@ func TestNamedInteractiveAppServerExitWaitsForStderrCapture(t *testing.T) {
 	if err := server.getClient().notify(t.Context(), "fixture/crash", map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		probeErr := server.cmd.Process.Signal(syscall.Signal(0))
 		if errors.Is(probeErr, os.ErrProcessDone) || errors.Is(probeErr, syscall.ESRCH) {
@@ -366,7 +367,7 @@ func TestNamedInteractiveAppServerExitWaitsForStderrCapture(t *testing.T) {
 	locked = false
 	select {
 	case <-server.exitDone:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("process exit was not published after stderr capture completed")
 	}
 	codexAssertStderrExcerpt(t, server.close(), codexFakeNamedAppServerDiagnostic)
@@ -425,8 +426,8 @@ func TestNamedInteractiveAppServer_CloseSurfacesExcerptOnUnexpectedExit(t *testi
 	// sleep: exitDone is closed exactly once cmd.Wait() returns.
 	select {
 	case <-server.exitDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("bootstrap app-server did not exit within 5s of completing its handshake")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("bootstrap app-server did not exit after completing its handshake")
 	}
 
 	closeErr := server.close()
@@ -485,7 +486,7 @@ func TestSpawnNamedInteractivePTY_NamingFailureAttachesStderrExcerpt(t *testing.
 	}
 
 	_, spawnErr := spawnNamedInteractivePTY(
-		t.Context(), self, Options{HandshakeTimeout: 2 * time.Second}, spec, interactiveLaunch{}, server,
+		t.Context(), self, Options{HandshakeTimeout: testlimit.Hang}, spec, interactiveLaunch{}, server,
 		func() error { return nil },
 	)
 	codexAssertStderrExcerpt(t, spawnErr, codexFakeNamedAppServerDiagnostic)

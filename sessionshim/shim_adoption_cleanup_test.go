@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -129,7 +130,7 @@ func TestHandshakePostInstallFailureRestoresOrphanTracking(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 				defer cancel()
 				_ = shim.Terminate(ctx)
 			})
@@ -283,7 +284,7 @@ func TestHandshakeAllowsFinalizedExitReplayAfterOrphanExpiry(t *testing.T) {
 	}
 	shim := startInProcessShim(t, reg, dir, Identity{OrgID: "org-cleanup", SessionID: "session-exit-replay"}, 1)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 	})
@@ -366,7 +367,7 @@ func TestRetainedExitReplayDoesNotResurrectTerminalLiveness(t *testing.T) {
 	}()
 	select {
 	case <-courtesyEntered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("terminal proof did not reach the courtesy boundary")
 	}
 	if _, err := reg.Get(id); err == nil {
@@ -451,7 +452,7 @@ func TestOrphanExpiryWinsBeforeLiveControllerInstallation(t *testing.T) {
 	}
 	shim := startInProcessShim(t, reg, dir, Identity{OrgID: "org-cleanup", SessionID: "session-expiry-wins"}, 1)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 	})
@@ -504,7 +505,7 @@ func TestControllerLossAndOrphanCallbacksAreExactOwnerAndEpisodeBound(t *testing
 	}
 	shim := startInProcessShim(t, reg, dir, Identity{OrgID: "org-cleanup", SessionID: "session-owner"}, 1)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 	})
@@ -545,7 +546,7 @@ func TestControllerLossAndOrphanCallbacksAreExactOwnerAndEpisodeBound(t *testing
 	shim.mu.Unlock()
 	select {
 	case <-callbackDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("old deadline callback did not return after adoption won the lock")
 	}
 	shim.recordMu.Lock()

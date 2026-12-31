@@ -13,6 +13,7 @@ import (
 
 	"github.com/RenseiAI/donmai/internal/processgroup"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // quotaBlockerFixture answers initialize normally and serves the first
@@ -108,7 +109,7 @@ func TestProbeQuotaForLoginSingleReadPublishesFirstReply(t *testing.T) {
 	countFile := filepath.Join(t.TempDir(), "reads")
 	opts := quotaOwnedOpts(fixture, root, "", "", "", "")
 	opts.Env["FAKE_QUOTA_COUNT"] = countFile
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	accountID, plan, probed := ProbeQuotaForLogin(ctx, opts, home)
 	if accountID != "selected-login" || plan != "promax" || probed.Unavailable != nil || len(probed.Windows) == 0 {
@@ -137,6 +138,9 @@ func TestProbeQuotaForLoginCancelDuringShutdownReturnsUnknownPromptly(t *testing
 	fixture := writeQuotaBlockerFixture(t)
 	home, _ := writeQuotaSourceHome(t, "selected-login")
 	t.Setenv("CODEX_HOME", t.TempDir())
+	// Only the cancellation ends the grace of the shutdown.
+	defer func(grace time.Duration) { ownedProcessGrace = grace }(ownedProcessGrace)
+	ownedProcessGrace = 10 * testlimit.Hang
 	root := t.TempDir()
 	termFile := filepath.Join(t.TempDir(), "term")
 	readDone := filepath.Join(t.TempDir(), "read-done")
@@ -151,7 +155,7 @@ func TestProbeQuotaForLoginCancelDuringShutdownReturnsUnknownPromptly(t *testing
 		a, p, pr := ProbeQuotaForLogin(ctx, opts, home)
 		done <- blockerOutcome{accountID: a, plan: p, unavailable: pr.Unavailable != nil}
 	}()
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		if _, err := os.Stat(readDone); err == nil {
 			break
@@ -179,15 +183,11 @@ func TestProbeQuotaForLoginCancelDuringShutdownReturnsUnknownPromptly(t *testing
 		t.Fatalf("bad fixture pid %q: %v", pidBytes, err)
 	}
 	cancel()
-	start := time.Now()
 	var r blockerOutcome
 	select {
 	case r = <-done:
-	case <-time.After(15 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("owned probe did not return after cancellation during shutdown")
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("return took %s, want prompt (within 2s of cancel during shutdown)", elapsed)
 	}
 	if r.accountID != "" || r.plan != "" {
 		t.Fatalf("identity = %q/%q, want empty on cancellation during shutdown", r.accountID, r.plan)
@@ -215,12 +215,12 @@ func TestProbeQuotaForLoginBlankSelectorYieldsUnknown(t *testing.T) {
 	}
 	t.Setenv("CODEX_HOME", defHome)
 	for _, source := range []string{" ", "\t", "  \t  "} {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		accountID, plan, probed := ProbeQuotaForLogin(ctx, quotaOwnedOpts(fixture, t.TempDir(), "source-only-marker", "", "", ""), source)
 		cancel()
 		assertQuotaUnknown(t, accountID, plan, probed)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if accountID, _, probed := ProbeQuotaForLogin(ctx, quotaOwnedOpts(fixture, t.TempDir(), "source-only-marker", "", "", ""), ""); accountID != "default-login" || probed.Unavailable != nil {
 		t.Fatalf("default: account=%q probed=%+v, want default-login", accountID, probed.Unavailable)

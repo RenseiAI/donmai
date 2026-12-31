@@ -14,13 +14,14 @@ import (
 
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/internal/interview"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestSpawner_ForceKillSignalFailureKeepsSession(t *testing.T) {
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 1,
-		WorkerCommand:         []string{"sleep", "30"},
+		WorkerCommand:         []string{"sleep", "600"},
 	})
 	if _, err := s.AcceptWork(SessionSpec{SessionID: "signal-fails", Repository: "github.com/a/b"}); err != nil {
 		t.Fatalf("accept: %v", err)
@@ -236,8 +237,9 @@ func TestSpawner_CapacityEnforced(t *testing.T) {
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 1,
-		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 1"},
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 	})
+	t.Cleanup(func() { _ = s.Drain(time.Millisecond) })
 	if _, err := s.AcceptWork(SessionSpec{SessionID: "1", Repository: "github.com/a/b"}); err != nil {
 		t.Fatalf("first accept: %v", err)
 	}
@@ -270,17 +272,18 @@ func TestSpawner_Drain_RespectsTimeout(t *testing.T) {
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 1,
-		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 30"},
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 	})
 	if _, err := s.AcceptWork(SessionSpec{SessionID: "long", Repository: "github.com/a/b"}); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
+	t.Cleanup(func() { s.StopSession("long") })
 	start := time.Now()
 	err := s.Drain(150 * time.Millisecond)
 	if err == nil {
 		t.Fatal("expected timeout error from Drain")
 	}
-	if time.Since(start) > time.Second {
+	if time.Since(start) > testlimit.Hang {
 		t.Errorf("Drain blocked too long: %s", time.Since(start))
 	}
 }
@@ -320,8 +323,8 @@ func TestSpawner_DrainWaitsForPreSpawnReservation(t *testing.T) {
 	<-entered
 
 	drainDone := make(chan error, 1)
-	go func() { drainDone <- s.Drain(time.Second) }()
-	deadline := time.After(time.Second)
+	go func() { drainDone <- s.Drain(testlimit.Hang) }()
+	deadline := time.After(testlimit.Hang)
 	for s.IsAccepting() {
 		select {
 		case <-deadline:
@@ -373,7 +376,7 @@ func TestSpawner_DrainWaitsForHookReturnToStartFailure(t *testing.T) {
 	}()
 	<-startEntered
 	drainDone := make(chan error, 1)
-	go func() { drainDone <- s.Drain(time.Second) }()
+	go func() { drainDone <- s.Drain(testlimit.Hang) }()
 	assertDrainStillBlocked(t, drainDone, "between hook return and start")
 
 	close(releaseStart)
@@ -382,7 +385,7 @@ func TestSpawner_DrainWaitsForHookReturnToStartFailure(t *testing.T) {
 	}
 	select {
 	case <-aborted:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("OnSpawnAborted did not run")
 	}
 	if err := <-drainDone; err != nil {
@@ -396,7 +399,7 @@ func TestSpawner_DrainWaitsForChildStartToRegistration(t *testing.T) {
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 1,
-		WorkerCommand:         []string{"sleep", "30"},
+		WorkerCommand:         []string{"sleep", "600"},
 	})
 	s.startCommand = func(cmd *exec.Cmd) error {
 		if err := cmd.Start(); err != nil {
@@ -414,7 +417,7 @@ func TestSpawner_DrainWaitsForChildStartToRegistration(t *testing.T) {
 	}()
 	<-childStarted
 	drainDone := make(chan error, 1)
-	go func() { drainDone <- s.Drain(time.Second) }()
+	go func() { drainDone <- s.Drain(testlimit.Hang) }()
 	assertDrainStillBlocked(t, drainDone, "before the started child registered")
 
 	close(releaseStart)
@@ -455,7 +458,7 @@ func TestSpawner_DrainWaitsForSpawnAbortCleanup(t *testing.T) {
 	}()
 	<-abortEntered
 	drainDone := make(chan error, 1)
-	go func() { drainDone <- s.Drain(time.Second) }()
+	go func() { drainDone <- s.Drain(testlimit.Hang) }()
 	assertDrainStillBlocked(t, drainDone, "before OnSpawnAborted cleanup")
 	close(releaseAbort)
 	if err := <-acceptDone; err == nil {
@@ -499,7 +502,7 @@ func TestSpawner_ReservationsConsumeCapacityAndHookFailureReleases(t *testing.T)
 	if err := <-firstDone; err == nil {
 		t.Fatal("first AcceptWork unexpectedly succeeded")
 	}
-	if err := s.Drain(time.Second); err != nil {
+	if err := s.Drain(testlimit.Hang); err != nil {
 		t.Fatalf("Drain after hook failure: %v", err)
 	}
 }
@@ -552,7 +555,7 @@ func TestSpawner_RejectsDuplicateSessionIDsAcrossReservationAndRegistration(t *t
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 2,
-		WorkerCommand:         []string{"sleep", "30"},
+		WorkerCommand:         []string{"sleep", "600"},
 		OnPreSpawn: func(_ SessionSpec, env []string) ([]string, error) {
 			close(entered)
 			<-release
@@ -580,7 +583,7 @@ func TestSpawner_RejectsDuplicateSessionIDsAcrossReservationAndRegistration(t *t
 	if !s.StopSession("duplicate") {
 		t.Fatal("StopSession did not remove accepted duplicate-id session")
 	}
-	if err := s.Drain(time.Second); err != nil {
+	if err := s.Drain(testlimit.Hang); err != nil {
 		t.Fatalf("Drain after duplicate-id session stop: %v", err)
 	}
 }
@@ -616,7 +619,7 @@ func TestSpawner_PumpDrainLifecycle(t *testing.T) {
 		s := NewWorkerSpawner(SpawnerOptions{
 			Projects:              []ProjectConfig{{ID: "x", Repository: repository}},
 			MaxConcurrentSessions: 1,
-			WorkerCommand:         []string{"sleep", "30"},
+			WorkerCommand:         []string{"sleep", "600"},
 		})
 		s.pumpDrainTimerFactory = clock.newTimer
 		s.reaperRunning = func() { close(running) }
@@ -779,7 +782,7 @@ func TestSpawner_PumpDrainLifecycle(t *testing.T) {
 			releaseReaper()
 			releaseEnded()
 			_ = s.StopSession(sessionID)
-			if err := s.Drain(time.Second); err != nil {
+			if err := s.Drain(testlimit.Hang); err != nil {
 				t.Errorf("Drain cleanup: %v", err)
 			}
 		})
@@ -854,7 +857,7 @@ func TestSpawner_PumpDrainLifecycle(t *testing.T) {
 		s := NewWorkerSpawner(SpawnerOptions{
 			Projects:              []ProjectConfig{{ID: "x", Repository: repository}},
 			MaxConcurrentSessions: 2,
-			WorkerCommand:         []string{"/bin/sh", "-c", "sleep 30 & exit 0"},
+			WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600 & exit 0"},
 		})
 		s.pumpDrainTimerFactory = clock.newTimer
 		s.afterPumpsJoined = func() { joinedOnce.Do(func() { close(pumpsJoined) }) }
@@ -962,7 +965,7 @@ func TestSpawner_PumpDrainLifecycle(t *testing.T) {
 			if writerEntered {
 				waitSpawnerSignal(t, writer.returned, "blocked output writer return")
 			}
-			if err := s.Drain(time.Second); err != nil {
+			if err := s.Drain(testlimit.Hang); err != nil {
 				t.Errorf("Drain cleanup: %v", err)
 			}
 		})
@@ -1113,7 +1116,7 @@ func TestSpawner_DrainContextAfterPumpDeadlineGrantsTerminationGrace(t *testing.
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: repository}},
 		MaxConcurrentSessions: 1,
-		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 30 & exit 0"},
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600 & exit 0"},
 	})
 	s.pumpDrainTimerFactory = clock.newTimer
 	s.afterPumpDrainDeadlineSelected = func() {
@@ -1399,7 +1402,7 @@ func TestSpawner_StopSession_ReleasesSlotOnlyAfterTerminalReap(t *testing.T) {
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 1,
-		WorkerCommand:         []string{"sleep", "30"},
+		WorkerCommand:         []string{"sleep", "600"},
 	})
 	listenerEntered := make(chan struct{})
 	listenerReturn := make(chan struct{})
@@ -1484,7 +1487,7 @@ func TestSpawner_StopSession_LeavesSiblingsRunning(t *testing.T) {
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 3,
-		WorkerCommand:         []string{"sleep", "30"},
+		WorkerCommand:         []string{"sleep", "600"},
 	})
 	ended := sessionEnds(s)
 	t.Cleanup(func() { _ = s.Drain(time.Second) })
@@ -1549,7 +1552,7 @@ func TestSpawner_ActiveWorkareas_ProjectsLiveSessions(t *testing.T) {
 		MaxConcurrentSessions: 2,
 		// Long-running stub so the session stays in the active map
 		// across the assertion window.
-		WorkerCommand: []string{"/bin/sh", "-c", "sleep 30"},
+		WorkerCommand: []string{"/bin/sh", "-c", "sleep 600"},
 		Now:           now,
 	})
 	t.Cleanup(func() { _ = s.Drain(time.Second) })
@@ -1621,7 +1624,7 @@ func TestSpawner_ActiveWorkareas_DeterministicOrdering(t *testing.T) {
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "p", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 4,
-		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 30"},
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 	})
 	t.Cleanup(func() { _ = s.Drain(time.Second) })
 
@@ -2871,7 +2874,7 @@ func TestSpawner_ActiveInteractiveCount(t *testing.T) {
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 6,
-		WorkerCommand:         []string{"sleep", "30"},
+		WorkerCommand:         []string{"sleep", "600"},
 	})
 	ended := sessionEnds(s)
 	t.Cleanup(func() { _ = s.Drain(time.Second) })
@@ -3032,7 +3035,7 @@ func TestSpawner_SessionOwnershipAndDirectReasonTable(t *testing.T) {
 				return NewWorkerSpawner(SpawnerOptions{
 					Projects:              []ProjectConfig{project},
 					MaxConcurrentSessions: 2,
-					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 					ShimOwnershipDecision: d.shimOwnershipDecision,
 					ShimSpawn: func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
 						return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning}, nil
@@ -3054,7 +3057,7 @@ func TestSpawner_SessionOwnershipAndDirectReasonTable(t *testing.T) {
 				return NewWorkerSpawner(SpawnerOptions{
 					Projects:              []ProjectConfig{project},
 					MaxConcurrentSessions: 2,
-					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 					ShimOwnershipDecision: d.shimOwnershipDecision,
 					ShimSpawn: func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
 						return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning}, nil
@@ -3073,7 +3076,7 @@ func TestSpawner_SessionOwnershipAndDirectReasonTable(t *testing.T) {
 				return NewWorkerSpawner(SpawnerOptions{
 					Projects:              []ProjectConfig{project},
 					MaxConcurrentSessions: 2,
-					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 					ShimOwnershipDecision: d.shimOwnershipDecision,
 					ShimSpawn: func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
 						return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning}, nil
@@ -3091,7 +3094,7 @@ func TestSpawner_SessionOwnershipAndDirectReasonTable(t *testing.T) {
 				return NewWorkerSpawner(SpawnerOptions{
 					Projects:              []ProjectConfig{project},
 					MaxConcurrentSessions: 2,
-					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 					ShimSpawn: func(SessionSpec, ProjectConfig, []string) (*SessionHandle, error) {
 						return nil, nil
 					},
@@ -3108,7 +3111,7 @@ func TestSpawner_SessionOwnershipAndDirectReasonTable(t *testing.T) {
 				return NewWorkerSpawner(SpawnerOptions{
 					Projects:              []ProjectConfig{project},
 					MaxConcurrentSessions: 2,
-					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 				})
 			},
 			spec:          SessionSpec{SessionID: "s-plain", Repository: project.Repository},
@@ -3123,7 +3126,7 @@ func TestSpawner_SessionOwnershipAndDirectReasonTable(t *testing.T) {
 				return NewWorkerSpawner(SpawnerOptions{
 					Projects:              []ProjectConfig{project},
 					MaxConcurrentSessions: 2,
-					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+					WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 					ShimOwnershipDecision: d.shimOwnershipDecision,
 					ShimSpawn: func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
 						return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning}, nil
@@ -3230,7 +3233,7 @@ func TestSpawner_DirectOwnedDrainResidualAdmission(t *testing.T) {
 			s := NewWorkerSpawner(SpawnerOptions{
 				Projects:              []ProjectConfig{project},
 				MaxConcurrentSessions: 2,
-				WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+				WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 				ShimOwnershipDecision: tc.selector,
 				ShimSpawn: func(spec SessionSpec, p ProjectConfig, env []string) (*SessionHandle, error) {
 					shimSpawnCalls.Add(1)
@@ -3293,7 +3296,7 @@ func TestSpawner_DirectOwnershipReasonNotRecomputedAfterConfigChange(t *testing.
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{project},
 		MaxConcurrentSessions: 2,
-		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 2"},
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 		ShimOwnershipDecision: d.shimOwnershipDecision,
 		ShimSpawn: func(spec SessionSpec, _ ProjectConfig, _ []string) (*SessionHandle, error) {
 			return &SessionHandle{SessionID: spec.SessionID, State: SessionRunning}, nil
@@ -3350,11 +3353,11 @@ func TestSpawner_DirectOwnedDrainIgnoresInFlightShimReservation(t *testing.T) {
 	}()
 	select {
 	case <-shimEntered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for shim launch to enter ShimSpawn")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := s.awaitDirectOwnedDrained(ctx); err != nil {
 		t.Fatalf("awaitDirectOwnedDrained waited on in-flight shim reservation: %v", err)

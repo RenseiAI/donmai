@@ -18,6 +18,7 @@ import (
 
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/installer/servicepriority"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -59,7 +60,7 @@ func mustStartDaemonWith(t *testing.T, mutate func(*Options)) (*Daemon, *Server,
 		// returns promptly; sh -c with a busy loop swallows the signal
 		// and burns the full Drain timeout.
 		SpawnerOptions: SpawnerOptions{
-			WorkerCommand: []string{"sleep", "10"},
+			WorkerCommand: []string{"sleep", "600"},
 		},
 	}
 	if mutate != nil {
@@ -74,7 +75,7 @@ func mustStartDaemonWith(t *testing.T, mutate func(*Options)) (*Daemon, *Server,
 		t.Fatalf("server Start: %v", err)
 	}
 	cleanup := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 		// Stop never ends a running session; it waits for one until ctx expires.
@@ -229,7 +230,7 @@ func TestServer_Status_HostVersionOverride(t *testing.T) {
 		SkipWizard: true,
 		Version:    "rensei-1.2.3-test",
 		SpawnerOptions: SpawnerOptions{
-			WorkerCommand: []string{"sleep", "10"},
+			WorkerCommand: []string{"sleep", "600"},
 		},
 	})
 	if err := d.Start(context.Background()); err != nil {
@@ -240,7 +241,7 @@ func TestServer_Status_HostVersionOverride(t *testing.T) {
 		t.Fatalf("server Start: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 		_ = d.Stop(ctx)
@@ -487,7 +488,7 @@ func TestServer_StopEndpointTransitionsState(t *testing.T) {
 	d, srv, cleanup := mustStartDaemon(t)
 	defer cleanup()
 	requirePost(t, srv.Addr(), "/api/daemon/stop", nil, nil)
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for d.State() == StateRunning && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -518,7 +519,7 @@ func TestServer_StopEndpointRetainsCompletionOwnerAfterIncompleteDrain(t *testin
 	}()
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("pre-spawn hook did not enter")
 	}
 
@@ -538,7 +539,7 @@ func TestServer_StopEndpointRetainsCompletionOwnerAfterIncompleteDrain(t *testin
 		t.Fatalf("POST stop status = %d, want 200", res.StatusCode)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for d.State() != StateDraining && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -554,7 +555,7 @@ func TestServer_StopEndpointRetainsCompletionOwnerAfterIncompleteDrain(t *testin
 		if !errors.As(err, &incomplete) {
 			t.Fatalf("first endpoint stop attempt = %v, want DrainIncompleteError", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("first endpoint stop attempt did not complete")
 	}
 	select {
@@ -569,7 +570,7 @@ func TestServer_StopEndpointRetainsCompletionOwnerAfterIncompleteDrain(t *testin
 	}
 	select {
 	case <-d.Done():
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("endpoint completion owner did not retry to final stop")
 	}
 	if d.State() != StateStopped {
@@ -710,7 +711,7 @@ func TestServer_PoolStats_UsesProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 		_ = d.Stop(ctx)
@@ -1042,7 +1043,7 @@ func TestServer_Status_ReportsPaused_WhenSpawnerDrainedButStateRunning(t *testin
 	if d.spawner == nil {
 		t.Fatal("spawner is nil; mustStartDaemon contract changed")
 	}
-	if err := d.spawner.Drain(50 * time.Millisecond); err != nil {
+	if err := d.spawner.Drain(testlimit.Hang); err != nil {
 		t.Fatalf("Drain: %v", err)
 	}
 	if d.State() != StateRunning {
@@ -1092,7 +1093,7 @@ func TestServer_StopEndpointHasOneCompletionOwnerUnderContention(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("pre-spawn hook did not enter")
 	}
 
@@ -1122,7 +1123,7 @@ func TestServer_StopEndpointHasOneCompletionOwnerUnderContention(t *testing.T) {
 		}
 	}
 
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for d.State() != StateDraining && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -1139,7 +1140,7 @@ func TestServer_StopEndpointHasOneCompletionOwnerUnderContention(t *testing.T) {
 	}
 	select {
 	case <-d.Done():
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("single endpoint completion owner did not finish")
 	}
 }

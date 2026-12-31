@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 )
 
@@ -46,7 +46,7 @@ func TestRun_SuccessWithCleanupWarningStaysCompleted(t *testing.T) {
 	h.runner.registry = reg
 	qw := h.queuedWork("CLEANUP-WARNING")
 	qw.WorkType = WorkTypeQAStr
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -143,7 +143,7 @@ func TestRun_SuccessWithCleanupWarningSteersToBackstop(t *testing.T) {
 	}
 	h.runner.registry = reg
 	qw := h.queuedWork("CLEANUP-WARNING-STEER")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {

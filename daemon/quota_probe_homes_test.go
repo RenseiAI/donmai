@@ -12,6 +12,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/observation"
 	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 )
@@ -271,7 +272,7 @@ func TestScanObservations_DefaultOnlyIgnoresSlowExtras(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", def)
 	d := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessClaude: bin}})
 	d.config = &Config{QuotaProbeHomes: map[string][]string{agent.UsageHarnessClaude: extras}}
-	d.observationScan.timeout = 2 * time.Second
+	d.observationScan.timeout = testlimit.Hang
 
 	result, err := d.ScanObservations(context.Background(), nil)
 	if err != nil {

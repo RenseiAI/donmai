@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // spawnerArgvSecretSentinel is the canary credential this test stamps on a
@@ -78,7 +79,7 @@ func TestSpawner_WorkerArgvCarriesNoSessionCredential(t *testing.T) {
 // presence proves the child was exec'd.
 func waitForSpawnerRecord(t *testing.T, path string) string {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		if b, err := os.ReadFile(path); err == nil && len(b) > 0 { //nolint:gosec // test fixture path
 			return string(b)

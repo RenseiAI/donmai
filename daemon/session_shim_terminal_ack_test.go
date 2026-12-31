@@ -8,9 +8,9 @@ import (
 	"context"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -95,7 +95,7 @@ func TestExitSurvivesAnUndeliverableCursorAcknowledgement(t *testing.T) {
 		t.Fatalf("AcceptWork: %v", err)
 	}
 	id := f.identity("sess-ack-lost")
-	waitFor(t, 30*time.Second, "the launched session to be adopted", func() bool {
+	waitFor(t, testlimit.Hang, "the launched session to be adopted", func() bool {
 		_, err := d.adoptedShimEntry(id.OrgID, id.SessionID)
 		return err == nil
 	})
@@ -119,7 +119,7 @@ func TestExitSurvivesAnUndeliverableCursorAcknowledgement(t *testing.T) {
 		t.Fatal("StopSession did not route to the adopted shim")
 	}
 
-	waitFor(t, 30*time.Second, "the adopted session to reach a terminal outcome", func() bool {
+	waitFor(t, testlimit.Hang, "the adopted session to reach a terminal outcome", func() bool {
 		return d.SessionShimOccupancy() == 0
 	})
 
@@ -138,7 +138,7 @@ func TestExitSurvivesAnUndeliverableCursorAcknowledgement(t *testing.T) {
 	if got := d.ActiveSessions(); len(got) != 0 {
 		t.Fatalf("ActiveSessions after the terminal outcome = %+v, want empty", got)
 	}
-	waitFor(t, 15*time.Second, "the terminal outcome to be reported exactly once", func() bool {
+	waitFor(t, testlimit.Hang, "the terminal outcome to be reported exactly once", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return terminalReports == 1

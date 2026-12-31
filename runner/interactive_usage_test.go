@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/runtime/stepheartbeat"
@@ -211,7 +212,7 @@ func TestInteractive_StepHeartbeatReadsLiveTranscriptTotals(t *testing.T) {
 
 	// Wait until the dispatch has registered its totals — the point from
 	// which the emitter's beats carry usage.
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	var live *interactiveUsageTotals
 	for live == nil {
 		r.interactiveUsageMu.Lock()
@@ -238,7 +239,7 @@ func TestInteractive_StepHeartbeatReadsLiveTranscriptTotals(t *testing.T) {
 	}
 	// The supervisor meters the event off the handle channel; the
 	// registered totals must move while the session is still running.
-	deadline = time.Now().Add(10 * time.Second)
+	deadline = time.Now().Add(testlimit.Hang)
 	for {
 		if got := r.interactiveUsageForSession(qw.SessionID).heartbeatSnapshot(); got.InputTokens == 800 {
 			if got.OutputTokens != 60 || got.CachedInputTokens != 9000 || got.TotalCostUsd != 0.015 {
@@ -304,7 +305,7 @@ func TestInteractive_StoppedReportCarriesTranscriptUsage(t *testing.T) {
 		InputTokens: 500, OutputTokens: 50, CachedInputTokens: 4000,
 		UsageSource: agent.LlmUsageProvider, ObservedCostUsd: &turnCost, TurnCompleted: true,
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for r.interactiveUsageForSession(qw.SessionID).heartbeatSnapshot().InputTokens != 500 {
 		if time.Now().After(deadline) {
 			cancel()
@@ -477,7 +478,7 @@ func TestInteractive_HarnessAccountedCostWinsOverLiveTranscriptTotals(t *testing
 
 	qw := QueuedWork{}
 	qw.SessionID = "harness-accounted"
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	out, err := r.dispatchInteractive(ctx, h, t.TempDir(), qw, &Result{SessionID: qw.SessionID}, noopSink{}, nil, nil, agent.NoticeDeliveryPTYNotice)
 	if err != nil || out.Status != "completed" {

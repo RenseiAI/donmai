@@ -1,9 +1,11 @@
 package sessionshim
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -11,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/fakeclock"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -81,7 +85,12 @@ func runShimHelperProcess() int {
 			PropagationMargin: 0,
 		}
 	}
+	// The orphan deadline runs on a clock that only the test moves, so a slow
+	// machine cannot make it pass before a controller arrives.
+	clock := fakeclock.New(time.Now())
 	sh, err := Start(Options{
+		Now:          clock.Now,
+		AfterFunc:    func(d time.Duration, f func()) OrphanTimer { return clock.AfterFunc(d, f) },
 		Identity:     Identity{OrgID: os.Getenv(envShimOrg), SessionID: os.Getenv(envShimSession)},
 		Registry:     reg,
 		Spec:         ptyhost.Spec{Command: []string{"/bin/sh", "-c", interactiveFixture}},
@@ -93,6 +102,14 @@ func runShimHelperProcess() int {
 		fmt.Fprintln(os.Stderr, "shim helper: start:", err)
 		return 1
 	}
+	go func() {
+		for lines := bufio.NewScanner(os.Stdin); lines.Scan(); {
+			if d, err := time.ParseDuration(lines.Text()); err == nil {
+				clock.Advance(d)
+			}
+		}
+		_ = sh.Terminate(context.Background()) // The test process is gone.
+	}()
 	<-sh.Done()
 	return 0
 }
@@ -105,6 +122,15 @@ type shimFixture struct {
 	id       Identity
 	workarea string
 	cmd      *exec.Cmd
+	time     io.WriteCloser
+}
+
+// pass makes time pass for the orphan deadline of the shim process.
+func (f *shimFixture) pass(t *testing.T, d time.Duration) {
+	t.Helper()
+	if _, err := fmt.Fprintln(f.time, d); err != nil {
+		t.Fatalf("make %v pass for the shim: %v", d, err)
+	}
 }
 
 // startShimHelper launches a real shim process and waits until its discovery
@@ -139,11 +165,15 @@ func startShimHelper(t *testing.T, id Identity, orphanMS int) *shimFixture {
 		cmd.Env = append(cmd.Env, envShimOrphanMS+"="+strconv.Itoa(orphanMS))
 	}
 	cmd.Stderr = os.Stderr
+	timePipe, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("shim helper clock: %v", err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start shim helper: %v", err)
 	}
 
-	f := &shimFixture{dir: dir, registry: reg, id: id, workarea: workarea, cmd: cmd}
+	f := &shimFixture{dir: dir, registry: reg, id: id, workarea: workarea, cmd: cmd, time: timePipe}
 	t.Cleanup(func() {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
@@ -157,7 +187,7 @@ func startShimHelper(t *testing.T, id Identity, orphanMS int) *shimFixture {
 // waitForRecord polls until the shim has published a valid discovery record.
 func (f *shimFixture) waitForRecord(t *testing.T) Record {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	var lastErr error
 	for time.Now().Before(deadline) {
 		rec, err := f.registry.Get(f.id)
@@ -174,7 +204,7 @@ func (f *shimFixture) waitForRecord(t *testing.T) Record {
 // waitForPhase polls until the shim's published record reports phase.
 func (f *shimFixture) waitForPhase(t *testing.T, phase shimwire.Phase) Record {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	var last shimwire.Phase
 	for time.Now().Before(deadline) {
 		rec, err := f.registry.Get(f.id)
@@ -209,7 +239,7 @@ func (f *shimFixture) adoptFrom(t *testing.T, controllerID string, resumeFrom ui
 
 func (f *shimFixture) adoptFromMax(t *testing.T, controllerID string, resumeFrom uint64, protocolMax uint32) AdoptionResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := Adopt(ctx, AdoptOptions{
 		Registry:     f.registry,
@@ -257,7 +287,7 @@ func exchange(t *testing.T, c *Controller, token string) uint64 {
 	}
 	want := "ack:" + token
 	var maxSeq uint64
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	var seen strings.Builder
 	for {
 		select {
@@ -326,7 +356,7 @@ func TestDaemonRestartPreservesLiveInteractiveSession(t *testing.T) {
 	res1.Close()
 	select {
 	case <-c1.Done():
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("controller did not observe its own connection closing")
 	}
 
@@ -536,7 +566,7 @@ func TestStaleControllerIsFencedOutAfterANewerAdoption(t *testing.T) {
 	//     so §D4 closes the fd itself.
 	select {
 	case <-old.Done():
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("the superseded controller's socket was not closed; both daemons still hold the terminal")
 	}
 
@@ -550,7 +580,7 @@ func TestStaleControllerIsFencedOutAfterANewerAdoption(t *testing.T) {
 	}
 
 	sawStaleRefusal := false
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	var seen strings.Builder
 wait:
 	for {
@@ -585,8 +615,7 @@ wait:
 }
 
 func TestOrphanDeadlineReapsTheHarnessAndLeavesProof(t *testing.T) {
-	// §D8: losing the controller starts a bounded, SHIM-OWNED deadline. This runs
-	// with a short deadline so the bound is observable; production uses 90s.
+	// §D8: losing the controller starts a bounded, SHIM-OWNED deadline.
 	id := Identity{OrgID: "org-orphan", SessionID: "sess-orphan"}
 	f := startShimHelper(t, id, 1500)
 
@@ -599,6 +628,8 @@ func TestOrphanDeadlineReapsTheHarnessAndLeavesProof(t *testing.T) {
 
 	// The controller goes away and never comes back.
 	res.Close()
+	f.waitForPhase(t, shimwire.PhaseOrphaned)
+	f.pass(t, 1500*time.Millisecond)
 	waitForProcessExit(t, f.cmd)
 
 	if alive, err := harness.Alive(); err != nil {
@@ -643,7 +674,7 @@ func TestStaleRecordIsClassifiedWithoutSignallingAReusedPID(t *testing.T) {
 		t.Fatalf("Put: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := Adopt(ctx, AdoptOptions{Registry: reg, ControllerID: "daemon-1"})
 	if err != nil {
@@ -699,7 +730,7 @@ func TestDuplicateIdentityQuarantinesBothClaimants(t *testing.T) {
 		t.Fatalf("publish second: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := Adopt(ctx, AdoptOptions{Registry: reg, ControllerID: "daemon-1"})
 	if err != nil {
@@ -732,7 +763,7 @@ func TestAdoptOnAnEmptyRegistryAdvertisesNothingOccupied(t *testing.T) {
 	// The ordinary cold-start path: nothing survived, nothing is occupied, and
 	// the daemon may advertise its full capacity.
 	reg := newTestRegistry(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := Adopt(ctx, AdoptOptions{Registry: reg, ControllerID: "daemon-1"})
 	if err != nil {
@@ -796,7 +827,7 @@ func TestSortResultOrdersDuplicateTombstonesByIncarnation(t *testing.T) {
 
 func TestAdoptDoesNotLetTerminalIncarnationHideLiveDuplicateIdentity(t *testing.T) {
 	id := Identity{OrgID: "org-mixed", SessionID: "session-mixed"}
-	f := startShimHelper(t, id, 10_000)
+	f := startShimHelper(t, id, int((10 * testlimit.Hang).Milliseconds()))
 	live := f.waitForRecord(t)
 	terminal := Tombstone{
 		SchemaVersion:      RecordSchemaVersion,
@@ -833,7 +864,7 @@ func TestAdoptDoesNotLetTerminalIncarnationHideLiveDuplicateIdentity(t *testing.
 
 func TestPrepareAdoptionRunsAfterHelloAndFailureDoesNotAdvanceGeneration(t *testing.T) {
 	id := Identity{OrgID: "org-prepare", SessionID: "session-prepare"}
-	f := startShimHelper(t, id, 10_000)
+	f := startShimHelper(t, id, int((10 * testlimit.Hang).Milliseconds()))
 	initial := f.adoptAs(t, "controller-initial")
 	if len(initial.Adopted) != 1 || initial.Adopted[0].Generation() != 1 {
 		t.Fatalf("initial adoption = %+v, want generation 1", initial.Adopted)
@@ -877,7 +908,7 @@ func TestPrepareAdoptionRunsAfterHelloAndFailureDoesNotAdvanceGeneration(t *test
 
 func TestAdoptCanQuarantineOneTypedPreparationConflict(t *testing.T) {
 	id := Identity{OrgID: "org-prepare-quarantine", SessionID: "session-prepare-quarantine"}
-	f := startShimHelper(t, id, 10_000)
+	f := startShimHelper(t, id, int((10 * testlimit.Hang).Milliseconds()))
 	initial := f.adoptAs(t, "controller-initial")
 	initial.Close()
 	decisive := errors.New("decisive authority conflict")
@@ -922,7 +953,7 @@ func waitForProcessExit(t *testing.T, cmd *exec.Cmd) {
 	go func() { done <- cmd.Wait() }()
 	select {
 	case <-done:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("shim helper process did not exit")
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 const codexFakeMCPStdioEnv = "DONMAI_CODEX_FAKE_MCP_STDIO"
@@ -41,6 +43,7 @@ func TestMain(m *testing.M) {
 	if os.Getenv(codexFakePTYClientCreatesThreadEnv) == "1" && argvHasFlag(os.Args, "--remote") {
 		os.Exit(runCodexFakePTYClientCreatesThread())
 	}
+	hostLoginTimeout = 10 * testlimit.Hang
 	// Sandbox the plugin-cache host directory (plugin_cache.go) for every
 	// test in this package's normal (non-fixture-role) run: without this,
 	// any test that builds a boundary through New or SpawnInteractive

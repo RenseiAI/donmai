@@ -17,6 +17,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // guardTestTools skips the test unless the guard's fixed tool search path
@@ -157,7 +158,7 @@ func startGuardSleeperWithAttr(t *testing.T, dir, name string, trapIgnoreTERM bo
 			_ = cmd.Process.Kill()
 			t.Fatalf("sleeper %q readiness failed: %v", name, res.err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		_ = pr.Close()
 		_ = cmd.Process.Kill()
 		t.Fatalf("sleeper %q never signaled readiness", name)
@@ -190,7 +191,7 @@ func guardSleeperComm(t *testing.T, cmd *exec.Cmd) string {
 // lie) and reaps it.
 func waitGuardGone(t *testing.T, cmd *exec.Cmd, what string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		psOut, _ := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(cmd.Process.Pid)).CombinedOutput() //nolint:gosec // G204: test fixture, pid comes from our own started process.
 		stat := strings.TrimSpace(string(psOut))

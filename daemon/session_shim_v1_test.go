@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -161,7 +162,7 @@ func TestSelectedV1StaysLocallyAdoptedButPublishesCarrierQuarantine(t *testing.T
 	d.ReleaseAdoptedSessionShims()
 	select {
 	case <-serverDone:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("v1 fake shim did not observe controller close")
 	}
 }
@@ -194,7 +195,7 @@ func TestSelectedV2ConservesOwnershipButRefusesFullFrameCarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 		_ = shim.Close()

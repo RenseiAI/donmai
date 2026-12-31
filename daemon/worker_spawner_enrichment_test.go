@@ -20,7 +20,7 @@ func TestSpawner_HandleEnrichment(t *testing.T) {
 		Projects:              []ProjectConfig{{ID: "acme", Repository: "github.com/acme/web"}},
 		MaxConcurrentSessions: 1,
 		WorktreeParentDir:     parent,
-		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 5"},
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 	})
 	t.Cleanup(func() { _ = s.Drain(time.Second) })
 
@@ -63,7 +63,7 @@ func TestSpawnerHandlePublishesNestedRootAndSelectedRepositoryCWD(t *testing.T) 
 			{ID: "acme", Repository: "github.com/acme/docs"},
 		},
 		MaxConcurrentSessions: 1, WorktreeParentDir: parent,
-		WorkerCommand: []string{"/bin/sh", "-c", "sleep 5"},
+		WorkerCommand: []string{"/bin/sh", "-c", "sleep 600"},
 	})
 	t.Cleanup(func() { _ = spawner.Drain(time.Second) })
 	declaration := &workarea.RepositoryDeclarationV1{
@@ -118,7 +118,7 @@ func TestSpawner_HandleEnrichment_NoParentLeavesPathEmpty(t *testing.T) {
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "acme", Repository: "github.com/acme/web"}},
 		MaxConcurrentSessions: 1,
-		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 5"},
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 		// WorktreeParentDir intentionally unset.
 	})
 	t.Cleanup(func() { _ = s.Drain(time.Second) })
@@ -149,7 +149,7 @@ func TestSpawner_HandleDisplayMetadata(t *testing.T) {
 		Projects:              []ProjectConfig{{ID: "acme", Repository: "github.com/acme/web"}},
 		MaxConcurrentSessions: 1,
 		WorktreeParentDir:     parent,
-		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 5"},
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 	})
 	t.Cleanup(func() { _ = s.Drain(time.Second) })
 

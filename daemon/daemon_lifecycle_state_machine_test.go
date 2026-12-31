@@ -7,13 +7,15 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func awaitLifecycleSignal(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("timed out waiting for %s", what)
 	}
 }
@@ -45,7 +47,7 @@ func TestLifecycleLeaseWaitHonorsContextForStartAndUpdateOwners(t *testing.T) {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("Stop while %s owns lifecycle = %v, want context canceled", kind.name, err)
 				}
-			case <-time.After(2 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatalf("Stop stayed blocked behind %s owner after context cancellation", kind.name)
 			}
 
@@ -116,7 +118,7 @@ func TestDaemonResumeDuringActiveManualDrainReopensAdmission(t *testing.T) {
 		if err == nil {
 			t.Fatal("pending AcceptWork unexpectedly succeeded")
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("pending reservation did not release")
 	}
 	close(releaseDrainSnapshot)
@@ -125,7 +127,7 @@ func TestDaemonResumeDuringActiveManualDrainReopensAdmission(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Drain after reservation release: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("manual Drain did not return after reservation release")
 	}
 	if d.State() != StateRunning || !spawner.IsAccepting() {
@@ -198,7 +200,7 @@ func TestDaemonStopStartsWorkerDrainWhenPollAndLandingCannotJoin(t *testing.T) {
 		if !errors.As(err, &incomplete) {
 			t.Fatalf("Stop error = %v, want DrainIncompleteError", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("incomplete Stop did not return")
 	}
 
@@ -209,7 +211,7 @@ func TestDaemonStopStartsWorkerDrainWhenPollAndLandingCannotJoin(t *testing.T) {
 		if err != nil {
 			t.Fatalf("landing callback: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("landing callback did not release")
 	}
 	spawner.mu.Lock()
@@ -293,7 +295,7 @@ func TestDaemonStopAttemptOwnershipMakesTerminalResultImmutable(t *testing.T) {
 		if !errors.As(err, &incomplete) {
 			t.Fatalf("attempt A result = %v, want DrainIncompleteError", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("attempt A did not release")
 	}
 	select {
@@ -301,7 +303,7 @@ func TestDaemonStopAttemptOwnershipMakesTerminalResultImmutable(t *testing.T) {
 		if err != nil {
 			t.Fatalf("attempt B after straggler release: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("attempt B did not complete terminal Stop")
 	}
 
@@ -367,7 +369,7 @@ func TestLandingStopRetriesShareCompletionGeneration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("landing callback: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("landing callback did not return")
 	}
 	select {

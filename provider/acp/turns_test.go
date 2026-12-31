@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/acp"
 )
 
@@ -130,7 +131,7 @@ func TestAnswerInAbandonWindow(t *testing.T) {
 	if ans := pa.recvWhere(hasID(`"p1"`)); !strings.Contains(string(ans["result"]), `"selected"`) || calls.get() != 1 {
 		t.Fatalf("permission after the answered turn: %s, handler calls %d", ans["result"], calls.get())
 	}
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel2()
 	next := promptAsync(ctx2, pa.client, "s1", "two")
 	r2 := pa.recvWhere(isPrompt)

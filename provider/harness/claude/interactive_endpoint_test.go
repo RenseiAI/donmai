@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // captureEnvArgvScript is the fake-claude body every test in this file uses.
@@ -35,7 +36,7 @@ printf '%s\n' "$@" > "$PWD/argv.txt"
 // by the time the test reads them.
 func awaitPTYExit(t *testing.T, h agent.Handle) {
 	t.Helper()
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-h.Events():

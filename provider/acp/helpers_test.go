@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/acp"
 )
 
@@ -25,7 +26,7 @@ func TestMain(m *testing.M) {
 
 // testTimeout bounds every wait in these tests, so a broken client fails a
 // test instead of hanging the suite.
-const testTimeout = 10 * time.Second
+const testTimeout = testlimit.Hang
 
 var testClientInfo = acp.Implementation{Name: "contract-test-client", Title: "Contract Test Client", Version: "1.2.3"}
 

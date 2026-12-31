@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeServer is an httptest server that speaks the subset of the opencode v2
@@ -193,7 +195,7 @@ func TestClientV1_Events_StreamsFrames(t *testing.T) {
 		`{"id":"e1","type":"session.created","data":{"sessionID":"ses1"}}`,
 		`{"id":"e2","type":"session.next.text.ended","data":{"sessionID":"ses1","text":"hi"}}`,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	ch, stop, err := c.Events(ctx)
 	if err != nil {

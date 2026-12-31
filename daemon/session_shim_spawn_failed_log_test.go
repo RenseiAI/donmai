@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -43,7 +44,7 @@ func TestAdoptedShimLeavesNoFailureLogAndStillUnlinksTheLiveOne(t *testing.T) {
 	if err := f.daemon.StopAdoptedSessionShim(id.OrgID, id.SessionID, shimwire.StopHostShutdown); err != nil {
 		t.Fatalf("StopAdoptedSessionShim: %v", err)
 	}
-	waitFor(t, 10*time.Second, "the terminal cleanup to unlink the adopted session's live log", func() bool {
+	waitFor(t, testlimit.Hang, "the terminal cleanup to unlink the adopted session's live log", func() bool {
 		_, err := os.Stat(logPath)
 		return os.IsNotExist(err)
 	})

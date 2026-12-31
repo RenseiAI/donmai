@@ -17,6 +17,7 @@ import (
 	"github.com/RenseiAI/donmai/afcli"
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	mcp "github.com/RenseiAI/donmai/runtime/mcp"
 	"github.com/RenseiAI/donmai/runtime/mcp/server"
 	"github.com/spf13/cobra"
@@ -116,7 +117,7 @@ func dialServer(t *testing.T, root string, tools string) mcp.Client {
 	if tools != "" {
 		env["MCP_CODEINTEL_TOOLS"] = tools
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	t.Cleanup(cancel)
 	c, err := mcp.Dial(ctx, agent.MCPServerConfig{
 		Name:    server.ServerName,
@@ -132,7 +133,7 @@ func dialServer(t *testing.T, root string, tools string) mcp.Client {
 
 func dialAFCLIServer(t *testing.T, root string) mcp.Client {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	t.Cleanup(cancel)
 	c, err := mcp.Dial(ctx, agent.MCPServerConfig{
 		Name:    server.ServerName,
@@ -151,7 +152,7 @@ func dialAFCLIServer(t *testing.T, root string) mcp.Client {
 
 func TestConformance_ListAndCall(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	c := dialServer(t, fixtureRepo(t), "")
 
@@ -206,7 +207,7 @@ func TestConformance_ListAndCall(t *testing.T) {
 // MCP handshake, lists exactly the canonical six tools, and calls every tool.
 func TestConformance_AFCLIPublicContract(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	c := dialAFCLIServer(t, fixtureRepo(t))
 
@@ -427,7 +428,7 @@ func requireSearchResult(t *testing.T, tool, content string) {
 
 func TestConformance_ToolsFilter(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	c := dialServer(t, fixtureRepo(t), "af_code_search_symbols,af_code_get_repo_map")
 
@@ -448,7 +449,7 @@ func TestConformance_ToolsFilter(t *testing.T) {
 
 func TestConformance_TraversalFilePatternStaysInRoot(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	// Plant a secret OUTSIDE the served root; the engine is root-scoped via
@@ -479,7 +480,7 @@ func TestConformance_TraversalFilePatternStaysInRoot(t *testing.T) {
 
 func TestConformance_ConcurrentCallsSafe(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	c := dialServer(t, fixtureRepo(t), "")
 
@@ -558,7 +559,7 @@ func TestStdoutPurity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("server exited with error: %v (stderr: %s)", err, stderr.String())
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		_ = cmd.Process.Kill()
 		t.Fatalf("server did not exit on stdin EOF")
 	}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestOutputGateResolvesItsMarks pins the derived configuration, including the
@@ -119,7 +120,7 @@ func TestOutputGateAwaitReturnsAtThePauseBound(t *testing.T) {
 		if held := time.Since(start); held < cfg.PauseBound {
 			t.Fatalf("await returned after %s, want it to hold the whole %s bound", held, cfg.PauseBound)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("await never returned: a consumer that stopped without closing wedges the harness")
 	}
 	state := gate.state()
@@ -163,7 +164,7 @@ func flowTestSpec(t *testing.T, lines int, flow *OutputFlowControl) Spec {
 
 func waitForFlow(t *testing.T, sess *Session, want string, pred func(OutputFlowState) bool) OutputFlowState {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if state := sess.OutputFlowState(); pred(state) {
 			return state
@@ -334,7 +335,7 @@ func TestAbandonedSubscriptionReleasesThePTYReader(t *testing.T) {
 	// to mean in the end.
 	select {
 	case <-sess.Done():
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("the session never completed after its only subscriber went away")
 	}
 }

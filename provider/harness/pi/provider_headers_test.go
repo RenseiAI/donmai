@@ -16,6 +16,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestProviderHeadersPin(t *testing.T) {
@@ -143,7 +144,7 @@ func TestRealBinary_Endpoint_ProviderHeaders(t *testing.T) {
 	}
 	spec := realBinarySpec(t.TempDir(), "reply with a short greeting and nothing else", stub.baseURL())
 	spec.Env = map[string]string{agent.ProviderHTTPHeadersEnv: "x-title: Example App\nhttp-referer: https://example.com\nx-literal: $HOME\nx-bang: !echo hi"}
-	p, err := New(Options{HandshakeTimeout: 30 * time.Second})
+	p, err := New(Options{HandshakeTimeout: testlimit.Hang})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -154,7 +155,7 @@ func TestRealBinary_Endpoint_ProviderHeaders(t *testing.T) {
 		t.Fatalf("Spawn: %v", err)
 	}
 	t.Cleanup(func() { _ = h.Stop(context.Background()) })
-	drainToResult(t, h, 30*time.Second)
+	drainToResult(t, h, testlimit.Hang)
 
 	mu.Lock()
 	defer mu.Unlock()

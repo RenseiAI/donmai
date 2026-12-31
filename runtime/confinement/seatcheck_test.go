@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // seatCheckEnv turns the test binary into a seat check: started inside a
@@ -107,7 +109,7 @@ func runSeatCheckStep(step seatCheckStep) seatCheckResult {
 			err = conn.Close()
 		}
 	case "get":
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		var req *http.Request
 		if req, err = http.NewRequestWithContext(ctx, http.MethodGet, step.Target, http.NoBody); err == nil {

@@ -10,10 +10,10 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 )
 
@@ -122,7 +122,7 @@ exit 1
 	work.BaseRef = "release/next"
 	work.Ref = ""
 	work.Branch = "work/session"
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	result, err := h.runner.Run(ctx, work)
 	if err != nil {
@@ -169,7 +169,7 @@ func TestBaseRefAbsentPreservesLegacyAmendRunner(t *testing.T) {
 	work := h.queuedWork("legacy-amend")
 	work.Ref = "main"
 	work.Branch = "metadata-is-not-a-new-branch"
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	result, err := h.runner.Run(ctx, work)
 	if err != nil || result.Status != "completed" || provider.calls.Load() != 1 {

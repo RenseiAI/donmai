@@ -15,6 +15,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/linear"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	providerstub "github.com/RenseiAI/donmai/provider/harness/stub"
 )
 
@@ -72,7 +73,7 @@ func TestNativeDispatcher_ChildEnvSanitized(t *testing.T) {
 
 	issue := linear.Issue{ID: "issue-id", Identifier: "ENG-42", Title: "secure dispatch"}
 	issue.Project.Name = "Project"
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	d := &nativeDispatcher{factory: claudeBinaryFactoryForTest(t, providerBin)}
 	ad, err := d.Dispatch(ctx, issue, Config{GitRoot: dir})
@@ -102,7 +103,7 @@ func TestNativeDispatcher_ChildEnvSanitized(t *testing.T) {
 func TestNativeDispatcher_UsesNativeAdapterNotPrintArgv(t *testing.T) {
 	issue := linear.Issue{ID: "issue-id", Identifier: "ENG-42", Title: "no print argv"}
 	issue.Project.Name = "Project"
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	var calls atomic.Int64
 	d := &nativeDispatcher{factory: &stubFactory{calls: &calls}}
@@ -124,7 +125,7 @@ func TestNativeDispatcher_UsesNativeAdapterNotPrintArgv(t *testing.T) {
 func TestNativeDispatcher_ProviderFailurePropagates(t *testing.T) {
 	issue := linear.Issue{ID: "issue-id", Identifier: "ENG-42", Title: "clone fails"}
 	issue.Project.Name = "Project"
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	d := &nativeDispatcher{factory: &stubFactory{behavior: providerstub.BehaviorFailOnClone}}
 	ad, err := d.Dispatch(ctx, issue, Config{GitRoot: t.TempDir()})
@@ -147,7 +148,7 @@ func TestNativeDispatcher_ProviderFailurePropagates(t *testing.T) {
 func TestNativeDispatcher_MidStreamErrorPropagates(t *testing.T) {
 	issue := linear.Issue{ID: "issue-id", Identifier: "ENG-43", Title: "mid-stream crash"}
 	issue.Project.Name = "Project"
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	d := &nativeDispatcher{factory: &stubFactory{behavior: providerstub.BehaviorMidStreamError}}
 	ad, err := d.Dispatch(ctx, issue, Config{GitRoot: t.TempDir()})
@@ -165,7 +166,7 @@ func TestNativeDispatcher_MidStreamErrorPropagates(t *testing.T) {
 func TestNativeDispatcher_PrematureCloseIsFailure(t *testing.T) {
 	issue := linear.Issue{ID: "issue-id", Identifier: "ENG-44", Title: "silent close"}
 	issue.Project.Name = "Project"
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	d := &nativeDispatcher{factory: &stubFactory{behavior: providerstub.BehaviorSilentFail}}
 	ad, err := d.Dispatch(ctx, issue, Config{GitRoot: t.TempDir()})
@@ -185,7 +186,7 @@ func TestNativeDispatcher_PrematureCloseIsFailure(t *testing.T) {
 func TestNativeDispatcher_UnsupportedHarnessFailsClosed(t *testing.T) {
 	issue := linear.Issue{ID: "issue-id", Identifier: "ENG-45", Title: "bad harness"}
 	issue.Project.Name = "Project"
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	var calls atomic.Int64
 	d := &nativeDispatcher{factory: &stubFactory{calls: &calls}}
@@ -206,7 +207,7 @@ func TestNativeDispatcher_UnsupportedHarnessFailsClosed(t *testing.T) {
 func TestNativeDispatcher_BadTemplateDirFailsBeforeSpawn(t *testing.T) {
 	issue := linear.Issue{ID: "issue-id", Identifier: "ENG-46", Title: "bad templates"}
 	issue.Project.Name = "Project"
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	var calls atomic.Int64
 	d := &nativeDispatcher{factory: &stubFactory{calls: &calls}}
@@ -249,7 +250,7 @@ func TestNativeDispatcher_CancelStopsOwnedWork(t *testing.T) {
 		if out.ad.Status != DispatchFailed {
 			t.Fatalf("Status = %q, want failed after cancel", out.ad.Status)
 		}
-	case <-time.After(15 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for cancelled dispatch")
 	}
 	if got := f.shutdowns.Load(); got != 1 {
@@ -326,7 +327,7 @@ func (h *scriptedHandle) Stop(_ context.Context) error             { return nil 
 func TestNativeDispatcher_ShutdownFailureAfterSuccessPropagates(t *testing.T) {
 	issue := linear.Issue{ID: "issue-id", Identifier: "ENG-49", Title: "shutdown fails"}
 	issue.Project.Name = "Project"
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	shutdownErr := errors.New("fixture shutdown failure")
 	factory := ProviderFactoryFunc(func(ctx context.Context, _ string) (agent.Provider, error) {
@@ -359,7 +360,7 @@ func TestNativeDispatcher_ShutdownFailureAfterSuccessPropagates(t *testing.T) {
 func TestNativeDispatcher_TerminalAndShutdownErrorsJoin(t *testing.T) {
 	issue := linear.Issue{ID: "issue-id", Identifier: "ENG-50", Title: "both fail"}
 	issue.Project.Name = "Project"
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	shutdownErr := errors.New("fixture shutdown failure")
 	factory := ProviderFactoryFunc(func(_ context.Context, _ string) (agent.Provider, error) {
@@ -394,7 +395,7 @@ func TestNativeDispatcher_TerminalAndShutdownErrorsJoin(t *testing.T) {
 func TestNativeDispatcher_FailedResultPropagates(t *testing.T) {
 	issue := linear.Issue{ID: "issue-id", Identifier: "ENG-48", Title: "failed result"}
 	issue.Project.Name = "Project"
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	factory := ProviderFactoryFunc(func(_ context.Context, _ string) (agent.Provider, error) {
 		return &scriptedProvider{events: []agent.Event{

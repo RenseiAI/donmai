@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/claude"
 )
@@ -83,9 +83,7 @@ func TestRun_ClaudeTerminalUsage(t *testing.T) {
 			platform := newRecordingPlatformServer(t)
 			res, _ := runScriptedSession(t, scriptedSession{
 				workType: "qa", skipSteering: true, platform: platform,
-				// The JSONL handle keeps its channel open for injection after EOF.
-				// Bound the runner's existing no-progress classification here.
-				idleTimeout: 5 * time.Second,
+				idleTimeout: testlimit.Hang,
 				provider: func(base agent.HarnessProvider) agent.Provider {
 					return &claudeUsageProvider{HarnessProvider: base, claude: provider, stream: tc.stream}
 				},

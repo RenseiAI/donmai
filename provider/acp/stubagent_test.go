@@ -55,6 +55,7 @@ type stubAgent struct {
 	authed    bool
 
 	sessions atomic.Int64
+	late     chan json.RawMessage // a request that a later one makes the agent answer
 }
 
 type stubMsg struct {
@@ -72,6 +73,7 @@ func runStubAgent(spec string, in io.Reader, out io.Writer) int {
 		waiting:   map[int64]chan json.RawMessage{},
 		cancelled: map[string]chan struct{}{},
 		steer:     map[string]chan string{},
+		late:      make(chan json.RawMessage, 1),
 	}
 	for _, f := range strings.Split(spec, ",") {
 		k, v, _ := strings.Cut(f, "=")
@@ -80,7 +82,7 @@ func runStubAgent(spec string, in io.Reader, out io.Writer) int {
 	switch {
 	case a.has("deaf"):
 		// Never read input, so the client's writes fill the pipe.
-		secs := 30
+		secs := 600
 		if v := a.flags["deaf"]; v != "" {
 			_, _ = fmt.Sscanf(v, "%d", &secs)
 		}
@@ -267,7 +269,9 @@ func (a *stubAgent) request(m stubMsg) {
 		case p.ModeID == "never":
 			return
 		case p.ModeID == "late":
-			time.Sleep(300 * time.Millisecond)
+			a.late <- m.ID
+		case p.ModeID == "answer-late":
+			a.result(<-a.late, map[string]any{})
 			a.result(m.ID, map[string]any{})
 		default:
 			a.result(m.ID, map[string]any{})

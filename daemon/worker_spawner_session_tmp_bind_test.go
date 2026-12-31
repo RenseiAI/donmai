@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // derivedSessionTmpPattern is the documented shape of a derived directory
@@ -680,7 +681,7 @@ func runSessionTmpCrashHelper() int {
 		Projects: []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		// The worker reports its TMPDIR and lingers briefly, so the
 		// daemon dies while its session is still running.
-		WorkerCommand:           []string{"/bin/sh", "-c", `printf '%s' "$TMPDIR" > "$CRASH_CAPTURE.partial" && mv "$CRASH_CAPTURE.partial" "$CRASH_CAPTURE"; sleep 2`},
+		WorkerCommand:           []string{"/bin/sh", "-c", `printf '%s' "$TMPDIR" > "$CRASH_CAPTURE.partial" && mv "$CRASH_CAPTURE.partial" "$CRASH_CAPTURE"; sleep 60`},
 		BaseEnv:                 map[string]string{"CRASH_CAPTURE": capture},
 		SessionTmpRecordDir:     os.Getenv(sessionTmpCrashHelperEnv),
 		SessionTmpDerivedPrefix: DefaultSessionTmpDerivedPrefix,
@@ -815,7 +816,7 @@ func TestDaemonStart_SessionScratchDeriveSetting(t *testing.T) {
 				t.Fatalf("foreground Start: %v", err)
 			}
 			t.Cleanup(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 				defer cancel()
 				if err := d.Stop(ctx); err != nil {
 					t.Errorf("foreground Stop: %v", err)

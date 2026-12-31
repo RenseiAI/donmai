@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/result"
@@ -121,7 +122,7 @@ func TestIntegration_StubProvider_FullRun(t *testing.T) {
 		},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	res, err := r.Run(ctx, qw)
@@ -253,7 +254,7 @@ func TestIntegration_StagePromptHappyPath(t *testing.T) {
 		},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := r.Run(ctx, qw)
 	if err != nil {
@@ -345,7 +346,7 @@ func TestIntegration_BudgetExceeded_SubAgentCap(t *testing.T) {
 		},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, runErr := r.Run(ctx, qw)
 	// runErr is non-nil — the budget breach surfaces as a runtime error.

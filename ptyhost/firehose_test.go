@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestFirehoseBackpressure is the T10 plan's 10 MB/s firehose backpressure
@@ -205,7 +206,7 @@ func firehoseWorkload(t *testing.T) (int, float64, float64) {
 		t.Fatalf("warmup Spawn: %v", err)
 	}
 	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = s.Stop(ctx)
 	}()
@@ -218,7 +219,7 @@ func firehoseWorkload(t *testing.T) (int, float64, float64) {
 
 	start := time.Now()
 	var bytes int64
-	deadline := time.NewTimer(30 * time.Second)
+	deadline := time.NewTimer(testlimit.Hang)
 	defer deadline.Stop()
 
 drain:
@@ -324,7 +325,7 @@ func testFirehoseFastSubscriber(t *testing.T) {
 		t.Fatalf("Spawn: %v", err)
 	}
 	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = s.Stop(ctx)
 	}()
@@ -411,7 +412,7 @@ func testFirehoseSlowVsFastSubscriber(t *testing.T) {
 		t.Fatalf("Spawn: %v", err)
 	}
 	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = s.Stop(ctx)
 	}()

@@ -11,6 +11,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // loginRefreshFixture answers initialize normally. When FAKE_REFRESH_FAIL
@@ -93,7 +94,7 @@ func TestProbeQuotaForLoginReportsTokenRefreshFailure(t *testing.T) {
 			if tt.refreshFails {
 				opts.Env["FAKE_REFRESH_FAIL"] = "1"
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			_, _, probed := ProbeQuotaForLogin(ctx, opts, home)
 			if tt.wantWindows {

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -70,7 +71,7 @@ func TestReadoptedOutputBatchWaitsForCarrierInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		termCtx, termCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		termCtx, termCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer termCancel()
 		_ = shim.Terminate(termCtx)
 	})
@@ -275,7 +276,7 @@ func TestReadoptPathBufferedOutputFlowsThroughTakeoverEmit(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		termCtx, termCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		termCtx, termCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer termCancel()
 		_ = shim.Terminate(termCtx)
 	})
@@ -463,7 +464,7 @@ func TestReadoptPathBufferedOutputFlowsThroughTakeoverEmit(t *testing.T) {
 // persisting and without manufacturing a carrier loss.
 func TestReadoptedOutputBatchRefusedGatePersistsNothing(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	dir, err := os.MkdirTemp("/tmp", "rgb")
 	if err != nil {

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -443,7 +444,7 @@ func TestHeartbeatOmitsTheQuarantineKeyWhenNothingIsQuarantined(t *testing.T) {
 
 func waitForHeartbeat(t *testing.T, mu *sync.Mutex, hits *int) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		got := *hits
@@ -826,11 +827,11 @@ func TestStopSessionDoesNotFallThroughAfterAmbiguousShimRefusal(t *testing.T) {
 		Projects:              []ProjectConfig{{ID: "project", Repository: "https://example.invalid/org/repo"}},
 		EnabledProjectIDs:     []string{"project"},
 		MaxConcurrentSessions: 3,
-		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 30"},
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 	})
 	spawner.Resume()
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_ = spawner.DrainContext(ctx)
 	})

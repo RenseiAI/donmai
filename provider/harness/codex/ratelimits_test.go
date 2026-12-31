@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 const rateLimitsTestCheckedAt = "2026-07-18T10:00:00.000Z"
@@ -326,7 +327,7 @@ func TestRateLimitsProbe_ReadAgainstFakeServer(t *testing.T) {
 	}()
 
 	p := NewRateLimitsProbe()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	probed := p.ReadProbe(ctx, client)
 	if probed.Unavailable != nil {
@@ -419,7 +420,7 @@ func TestSubscribeRateLimits_PartialUpdateMerges(t *testing.T) {
 	})
 	select {
 	case <-updated:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for the first quota update")
 	}
 
@@ -429,7 +430,7 @@ func TestSubscribeRateLimits_PartialUpdateMerges(t *testing.T) {
 	})
 	select {
 	case <-updated:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for the partial quota update")
 	}
 	mu.Lock()
@@ -534,7 +535,7 @@ func TestRateLimitsProbe_OnlyAnAppServerRefusalIsAnswered(t *testing.T) {
 				t.Cleanup(cleanup)
 				client = c
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			if tt.cancelFirst {
 				cancel()
@@ -590,7 +591,7 @@ func TestSubscribeRateLimits_UnsubscribeKeepsLaterSubscriber(t *testing.T) {
 	fake.writeServerLine(t, map[string]any{"jsonrpc": "2.0", "method": "account/rateLimits/updated", "params": json.RawMessage(params)})
 	select {
 	case <-gotB:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("unsubscribing the earlier subscription dropped the later one")
 	}
 	select {
@@ -624,7 +625,7 @@ func TestSubscribeRateLimits_PartialNotificationKeepsPlan(t *testing.T) {
 		select {
 		case l := <-updates:
 			return l
-		case <-time.After(5 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("timed out waiting for a quota update")
 		}
 		return agent.UsageLimits{}

@@ -1322,6 +1322,10 @@ func (p *Provider) terminateLocked(ctx context.Context) error {
 	return rerr
 }
 
+// ownedProcessGrace is how long an owned process group may take to end after
+// TERM. It is a var so that a test can keep it away from what it proves.
+var ownedProcessGrace = 5 * time.Second
+
 // stopProcess joins the writer independently of Client.Stop. Failure and EOF
 // callbacks can remove the boundary too, and must use the same join before
 // its once-only cleanup. The lifecycle owner stops writers before reaping
@@ -1330,7 +1334,7 @@ func (p *Provider) stopProcess(ctx context.Context) error {
 	if p.cmd == nil || p.cmd.Process == nil || p.ownedProcess == nil {
 		return nil
 	}
-	grace := 5 * time.Second
+	grace := ownedProcessGrace
 	if ctx != nil {
 		if ctx.Err() != nil {
 			grace = 0

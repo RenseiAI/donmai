@@ -11,10 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/testing/ca"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 const (
@@ -123,7 +124,7 @@ func driveManagedProjectionThroughHeartbeat(t *testing.T, d *Daemon, proj *Manag
 		GetStatus:            func() RegistrationStatus { return RegistrationIdle },
 		OnManagedUpdateTrust: d.applyManagedUpdateTrustProjection,
 	})
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	if err := hb.sendOneResult(ctx); err != nil {
 		t.Fatalf("heartbeat with managed projection: %v", err)

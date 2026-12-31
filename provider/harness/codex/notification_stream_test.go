@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/activity"
 )
 
@@ -416,7 +417,7 @@ func TestNotificationStreamDiagnostics(t *testing.T) {
 				if got.Type != tc.method || got.Content != tc.want {
 					t.Fatalf("activity = %+v", got)
 				}
-			case <-time.After(2 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("diagnostic missing from activity POST")
 			}
 			// Both successful and failed turns must still be decided by completion.

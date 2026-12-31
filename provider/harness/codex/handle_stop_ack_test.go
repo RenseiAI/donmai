@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestHandle_StopReportsUnacknowledgedShutdown pins the writer-quiescence
@@ -120,7 +120,7 @@ func TestHandle_StopReportsUnacknowledgedShutdown(t *testing.T) {
 	if err := p.ensureStarted(); err != nil {
 		t.Fatalf("ensureStarted: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "quiescence probe", Cwd: t.TempDir(), Autonomous: true})
 	if err != nil {

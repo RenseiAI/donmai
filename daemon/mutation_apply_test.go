@@ -10,9 +10,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestProjectMutationLaterRegistrationUsesPersistedProjection(t *testing.T) {
@@ -82,7 +83,7 @@ func TestProjectMutationFailedPersistenceRetainsLastGoodProjection(t *testing.T)
 }
 
 func TestProjectMutationRegistersOnlyAfterConfigPersistence(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	d, path := newTestDaemonWithProjects(t, []ProjectConfig{{ID: "alpha", Repository: "github.com/x/alpha"}})
 	seen := make(chan []string, 1)

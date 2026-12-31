@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/stagewire"
 )
 
@@ -197,7 +198,7 @@ func TestSpawn_ChildArgvCarriesSkillFlags(t *testing.T) {
 	fake := fakeArgvRecorderPi(t, dir)
 	p, err := New(Options{
 		PiBin:            fake,
-		HandshakeTimeout: 30 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
 		VersionProbe:     func(context.Context, string) (string, error) { return PinnedVersion, nil },
 	})
 	if err != nil {
@@ -208,18 +209,18 @@ func TestSpawn_ChildArgvCarriesSkillFlags(t *testing.T) {
 	cwd := t.TempDir()
 	spec := piSkillSpec(t, cwd, agent.PromptModeAutonomous, &stagewire.RepoSkills{Policy: stagewire.RepoSkillsNone}, piTestSkill("review"))
 	spec.Prompt = "use the skill"
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	spawnErr := make(chan error, 1)
 	go func() {
 		_, err := p.Spawn(ctx, spec)
 		spawnErr <- err
 	}()
-	argv := waitForArgvRecord(t, filepath.Join(dir, "argv"), 20*time.Second)
+	argv := waitForArgvRecord(t, filepath.Join(dir, "argv"), testlimit.Hang)
 	cancel()
 	select {
 	case <-spawnErr:
-	case <-time.After(20 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Spawn did not return after context cancellation")
 	}
 	injected := filepath.Join(sessionStateRoot(spec), injectedSkillsDir, "review")

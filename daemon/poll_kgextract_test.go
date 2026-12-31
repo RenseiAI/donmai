@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/kgextract"
 	"github.com/RenseiAI/donmai/worker"
 )
@@ -97,7 +98,7 @@ func TestPollService_RoutesKgExtractWork(t *testing.T) {
 		if len(decoded.Observations) != 1 || decoded.OrgID != "org_1" {
 			t.Errorf("decoded item lost its payload: %+v", decoded)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("kg-extraction item was never dispatched")
 	}
 }
@@ -189,7 +190,7 @@ func TestPollService_KgExtractRunsOffPollGoroutine(t *testing.T) {
 
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("kg handler never entered")
 	}
 	select {
@@ -197,7 +198,7 @@ func TestPollService_KgExtractRunsOffPollGoroutine(t *testing.T) {
 		if id != "sess-after-kg" {
 			t.Errorf("dispatched session = %q, want %q", id, "sess-after-kg")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("session claiming stalled while a kg-extraction item was executing")
 	}
 }
@@ -231,7 +232,7 @@ func TestPollService_StopJoinsInFlightKgExtract(t *testing.T) {
 
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("kg handler never entered")
 	}
 

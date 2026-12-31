@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestPollBeginStopCancelsWithoutJoiningAndReusesDone(t *testing.T) {
@@ -38,7 +40,7 @@ func TestPollBeginStopCancelsWithoutJoiningAndReusesDone(t *testing.T) {
 
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("poll callback did not enter")
 	}
 
@@ -47,7 +49,7 @@ func TestPollBeginStopCancelsWithoutJoiningAndReusesDone(t *testing.T) {
 	var done <-chan struct{}
 	select {
 	case done = <-beginReturned:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("beginStop waited for blocked OnWork callback")
 	}
 	if done == nil {

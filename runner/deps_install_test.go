@@ -15,10 +15,12 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 )
 
@@ -243,22 +245,24 @@ func TestInstallSessionDependencies_ExpiredContextReportsTimedOut(t *testing.T) 
 	t.Parallel()
 	execer := &contextBlockingExecer{}
 	r := depsTestRunner(t, execer)
-	r.depsInstallTimeout = 50 * time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		r.depsInstallTimeout = 50 * time.Millisecond
 
-	wpath := t.TempDir()
-	writeFile(t, wpath, "go.mod", "module example.test/seed\n\ngo 1.24\n")
+		wpath := t.TempDir()
+		writeFile(t, wpath, "go.mod", "module example.test/seed\n\ngo 1.24\n")
 
-	prep := r.installSessionDependencies(context.Background(), QueuedWork{QueuedWork: queuedWorkBase("DEPS-TIMEOUT")}, wpath, false)
+		prep := r.installSessionDependencies(context.Background(), QueuedWork{QueuedWork: queuedWorkBase("DEPS-TIMEOUT")}, wpath, false)
 
-	if prep == nil || prep.Go != agent.DependencyPreparationTimedOut || prep.Pnpm != "" {
-		t.Fatalf("preparation = %+v; want {go:timed_out} (pnpm undetected)", prep)
-	}
-	if n := execer.recorded(); n != 1 {
-		t.Fatalf("install calls = %d; want 1 bounded attempt", n)
-	}
-	if got := prep.DetectedEcosystems(); len(got) != 1 || got[0] != "go" {
-		t.Errorf("ecosystems = %v; want [go]", got)
-	}
+		if prep == nil || prep.Go != agent.DependencyPreparationTimedOut || prep.Pnpm != "" {
+			t.Fatalf("preparation = %+v; want {go:timed_out} (pnpm undetected)", prep)
+		}
+		if n := execer.recorded(); n != 1 {
+			t.Fatalf("install calls = %d; want 1 bounded attempt", n)
+		}
+		if got := prep.DetectedEcosystems(); len(got) != 1 || got[0] != "go" {
+			t.Errorf("ecosystems = %v; want [go]", got)
+		}
+	})
 }
 
 // scriptedDepsExecer answers per command: pnpm installs cleanly while any
@@ -290,25 +294,27 @@ func TestInstallSessionDependencies_TimeoutKeepsCompletedReady(t *testing.T) {
 	t.Parallel()
 	execer := &scriptedDepsExecer{}
 	r := depsTestRunner(t, execer)
-	r.depsInstallTimeout = 100 * time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		r.depsInstallTimeout = 100 * time.Millisecond
 
-	wpath := t.TempDir()
-	writeFile(t, wpath, "pnpm-lock.yaml", "lockfileVersion: 9.0\n")
-	writeFile(t, wpath, "go.mod", "module example.test/seed\n\ngo 1.24\n")
+		wpath := t.TempDir()
+		writeFile(t, wpath, "pnpm-lock.yaml", "lockfileVersion: 9.0\n")
+		writeFile(t, wpath, "go.mod", "module example.test/seed\n\ngo 1.24\n")
 
-	prep := r.installSessionDependencies(context.Background(), QueuedWork{QueuedWork: queuedWorkBase("DEPS-KEEP-READY")}, wpath, false)
+		prep := r.installSessionDependencies(context.Background(), QueuedWork{QueuedWork: queuedWorkBase("DEPS-KEEP-READY")}, wpath, false)
 
-	if calls := execer.recorded(); len(calls) != 2 {
-		t.Fatalf("install calls = %d; want 2 (pnpm ok, go bounded attempt)", len(calls))
-	}
-	// A completed install keeps its outcome: only the expired ecosystem
-	// reports timed_out. Overwriting every ready with timed_out fails it.
-	if prep == nil || prep.Pnpm != agent.DependencyPreparationReady || prep.Go != agent.DependencyPreparationTimedOut {
-		t.Fatalf("preparation = %+v; want {pnpm:ready go:timed_out}", prep)
-	}
-	if got := prep.OutcomeSummary(); !strings.Contains(got, "pnpm: ready") || !strings.Contains(got, "go: timed_out") {
-		t.Fatalf("summary = %q; want per-ecosystem outcomes kept", got)
-	}
+		if calls := execer.recorded(); len(calls) != 2 {
+			t.Fatalf("install calls = %d; want 2 (pnpm ok, go bounded attempt)", len(calls))
+		}
+		// A completed install keeps its outcome: only the expired ecosystem
+		// reports timed_out. Overwriting every ready with timed_out fails it.
+		if prep == nil || prep.Pnpm != agent.DependencyPreparationReady || prep.Go != agent.DependencyPreparationTimedOut {
+			t.Fatalf("preparation = %+v; want {pnpm:ready go:timed_out}", prep)
+		}
+		if got := prep.OutcomeSummary(); !strings.Contains(got, "pnpm: ready") || !strings.Contains(got, "go: timed_out") {
+			t.Fatalf("summary = %q; want per-ecosystem outcomes kept", got)
+		}
+	})
 }
 
 func TestInstallSessionDependencies_CancelledContextAuthorizesNoWork(t *testing.T) {
@@ -486,7 +492,7 @@ func TestRun_InstallsDependenciesBeforeSpawn(t *testing.T) {
 	qw.ExecutionSecurity = executionSecuritySection(nil)
 	seedManifestsInBareRepo(t, h.bareRepo)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -525,7 +531,7 @@ func TestRun_DependencyInstallFailureStillSpawns(t *testing.T) {
 	qw := h.queuedWork("DEPS-FAIL-SPAWNS")
 	seedManifestsInBareRepo(t, h.bareRepo)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -621,7 +627,7 @@ func TestRun_DependencyInstallSecurityGate(t *testing.T) {
 				qw.ExecutionSecurity.Levels.ToolApproval = tc.level
 			}
 			seedManifestsInBareRepo(t, h.bareRepo)
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			res, err := h.runner.Run(ctx, qw)
 			if err != nil || res.Status != "completed" {
@@ -693,7 +699,7 @@ func TestRun_DependencyInstallFailureLogsBoundedOutput(t *testing.T) {
 	h.runner.logger = slog.New(slog.NewTextHandler(&logs, nil))
 	qw := h.queuedWork("dependency-output")
 	seedManifestsInBareRepo(t, h.bareRepo)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil || res.Status != "completed" {
@@ -712,9 +718,8 @@ func TestRun_DependencyInstallFailureLogsBoundedOutput(t *testing.T) {
 
 func TestDepsInstallExecer_TimeoutKillsGroupAndBoundsPipeWait(t *testing.T) {
 	dir := t.TempDir()
-	fakeDepsBinary(t, "go", "echo $$ > leader; sleep 60 & echo $! > child; wait\n")
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
+	fakeDepsBinary(t, "go", "echo $$ > leader; sleep 600 & echo $! > child; wait\n")
+	ctx, expire := testlimit.Deadline(t.Context())
 	done := make(chan error, 1)
 	go func() {
 		_, err := (depsInstallExecer{}).Exec(ctx, dir, goDepsInstallCommand, depsInstallEnv(QueuedWork{}))
@@ -723,21 +728,18 @@ func TestDepsInstallExecer_TimeoutKillsGroupAndBoundsPipeWait(t *testing.T) {
 	leader := waitDepsPID(t, filepath.Join(dir, "leader"))
 	child := waitDepsPID(t, filepath.Join(dir, "child"))
 	t.Cleanup(func() { _ = syscall.Kill(-leader, syscall.SIGKILL); _ = syscall.Kill(child, syscall.SIGKILL) })
-	started := time.Now()
+	expire()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("Exec error=%v; want deadline exceeded", err)
 		}
-	case <-time.After(2 * depsInstallKillGrace):
+	case <-time.After(testlimit.Hang): // The descendant would live much longer.
 		t.Fatal("Exec held by a descendant output pipe past cancellation bound")
-	}
-	if time.Since(started) > 2*depsInstallKillGrace {
-		t.Fatal("Exec exceeded cancellation bound")
 	}
 	// ps includes zombies on Linux until init reaps them; those have already
 	// exited and cannot hold a pipe or execute work.
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		out, err := exec.Command("ps", "-eo", "pgid=,stat=").Output()
 		if err != nil {
@@ -762,7 +764,7 @@ func TestDepsInstallExecer_TimeoutKillsGroupAndBoundsPipeWait(t *testing.T) {
 
 func waitDepsPID(t *testing.T, path string) int {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if raw, err := os.ReadFile(path); err == nil {
 			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
@@ -780,12 +782,12 @@ func TestDepsInstallExecer_WaitDelayBoundsEscapedPipe(t *testing.T) {
 	source := `package main
 import ("os"; "os/exec"; "strconv"; "syscall"; "time")
 func main() {
- child := exec.Command("/bin/sleep", "60")
+ child := exec.Command("/bin/sleep", "600")
  child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
  child.Stdout, child.Stderr = os.Stdout, os.Stderr
  if err := child.Start(); err != nil { panic(err) }
  if err := os.WriteFile("escaped", []byte(strconv.Itoa(child.Process.Pid)), 0600); err != nil { panic(err) }
- time.Sleep(time.Minute)
+ time.Sleep(10 * time.Minute)
 }
 `
 	path := filepath.Join(dir, "fixture.go")
@@ -798,8 +800,7 @@ func main() {
 		t.Fatalf("build pipe fixture: %v: %s", err, out)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
+	ctx, expire := testlimit.Deadline(t.Context())
 	done := make(chan error, 1)
 	go func() {
 		_, err := (depsInstallExecer{}).Exec(ctx, dir, goDepsInstallCommand, depsInstallEnv(QueuedWork{}))
@@ -807,12 +808,13 @@ func main() {
 	}()
 	child := waitDepsPID(t, filepath.Join(dir, "escaped"))
 	t.Cleanup(func() { _ = syscall.Kill(child, syscall.SIGKILL) })
+	expire()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("Exec error=%v; want deadline exceeded", err)
 		}
-	case <-time.After(2 * depsInstallKillGrace):
+	case <-time.After(testlimit.Hang): // The descendant would live much longer.
 		t.Fatal("Exec held by an escaped descendant pipe past deadline bound")
 	}
 }
@@ -827,7 +829,7 @@ printf safe > install-args-result
 	h.runner.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	qw := h.queuedWork("dependency-environment")
 	seedManifestsInBareRepo(t, h.bareRepo)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil || res.Status != "completed" {
@@ -844,7 +846,7 @@ printf safe > install-args-result
 }
 
 func TestRun_DependencyInstallTimeoutStillSpawns(t *testing.T) {
-	fakeDepsBinary(t, "pnpm", "sleep 60 & wait\n")
+	fakeDepsBinary(t, "pnpm", "sleep 600 & wait\n")
 	fakeDepsBinary(t, "go", "exit 0\n")
 	h := newRunnerHarness(t)
 	var logs bytes.Buffer
@@ -852,7 +854,7 @@ func TestRun_DependencyInstallTimeoutStillSpawns(t *testing.T) {
 	h.runner.depsInstallTimeout = 100 * time.Millisecond
 	qw := h.queuedWork("dependency-timeout")
 	seedManifestsInBareRepo(t, h.bareRepo)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil || res.Status != "completed" {
@@ -900,26 +902,28 @@ func TestInstallSessionDependencies_FailedPnpmAndTimedOutGoKeepsPerEcosystemOutc
 	t.Parallel()
 	execer := &pnpmFailGoBlockExecer{}
 	r := depsTestRunner(t, execer)
-	r.depsInstallTimeout = 200 * time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		r.depsInstallTimeout = 200 * time.Millisecond
 
-	wpath := t.TempDir()
-	writeFile(t, wpath, "pnpm-lock.yaml", "lockfileVersion: 9.0\n")
-	writeFile(t, wpath, "go.mod", "module example.test/seed\n\ngo 1.24\n")
+		wpath := t.TempDir()
+		writeFile(t, wpath, "pnpm-lock.yaml", "lockfileVersion: 9.0\n")
+		writeFile(t, wpath, "go.mod", "module example.test/seed\n\ngo 1.24\n")
 
-	prep := r.installSessionDependencies(context.Background(), QueuedWork{QueuedWork: queuedWorkBase("DEPS-BOTH")}, wpath, false)
+		prep := r.installSessionDependencies(context.Background(), QueuedWork{QueuedWork: queuedWorkBase("DEPS-BOTH")}, wpath, false)
 
-	if calls := execer.recorded(); len(calls) != 2 {
-		t.Fatalf("install calls = %d; want 2 (failed pnpm then bounded go)", len(calls))
-	}
-	if prep == nil || prep.Pnpm != agent.DependencyPreparationFailed || prep.Go != agent.DependencyPreparationTimedOut {
-		t.Fatalf("preparation = %+v; want {pnpm:failed go:timed_out}", prep)
-	}
-	if !prep.NeedsRecovery() {
-		t.Fatalf("preparation = %+v; want recovery for a failed/timed_out combination", prep)
-	}
-	if got := prep.DetectedEcosystems(); len(got) != 2 || got[0] != "pnpm" || got[1] != "go" {
-		t.Errorf("ecosystems = %v; want [pnpm go]", got)
-	}
+		if calls := execer.recorded(); len(calls) != 2 {
+			t.Fatalf("install calls = %d; want 2 (failed pnpm then bounded go)", len(calls))
+		}
+		if prep == nil || prep.Pnpm != agent.DependencyPreparationFailed || prep.Go != agent.DependencyPreparationTimedOut {
+			t.Fatalf("preparation = %+v; want {pnpm:failed go:timed_out}", prep)
+		}
+		if !prep.NeedsRecovery() {
+			t.Fatalf("preparation = %+v; want recovery for a failed/timed_out combination", prep)
+		}
+		if got := prep.DetectedEcosystems(); len(got) != 2 || got[0] != "pnpm" || got[1] != "go" {
+			t.Errorf("ecosystems = %v; want [pnpm go]", got)
+		}
+	})
 }
 
 func TestDepsInstallExecer_RejectsShellCommands(t *testing.T) {

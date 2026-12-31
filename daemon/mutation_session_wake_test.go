@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
@@ -256,7 +257,7 @@ func newWakeFixture(t *testing.T, harness string) *wakeFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 	})
@@ -638,7 +639,7 @@ func TestSessionWakeVerbsDeliverTheirOwnByteSequence(t *testing.T) {
 			if err := f.daemon.applyOneMutation(m); err != nil {
 				t.Fatalf("applyOneMutation(%s) = %v, want applied", tc.op, err)
 			}
-			got, ok := f.awaitLine(t, 10*time.Second)
+			got, ok := f.awaitLine(t, testlimit.Hang)
 			if !ok {
 				t.Fatalf("%s: harness produced no line; the keystrokes never reached the terminal", tc.op)
 			}
@@ -677,7 +678,7 @@ func TestSessionWakeVerbsNeverSubmitAnUnsentDraft(t *testing.T) {
 			if err := f.daemon.applyOneMutation(m); err != nil {
 				t.Fatalf("applyOneMutation(%s) = %v", op, err)
 			}
-			got, ok := f.awaitLine(t, 10*time.Second)
+			got, ok := f.awaitLine(t, testlimit.Hang)
 			if !ok {
 				t.Fatalf("%s: harness produced no line", op)
 			}
@@ -754,7 +755,7 @@ func TestSessionRestartHarnessRefusesBeforeAWake(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("wake = %v", err)
 	}
-	if _, ok := f.awaitLine(t, 10*time.Second); !ok {
+	if _, ok := f.awaitLine(t, testlimit.Hang); !ok {
 		t.Fatal("wake produced no line")
 	}
 	if err := f.daemon.applyOneMutation(wakeMutation(t, "session.restart-harness", "m-3", sessionWakeParams{
@@ -762,7 +763,7 @@ func TestSessionRestartHarnessRefusesBeforeAWake(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("restart-harness after a wake = %v, want applied", err)
 	}
-	if got, ok := f.awaitLine(t, 10*time.Second); !ok || got != "0315010b0a" {
+	if got, ok := f.awaitLine(t, testlimit.Hang); !ok || got != "0315010b0a" {
 		t.Fatalf("restart-harness after a wake delivered %q (ok=%v), want 0315010b0a", got, ok)
 	}
 }
@@ -782,7 +783,7 @@ func TestSessionWakeVerbsAreIdempotentUnderRedelivery(t *testing.T) {
 	if err := f.daemon.applyOneMutation(wake); err != nil {
 		t.Fatalf("wake = %v", err)
 	}
-	if got, ok := f.awaitLine(t, 10*time.Second); !ok || got != "15010b0a" {
+	if got, ok := f.awaitLine(t, testlimit.Hang); !ok || got != "15010b0a" {
 		t.Fatalf("wake delivered %q (ok=%v), want 15010b0a", got, ok)
 	}
 
@@ -792,7 +793,7 @@ func TestSessionWakeVerbsAreIdempotentUnderRedelivery(t *testing.T) {
 	if err := f.daemon.applyOneMutation(restart); err != nil {
 		t.Fatalf("restart = %v", err)
 	}
-	if got, ok := f.awaitLine(t, 10*time.Second); !ok || got != "0315010b0a" {
+	if got, ok := f.awaitLine(t, testlimit.Hang); !ok || got != "0315010b0a" {
 		t.Fatalf("restart delivered %q (ok=%v), want 0315010b0a", got, ok)
 	}
 
@@ -876,7 +877,7 @@ func TestRedeliveryAfterASuccessfulWriteIsDeduped(t *testing.T) {
 	if err := f.daemon.applyOneMutation(m); err != nil {
 		t.Fatalf("wake = %v", err)
 	}
-	if got, ok := f.awaitLine(t, 10*time.Second); !ok || got != "15010b0a" {
+	if got, ok := f.awaitLine(t, testlimit.Hang); !ok || got != "15010b0a" {
 		t.Fatalf("wake delivered %q (ok=%v), want 15010b0a", got, ok)
 	}
 	already, err := f.daemon.checkWakeMutation(f.id, "m-1", "session.wake")
@@ -900,7 +901,7 @@ func TestWakeFixtureCanonicalModeConsumesCtrlU(t *testing.T) {
 	if err := f.daemon.applyOneMutation(m); err != nil {
 		t.Fatalf("canonical wake = %v", err)
 	}
-	if got, ok := f.awaitLine(t, 10*time.Second); !ok || got != "010b0a" {
+	if got, ok := f.awaitLine(t, testlimit.Hang); !ok || got != "010b0a" {
 		t.Fatalf("canonical wake delivered %q (ok=%v), want 010b0a", got, ok)
 	}
 }
@@ -914,7 +915,7 @@ func TestWakeFixtureReadinessHandshakePrecedesControlBytes(t *testing.T) {
 	if err := f.daemon.applyOneMutation(m); err != nil {
 		t.Fatalf("transition wake = %v", err)
 	}
-	if got, ok := f.awaitLine(t, 10*time.Second); !ok || got != "15010b0a" {
+	if got, ok := f.awaitLine(t, testlimit.Hang); !ok || got != "15010b0a" {
 		t.Fatalf("transition wake delivered %q (ok=%v), want 15010b0a", got, ok)
 	}
 	already, err := f.daemon.checkWakeMutation(f.id, m.ID, m.Op)

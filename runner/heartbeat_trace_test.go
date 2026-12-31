@@ -7,9 +7,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runtime/worktree"
@@ -72,7 +72,7 @@ func TestRun_DispatchTraceHeartbeatHeaders(t *testing.T) {
 			}
 			qw.Traceparent, qw.Tracestate = tc.parent, tc.state
 			qw.Repository = makeBareRepo(t)
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			if _, err := r.Run(ctx, qw); err != nil {
 				t.Fatalf("Run: %v", err)

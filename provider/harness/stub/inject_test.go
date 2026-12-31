@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func Test_InjectAppearsAsAssistantText(t *testing.T) {
@@ -15,7 +16,7 @@ func Test_InjectAppearsAsAssistantText(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{
 		ProviderConfig: map[string]any{behaviorConfigKey: string(BehaviorInjectTest)},
@@ -26,10 +27,10 @@ func Test_InjectAppearsAsAssistantText(t *testing.T) {
 
 	// Drain the lifecycle preamble (Init + System) so we know the
 	// scripting goroutine is parked on the inject channel.
-	if k := mustNextKind(t, h, time.Second); k != agent.EventInit {
+	if k := mustNextKind(t, h, testlimit.Hang); k != agent.EventInit {
 		t.Fatalf("expected Init first, got %s", k)
 	}
-	if k := mustNextKind(t, h, time.Second); k != agent.EventSystem {
+	if k := mustNextKind(t, h, testlimit.Hang); k != agent.EventSystem {
 		t.Fatalf("expected System second, got %s", k)
 	}
 
@@ -39,7 +40,7 @@ func Test_InjectAppearsAsAssistantText(t *testing.T) {
 		t.Fatalf("Inject: %v", err)
 	}
 
-	ev := mustNext(t, h, time.Second)
+	ev := mustNext(t, h, testlimit.Hang)
 	at, ok := ev.(agent.AssistantTextEvent)
 	if !ok {
 		t.Fatalf("expected AssistantTextEvent after inject, got %T (%v)", ev, ev)
@@ -48,7 +49,7 @@ func Test_InjectAppearsAsAssistantText(t *testing.T) {
 		t.Fatalf("AssistantTextEvent.Text = %q want \"injected: please rebase\"", at.Text)
 	}
 
-	ev = mustNext(t, h, time.Second)
+	ev = mustNext(t, h, testlimit.Hang)
 	res, ok := ev.(agent.ResultEvent)
 	if !ok {
 		t.Fatalf("expected terminal ResultEvent, got %T", ev)
@@ -69,7 +70,7 @@ func Test_InjectUnsupportedWhenFlagSet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{
 		ProviderConfig: map[string]any{

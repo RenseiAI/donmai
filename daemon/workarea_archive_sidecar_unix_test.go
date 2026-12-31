@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func restoredDirFor(root string) string {
@@ -227,7 +228,7 @@ func TestWorkareaArchiveRegistry_IntoSessionIDSkipsPlantedLinkAndFifo(t *testing
 		if !res.real {
 			t.Error("genuine sidecar lost")
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		// Unblock the stalled reader so the goroutine can exit.
 		if f, err := os.OpenFile(filepath.Join(restoredDir, "stall.json"), os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
 			_ = f.Close()

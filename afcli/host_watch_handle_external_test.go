@@ -8,9 +8,9 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/afcli"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // externalHandleMap is the downstream handle hook used through the public
@@ -30,8 +30,7 @@ var _ afcli.HostWatchHandleEnricher = externalHandleMap{}
 // this file's compilation.
 func TestHostWatchExternalHandleEnricherEndToEnd(t *testing.T) {
 	if os.Getenv("DONMAI_TEST_EXTERNAL_WATCH_CHILD") == "1" {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		defer cancel()
+		ctx := testlimit.DeadlineOnceWritten(os.Stdout, "fixture-model", "9.9.9-fixture")
 		ctx = afcli.WithHostWatchHandleEnricher(ctx, externalHandleMap{
 			"watch-fixture-session-1234": "fixture-handle",
 		})

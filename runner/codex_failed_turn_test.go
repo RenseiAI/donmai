@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runtime/worktree"
@@ -126,7 +127,7 @@ func TestRun_CodexFailedTurnReportsProviderError(t *testing.T) {
 			h.runner.registry = reg
 			qw := h.queuedWork("CODEX-FAILED-TURN")
 			qw.WorkType = "qa"
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			res, err := h.runner.Run(ctx, qw)
 			if err != nil {
@@ -433,7 +434,7 @@ func TestRun_CodexLaunchParamRejectionNamesParameterInTerminalReason(t *testing.
 	h.runner.registry = reg
 	qw := h.queuedWork("CODEX-LAUNCH-PARAM")
 	qw.WorkType = "research"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {

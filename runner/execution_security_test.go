@@ -10,10 +10,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/executioncell"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	geminiprovider "github.com/RenseiAI/donmai/provider/harness/gemini"
 	"github.com/RenseiAI/donmai/runtime/state"
 )
@@ -343,7 +343,7 @@ func TestPreflightExecutionRefusesMalformedStartPermissionMode(t *testing.T) {
 // before the workarea is provisioned or the provider spawns.
 func TestRun_ExecutionSecurityReportAndRefusal(t *testing.T) {
 	h := newRunnerHarness(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	res, err := h.runner.Run(ctx, h.queuedWork("EXEC-SECURITY-ABSENT"))

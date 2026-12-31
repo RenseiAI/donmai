@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/daemon"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // The actual child detail-fetch path must be usable before the first polled
@@ -68,13 +69,13 @@ func TestAgentDetailFetchFollowsExplicitControlReadiness(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		release()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = d.Stop(ctx)
 		_ = srv.Shutdown(ctx)
 		<-serverErrors
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err = d.Start(ctx); err != nil {
 		t.Fatal(err)

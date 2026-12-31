@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // newQuotaTestServer hosts the production control stack
@@ -91,7 +92,7 @@ func heartbeatQuotaAfterSendNow(t *testing.T, d *Daemon) []agent.UsageAccount {
 	if d.heartbeat == nil {
 		t.Fatal("heartbeat service not running; the quota field has no ride")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_ = d.heartbeat.SendNow(ctx)
 	return d.heartbeat.LastPayload().Quota

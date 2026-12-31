@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 type failingStatusOwner struct {
@@ -207,28 +209,29 @@ func TestCheckHostSessionLoginBoundsDetachedStdio(t *testing.T) {
 		t.Skip("synthetic detached process fixture requires python3")
 	}
 	syntheticHostAuth(t, syntheticChatGPTAuth)
-	// The synthetic child exits on its own. It retains stderr outside the
-	// wrapper's process group, so no PID outside our owned group is signalled.
-	body := fmt.Sprintf("%q -c 'import os,time; p=os.fork(); os._exit(0) if p else None; os.setsid(); time.sleep(2)'\nprintf 'Logged in using ChatGPT\\n' >&2\n", python)
+	// The synthetic child exits on its own when this test's directory is gone.
+	// It retains stderr outside the wrapper's process group, so no PID outside
+	// our owned group is signalled.
+	body := fmt.Sprintf(`%q -c 'import os,sys,time; p=os.fork(); os._exit(0) if p else None; os.setsid(); [time.sleep(0.05) for _ in iter(lambda: os.path.isdir(sys.argv[1]), False)]' %q
+printf 'Logged in using ChatGPT\\n' >&2
+`, python, t.TempDir())
 	binary := syntheticStatusBinary(t, body)
 	start := time.Now()
-	if err := CheckHostSessionLogin(context.Background(), binary); err == nil || time.Since(start) > time.Second {
+	if err := CheckHostSessionLogin(context.Background(), binary); err == nil || time.Since(start) > testlimit.Hang {
 		t.Fatalf("detached stdout/stderr child left status unbounded or accepted: %v elapsed=%s", err, time.Since(start))
 	}
-	// Permit the fixture's self-terminating child to exit without signalling it.
-	time.Sleep(2 * time.Second)
 }
 
 func TestCheckHostSessionLoginStopsSameGroupStdioChild(t *testing.T) {
 	privateRoot := t.TempDir()
 	t.Setenv("TMPDIR", privateRoot)
 	syntheticHostAuth(t, syntheticChatGPTAuth)
-	binary := syntheticStatusBinary(t, "sleep 2 >&2 &\nprintf 'Logged in using ChatGPT\\n' >&2\n")
+	binary := syntheticStatusBinary(t, "sleep 600 >&2 &\nprintf 'Logged in using ChatGPT\\n' >&2\n")
 	started := time.Now()
 	if err := CheckHostSessionLogin(context.Background(), binary); err != nil {
 		t.Fatalf("owned group cleanup refused safe status: %v", err)
 	}
-	if time.Since(started) > time.Second {
+	if time.Since(started) > testlimit.Hang {
 		t.Fatal("same-group child was allowed to hold status pipes until its own exit")
 	}
 	entries, err := os.ReadDir(privateRoot)
@@ -261,20 +264,21 @@ func TestCheckHostSessionLoginCancellationDoesNotJoinFailedStop(t *testing.T) {
 	binary := syntheticStatusBinary(t, "sleep 1\nprintf 'Logged in using ChatGPT\\n' >&2\n")
 	gate := make(chan struct{})
 	waited := make(chan struct{})
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	start := time.Now()
+	// A check that joined the failed stop would wait for the gate.
 	err := checkHostSessionLogin(ctx, binary, func(cmd *exec.Cmd) hostStatusOwner {
+		cancel() // The child starts all the same.
 		return &failingStatusOwner{cmd: cmd, waitGate: gate, waited: waited}
 	})
-	if err == nil || time.Since(start) > 500*time.Millisecond {
-		t.Fatalf("failed stop blocked cancellation: %v elapsed=%s", err, time.Since(start))
+	if err == nil {
+		t.Fatal("cancelled check accepted")
 	}
 	retainedSyntheticAuth(t, privateRoot)
 	close(gate)
 	select {
 	case <-waited:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("synthetic child did not exit and reap itself")
 	}
 }
@@ -298,7 +302,7 @@ func TestCheckHostSessionLoginRefusesChangedAuthAndContextTimeout(t *testing.T) 
 	deadline, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer stop()
 	started := time.Now()
-	if err := CheckHostSessionLogin(deadline, syntheticStatusBinary(t, "while :; do :; done\n")); err == nil || time.Since(started) > 2*time.Second {
+	if err := CheckHostSessionLogin(deadline, syntheticStatusBinary(t, "while :; do :; done\n")); err == nil || time.Since(started) > testlimit.Hang {
 		t.Fatalf("status timeout was not bounded: %v elapsed=%s", err, time.Since(started))
 	}
 }

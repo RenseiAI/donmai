@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/internal/process"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestInstallSignalHandlers_CancelsOnSIGTERM(t *testing.T) {
@@ -26,7 +27,7 @@ func TestInstallSignalHandlers_CancelsOnSIGTERM(t *testing.T) {
 	select {
 	case <-ctx.Done():
 		// Expected — context was canceled by the signal handler.
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("context not canceled within deadline after SIGTERM")
 	}
 }
@@ -44,7 +45,7 @@ func TestInstallSignalHandlers_CancelsOnSIGINT(t *testing.T) {
 	select {
 	case <-ctx.Done():
 		// Expected.
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("context not canceled within deadline after SIGINT")
 	}
 }

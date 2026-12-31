@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	uv "github.com/charmbracelet/ultraviolet"
 )
 
@@ -228,7 +229,7 @@ func TestContinuationAtomicTailSurvivesRingEviction(t *testing.T) {
 		}
 		produced <- s.EmitMarker("complete")
 	}()
-	deadline := time.NewTimer(5 * time.Second)
+	deadline := time.NewTimer(testlimit.Hang)
 	defer deadline.Stop()
 	finished := false
 	for !finished {

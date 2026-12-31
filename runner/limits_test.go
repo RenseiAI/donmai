@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeClock is a limitClock that stands still until advance is called.
@@ -88,7 +90,7 @@ func TestWithLimit(t *testing.T) {
 		t.Helper()
 		select {
 		case <-ctx.Done():
-		case <-time.After(10 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("the limit did not end")
 		}
 		if err := ctx.Err(); !errors.Is(err, want) {

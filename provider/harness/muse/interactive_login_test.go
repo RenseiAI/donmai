@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestCheckHostSessionLoginFile pins the offline leg of the host login
@@ -148,7 +148,7 @@ func TestProbeHostSessionLogin(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			bin := writeProbe(t, tt.body)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			err := probeHostSessionLoginWithEnv(ctx, bin, []string{"PATH=" + os.Getenv("PATH"), "NO_COLOR=1"})
 			if tt.wantErr && err == nil {
@@ -166,7 +166,7 @@ func TestProbeHostSessionLogin(t *testing.T) {
 // file or spawning a probe: the key is the session's route.
 func TestCheckHostSessionLogin_ExplicitKeySkipsProbe(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	// A relative binary would refuse on its own; with a key it must pass
 	// before any binary validation runs.
@@ -181,7 +181,7 @@ func TestCheckHostSessionLogin_ExplicitKeySkipsProbe(t *testing.T) {
 // wraps with the typed not-authenticated cause).
 func TestCheckHostSessionLogin_RefusesWithoutLogin(t *testing.T) {
 	t.Setenv(museAuthPathEnv, filepath.Join(t.TempDir(), "absent-auth.json"))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	err := checkHostSessionLogin(ctx, "/bin/false", "")
 	if err == nil {
@@ -370,7 +370,7 @@ func TestProbeHostSessionLogin_RequiresProbeModelID(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			bin := writeProbe(t, tt.body)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			if err := probeHostSessionLoginWithEnv(ctx, bin, []string{"PATH=" + os.Getenv("PATH"), "NO_COLOR=1"}); err == nil {
 				t.Errorf("a does-not-exist line without the probe model id %q must refuse, got nil", hostLoginProbeModel)
@@ -402,7 +402,7 @@ func TestProbeHostSessionLogin_ModelIDOnOtherLineRefuses(t *testing.T) {
 	if err := os.Chmod(bin, 0o755); err != nil { //nolint:gosec // test fixture needs exec bit
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := probeHostSessionLoginWithEnv(ctx, bin, []string{"PATH=" + os.Getenv("PATH"), "NO_COLOR=1"}); err == nil {
 		t.Errorf("model id on another line + credential-store failure must refuse, got nil")
@@ -430,7 +430,7 @@ func TestProbeHostSessionLogin_OversizeOutputRefuses(t *testing.T) {
 	if err := os.Chmod(bin, 0o755); err != nil { //nolint:gosec // test fixture needs exec bit
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := probeHostSessionLoginWithEnv(ctx, bin, []string{"PATH=" + os.Getenv("PATH"), "NO_COLOR=1"}); err == nil {
 		t.Error("oversize probe output must refuse (bound truncates the verdict away), got nil")
@@ -462,7 +462,7 @@ func TestProbeHostSessionLogin_ScrubsAmbientMetaKey(t *testing.T) {
 	if err := os.Chmod(bin, 0o755); err != nil { //nolint:gosec // test fixture needs exec bit
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	// The probe refuses (missing credentials) — the assertion below is
 	// about the environment the child RAN under, not the verdict.

@@ -5,9 +5,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestResolveCyberAccessProgram(t *testing.T) {
@@ -121,7 +121,7 @@ func TestSpawn_CyberAccessProgramOnTheWire(t *testing.T) {
 	t.Run("declared program reaches turn/start", func(t *testing.T) {
 		t.Parallel()
 		p, fs := newTestProvider(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		h, err := p.Spawn(ctx, agent.Spec{
 			Prompt: "review", Cwd: "/tmp/wt", Autonomous: true,
@@ -130,7 +130,7 @@ func TestSpawn_CyberAccessProgramOnTheWire(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Spawn: %v", err)
 		}
-		_ = drainEvents(t, h.Events(), 5*time.Second)
+		_ = drainEvents(t, h.Events(), testlimit.Hang)
 		fs.mu.Lock()
 		defer fs.mu.Unlock()
 		found := false
@@ -154,7 +154,7 @@ func TestSpawn_CyberAccessProgramOnTheWire(t *testing.T) {
 	t.Run("invalid declaration fails the spawn", func(t *testing.T) {
 		t.Parallel()
 		p, fs := newTestProvider(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_, err := p.Spawn(ctx, agent.Spec{
 			Prompt: "review", Cwd: "/tmp/wt", Autonomous: true,

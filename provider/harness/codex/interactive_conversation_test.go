@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func conversationRolloutLine(t *testing.T, v any) string {
@@ -833,7 +834,7 @@ func TestWrapInteractiveConversationHandle_ForwardsRolloutConversation(t *testin
 	var lifecycle bool
 	var texts, tools []string
 	var terminal *agent.ResultEvent
-	timeout := time.After(20 * time.Second)
+	timeout := time.After(testlimit.Hang)
 drain:
 	for {
 		select {

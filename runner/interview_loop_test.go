@@ -11,6 +11,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/interview"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 )
 
@@ -241,8 +242,8 @@ func TestInterviewLoop_QuestionParkUserInjectResumeRepeat(t *testing.T) {
 		if got.res.Status != "completed" {
 			t.Fatalf("status = %q; want completed (sentinel exit)", got.res.Status)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("interview loop did not exit within 5s")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("interview loop did not exit")
 	}
 
 	// Both user replies were injected (claude --resume) in order.
@@ -367,7 +368,7 @@ func TestInterviewLoop_IdleGraceExit(t *testing.T) {
 
 	// Give the loop time to stream turn-0 and arm its idle timer, then fire
 	// it. Poll for the armed timer rather than sleeping a fixed time.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		if clk.isArmed() {
 			break
@@ -387,8 +388,8 @@ func TestInterviewLoop_IdleGraceExit(t *testing.T) {
 		if got.res.Status != "completed" {
 			t.Fatalf("status = %q; want completed (idle-grace exit)", got.res.Status)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("interview loop did not exit on idle-grace within 5s")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("interview loop did not exit on idle-grace")
 	}
 
 	if got := h.injectCalls(); len(got) != 0 {
@@ -429,8 +430,8 @@ func TestInterviewLoop_CtxCancelExit(t *testing.T) {
 		if got.res.Status != "stopped" {
 			t.Fatalf("status = %q; want stopped (ctx-cancel exit)", got.res.Status)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("interview loop did not exit on ctx cancel within 5s")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("interview loop did not exit on ctx cancel")
 	}
 }
 
@@ -487,8 +488,8 @@ func TestInterviewLoop_MemoryInjectBetweenTurns(t *testing.T) {
 		if got.res.Status != "completed" {
 			t.Fatalf("status = %q; want completed", got.res.Status)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("interview loop did not exit within 5s")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("interview loop did not exit")
 	}
 
 	// Both the memory block and the user reply were injected, in order.

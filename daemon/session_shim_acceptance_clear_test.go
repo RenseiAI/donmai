@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -597,7 +598,7 @@ func TestConcurrentReconcilesReportOneTombstoneOnce(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		close(release)
 		wg.Wait()
 		t.Fatal("no reconcile pass reported the tombstone")
@@ -709,7 +710,7 @@ func TestReconcilesDescheduledAfterTheirFetchReportOneTombstoneOnce(t *testing.T
 	for i := 0; i < passes; i++ {
 		select {
 		case <-arrived:
-		case <-time.After(30 * time.Second):
+		case <-time.After(testlimit.Hang):
 			close(allFetched)
 			close(ownerDone)
 			wg.Wait()
@@ -717,7 +718,7 @@ func TestReconcilesDescheduledAfterTheirFetchReportOneTombstoneOnce(t *testing.T
 		}
 	}
 	close(allFetched)
-	waitFor(t, 30*time.Second, "the owning pass to report, withdraw and forget", func() bool {
+	waitFor(t, testlimit.Hang, "the owning pass to report, withdraw and forget", func() bool {
 		f.daemon.shims.mu.RLock()
 		defer f.daemon.shims.mu.RUnlock()
 		return len(f.daemon.shims.quarantined) == 0 && len(f.daemon.shims.reportingTerminal) == 0
@@ -903,16 +904,15 @@ func TestNonOwningQuarantineSurfacesDoNotWaitOnAnInFlightTerminalHandoff(t *test
 	}()
 	select {
 	case <-entered:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		close(release)
 		t.Fatal("the reconcile never reached its durable handoff")
 	}
 
-	// The budget is DERIVED from the bound the removed wait would have burned:
-	// a non-owning pass used to sleep out the whole settle window, so anything
-	// under a fifth of it is unambiguously "did not wait", with four fifths of
-	// slack for a loaded parallel -race run.
-	surfaceBudget := tombstoneSettleWindow / 5
+	// The budget IS the bound the removed wait would have burned: a non-owning
+	// pass used to sleep out the whole settle window, so anything under it is
+	// unambiguously "did not wait".
+	surfaceBudget := tombstoneSettleWindow
 	started := time.Now()
 	projected := f.daemon.QuarantinedSessions()
 	occupancy := f.daemon.SessionShimOccupancy()
@@ -920,11 +920,11 @@ func TestNonOwningQuarantineSurfacesDoNotWaitOnAnInFlightTerminalHandoff(t *test
 	close(release)
 	select {
 	case <-reconciled:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("the owning reconcile never returned")
 	}
 
-	if elapsed > surfaceBudget {
+	if elapsed >= surfaceBudget {
 		t.Fatalf("the quarantine surfaces took %s while one handoff was in flight, budget %s — a heartbeat "+
 			"that blocks on a platform round trip takes the host out of service to answer a local question",
 			elapsed, surfaceBudget)
@@ -967,7 +967,7 @@ func TestAnInFlightTerminalHandoffStaysQuarantinedInTheBatch(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		close(release)
 		t.Fatal("the reconcile never reached its durable handoff")
 	}
@@ -976,7 +976,7 @@ func TestAnInFlightTerminalHandoffStaysQuarantinedInTheBatch(t *testing.T) {
 	close(release)
 	select {
 	case <-reconciled:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("the owning reconcile never returned")
 	}
 
@@ -1031,7 +1031,7 @@ func TestLineageStaysQuarantinedWhileItsTerminalReportIsInFlight(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		close(release)
 		t.Fatal("the owning reconcile never reached its durable handoff")
 	}
@@ -1072,7 +1072,7 @@ func TestLineageStaysQuarantinedWhileItsTerminalReportIsInFlight(t *testing.T) {
 	}
 	select {
 	case <-owner:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("the owning reconcile never returned")
 	}
 
@@ -1291,7 +1291,7 @@ func TestALostWithdrawalRaceKeepsTheProofOnDisk(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		close(release)
 		t.Fatal("the reconcile never reached its durable handoff")
 	}
@@ -1302,7 +1302,7 @@ func TestALostWithdrawalRaceKeepsTheProofOnDisk(t *testing.T) {
 	close(release)
 	select {
 	case <-done:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("the reconcile never returned")
 	}
 

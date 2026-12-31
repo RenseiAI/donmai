@@ -13,6 +13,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/gateway/ir"
 	"github.com/RenseiAI/donmai/gateway/token"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 type responsesDispatcher struct {
@@ -121,7 +122,7 @@ func TestResponsesSurfaceCanceledBlockedStreamReturns(t *testing.T) {
 	cancel()
 	select {
 	case <-returned:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("blocked stream did not honor cancellation")
 	}
 }

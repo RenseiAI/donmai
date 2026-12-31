@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func newTestServer(t *testing.T, body func() []byte) *httptest.Server {
@@ -352,7 +354,7 @@ func TestClient_ForwardDiscontinuityKicksSingleRefresh(t *testing.T) {
 	if _, _, ok := c.Current(); !ok {
 		t.Fatal("Current() ok=false after wall jump")
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for hits.Load() != 2 {
 		if time.Now().After(deadline) {
 			t.Fatalf("forward wall jump did not kick a refresh: hits = %d, want 2", hits.Load())
@@ -412,7 +414,7 @@ func TestClient_ConcurrentKicksCoalesceToOneFetch(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for hits.Load() != 2 {
 		if time.Now().After(deadline) {
 			t.Fatalf("concurrent kicks did not start a fetch: hits = %d, want 2", hits.Load())
@@ -428,7 +430,7 @@ func TestClient_ConcurrentKicksCoalesceToOneFetch(t *testing.T) {
 		t.Fatalf("concurrent kicks started %d fetches, want exactly 2 total (1 setup + 1 shared)", got)
 	}
 	close(release)
-	deadline = time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(testlimit.Hang)
 	for {
 		c.refreshMu.Lock()
 		inFlight := c.refreshInFlight
@@ -477,7 +479,7 @@ func TestClient_BackgroundKickAdoptsVerifiedSnapshot(t *testing.T) {
 
 	revision.Store(2)
 	c.RequestRefresh()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		cur, _, ok := c.Current()
 		if ok && cur.Revision == 2 {
@@ -491,7 +493,7 @@ func TestClient_BackgroundKickAdoptsVerifiedSnapshot(t *testing.T) {
 	// Adoption lands in memory before the durable write completes: drain the
 	// kicked refresh (same as the coalescing test above) so TempDir cleanup
 	// cannot race its persist.
-	deadline = time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(testlimit.Hang)
 	for {
 		c.refreshMu.Lock()
 		inFlight := c.refreshInFlight

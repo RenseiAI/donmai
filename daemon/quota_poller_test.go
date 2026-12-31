@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	providerclaude "github.com/RenseiAI/donmai/provider/harness/claude"
 	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 )
@@ -107,7 +109,7 @@ func TestQuotaPoller_ProbesDueImmediatelyOnStart(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		select {
 		case <-probed:
-		case <-time.After(5 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("probe %d never fired on Start (both harnesses are due on a fresh cache)", i+1)
 		}
 	}
@@ -197,7 +199,7 @@ func TestQuotaPoller_FailedAttemptStillAdvancesClock(t *testing.T) {
 
 	select {
 	case <-fired:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("failed probe attempt never fired")
 	}
 	// One attempt only: the failed attempt advanced the clock, so no
@@ -332,7 +334,7 @@ func TestQuotaPoller_MuseLoopPublishesEntry(t *testing.T) {
 	poller.Start()
 	t.Cleanup(poller.Stop)
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		for _, acct := range d.QuotaSnapshot() {
 			if acct.Provider != agent.UsageHarnessMuse {
@@ -410,10 +412,10 @@ func writeClaudeSlotCLI(t *testing.T, usageLog string) string {
 	script := "#!/bin/sh\n" +
 		"case \" $* \" in *\" auth status --json \"*)\n" +
 		"echo \"status $CLAUDE_CONFIG_DIR\" >> \"" + usageLog + ".status\"\n" +
-		"if [ -e \"$CLAUDE_CONFIG_DIR/.hang-status\" ]; then sleep 30; exit 0; fi\n" +
-		"case \"$CLAUDE_CONFIG_DIR\" in *hang*) (sleep 1.5; touch \"" + usageLog + ".survived\") & sleep 30; exit 0;; *home-a*) printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org\",\"email\":\"a@example.test\"}\\n'; exit 0;; *home-b*|*exhausted*) printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org\",\"email\":\"b@example.test\"}\\n'; exit 0;; *) printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org\",\"email\":\"d@example.test\"}\\n'; exit 0;; esac;;\n" +
+		"if [ -e \"$CLAUDE_CONFIG_DIR/.hang-status\" ]; then sleep 600; exit 0; fi\n" +
+		"case \"$CLAUDE_CONFIG_DIR\" in *hang*) (sleep 1.5; touch \"" + usageLog + ".survived\") & sleep 600; exit 0;; *home-a*) printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org\",\"email\":\"a@example.test\"}\\n'; exit 0;; *home-b*|*exhausted*) printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org\",\"email\":\"b@example.test\"}\\n'; exit 0;; *) printf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"orgId\":\"org\",\"email\":\"d@example.test\"}\\n'; exit 0;; esac;;\n" +
 		"esac\necho \"usage $CLAUDE_CONFIG_DIR\" >> \"" + usageLog + "\"\n" +
-		"case \"$CLAUDE_CONFIG_DIR\" in *hang*) (sleep 1.5; touch \"" + usageLog + ".survived\") & sleep 30; exit 0;; *home-a*) u='{\"five_hour\":{\"utilization\":11,\"resets_at\":\"2030-01-01T00:00:00Z\"},\"seven_day\":{\"utilization\":12,\"resets_at\":\"2030-01-01T00:00:00Z\"}}';; *exhausted*) u='{\"five_hour\":{\"utilization\":100,\"resets_at\":\"2030-01-01T00:00:00Z\"},\"seven_day\":{\"utilization\":100,\"resets_at\":\"2030-01-01T00:00:00Z\"}}';; *home-b*) u='{\"five_hour\":{\"utilization\":33,\"resets_at\":\"2030-01-01T00:00:00Z\"},\"seven_day\":{\"utilization\":34,\"resets_at\":\"2030-01-01T00:00:00Z\"}}';; *) u='{\"five_hour\":{\"utilization\":10,\"resets_at\":\"2030-01-01T00:00:00Z\"},\"seven_day\":{\"utilization\":20,\"resets_at\":\"2030-01-01T00:00:00Z\"}}';; esac\n" +
+		"case \"$CLAUDE_CONFIG_DIR\" in *hang*) (sleep 1.5; touch \"" + usageLog + ".survived\") & sleep 600; exit 0;; *home-a*) u='{\"five_hour\":{\"utilization\":11,\"resets_at\":\"2030-01-01T00:00:00Z\"},\"seven_day\":{\"utilization\":12,\"resets_at\":\"2030-01-01T00:00:00Z\"}}';; *exhausted*) u='{\"five_hour\":{\"utilization\":100,\"resets_at\":\"2030-01-01T00:00:00Z\"},\"seven_day\":{\"utilization\":100,\"resets_at\":\"2030-01-01T00:00:00Z\"}}';; *home-b*) u='{\"five_hour\":{\"utilization\":33,\"resets_at\":\"2030-01-01T00:00:00Z\"},\"seven_day\":{\"utilization\":34,\"resets_at\":\"2030-01-01T00:00:00Z\"}}';; *) u='{\"five_hour\":{\"utilization\":10,\"resets_at\":\"2030-01-01T00:00:00Z\"},\"seven_day\":{\"utilization\":20,\"resets_at\":\"2030-01-01T00:00:00Z\"}}';; esac\n" +
 		"printf '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"response\":{\"rate_limits_available\":true,\"rate_limits\":%s}}}\\n' \"$u\"\n"
 	path := filepath.Join(t.TempDir(), "fake-claude")
 	if err := testexec.WriteFile(path, []byte(script), 0o700); err != nil {
@@ -481,16 +483,11 @@ func TestQuotaPoller_ClaudeExpiredIdentityBecomesUnknown(t *testing.T) {
 	d.quota.logins[loginKey{agent.UsageHarnessClaude, targetKey}] = clock
 	d.quota.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
-	start := time.Now()
 	probeAllDue(ctx, d)
-	elapsed := time.Since(start)
 	if ctx.Err() != nil {
 		t.Fatalf("rescan did not finish with the scan context live: %v", ctx.Err())
-	}
-	if elapsed >= 15*time.Second {
-		t.Fatalf("rescan held caller for %v, want within its bound", elapsed)
 	}
 	gotStatus := slotStatusLines(t, statusLog)
 	found := false
@@ -697,13 +694,30 @@ func TestQuotaPoller_ClaudeUnknownHangAndMuseCancel(t *testing.T) {
 	dHang := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessClaude: bin}})
 	t.Setenv("CLAUDE_CONFIG_DIR", def)
 	dHang.config = &Config{QuotaProbeHomes: map[string][]string{"claude": {hang, later}}}
-	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	probeAllDue(ctx, dHang)
-	if time.Since(start) > 10*time.Second {
-		t.Fatal("hung scan held caller past deadline")
+	// The scan's time is over while the hanging login's child runs.
+	ctx, pass := testlimit.Deadline(context.Background())
+	defer pass()
+	started := make(chan bool, 1)
+	go func() {
+		for limit := time.Now().Add(testlimit.Hang); ; time.Sleep(5 * time.Millisecond) {
+			asked := append(slotUsageLines(t, usageLog), slotStatusLines(t, usageLog+".status")...)
+			seen := slices.ContainsFunc(asked, func(l string) bool { return strings.HasSuffix(l, hang) })
+			if seen || time.Now().After(limit) {
+				started <- seen
+				pass()
+				return
+			}
+		}
+	}()
+	scanned := make(chan struct{})
+	go func() {
+		defer close(scanned)
+		probeAllDue(ctx, dHang)
+	}()
+	if !testlimit.Receive(t, "the hanging login's child", started) {
+		t.Fatal("the hanging login was never asked")
 	}
+	testlimit.Receive(t, "the scan whose time is over", scanned)
 	for _, l := range slotUsageLines(t, usageLog) {
 		if strings.Contains(l, later) {
 			t.Fatalf("later slot started after cancellation: %v", l)

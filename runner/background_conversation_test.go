@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/runtime/conversation"
 )
@@ -35,6 +36,8 @@ func (p backgroundProvider) ConversationState(agent.Spec, string) (agent.Convers
 }
 
 func TestBackgroundConversation(t *testing.T) {
+	defer func(limit time.Duration) { conversationReportTimeout = limit }(conversationReportTimeout)
+	conversationReportTimeout = 10 * testlimit.Hang
 	for _, tc := range []struct {
 		harness   agent.HarnessName
 		kind, key string

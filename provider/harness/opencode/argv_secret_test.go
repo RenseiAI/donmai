@@ -10,6 +10,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // argvSecretSentinel is the canary credential this test injects on Spec.Env.
@@ -35,7 +36,7 @@ func fakeArgvEnvRecorderCLI(t *testing.T, dir string) string {
 		"else ps -o args= -p $$ > " + argvShellQuote(argvPath) + "\n" +
 		"fi\n" +
 		"env > " + argvShellQuote(envPath) + "\n" +
-		"sleep 30\n"
+		"sleep 600\n"
 	path := filepath.Join(dir, "fake-opencode-argv-recorder.sh")
 	if err := testexec.WriteFile(path, []byte(script), 0o700); err != nil { //nolint:gosec // test fixture
 		t.Fatalf("write fake opencode: %v", err)
@@ -98,8 +99,8 @@ func TestSpawnCLI_SentinelCredentialRidesEnvNotArgv(t *testing.T) {
 	}
 	defer func() { _ = h.Stop(context.Background()) }()
 
-	argv := waitForFile(t, filepath.Join(dir, "argv"), 20*time.Second)
-	envRaw := waitForFile(t, filepath.Join(dir, "child-env"), 20*time.Second)
+	argv := waitForFile(t, filepath.Join(dir, "argv"), testlimit.Hang)
+	envRaw := waitForFile(t, filepath.Join(dir, "child-env"), testlimit.Hang)
 
 	if strings.Contains(argv, argvSecretSentinel) {
 		t.Fatalf("CLI child argv carries the sentinel credential:\n%s", argv)

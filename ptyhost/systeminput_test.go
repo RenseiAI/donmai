@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
@@ -122,36 +123,38 @@ func TestWriteSystemAttributed_Pacing(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			fw := &fakePTYWriter{}
-			var compose composeTracker
-			lastWrite := time.Now().Add(-tc.lastWriteAgo)
-			if tc.zeroLastWrite {
-				lastWrite = time.Time{}
-			}
-			start := time.Now()
-			n, _, err := writeSystemAttributed(fw, &compose, lastWrite, tc.data)
-			if err != nil {
-				t.Fatalf("writeSystemAttributed: %v", err)
-			}
-			if n != len(tc.data) {
-				t.Fatalf("n = %d, want %d", n, len(tc.data))
-			}
-			if len(fw.writes) != 1 {
-				t.Fatalf("writes = %d, want 1 (no paste was open)", len(fw.writes))
-			}
-			if string(fw.writes[0].data) != string(tc.data) {
-				t.Fatalf("write = %q, want %q", fw.writes[0].data, tc.data)
-			}
-			elapsedSinceCall := time.Since(start)
-			elapsedSincePrior := fw.writes[0].at.Sub(lastWrite)
-			switch {
-			case tc.wantDelayed && elapsedSinceCall < systemInputPacingGap:
-				t.Errorf("call took %v, want >= %v (should have slept)", elapsedSinceCall, systemInputPacingGap)
-			case tc.wantDelayed && elapsedSincePrior < systemInputPacingGap:
-				t.Errorf("write landed %v after the previous write, want >= %v", elapsedSincePrior, systemInputPacingGap)
-			case !tc.wantDelayed && elapsedSinceCall >= systemInputPacingGap:
-				t.Errorf("call took %v, want < %v (should not have slept)", elapsedSinceCall, systemInputPacingGap)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				fw := &fakePTYWriter{}
+				var compose composeTracker
+				lastWrite := time.Now().Add(-tc.lastWriteAgo)
+				if tc.zeroLastWrite {
+					lastWrite = time.Time{}
+				}
+				start := time.Now()
+				n, _, err := writeSystemAttributed(fw, &compose, lastWrite, tc.data)
+				if err != nil {
+					t.Fatalf("writeSystemAttributed: %v", err)
+				}
+				if n != len(tc.data) {
+					t.Fatalf("n = %d, want %d", n, len(tc.data))
+				}
+				if len(fw.writes) != 1 {
+					t.Fatalf("writes = %d, want 1 (no paste was open)", len(fw.writes))
+				}
+				if string(fw.writes[0].data) != string(tc.data) {
+					t.Fatalf("write = %q, want %q", fw.writes[0].data, tc.data)
+				}
+				elapsedSinceCall := time.Since(start)
+				elapsedSincePrior := fw.writes[0].at.Sub(lastWrite)
+				switch {
+				case tc.wantDelayed && elapsedSinceCall < systemInputPacingGap:
+					t.Errorf("call took %v, want >= %v (should have slept)", elapsedSinceCall, systemInputPacingGap)
+				case tc.wantDelayed && elapsedSincePrior < systemInputPacingGap:
+					t.Errorf("write landed %v after the previous write, want >= %v", elapsedSincePrior, systemInputPacingGap)
+				case !tc.wantDelayed && elapsedSinceCall != 0:
+					t.Errorf("call took %v, want no wait", elapsedSinceCall)
+				}
+			})
 		})
 	}
 }

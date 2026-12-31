@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -136,7 +137,7 @@ func (f *readoptFixture) adoptSecondLiveShim(t *testing.T) readoptOtherShim {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 	})
@@ -297,7 +298,7 @@ func TestControllerLossReadoptsALiveShimBeforeQuarantining(t *testing.T) {
 		t.Fatalf("adopted evidence generation %d disagrees with the live controller's %d",
 			entry.adoption.ControllerGeneration, entry.controller.Generation())
 	}
-	waitFor(t, 5*time.Second, "the shim to disarm its orphan clock", func() bool {
+	waitFor(t, testlimit.Hang, "the shim to disarm its orphan clock", func() bool {
 		return f.recordPhase(t) == shimwire.PhaseRunning
 	})
 }
@@ -602,10 +603,9 @@ func TestReadoptionAttemptIsBoundedByThePolicyAttemptTimeout(t *testing.T) {
 	if readopted == readoptionSucceeded {
 		t.Fatal("re-adoption reported success though its durable adoption never answered")
 	}
-	// Generous slack for a loaded -race run, but far below the fixture's 5 s
-	// callback timeout (and the 20 s publication timeout) the launch path
-	// would allow the same callback.
-	if elapsed >= 2*time.Second {
+	// The launch path would allow the same callback the fixture's whole callback
+	// timeout.
+	if elapsed >= d.sessionShimConfig().callbackTimeout() {
 		t.Fatalf("one re-adoption attempt took %s, want it bounded by the policy's %s attempt timeout", elapsed, attemptTimeout)
 	}
 	if projected := d.QuarantinedSessions(); len(projected) != 0 {

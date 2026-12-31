@@ -6,9 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // argvSecretSentinel is the canary credential this test injects on Spec.Env.
@@ -56,7 +56,7 @@ func TestSpawn_Headless_SentinelCredentialRidesEnvNotArgv(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{
 		Prompt: "prove argv carries no credential",
@@ -67,7 +67,7 @@ func TestSpawn_Headless_SentinelCredentialRidesEnvNotArgv(t *testing.T) {
 		t.Fatalf("Spawn: %v", err)
 	}
 	t.Cleanup(func() { _ = h.Stop(context.Background()) })
-	_ = drainAllWithIdle(t, h.Events(), 5*time.Second, 30*time.Second)
+	_ = drainAll(t, h.Events())
 
 	argvRaw, err := os.ReadFile(filepath.Join(dir, "argv")) //nolint:gosec // test fixture path
 	if err != nil {

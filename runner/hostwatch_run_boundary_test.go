@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/state"
 )
 
@@ -19,7 +19,7 @@ func TestRunStampsEventLogBoundaryBeforeFirstAppend(t *testing.T) {
 	}
 	h := newRunnerHarness(t)
 	work := h.queuedWork("RUN-BOUNDARY-1")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	result, err := h.runner.Run(ctx, work)
 	if err != nil {
@@ -44,7 +44,7 @@ func TestRunPersistsIssueTitleForLocalReaders(t *testing.T) {
 	h := newRunnerHarness(t)
 	work := h.queuedWork("RUN-TITLE-1")
 	work.Title = "Fix flaky retry in the upload worker"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	result, err := h.runner.Run(ctx, work)
 	if err != nil {

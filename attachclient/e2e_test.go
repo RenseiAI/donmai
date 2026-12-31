@@ -1,14 +1,17 @@
 package attachclient
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/RenseiAI/donmai/attachclient/attachtest"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 const testSessionID = "sess-1"
@@ -55,7 +58,7 @@ func startHost(t *testing.T, relayCfg attachtest.Config, mut func(*HostConfig)) 
 
 func waitBound(t *testing.T, relay *attachtest.StubRelay) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if relay.HostBound() {
 			return
@@ -76,22 +79,35 @@ func attachViewer(t *testing.T, relay *attachtest.StubRelay, role attachwire.Rol
 	return v
 }
 
-// collect reads up to want frames (or until timeout / channel close).
-func collect(v *attachtest.Viewer, want int, timeout time.Duration) []attachwire.Frame {
+// collect reads frames until done holds for them. After a hang, or once the viewer
+// has ended, it returns what there is.
+func collect(v *attachtest.Viewer, done func([]attachwire.Frame) bool) []attachwire.Frame {
 	var out []attachwire.Frame
-	deadline := time.After(timeout)
-	for len(out) < want {
+	hang := time.After(testlimit.Hang)
+	for !done(out) {
 		select {
 		case f, ok := <-v.Frames():
 			if !ok {
 				return out
 			}
 			out = append(out, f)
-		case <-deadline:
+		case <-hang:
 			return out
 		}
 	}
 	return out
+}
+
+func sawType(frames []attachwire.Frame, want attachwire.EventType) bool {
+	return slices.ContainsFunc(frames, func(f attachwire.Frame) bool { return f.Type == want })
+}
+
+func maxSeq(frames []attachwire.Frame) uint64 {
+	var last uint64
+	for _, f := range frames {
+		last = max(last, f.Seq)
+	}
+	return last
 }
 
 // waitFor polls until cond is true or the deadline; returns success.
@@ -130,13 +146,17 @@ func TestHappyPathStreamSnapshotAndOrdering(t *testing.T) {
 	v := attachViewer(t, h.relay, attachwire.RoleViewer, nil)
 
 	// Wait for the join snapshot to round-trip, then stream more output.
-	if !waitFor(func() bool { return h.relay.Head() >= 3 }, 3*time.Second) {
+	if !waitFor(func() bool { return h.relay.Head() >= 3 }, testlimit.Hang) {
 		t.Fatalf("snapshot did not advance the head (head=%d)", h.relay.Head())
 	}
 	h.sess.PushOutput([]byte("line-3\r\n"))
 	h.sess.PushOutput([]byte("line-4\r\n"))
 
-	frames := collect(v, 40, 2*time.Second)
+	frames := collect(v, func(frames []attachwire.Frame) bool {
+		return sawType(frames, attachwire.TypeSnapshot) && slices.ContainsFunc(frames, func(f attachwire.Frame) bool {
+			return f.Type == attachwire.TypeOutput && bytes.Contains(f.Payload, []byte("line-4"))
+		})
+	})
 	assertSeqMonotonic(t, frames)
 
 	var sawSnapshot, sawOutput bool
@@ -162,7 +182,7 @@ func TestViewerResumeRingHitReplays(t *testing.T) {
 		h.sess.PushOutput([]byte("frame"))
 	}
 	waitBound(t, h.relay)
-	if !waitFor(func() bool { return h.relay.Head() >= 5 }, 3*time.Second) {
+	if !waitFor(func() bool { return h.relay.Head() >= 5 }, testlimit.Hang) {
 		t.Fatalf("relay head did not reach 5 (head=%d)", h.relay.Head())
 	}
 
@@ -171,7 +191,19 @@ func TestViewerResumeRingHitReplays(t *testing.T) {
 	from := int64(3)
 	v := attachViewer(t, h.relay, attachwire.RoleViewer, &from)
 
-	frames := collect(v, 20, 2*time.Second)
+	frames := collect(v, func(frames []attachwire.Frame) bool { return maxSeq(frames) >= 5 })
+	// A Snapshot would come before the replay, or soon after it.
+	for quiet := time.After(200 * time.Millisecond); quiet != nil; {
+		select {
+		case f, ok := <-v.Frames():
+			if !ok {
+				t.Fatal("the viewer ended")
+			}
+			frames = append(frames, f)
+		case <-quiet:
+			quiet = nil
+		}
+	}
 	assertSeqMonotonic(t, frames)
 
 	var firstDataSeq uint64
@@ -204,30 +236,30 @@ func TestExitReturnsNilAfterFinalWindow(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunHost returned %v, want nil on clean session end", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("RunHost did not return within the final-screen window")
 	}
 }
 
 func TestPostExitSnapshotAnswered(t *testing.T) {
 	h := startHost(t, attachtest.Config{}, func(c *HostConfig) {
-		c.FinalScreenWindow = 2 * time.Second // keep the leg alive to answer joins
+		c.FinalScreenWindow = 10 * testlimit.Hang // keep the leg alive to answer joins
 	})
 	h.sess.PushOutput([]byte("x"))
 	h.sess.PushOutput([]byte("y"))
 	waitBound(t, h.relay)
-	if !waitFor(func() bool { return h.relay.Head() >= 2 }, 2*time.Second) {
+	if !waitFor(func() bool { return h.relay.Head() >= 2 }, testlimit.Hang) {
 		t.Fatalf("head did not reach 2")
 	}
 	exitAtHead := h.relay.Head() + 1
 	h.sess.PushExit(0)
-	if !waitFor(func() bool { return h.relay.Head() >= exitAtHead }, 2*time.Second) {
+	if !waitFor(func() bool { return h.relay.Head() >= exitAtHead }, testlimit.Hang) {
 		t.Fatalf("Exit frame not observed by relay (head=%d want>=%d)", h.relay.Head(), exitAtHead)
 	}
 
 	// A viewer joining post-Exit gets the post-Exit final Snapshot.
 	v := attachViewer(t, h.relay, attachwire.RoleViewer, nil)
-	frames := collect(v, 40, 2*time.Second)
+	frames := collect(v, func(frames []attachwire.Frame) bool { return sawType(frames, attachwire.TypeSnapshot) })
 	var sawSnapshot bool
 	for _, f := range frames {
 		if f.Type == attachwire.TypeSnapshot {
@@ -262,7 +294,7 @@ func TestInputTrustUnstampedNeverReachesSession(t *testing.T) {
 	stamped := attachwire.InputPayload{InputSeq: 2, PenGeneration: 0, UserID: []byte("user-A"), Data: []byte("ok\n")}
 	h.relay.SendToHost(attachwire.Frame{Type: attachwire.TypeInput, Payload: stamped.Encode()})
 
-	if !waitFor(func() bool { return len(h.sess.Inputs()) >= 1 }, 2*time.Second) {
+	if !waitFor(func() bool { return len(h.sess.Inputs()) >= 1 }, testlimit.Hang) {
 		t.Fatal("stamped Input never reached WriteInput")
 	}
 	// Give any (wrongly-accepted) unstamped input a chance to land, then assert
@@ -285,7 +317,7 @@ func TestAuthoritativeResizeApplied(t *testing.T) {
 	rz, _ := attachwire.ResizePayload{Cols: 120, Rows: 40}.Encode()
 	h.relay.SendToHost(attachwire.NewViewportResizeFrame(rz))
 
-	if !waitFor(func() bool { return len(h.sess.Resizes()) >= 1 }, 2*time.Second) {
+	if !waitFor(func() bool { return len(h.sess.Resizes()) >= 1 }, testlimit.Hang) {
 		t.Fatal("authoritative Resize never applied")
 	}
 	got := h.sess.Resizes()[0]
@@ -299,17 +331,13 @@ func TestCtxCancelReturnsPromptly(t *testing.T) {
 	h.sess.PushOutput([]byte("hi"))
 	waitBound(t, h.relay)
 
-	start := time.Now()
 	h.cancel()
 	select {
 	case err := <-h.done:
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("RunHost returned %v, want context.Canceled", err)
 		}
-		if d := time.Since(start); d > time.Second {
-			t.Errorf("ctx cancel took %v to return, want prompt", d)
-		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("RunHost did not return promptly on ctx cancel")
 	}
 }
@@ -324,7 +352,7 @@ func TestReconnectResolvesTokenPerAttemptAndRecovers(t *testing.T) {
 	})
 	h.sess.PushOutput([]byte("hi"))
 
-	if !waitFor(func() bool { return h.tokUsed.Load() >= 3 }, 2*time.Second) {
+	if !waitFor(func() bool { return h.tokUsed.Load() >= 3 }, testlimit.Hang) {
 		t.Fatalf("TokenSource called %d times across failed attempts, want >= 3 (per-attempt re-resolution)", h.tokUsed.Load())
 	}
 

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -466,7 +467,7 @@ func TestQuarantinePublishRetainsTheAdoptionRevision(t *testing.T) {
 	// ticker leaves the host refusing polls for up to a whole interval. The
 	// interval here is the production default: a beat inside two seconds can
 	// only be the immediate one.
-	waitFor(t, 2*time.Second, "the immediate beat after the republish", func() bool {
+	waitFor(t, testlimit.Hang, "the immediate beat after the republish", func() bool {
 		return recorder.count() >= baselineBeats+1
 	})
 	if elapsed := time.Since(publishedAt); elapsed >= HeartbeatDefaultInterval {
@@ -503,7 +504,7 @@ func startQuarantinePublishBeatRecorder(t *testing.T, d *Daemon, scope string) (
 	d.lifecycleMu.Unlock()
 	service.Start()
 	t.Cleanup(service.Stop)
-	waitFor(t, 5*time.Second, "the periodic lane's first beat", func() bool {
+	waitFor(t, testlimit.Hang, "the periodic lane's first beat", func() bool {
 		return recorder.count() >= 1
 	})
 	return recorder, recorder.count()
@@ -638,7 +639,7 @@ func TestReleaseShimIfLiveConsumesTerminalProofBeforePublishing(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 	})

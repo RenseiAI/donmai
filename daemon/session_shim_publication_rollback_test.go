@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -29,19 +30,7 @@ type rollbackBeatFixture struct {
 
 func newRollbackBeatFixture(t *testing.T, hostID string) *rollbackBeatFixture {
 	t.Helper()
-	// The shared fixture's two-second orphan deadline lets two unrelated
-	// shim lifecycle events land inside this test under load. The failed
-	// launch's shim is never adopted, so it expires on that deadline; the
-	// expiry is a quarantine change, and the daemon's republish of it is a
-	// legal commit that mints a revision of its own once batches are
-	// accepted again, in the middle of the recovered launch's assertions.
-	// And a slow adoption handshake can let the recovered launch's own
-	// shim expire before adoption. A runway far longer than the test keeps
-	// both out of it. The rollback assertions are unaffected: nothing here
-	// changes the publication, batch, or heartbeat paths.
-	f := newShimSpawnFixture(t, func(cfg *SessionShimConfig) {
-		cfg.Orphan.Deadline = 30 * time.Second
-	})
+	f := newShimSpawnFixture(t)
 	d := f.daemon
 	d.setState(StateRunning)
 	d.shims.adoptionComplete = true
@@ -83,7 +72,7 @@ func (rb *rollbackBeatFixture) start(t *testing.T) int {
 	t.Helper()
 	rb.service.Start()
 	t.Cleanup(rb.service.Stop)
-	waitFor(t, 5*time.Second, "the periodic lane's first beat", func() bool {
+	waitFor(t, testlimit.Hang, "the periodic lane's first beat", func() bool {
 		return rb.recorder.count() >= 1
 	})
 	return rb.recorder.count()
@@ -139,7 +128,7 @@ func TestFailedDynamicPublicationRollsBackAndKeepsTheHeartbeatAlive(t *testing.T
 	}
 	// The correcting beat is rung immediately on the failure path; within an
 	// interval of the failure only that beat can account for the bump.
-	waitFor(t, 5*time.Second, "the correcting beat after the rollback", func() bool {
+	waitFor(t, testlimit.Hang, "the correcting beat after the rollback", func() bool {
 		return rb.recorder.count() > baseline
 	})
 	if elapsed := time.Since(failedAt); elapsed >= HeartbeatDefaultInterval {
@@ -189,7 +178,7 @@ func TestFailedDynamicPublicationRollsBackAndKeepsTheHeartbeatAlive(t *testing.T
 	if _, err := d.spawner.AcceptWork(f.interactiveSpec("rollback-recovered")); err != nil {
 		t.Fatalf("claim after the rollback was refused: %v", err)
 	}
-	waitFor(t, 5*time.Second, "the recovered launch's own beat to clear its barrier", func() bool {
+	waitFor(t, testlimit.Hang, "the recovered launch's own beat to clear its barrier", func() bool {
 		return !d.sessionShimReadinessWithdrawn.Load() && d.State() == StateRunning
 	})
 	revisions = rb.recorder.adoptionCompleteRevisions()
@@ -366,7 +355,7 @@ func TestFailedPublicationCarryingAQuarantineChangeRollsBackAndKeepsBeating(t *t
 			t.Fatalf("post-rollback quarantine set = %+v, want exactly %v", projection.QuarantinedSessions, wantQuarantined)
 		}
 	}
-	waitFor(t, 5*time.Second, "the correcting beat after the quarantine-flavor rollback", func() bool {
+	waitFor(t, testlimit.Hang, "the correcting beat after the quarantine-flavor rollback", func() bool {
 		return rb.recorder.count() > baseline
 	})
 	revisions := rb.recorder.adoptionCompleteRevisions()

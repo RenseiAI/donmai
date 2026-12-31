@@ -12,10 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/codeintelcontract"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/internal/toolpolicy"
 )
 
@@ -387,12 +387,12 @@ func TestCodexReadOnlyResearchSession_WireStartAndResumeStayReadOnly(t *testing.
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	_ = drainEvents(t, h.Events(), 5*time.Second)
+	_ = drainEvents(t, h.Events(), testlimit.Hang)
 	r, err := p.Resume(t.Context(), "thread-S", spec)
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
-	_ = drainEvents(t, r.Events(), 5*time.Second)
+	_ = drainEvents(t, r.Events(), testlimit.Hang)
 
 	for _, method := range []string{"thread/start", "thread/resume"} {
 		sent := recordedParams(fs, method)
@@ -548,12 +548,12 @@ func TestCodexResearchCardExactLists_WireKeepsAReadOnlyShell(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Spawn: %v", err)
 			}
-			_ = drainEvents(t, h.Events(), 5*time.Second)
+			_ = drainEvents(t, h.Events(), testlimit.Hang)
 			r, err := p.Resume(t.Context(), "thread-S", spec)
 			if err != nil {
 				t.Fatalf("Resume: %v", err)
 			}
-			_ = drainEvents(t, r.Events(), 5*time.Second)
+			_ = drainEvents(t, r.Events(), testlimit.Hang)
 
 			if !profileEnforced {
 				// Fail closed: the shell stays off and nothing selects a profile.

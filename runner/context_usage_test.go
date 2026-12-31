@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/executionevent"
 )
 
@@ -420,7 +421,7 @@ func TestContextWatcher_RunStopsOnCancel(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("run did not return after cancel")
 	}
 }
@@ -459,7 +460,7 @@ func TestContextUsageWatchStopJoinsInFlightEmit(t *testing.T) {
 	stop := r.runContextUsageWatch(context.Background(), w, dir, sink)
 	select {
 	case <-sink.entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		close(sink.release)
 		stop()
 		t.Fatal("watcher never emitted the 60% crossing")
@@ -479,7 +480,7 @@ func TestContextUsageWatchStopJoinsInFlightEmit(t *testing.T) {
 	close(sink.release)
 	select {
 	case <-stopped:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("stop did not return after the in-flight emit finished")
 	}
 }

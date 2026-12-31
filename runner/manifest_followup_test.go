@@ -7,12 +7,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/result"
@@ -65,7 +67,8 @@ type verdictScriptTurn struct {
 	// agent that pushes to its pull request does.
 	push []string
 	// hang leaves the turn open after its events: no terminal event, and
-	// the stream stays open, as a wedged harness does.
+	// the stream stays open, as a wedged harness does. The idle window then
+	// passes once the runner has read every event.
 	hang bool
 	// before, when set, runs before the turn plays (inside the Inject that
 	// starts it), so a test can hold the turn until a condition holds.
@@ -96,6 +99,9 @@ type verdictScriptProvider struct {
 	// lastHandle is the most recent spawned handle, so tests can assert on
 	// what the runner handed the harness (e.g. Spec.Env).
 	lastHandle agent.Handle
+	// idleClock and idleTimeout let the idle window pass in a turn that hangs.
+	idleClock   *idleManualClock
+	idleTimeout time.Duration
 }
 
 // lastSpecEnv returns the harness Spec.Env of the most recent spawn, or nil
@@ -124,7 +130,7 @@ func (p *verdictScriptProvider) Spawn(_ context.Context, spec agent.Spec) (agent
 	for _, turn := range p.turns {
 		capacity = max(capacity, len(turn.events)+2*turn.toolCalls+4)
 	}
-	h := &verdictScriptHandle{t: p.t, cwd: spec.Cwd, turns: p.turns, events: make(chan agent.Event, capacity), prompts: &p.prompts, specEnv: spec.Env}
+	h := &verdictScriptHandle{t: p.t, cwd: spec.Cwd, turns: p.turns, events: make(chan agent.Event, capacity), prompts: &p.prompts, specEnv: spec.Env, idleClock: p.idleClock, idleTimeout: p.idleTimeout}
 	p.lastHandle = h
 	h.events <- agent.InitEvent{SessionID: "scripted-session"}
 	h.play()
@@ -147,7 +153,9 @@ type verdictScriptHandle struct {
 	prompts *[]string
 	// specEnv captures the harness Spec.Env the runner spawned with, so
 	// tests can assert on the environment the seat actually carried.
-	specEnv map[string]string
+	specEnv     map[string]string
+	idleClock   *idleManualClock
+	idleTimeout time.Duration
 }
 
 func (h *verdictScriptHandle) SessionID() string          { return "scripted-session" }
@@ -240,6 +248,9 @@ func (h *verdictScriptHandle) playLocked() {
 		return
 	}
 	if turn.hang {
+		if h.idleClock != nil {
+			go h.idleClock.silence(h.idleTimeout, func() bool { return len(h.events) == 0 })
+		}
 		return
 	}
 	h.events <- agent.ResultEvent{Success: true, Message: turn.text, Cost: turn.cost}
@@ -333,6 +344,8 @@ type scriptedSession struct {
 	// instants across the two reads observes the phase duration on
 	// the terminal result.
 	now func() time.Time
+	// idleClock, when set, times the idle watchdog and the stall detector.
+	idleClock interviewClock
 	// repository, when set, is a GitHub repository address (any remote
 	// form) the session provisions, served from a local bare repository;
 	// otherwise the session repository is a plain local path.
@@ -479,6 +492,10 @@ func runScriptedSession(t *testing.T, cfg scriptedSession) (*Result, *verdictScr
 				SupportsReadOnlySelectedCWD:      true,
 			}
 		}
+		if cfg.idleClock == nil && slices.ContainsFunc(cfg.turns, func(turn verdictScriptTurn) bool { return turn.hang }) {
+			provider.idleClock, provider.idleTimeout = newIdleManualClock(), cfg.idleTimeout
+			cfg.idleClock = provider.idleClock
+		}
 		played = provider
 	}
 	r := newFollowUpRunner(t, platform.URL, platform.Client(), played, func(o *Options) {
@@ -510,6 +527,9 @@ func runScriptedSession(t *testing.T, cfg scriptedSession) (*Result, *verdictScr
 	}
 	if cfg.now != nil {
 		r.now = cfg.now
+	}
+	if cfg.idleClock != nil {
+		r.idleClock = cfg.idleClock
 	}
 	if cfg.teardown {
 		r.preserveAlways = false
@@ -596,7 +616,7 @@ func runScriptedSession(t *testing.T, cfg scriptedSession) (*Result, *verdictScr
 		cfg.work(&qw)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if cfg.caller != nil {
 		ctx = cfg.caller

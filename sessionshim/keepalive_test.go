@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/fakeclock"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -16,7 +18,7 @@ import (
 // startKeepaliveShim starts one real shim whose orphan deadline is short enough
 // that a test can watch it fire, and adopts it once so the shim has a
 // controller to lose.
-func startKeepaliveShim(t *testing.T, deadline time.Duration) (*Registry, *Shim, Identity, *Controller) {
+func startKeepaliveShim(t *testing.T, clock *fakeclock.Clock, deadline time.Duration) (*Registry, *Shim, Identity, *Controller) {
 	t.Helper()
 	// A Unix socket path has a short platform limit and t.TempDir bakes the
 	// test name into it, so keep the registry root short.
@@ -37,12 +39,14 @@ func startKeepaliveShim(t *testing.T, deadline time.Duration) (*Registry, *Shim,
 		Orphan: OrphanPolicy{
 			Deadline: deadline, TerminationGrace: 200 * time.Millisecond, PropagationMargin: 0,
 		},
+		Now:       clock.Now,
+		AfterFunc: func(d time.Duration, f func()) OrphanTimer { return clock.AfterFunc(d, f) },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 	})
@@ -102,19 +106,15 @@ func TestOrphanKeepaliveRearmsTheDeadlineAndOutlivesIt(t *testing.T) {
 		t.Skip("session shim adoption is unsupported on this platform")
 	}
 	t.Parallel()
-	// Ten keepalives of margin per deadline, and a deadline long enough in
-	// absolute terms that an ordinary scheduling stall fits inside it: this
-	// drives a real harness process and CI runs it beside a dozen others under
-	// -race.
 	const (
 		deadline = 5 * time.Second
-		cadence  = deadline / 10
+		cadence  = deadline - time.Second
 	)
-	reg, shim, id, ctrl := startKeepaliveShim(t, deadline)
+	clock := fakeclock.New(time.Now())
+	reg, shim, id, ctrl := startKeepaliveShim(t, clock, deadline)
 
 	// Losing the controller arms the deadline: this is the state a keepalive
 	// is defined against, and it is the only state it may act in.
-	lastSent := time.Now()
 	_ = ctrl.Close()
 	waitForPhase(t, shim, shimwire.PhaseOrphaned, healthyTimeout)
 
@@ -122,44 +122,27 @@ func TestOrphanKeepaliveRearmsTheDeadlineAndOutlivesIt(t *testing.T) {
 	first := record.OrphanDeadlineUnixNano
 
 	var lastArmed time.Time
-	// If this test itself stood still for longer than the shim's own deadline could
-	// absorb, between two keepalives or during one, the shim reaping is correct
-	// behaviour and the pin can no longer distinguish it from the defect. Say so
-	// rather than failing: the property is real, the machine simply stopped running
-	// the test. The mutant this pin exists for dies on the FIRST keepalive, long
-	// before any stall could be reached.
-	skipIfStalled := func() {
-		t.Helper()
-		if gap := time.Since(lastSent); gap > cadence+deadline/2 {
-			t.Skipf("the test stood still for %s, past what a %s deadline absorbs; "+
-				"this pin cannot tell a stall from a missing re-arm", gap, deadline)
-		}
-	}
-	stopAt := time.Now().Add(2 * deadline)
-	for time.Now().Before(stopAt) {
-		skipIfStalled()
-		lastSent = time.Now()
+	for extended := time.Duration(0); extended < 4*deadline; extended += cadence {
+		clock.Advance(cadence)
 		armed, err := KeepAlive(context.Background(), record, KeepAliveOptions{
-			ExpectedShimID: record.ShimID, ExpectedProcessEpoch: record.ProcessEpoch,
+			Timeout: healthyTimeout, ExpectedShimID: record.ShimID, ExpectedProcessEpoch: record.ProcessEpoch,
 		})
 		if err != nil {
-			skipIfStalled()
-			t.Fatalf("KeepAlive after %s of extension: %v", time.Until(stopAt), err)
+			t.Fatalf("KeepAlive after %s of extension: %v", extended, err)
 		}
 		if !armed.After(lastArmed) {
 			t.Fatalf("keepalive re-armed to %s, not after the previous %s", armed, lastArmed)
 		}
 		lastArmed = armed
-		time.Sleep(cadence)
 	}
 
-	// Two deadlines later the harness is still running and the shim is still
+	// Four deadlines later the harness is still running and the shim is still
 	// orphaned rather than exited.
 	shim.mu.Lock()
 	phase := shim.phase
 	shim.mu.Unlock()
 	if phase != shimwire.PhaseOrphaned {
-		t.Fatalf("phase after %s of keepalives = %q, want the shim still orphaned and alive", 2*deadline, phase)
+		t.Fatalf("phase after %s of keepalives = %q, want the shim still orphaned and alive", 4*deadline, phase)
 	}
 	republished, err := reg.Get(id)
 	if err != nil {
@@ -172,8 +155,9 @@ func TestOrphanKeepaliveRearmsTheDeadlineAndOutlivesIt(t *testing.T) {
 
 	// And the fallback: stop extending and the ordinary deadline governs
 	// again, unextended. Nothing had to put the shim back on its own clock.
-	waitForPhase(t, shim, shimwire.PhaseExited, 4*deadline)
-	waitForTombstone(t, reg, id, record, 15*time.Second)
+	clock.Advance(deadline)
+	waitForPhase(t, shim, shimwire.PhaseExited, testlimit.Hang)
+	waitForTombstone(t, reg, id, record, testlimit.Hang)
 }
 
 // waitForTombstone polls for the shim's own terminal proof. The deadline sets
@@ -201,25 +185,24 @@ func TestOrphanKeepaliveIsRefusedOutsideAnArmedDeadline(t *testing.T) {
 	if !peerCredSupported() {
 		t.Skip("session shim adoption is unsupported on this platform")
 	}
-	// Not parallel, and a deadline measured in seconds: the assertions are about
-	// REFUSAL, not about timing, but the second half has to wait for a real
-	// harness to be reaped, and a sub-second deadline makes that wait a race
-	// with the scheduler rather than with the shim.
 	const deadline = 2 * time.Second
-	reg, shim, id, ctrl := startKeepaliveShim(t, deadline)
+	clock := fakeclock.New(time.Now())
+	reg, shim, id, ctrl := startKeepaliveShim(t, clock, deadline)
 	t.Cleanup(func() { _ = ctrl.Close() })
 
 	record, err := reg.Get(id)
 	if err != nil {
 		t.Fatalf("registry.Get: %v", err)
 	}
-	if _, err := KeepAlive(context.Background(), record, KeepAliveOptions{}); !errors.Is(err, ErrKeepAliveRefused) {
+	if _, err := KeepAlive(context.Background(), record, KeepAliveOptions{Timeout: healthyTimeout}); !errors.Is(err, ErrKeepAliveRefused) {
 		t.Fatalf("KeepAlive with a controller attached = %v, want ErrKeepAliveRefused", err)
 	}
 
 	_ = ctrl.Close()
-	waitForPhase(t, shim, shimwire.PhaseExited, 60*time.Second)
-	if _, err := KeepAlive(context.Background(), record, KeepAliveOptions{}); err == nil {
+	waitForPhase(t, shim, shimwire.PhaseOrphaned, testlimit.Hang)
+	clock.Advance(deadline)
+	waitForPhase(t, shim, shimwire.PhaseExited, testlimit.Hang)
+	if _, err := KeepAlive(context.Background(), record, KeepAliveOptions{Timeout: healthyTimeout}); err == nil {
 		t.Fatal("KeepAlive after the deadline fired reported success; a fired deadline may never be taken back")
 	}
 }
@@ -248,7 +231,7 @@ func TestOrphanKeepaliveRefusesAnotherIncarnation(t *testing.T) {
 		t.Skip("session shim adoption is unsupported on this platform")
 	}
 	t.Parallel()
-	reg, shim, id, ctrl := startKeepaliveShim(t, time.Hour)
+	reg, shim, id, ctrl := startKeepaliveShim(t, fakeclock.New(time.Now()), time.Hour)
 	_ = ctrl.Close()
 	waitForPhase(t, shim, shimwire.PhaseOrphaned, time.Minute)
 
@@ -283,13 +266,13 @@ func TestOrphanKeepaliveOnAVanishedShimIsUnobservable(t *testing.T) {
 		t.Skip("session shim adoption is unsupported on this platform")
 	}
 	t.Parallel()
-	reg, shim, id, ctrl := startKeepaliveShim(t, time.Hour)
+	reg, shim, id, ctrl := startKeepaliveShim(t, fakeclock.New(time.Now()), time.Hour)
 	record, err := reg.Get(id)
 	if err != nil {
 		t.Fatalf("registry.Get: %v", err)
 	}
 	_ = ctrl.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := shim.Terminate(ctx); err != nil {
 		t.Fatalf("Terminate: %v", err)
@@ -297,7 +280,7 @@ func TestOrphanKeepaliveOnAVanishedShimIsUnobservable(t *testing.T) {
 	if err := shim.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if _, err := KeepAlive(context.Background(), record, KeepAliveOptions{}); !errors.Is(err, ErrKeepAliveUnobservable) {
+	if _, err := KeepAlive(context.Background(), record, KeepAliveOptions{Timeout: healthyTimeout}); !errors.Is(err, ErrKeepAliveUnobservable) {
 		t.Fatalf("KeepAlive on a shim that is gone = %v, want ErrKeepAliveUnobservable", err)
 	}
 }
@@ -384,7 +367,7 @@ func TestKeepAliveOnAShimThatPredatesTheContract(t *testing.T) {
 		served <- sendError(w, shimwire.CodeMalformed, "expected Welcome")
 	}()
 
-	_, err = KeepAlive(context.Background(), record, KeepAliveOptions{})
+	_, err = KeepAlive(context.Background(), record, KeepAliveOptions{Timeout: healthyTimeout})
 	if !errors.Is(err, ErrKeepAliveRefused) {
 		t.Fatalf("KeepAlive against a pre-contract shim = %v, want ErrKeepAliveRefused", err)
 	}
@@ -430,10 +413,10 @@ func TestOrphanKeepaliveRefusesADeadlineThatHasAlreadyFired(t *testing.T) {
 		t.Skip("session shim adoption is unsupported on this platform")
 	}
 	t.Parallel()
-	reg, shim, id, ctrl := startKeepaliveShim(t, time.Hour)
+	reg, shim, id, ctrl := startKeepaliveShim(t, fakeclock.New(time.Now()), time.Hour)
 	_ = ctrl.Close()
-	waitForPhase(t, shim, shimwire.PhaseOrphaned, 2*time.Second)
-	waitForPublishedOrphanDeadline(t, reg, id, 2*time.Second)
+	waitForPhase(t, shim, shimwire.PhaseOrphaned, testlimit.Hang)
+	waitForPublishedOrphanDeadline(t, reg, id, testlimit.Hang)
 
 	// A keepalive is honoured while the deadline is live.
 	if _, ok := shim.refreshOrphanDeadline(); !ok {
@@ -451,7 +434,7 @@ func TestOrphanKeepaliveRefusesADeadlineThatHasAlreadyFired(t *testing.T) {
 	shim.mu.Unlock()
 	select {
 	case <-fired:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("the substituted timer never fired")
 	}
 
@@ -474,12 +457,12 @@ func TestObserveLeavesTheShimAsItWas(t *testing.T) {
 		t.Skip("session shim adoption is unsupported on this platform")
 	}
 	t.Parallel()
-	reg, shim, id, ctrl := startKeepaliveShim(t, time.Minute)
+	reg, shim, id, ctrl := startKeepaliveShim(t, fakeclock.New(time.Now()), time.Minute)
 	record, err := reg.Get(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	attached, err := Observe(context.Background(), record, KeepAliveOptions{})
+	attached, err := Observe(context.Background(), record, KeepAliveOptions{Timeout: healthyTimeout})
 	if err != nil || attached.Phase != shimwire.PhaseRunning || attached.Generation != ctrl.Generation() {
 		t.Fatalf("Observe of an adopted shim = %+v, %v", attached, err)
 	}
@@ -487,10 +470,10 @@ func TestObserveLeavesTheShimAsItWas(t *testing.T) {
 		t.Fatal("looking at the shim ended its controller's connection")
 	}
 	_ = ctrl.Close()
-	waitForPhase(t, shim, shimwire.PhaseOrphaned, 10*time.Second)
-	before := waitForPublishedOrphanDeadline(t, reg, id, 10*time.Second)
+	waitForPhase(t, shim, shimwire.PhaseOrphaned, testlimit.Hang)
+	before := waitForPublishedOrphanDeadline(t, reg, id, testlimit.Hang)
 	time.Sleep(20 * time.Millisecond)
-	orphaned, err := Observe(context.Background(), before, KeepAliveOptions{ExpectedShimID: before.ShimID})
+	orphaned, err := Observe(context.Background(), before, KeepAliveOptions{Timeout: healthyTimeout, ExpectedShimID: before.ShimID})
 	if err != nil || orphaned.Phase != shimwire.PhaseOrphaned || orphaned.Generation != ctrl.Generation() {
 		t.Fatalf("Observe of an orphaned shim = %+v, %v", orphaned, err)
 	}

@@ -679,6 +679,10 @@ type Runner struct {
 	protectedRuntimeMCPV2Selector     ProtectedRuntimeMCPV2Selector
 	selectionPolicy                   protectedRuntimeMCPSelectionPolicy
 
+	// heartbeatNow is the clock that contactTimeout is measured with. Nil, as
+	// always outside tests, is the real one.
+	heartbeatNow func() time.Time
+
 	// rescueDir is Options.RescueDir (see rescueRoot for the default).
 	rescueDir string
 	// depsExecer is Options.DepsExecer.

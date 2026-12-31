@@ -12,6 +12,7 @@ import (
 	"github.com/RenseiAI/donmai/daemon/seatbudget"
 	"github.com/RenseiAI/donmai/internal/localqueue"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -780,7 +781,7 @@ func installFakeSystemdRun(t *testing.T, dir string) string {
 // waitForFile polls for a file another process writes after Start returns.
 func waitForFile(t *testing.T, path, what string) []byte {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		raw, err := os.ReadFile(path)
 		if err == nil {
@@ -798,7 +799,7 @@ func waitForFile(t *testing.T, path, what string) []byte {
 func waitForShimMarker(t *testing.T, registryDir string, identity sessionshim.Identity, marker string) {
 	t.Helper()
 	logPath := shimChildLogPath(registryDir, identity)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		content, readErr := os.ReadFile(logPath)
 		if readErr == nil && strings.Contains(string(content), marker) {

@@ -38,6 +38,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/sessionshim"
@@ -85,41 +86,43 @@ func validShimDiscoveryRecord(dir string, id sessionshim.Identity, processEpoch 
 // deadline, but that identity-matches the exact launch awaitShimRecord was
 // called for, is adopted rather than treated as a launch that never happened.
 func TestAwaitShimRecordAdoptsALateArrivingMatchingRecord(t *testing.T) {
-	// The poll ends at the first match, so these ten seconds are only spent when
-	// the late record is never adopted.
-	withShortShimDiscoveryGrace(t, 10, 20*time.Millisecond)
-	dir := t.TempDir()
-	registry, err := sessionshim.NewRegistry(dir)
-	if err != nil {
-		t.Fatalf("NewRegistry: %v", err)
-	}
-	id := sessionshim.Identity{OrgID: "org-late", SessionID: "session-late"}
-	launch := sessionshim.Launch{Identity: id, RegistryDir: dir, ProcessEpoch: 1}
-	started := sessionshim.ProcessIdentity{PID: 4242, StartedAt: 111}
-	rec := validShimDiscoveryRecord(dir, id, launch.ProcessEpoch, started, "shim-late")
+	synctest.Test(t, func(t *testing.T) {
+		// The poll ends at the first match, so these ten seconds are only spent when
+		// the late record is never adopted.
+		withShortShimDiscoveryGrace(t, 10, 20*time.Millisecond)
+		dir := t.TempDir()
+		registry, err := sessionshim.NewRegistry(dir)
+		if err != nil {
+			t.Fatalf("NewRegistry: %v", err)
+		}
+		id := sessionshim.Identity{OrgID: "org-late", SessionID: "session-late"}
+		launch := sessionshim.Launch{Identity: id, RegistryDir: dir, ProcessEpoch: 1}
+		started := sessionshim.ProcessIdentity{PID: 4242, StartedAt: 111}
+		rec := validShimDiscoveryRecord(dir, id, launch.ProcessEpoch, started, "shim-late")
 
-	// Publish the record only after awaitShimRecord's own ctx has already
-	// expired — the exact condition measured live: the daemon's launch clock
-	// ran out moments before the shim actually published.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-	errCh := make(chan error, 1)
-	go func() {
-		<-ctx.Done()
-		time.Sleep(40 * time.Millisecond)
-		errCh <- registry.Put(rec)
-	}()
+		// Publish the record only after awaitShimRecord's own ctx has already
+		// expired — the exact condition measured live: the daemon's launch clock
+		// ran out moments before the shim actually published.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() {
+			<-ctx.Done()
+			time.Sleep(40 * time.Millisecond)
+			errCh <- registry.Put(rec)
+		}()
 
-	got, err := awaitShimRecord(ctx, shimDiscoveryWait{registry: registry, id: id, launch: launch, started: started})
-	if putErr := <-errCh; putErr != nil {
-		t.Fatalf("Put late record: %v", putErr)
-	}
-	if err != nil {
-		t.Fatalf("awaitShimRecord did not adopt the late-arriving matching record: %v", err)
-	}
-	if got.ShimID != rec.ShimID || got.PID != started.PID || got.ProcessEpoch != launch.ProcessEpoch {
-		t.Fatalf("awaitShimRecord returned %+v, want the late record %+v", got, rec)
-	}
+		got, err := awaitShimRecord(ctx, shimDiscoveryWait{registry: registry, id: id, launch: launch, started: started})
+		if putErr := <-errCh; putErr != nil {
+			t.Fatalf("Put late record: %v", putErr)
+		}
+		if err != nil {
+			t.Fatalf("awaitShimRecord did not adopt the late-arriving matching record: %v", err)
+		}
+		if got.ShimID != rec.ShimID || got.PID != started.PID || got.ProcessEpoch != launch.ProcessEpoch {
+			t.Fatalf("awaitShimRecord returned %+v, want the late record %+v", got, rec)
+		}
+	})
 }
 
 // TestAwaitShimRecordStillFailsWhenNoRecordEverAppears is the negative that

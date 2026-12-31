@@ -13,13 +13,14 @@ import (
 
 	"github.com/RenseiAI/donmai/attachwire"
 	attachwirev2 "github.com/RenseiAI/donmai/attachwire/v2"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/coder/websocket"
 )
 
 func batchTestCandidate(t *testing.T, serve func(context.Context, *websocket.Conn) error) (*V2HostCandidate, <-chan error) {
 	t.Helper()
 	result := make(chan error, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	t.Cleanup(cancel)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{attachwirev2.SubprotocolVersion}})
@@ -105,9 +106,17 @@ func TestV2OutputBatchWritesBeforeAckAndRetriesExactSuffix(t *testing.T) {
 		ack, _ = attachwirev2.BuildControlFrame(attachwirev2.HostAck{PTYEpoch: 3, CarrierEpoch: 9, AckSeq: 8})
 		return conn.Write(ctx, websocket.MessageBinary, ack.Encode())
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	ctx, expire := testlimit.Deadline(context.Background())
+	go func() {
+		for confirmed := uint64(0); confirmed != 6 && ctx.Err() == nil; time.Sleep(time.Millisecond) {
+			candidate.mu.Lock()
+			confirmed = candidate.ackSeq
+			candidate.mu.Unlock()
+		}
+		expire()
+	}()
 	ack, err := candidate.SendRawFramesDurable(ctx, raws)
-	cancel()
+	expire()
 	if !errors.Is(err, context.DeadlineExceeded) || ack != 6 {
 		t.Fatalf("partial batch = %d, %v; want confirmed6 + timeout", ack, err)
 	}
@@ -121,7 +130,7 @@ func TestV2OutputBatchWritesBeforeAckAndRetriesExactSuffix(t *testing.T) {
 	if _, err := candidate.SendRawFramesDurable(context.Background(), [][]byte{batchOutput(7, []byte("changed")), raws[2]}); err == nil {
 		t.Fatal("changed suffix accepted")
 	}
-	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if ack, err := candidate.SendRawFramesDurable(ctx, raws[1:]); err != nil || ack != 8 {
 		t.Fatalf("exact suffix = %d, %v", ack, err)
@@ -162,7 +171,7 @@ func TestV2OutputBatchDropReturnsOnlyConfirmedPrefix(t *testing.T) {
 		}
 		return conn.Close(websocket.StatusGoingAway, "test drop")
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	ack, err := candidate.SendRawFramesDurable(ctx, [][]byte{batchOutput(6, nil), batchOutput(7, nil), batchOutput(8, nil)})
 	if err == nil || ack != 6 {

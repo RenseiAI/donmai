@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -108,7 +109,7 @@ func closeSocketPath(t *testing.T, f *readoptFixture) {
 
 func endSession(t *testing.T, f *readoptFixture) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := f.shim.Terminate(ctx); err != nil {
 		t.Fatal(err)
@@ -262,7 +263,8 @@ func TestShimDropRecoversUnlessTheEndIsProven(t *testing.T) {
 // process and pins that the session still answers once the time in which the shim
 // would have ended it is over.
 func TestSessionOutlivesADroppedConnection(t *testing.T) {
-	f := newShimSpawnFixture(t, shortOrphanDeadline)
+	f := newShimSpawnFixture(t)
+	f.stopShimTime()
 	f.daemon.spawner.opts.ShimOwns = f.daemon.shimOwnsSession
 	spec := f.interactiveSpec("sess-dropped-connection")
 	if _, err := f.daemon.spawner.AcceptWork(spec); err != nil {
@@ -276,7 +278,11 @@ func TestSessionOutlivesADroppedConnection(t *testing.T) {
 	}
 	_ = entry.controller.Close()
 
-	time.Sleep(liveLossOrphanDeadline + 2*time.Second)
+	waitFor(t, readoptionGuard, "the session on a new connection", func() bool {
+		now, err := f.daemon.adoptedShimEntry(id.OrgID, id.SessionID)
+		return err == nil && now.controller != entry.controller
+	})
+	f.passShimTime(t, 2*f.daemon.opts.SessionShim.Orphan.Deadline)
 	f.exchange(t, id, "after")
 	if now, err := f.daemon.adoptedShimEntry(id.OrgID, id.SessionID); err != nil || now.shimID != entry.shimID || now.controller == entry.controller {
 		t.Errorf("adopted entry = %+v, %v, want the same shim on a new connection", now, err)

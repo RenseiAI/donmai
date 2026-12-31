@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 )
 
@@ -46,7 +47,7 @@ func TestSpawnE2E_RuntimeBlocklistSurvivesPTYSpawn(t *testing.T) {
 
 	select {
 	case <-sess.Done():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("PTY child did not exit")
 	}
 
@@ -88,7 +89,7 @@ func TestSpawnE2E_ExplicitProviderCredentialOverridesFilteredParent(t *testing.T
 
 	select {
 	case <-sess.Done():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("PTY child did not exit")
 	}
 
@@ -130,7 +131,7 @@ func TestSpawnE2E_ChildCannotObserveRunnerOnlyAttachControls(t *testing.T) {
 
 	select {
 	case <-sess.Done():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("PTY child did not exit")
 	}
 
@@ -168,7 +169,7 @@ func TestSpawnE2E_SessionReadTokenSurvivesNoPTYChild(t *testing.T) {
 
 	select {
 	case <-sess.Done():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("PTY child did not exit")
 	}
 
@@ -257,7 +258,7 @@ func TestSpawnE2E_ChildDecodesUTF8WithoutALocaleFromTheDaemon(t *testing.T) {
 
 			select {
 			case <-sess.Done():
-			case <-time.After(5 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("PTY child did not exit")
 			}
 

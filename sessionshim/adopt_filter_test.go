@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 )
 
@@ -54,7 +55,7 @@ func TestAdoptFilterDialsOnlyTheIdentitiesItAccepts(t *testing.T) {
 	startInProcessShim(t, reg, dir, wanted, 1)
 	startInProcessShim(t, reg, dir, other, 1)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	filtered, err := Adopt(ctx, AdoptOptions{

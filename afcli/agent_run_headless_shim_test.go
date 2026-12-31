@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/RenseiAI/donmai/daemon"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	providerstub "github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/runner"
@@ -161,7 +162,7 @@ func TestRunAgentRunHeadlessShimContractMatrix(t *testing.T) {
 		launch := sessionshim.Launch{
 			Identity:     sessionshim.Identity{OrgID: "org-test", SessionID: detail.SessionID},
 			RegistryDir:  regDir,
-			Orphan:       sessionshim.OrphanPolicy{Deadline: 10 * time.Second, TerminationGrace: time.Second},
+			Orphan:       sessionshim.OrphanPolicy{Deadline: 10 * testlimit.Hang, TerminationGrace: time.Second},
 			ProcessEpoch: 3,
 		}
 		var captured sessionshim.HeadlessOptions
@@ -244,7 +245,7 @@ func TestRunAgentRunHeadlessShimContractMatrix(t *testing.T) {
 			return sessionshim.Launch{
 				Identity:     sessionshim.Identity{OrgID: "org-test", SessionID: detail.SessionID},
 				RegistryDir:  regDir,
-				Orphan:       sessionshim.OrphanPolicy{Deadline: 10 * time.Second, TerminationGrace: time.Second},
+				Orphan:       sessionshim.OrphanPolicy{Deadline: 10 * testlimit.Hang, TerminationGrace: time.Second},
 				ProcessEpoch: 1,
 			}, nil
 		}
@@ -282,7 +283,7 @@ func TestRunAgentRunHeadlessShimContractMatrix(t *testing.T) {
 			return sessionshim.Launch{
 				Identity:     sessionshim.Identity{OrgID: "org-test", SessionID: detail.SessionID},
 				RegistryDir:  regDir,
-				Orphan:       sessionshim.OrphanPolicy{Deadline: 10 * time.Second, TerminationGrace: time.Second},
+				Orphan:       sessionshim.OrphanPolicy{Deadline: 10 * testlimit.Hang, TerminationGrace: time.Second},
 				ProcessEpoch: 1,
 			}, nil
 		}

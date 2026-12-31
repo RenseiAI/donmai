@@ -9,10 +9,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // launchSeedPrefixFor renders the argv prefix every interactive launch now
@@ -437,12 +437,12 @@ func TestHeadlessSpawnRecordsWorkspaceUntrusted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	_ = drainEvents(t, h.Events(), 5*time.Second)
+	_ = drainEvents(t, h.Events(), testlimit.Hang)
 	r, err := p.Resume(t.Context(), "thread-S", agent.Spec{Prompt: "again", Cwd: cwd})
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
-	_ = drainEvents(t, r.Events(), 5*time.Second)
+	_ = drainEvents(t, r.Events(), testlimit.Hang)
 
 	want := map[string]string{cwd: codexTrustLevelUntrusted}
 	if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
@@ -472,7 +472,7 @@ func TestHeadlessSpawnKeepsOperatorProjectTrust(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Spawn: %v", err)
 		}
-		_ = drainEvents(t, h.Events(), 5*time.Second)
+		_ = drainEvents(t, h.Events(), testlimit.Hang)
 		if got := headlessProjectTrust(t, p.config.configPath); len(got) != 0 {
 			t.Fatalf("args %q: projects = %v, want none of the runner's", args, got)
 		}

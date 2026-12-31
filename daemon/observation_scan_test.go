@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/observation"
 )
 
@@ -154,7 +155,7 @@ func countingFeed(calls *atomic.Int32) quotaProbeFunc {
 func drainUntil(t *testing.T, d *Daemon, want int) []string {
 	t.Helper()
 	var acks []string
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) && len(acks) < want {
 		applied, failures, _ := d.drainDeferredScanAcks()
 		if len(failures) > 0 {
@@ -219,7 +220,7 @@ func TestObservationsScanMutation_RedeliveryStartsNoSecondScan(t *testing.T) {
 func TestObservationsScanMutation_AcknowledgesWithItsOwnEmptyReport(t *testing.T) {
 	d := scanDaemon(map[string]quotaProbeFunc{})
 	d.applyPendingMutations(context.Background(), []PendingMutation{{ID: "cold", Op: observationsScanOp}})
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		applied, _, report := d.drainDeferredScanAcks()
 		if len(applied) == 0 {
@@ -421,7 +422,7 @@ func TestObservationsScanMutation_StopCancelsQueuedScan(t *testing.T) {
 	if err := d.Stop(context.Background()); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		_, failures, _ := d.drainDeferredScanAcks()
 		if len(failures) == 1 && failures[0].ID == "m1" {
@@ -479,7 +480,7 @@ func TestObservationsScanMutation_RedeliveryReplaysOutcomeAfterHandoff(t *testin
 	if applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{{ID: "m1", Op: observationsScanOp}}); len(applied) != 0 || len(failures) != 0 {
 		t.Fatalf("applied = %v failures = %v, want the request queued", applied, failures)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		d.observationScan.mu.Lock()
 		_, ok := d.observationScan.done[observationScanKey{id: "m1"}]
@@ -601,7 +602,7 @@ func TestObservationsScanMutation_StopCancelsLongSlotWait(t *testing.T) {
 	// in-flight probe: the slot wait must observe the stop instead of
 	// sleeping out the window.
 	d.observationScan.mu.Lock()
-	d.observationScan.minInterval = time.Minute
+	d.observationScan.minInterval = 5 * testlimit.Hang // below the longest slot wait
 	d.observationScan.lastAt = time.Now()
 	d.observationScan.mu.Unlock()
 	if applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{{ID: "m1", Op: observationsScanOp}}); len(applied) != 0 || len(failures) != 0 {
@@ -614,10 +615,10 @@ func TestObservationsScanMutation_StopCancelsLongSlotWait(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Stop: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Stop did not return within 5s while a scan waited out the rate window")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("Stop did not return while a scan waited out the rate window")
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		_, failures, _ := d.drainDeferredScanAcks()
 		if len(failures) == 1 && failures[0].ID == "m1" {
@@ -685,7 +686,7 @@ func TestHeartbeat_HoldsNextScanBatchUntilPriorBeatAccepted(t *testing.T) {
 				t.Fatal(err)
 			}
 			return b
-		case <-time.After(3 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("no heartbeat arrived")
 			return beat{}
 		}
@@ -799,7 +800,7 @@ func TestObservationsScanMutation_FailedStopLeavesScansEnabled(t *testing.T) {
 	if err := d.Stop(context.Background()); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		_, failures, _ := d.drainDeferredScanAcks()
 		if len(failures) == 1 && failures[0].ID == "m1" {
@@ -822,7 +823,7 @@ func TestObservationsScanMutation_UndrainedBatchAbsorbsRedelivery(t *testing.T) 
 	if applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{{ID: "m1", Op: observationsScanOp}}); len(applied) != 0 || len(failures) != 0 {
 		t.Fatalf("applied = %v failures = %v, want the request queued", applied, failures)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		d.observationScan.mu.Lock()
 		_, ok := d.observationScan.done[observationScanKey{id: "m1"}]
@@ -863,7 +864,7 @@ func TestObservationsScanMutation_DrainRerecordsPrunedOutcome(t *testing.T) {
 	if applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{{ID: "m1", Op: observationsScanOp}}); len(applied) != 0 || len(failures) != 0 {
 		t.Fatalf("applied = %v failures = %v, want the request queued", applied, failures)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		d.observationScan.mu.Lock()
 		_, ok := d.observationScan.done[observationScanKey{id: "m1"}]
@@ -940,7 +941,7 @@ func TestHeartbeat_ScanFailureAckCarriesNoForeignReport(t *testing.T) {
 				t.Fatal(err)
 			}
 			return b
-		case <-time.After(3 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("no heartbeat arrived")
 			return failBeat{}
 		}
@@ -975,7 +976,7 @@ func TestObservationsScanMutation_SatelliteCompletesOnlyOnOwningRegistration(t *
 	if applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{{ID: "pri-scan", Op: observationsScanOp}}); len(applied) != 0 || len(failures) != 0 {
 		t.Fatalf("primary apply = %v %v, want queued with no acknowledgement", applied, failures)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		d.observationScan.mu.Lock()
 		_, satOK := d.observationScan.done[observationScanKey{registration: "satellite", id: "sat-scan"}]
@@ -1016,7 +1017,7 @@ func TestObservationsScanMutation_SatelliteCompletesOnlyOnOwningRegistration(t *
 	if applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{{ID: "dup", Op: observationsScanOp}}); len(applied) != 0 || len(failures) != 0 {
 		t.Fatalf("primary dup apply = %v %v, want queued independently", applied, failures)
 	}
-	deadline = time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(testlimit.Hang)
 	for {
 		d.observationScan.mu.Lock()
 		_, satOK := d.observationScan.done[observationScanKey{registration: "satellite", id: "dup"}]
@@ -1077,7 +1078,7 @@ func TestObservationsScanMutation_HandedOffSuccessAbsorbsToPreserveReportFidelit
 // without draining its acknowledgement batch.
 func waitScanOutcome(t *testing.T, d *Daemon, id string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		d.observationScan.mu.Lock()
 		_, ok := d.observationScan.done[observationScanKey{id: id}]
@@ -1134,7 +1135,7 @@ func TestObservationsScanMutation_StopRefusesOnlyNewIDs(t *testing.T) {
 			gotApplied = append(gotApplied, batch.applied...)
 			gotFailures = append(gotFailures, batch.failures...)
 			// Let the worker finish, then confirm nothing else is owed.
-			deadline := time.Now().Add(3 * time.Second)
+			deadline := time.Now().Add(testlimit.Hang)
 			for {
 				d.observationScan.mu.Lock()
 				working := d.observationScan.working
@@ -1229,7 +1230,7 @@ func TestHeartbeat_StopNeverReportsAScanBothAppliedAndFailed(t *testing.T) {
 			if err := json.Unmarshal(buf, &beat); err != nil {
 				t.Fatal(err)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("beat %d: no heartbeat arrived", i)
 		}
 		inBeat := map[string]bool{}
