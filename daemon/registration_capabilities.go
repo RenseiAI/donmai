@@ -62,7 +62,7 @@ func effectiveRegistrationCapabilities(embedder []string, scan codesurvival.Lane
 		base = baseSubstrateCapabilities
 	}
 	caps := worker.MergeCapabilities(base, laneCapabilities...)
-	if scan.Handler != nil {
+	if scan.Handler != nil && scan.Capability != "" {
 		caps = worker.MergeCapabilities(caps, scan.Capability)
 	} else {
 		// An embedder cannot enable claims without an executor.

@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -137,7 +139,7 @@ func runWorkerStart(flags *workerStartFlags) error {
 
 	c := worker.NewClient(baseURL, token)
 
-	scanLane := codesurvival.NewLane(codesurvival.Options{WorkerVersion: version})
+	scanLane := codesurvival.NewLane(codesurvival.Options{CallerLogsFailures: true, WorkerVersion: version})
 
 	// The kg-extraction lane: the capability tag and the executor come from ONE
 	// value, so this process can never advertise the tag without running the
@@ -148,14 +150,7 @@ func runWorkerStart(flags *workerStartFlags) error {
 		PlatformBaseURL: baseURL,
 	})
 
-	// `donmai worker start` ALWAYS runs the in-process batch executors (the
-	// batch lane below) — code-survival-scan AND kg-extraction — so it must
-	// advertise BOTH capabilities at registration. The coordinator poll route
-	// gates the batchWork[]/kgExtractWork[] CLAIM on the matching capability:
-	// only a worker advertising it is handed (and can decode) a staged item, and
-	// the claim POPS the item off the org queue — so advertising a lane this
-	// process does not run would drop the work outright. Merge with any
-	// operator-supplied --capabilities, deduped.
+	// Advertise only available lanes. A scan claim needs git on this host.
 	registerRequest := workerStartRegisterRequest(flags, hostname, os.Getpid(), version, scanLane.Capability, kgLane.Capability)
 	resp, err := c.Register(ctx, registerRequest)
 	if err != nil {
@@ -256,6 +251,9 @@ func workerStartRegisterRequest(flags *workerStartFlags, hostname string, pid in
 		scanCapability,
 		kgCapability,
 	)
+	if scanCapability == "" {
+		capabilities = slices.DeleteFunc(capabilities, func(tag string) bool { return strings.TrimSpace(tag) == codesurvival.WorkTypeCodeSurvivalScan })
+	}
 	request := worker.RegisterRequest{
 		Hostname:  hostname,
 		PID:       pid,

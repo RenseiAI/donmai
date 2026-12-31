@@ -2,10 +2,13 @@ package codesurvival
 
 import (
 	"context"
+	"errors"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/gitexec"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 )
 
@@ -20,15 +23,33 @@ type gitRunner interface {
 // CombinedOutput, matching runner.runGit's behaviour.
 type execGitRunner struct{}
 
+var errGitInterrupted = errors.New("codesurvival: git_interrupted")
+
 func (execGitRunner) run(ctx context.Context, repoPath string, args ...string) (string, error) {
+	// A URL-specific header outranks the unscoped reset in HardenedEnv.
+	if len(args) >= 2 && args[0] == "clone" {
+		if key, ok := gitexec.ExtraHeaderConfigKey(args[1]); ok {
+			args = append([]string{"-c", key + "="}, args...)
+		}
+	}
 	//nolint:gosec // G204: name is the hard-coded "git" binary; args are
 	// constructed from validated batch-work fields at the call sites below.
 	cmd := exec.CommandContext(ctx, "git", args...)
 	isolateGit(cmd)
 	cmd.WaitDelay = time.Second
 	cmd.Dir = repoPath
-	cmd.Env = runtimeenv.FilterRunnerOnly(cmd.Environ())
+	cmd.Env = gitexec.HardenedEnv(runtimeenv.FilterRunnerOnly(cmd.Environ()), true, gitexec.Auth{})
+	// Git reads inherited -c parameters after the helper and header resets.
+	cmd.Env = slices.DeleteFunc(cmd.Env, func(entry string) bool {
+		return strings.HasPrefix(entry, "GIT_CONFIG_PARAMETERS=")
+	})
+	cmd.Env = append(cmd.Env, "LC_ALL=C")
 	out, err := cmd.CombinedOutput()
+	// Only a normal Git exit can provide evidence about history or files.
+	var exit *exec.ExitError
+	if repoPath != "" && err != nil && (!errors.As(err, &exit) || !exit.Exited()) {
+		return "", errGitInterrupted
+	}
 	return strings.TrimRight(string(out), " \n\t"), err
 }
 
@@ -50,6 +71,7 @@ type scanPrSurvivalResult struct {
 	// diffTreeFailed is true when the initial diff-tree call errored — the
 	// caller maps this to skipped/shallow_history.
 	diffTreeFailed bool
+	interrupted    bool
 }
 
 // scanPrSurvival drives `git diff-tree` + `git blame --line-porcelain` for one
@@ -66,6 +88,10 @@ func scanPrSurvival(ctx context.Context, runner gitRunner, repoPath, mergeSha st
 
 	stdout, err := runner.run(ctx, repoPath,
 		"diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=AM", mergeSha)
+	if errors.Is(err, errGitInterrupted) {
+		res.interrupted = true
+		return res
+	}
 	if err != nil {
 		res.diffTreeFailed = true
 		res.errorMessage = err.Error()
@@ -87,6 +113,10 @@ func scanPrSurvival(ctx context.Context, runner gitRunner, repoPath, mergeSha st
 		// Lines authored at merge: blame the merge SHA itself.
 		blameAtMerge, mErr := runner.run(ctx, repoPath,
 			"blame", "-l", "--line-porcelain", mergeSha, "--", file)
+		if errors.Is(mErr, errGitInterrupted) {
+			res.interrupted = true
+			return res
+		}
 		if mErr != nil {
 			// File may have moved/been deleted, or the merge SHA can't see it.
 			// Skip — don't count toward total since we can't bound it.
@@ -105,6 +135,10 @@ func scanPrSurvival(ctx context.Context, runner gitRunner, repoPath, mergeSha st
 		// the merge SHA. A missing file at HEAD errors → 0 surviving + partial.
 		blameAtHead, hErr := runner.run(ctx, repoPath,
 			"blame", "-l", "--line-porcelain", "HEAD", "--", file)
+		if errors.Is(hErr, errGitInterrupted) {
+			res.interrupted = true
+			return res
+		}
 		if hErr != nil {
 			res.filesMissing = append(res.filesMissing, file)
 			sawAnyFailure = true

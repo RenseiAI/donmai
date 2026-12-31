@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -253,5 +254,23 @@ func TestScanRegistrationRequiresHandler(t *testing.T) {
 	lane.Handler = nil
 	if slices.Contains(effectiveRegistrationCapabilities(embedder, lane), lane.Capability) {
 		t.Error("advertised scans without a handler")
+	}
+}
+
+func TestDaemonScanGitRegistration(t *testing.T) {
+	path := os.Getenv("PATH")
+	scan := codesurvival.WorkTypeCodeSurvivalScan
+	base := []string{"other", scan, " " + scan + " "}
+	for _, available := range []bool{false, true} {
+		if available {
+			t.Setenv("PATH", path)
+		} else {
+			t.Setenv("PATH", t.TempDir())
+		}
+		lane := daemonScanLane("test")
+		tags := effectiveRegistrationCapabilities(base, lane)
+		if (lane.Capability == scan) != available || slices.Contains(tags, scan) != available || slices.Contains(tags, "") || !slices.Contains(tags, "other") || (!available && slices.Contains(tags, " "+scan+" ")) {
+			t.Errorf("git available=%v, tags=%v", available, tags)
+		}
 	}
 }

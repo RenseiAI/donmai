@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -145,9 +146,9 @@ func NewExecutor(opts Options) *Executor {
 	return e
 }
 
-// Handle rejects invalid claims before scanning. By default it logs later
-// failures and returns nil after attempting to post the result. When
-// CallerLogsFailures is set, the caller receives the error for logging.
+// Handle rejects invalid claims and returns attempt errors without posting.
+// By default it logs delivery failures and returns nil after attempting to
+// post. CallerLogsFailures hands incomplete outcomes to the caller for logging.
 func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -182,11 +183,14 @@ func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) error {
 		return fmt.Errorf("codesurvival: org claim rejected: %w", err)
 	}
 
-	res := e.scan(ctx, log, item)
+	res, scanErr := e.scan(ctx, log, item)
 
 	// Cancellation can interrupt any stage, including workarea cleanup.
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if scanErr != nil {
+		return scanErr
 	}
 	if err := e.postResult(ctx, log, item, res); err != nil {
 		if cause := ctx.Err(); cause != nil {
@@ -216,20 +220,17 @@ func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) error {
 	return nil
 }
 
-// scan folds ordinary failures into the result. Handle discards interrupted
-// results after the workarea has been released.
-func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkItem) CodeSurvivalScanResult {
+// Any posted result closes the check. Return attempt failures separately.
+func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkItem) (CodeSurvivalScanResult, error) {
 	base := e.baseResult(ctx, item)
 	if ctx.Err() != nil {
-		return base
+		return base, nil
 	}
 
 	// (b) Acquire workarea + clone the repo deep enough to reach mergeSha.
 	wa, err := e.workareas()
 	if err != nil {
-		log.Warn("code-survival: workarea acquire failed", "err", err)
-		base.Status = StatusFailed
-		return base
+		return base, errors.New("codesurvival: workarea_failed")
 	}
 	// (f) Scrub credential + release workarea on every exit path.
 	defer wa.Release()
@@ -238,18 +239,20 @@ func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkIte
 		log.Warn("code-survival: missing clone url; skipping", "skipReason", SkipRepoGone)
 		base.Status = StatusSkipped
 		base.SkipReason = ptr(SkipRepoGone)
-		return base
+		return base, nil
 	}
 
 	if err := e.clone(ctx, wa.Path, item.GitCredential.CloneURL); err != nil {
 		if ctx.Err() != nil {
-			return base
+			return base, nil
 		}
-		// Clone failure: repo deleted / access revoked / token expired.
-		log.Warn("code-survival: clone failed; skipping", "skipReason", SkipRepoGone, "err", scrub(err.Error(), item.GitCredential))
+		if !errors.Is(err, errRepoGone) {
+			return base, err
+		}
+		log.Warn("code-survival: clone failed; skipping", "skipReason", SkipRepoGone)
 		base.Status = StatusSkipped
 		base.SkipReason = ptr(SkipRepoGone)
-		return base
+		return base, nil
 	}
 
 	// Scrub the credential from the cloned remote so it never lingers on disk
@@ -258,28 +261,39 @@ func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkIte
 	// HTTPS URL. Best-effort — Release() still rm -rf's the whole tree.
 	e.scrubRemoteCredential(ctx, log, wa.Path, item.PRRepo)
 
+	// Git accepts some empty HTTP responses as a successful empty clone.
+	head, err := e.git.run(ctx, wa.Path, "rev-parse", "HEAD")
+	if errors.Is(err, errGitInterrupted) {
+		return base, errGitInterrupted
+	}
+	if err != nil || strings.TrimSpace(head) == "" {
+		return base, errors.New("codesurvival: empty_clone")
+	}
+	base.HeadSha = strings.TrimSpace(head)
+
 	// Verify the clone can actually reach mergeSha. A force-push / rewrite /
 	// too-shallow clone trips shallow_history.
 	if _, err := e.git.run(ctx, wa.Path, "cat-file", "-e", item.MergeSha+"^{commit}"); err != nil {
 		if ctx.Err() != nil {
-			return base
+			return base, nil
+		}
+		if errors.Is(err, errGitInterrupted) {
+			return base, errGitInterrupted
 		}
 		log.Warn("code-survival: merge sha unreachable; skipping",
 			"skipReason", SkipShallowHistory, "mergeSha", item.MergeSha)
 		base.Status = StatusSkipped
 		base.SkipReason = ptr(SkipShallowHistory)
-		return base
-	}
-
-	// Record HEAD for the result audit.
-	if head, err := e.git.run(ctx, wa.Path, "rev-parse", "HEAD"); err == nil {
-		base.HeadSha = strings.TrimSpace(head)
+		return base, nil
 	}
 
 	// (c) diff-tree + blame survival pass.
 	scan := scanPrSurvival(ctx, e.git, wa.Path, item.MergeSha)
 	if ctx.Err() != nil {
-		return base
+		return base, nil
+	}
+	if scan.interrupted {
+		return base, errGitInterrupted
 	}
 	if scan.diffTreeFailed {
 		// diff-tree could not list the merge's files even though cat-file said
@@ -288,7 +302,7 @@ func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkIte
 			"skipReason", SkipShallowHistory, "err", scan.errorMessage)
 		base.Status = StatusSkipped
 		base.SkipReason = ptr(SkipShallowHistory)
-		return base
+		return base, nil
 	}
 
 	// (d) compute survival rate via the ported computeSurvivalRate.
@@ -308,7 +322,7 @@ func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkIte
 	// status:partial + hotWeighted=null with survival preserved intact.
 	e.applyReachability(ctx, log, &base, wa.Path, scan.survivingByFile)
 	if ctx.Err() != nil {
-		return base
+		return base, nil
 	}
 
 	log.Info("code-survival: scan complete",
@@ -320,7 +334,7 @@ func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkIte
 		"hotWeighted", base.HotWeighted != nil,
 		"perSymbol", len(base.PerSymbol),
 	)
-	return base
+	return base, nil
 }
 
 // applyReachability runs the per-language reachability passes over the clone,
@@ -426,10 +440,41 @@ func (e *Executor) clone(ctx context.Context, dst, cloneURL string) error {
 	// Full-history clone (no --depth) so `git blame <mergeSha>` and the merge's
 	// ancestry resolve. A bandwidth optimisation (--shallow-since / partial
 	// clone) is a future tuning knob; correctness first.
-	if _, err := e.git.run(ctx, "", "clone", cloneURL, dst); err != nil {
-		return err
+	out, err := e.git.run(ctx, "", "clone", cloneURL, dst)
+	if err == nil {
+		return nil
 	}
-	return nil
+	return cloneFailure(out, err)
+}
+
+var errRepoGone = errors.New("codesurvival: repo_gone")
+
+// Trust only Git's final diagnostic. Remote text can echo repository names,
+// and Git can omit the response body that explains a temporary 403.
+func cloneFailure(out string, err error) error {
+	if errors.Is(err, exec.ErrNotFound) {
+		return errors.New("codesurvival: git_missing")
+	}
+	if out == "" {
+		out = err.Error()
+	}
+	out = strings.ToLower(strings.TrimSpace(out))
+	last := out[strings.LastIndexByte(out, '\n')+1:]
+	switch {
+	case strings.HasSuffix(last, "returned error: 403"):
+		return errors.New("codesurvival: forbidden")
+	case strings.HasSuffix(last, "returned error: 429"):
+		return errors.New("codesurvival: rate_limited")
+	case strings.HasPrefix(last, "fatal: authentication failed"), strings.HasSuffix(last, "returned error: 401"):
+		return errors.New("codesurvival: authentication_failed")
+	case last == "fatal: repository not found",
+		strings.HasPrefix(last, "fatal: repository '") && strings.HasSuffix(last, "' not found"),
+		strings.HasPrefix(last, "fatal: unable to access '") &&
+			strings.HasSuffix(last, "': the requested url returned error: 404"):
+		return errRepoGone
+	default:
+		return errors.New("codesurvival: clone_failed")
+	}
 }
 
 // scrubRemoteCredential rewrites the origin remote URL to the credential-free
@@ -481,15 +526,3 @@ func (e *Executor) postResult(parentCtx context.Context, log *slog.Logger, item 
 
 // ptr returns a pointer to v. Used for the nullable contract fields.
 func ptr[T any](v T) *T { return &v }
-
-// scrub removes the injected token from a log string so a clone error message
-// never leaks the credential.
-func scrub(s string, cred BatchWorkGitCredential) string {
-	if cred.Token != "" {
-		s = strings.ReplaceAll(s, cred.Token, "***")
-	}
-	if cred.CloneURL != "" {
-		s = strings.ReplaceAll(s, cred.CloneURL, "***")
-	}
-	return s
-}
