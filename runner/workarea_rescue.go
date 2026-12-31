@@ -759,3 +759,39 @@ func gitExecWarn(ctx context.Context, dir string, extraEnv []string, stdout io.W
 	}
 	return strings.TrimSpace(stderr.String()), nil
 }
+
+type commitEvidence uint8
+
+const (
+	commitUnknown commitEvidence = iota
+	noNewCommit
+	newCommit
+)
+
+// Unlike narration nudges, completion needs positive evidence of a commit
+// beyond the provisioned base. One verified checkout suffices.
+func sessionCommitEvidence(ctx context.Context, targets []rescueTarget, timeout time.Duration) commitEvidence {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	evidence := noNewCommit
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			return commitUnknown
+		}
+		if !headSHARE.MatchString(target.base) {
+			evidence = commitUnknown
+			continue
+		}
+		out, err := gitStdout(ctx, target.path, nil, "rev-list", "-1", target.base+"..HEAD")
+		out = strings.TrimSuffix(out, "\n")
+		switch {
+		case err != nil:
+			evidence = commitUnknown
+		case headSHARE.MatchString(out):
+			return newCommit
+		case out != "":
+			evidence = commitUnknown
+		}
+	}
+	return evidence
+}

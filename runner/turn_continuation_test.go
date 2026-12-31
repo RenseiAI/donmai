@@ -2,9 +2,11 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -1823,5 +1825,280 @@ func TestRun_ProviderErrorExhaustionPostsUpstreamError(t *testing.T) {
 	wantRetriedToCompletion(t, recovered, prompts)
 	if recovered.Upstream != nil {
 		t.Errorf("recovered session Upstream = %+v, want nil", recovered.Upstream)
+	}
+}
+
+func TestRun_EmptyProviderError(t *testing.T) {
+	for _, cause := range []agent.UpstreamError{
+		{HTTPStatus: 404, ProviderCode: "model_not_found", ProviderMessage: "unknown model"},
+		{HTTPStatus: 503, ProviderCode: "unavailable", ProviderMessage: "service unavailable"},
+	} {
+		for _, work := range []string{"research", "refinement", "custom", "", "development", "qa"} {
+			t.Run(fmt.Sprintf("%d/work=%s", cause.HTTPStatus, work), func(t *testing.T) {
+				platform := newRecordingPlatformServer(t)
+				message := cause.ProviderMessage
+				if cause.HTTPStatus == 503 {
+					message = strings.Repeat("detail ", 800) + "SECRET_KEY=" + strings.Repeat("x", 32) + " " + message
+				}
+				turn := verdictScriptTurn{events: []agent.Event{
+					agent.SystemEvent{Subtype: agent.SystemSubtypeProviderError, Message: message, Upstream: &cause},
+				}}
+				runScriptedSession(t, scriptedSession{
+					platform: platform, workType: work, continuationLimit: 1,
+					turns: []verdictScriptTurn{turn, turn},
+				})
+				body := platform.terminalStatus(t)
+				if string(body["status"]) != `"failed"` || string(body["failureMode"]) != `"provider-error"` || string(body["toolCalls"]) != "0" {
+					t.Fatalf("posted status=%s failureMode=%s toolCalls=%s", body["status"], body["failureMode"], body["toolCalls"])
+				}
+				var got agent.UpstreamError
+				if err := json.Unmarshal(body["upstreamError"], &got); err != nil || got != cause {
+					t.Errorf("posted upstreamError=%+v (%v), want %+v", got, err, cause)
+				}
+				var reason struct{ Message string }
+				if err := json.Unmarshal(body["error"], &reason); err != nil || !strings.Contains(reason.Message, cause.ProviderMessage) ||
+					len(reason.Message) > 4096 || strings.Contains(reason.Message, strings.Repeat("x", 32)) {
+					t.Errorf("expected bounded, redacted provider error containing %q, got %d bytes (%v)", cause.ProviderMessage, len(reason.Message), err)
+				}
+			})
+		}
+	}
+}
+
+func TestRun_EmptyProviderErrorFollowUpAndRecovery(t *testing.T) {
+	failure := verdictScriptTurn{events: []agent.Event{
+		agent.SystemEvent{Subtype: agent.SystemSubtypeProviderError, Message: "unknown model", Upstream: &agent.UpstreamError{HTTPStatus: 404}},
+	}}
+	for _, tc := range []struct {
+		name   string
+		first  verdictScriptTurn
+		next   *verdictScriptTurn
+		failed bool
+	}{
+		{name: "empty"},
+		{name: "answer after error", first: verdictScriptTurn{events: failure.events, text: "answer"}},
+		{name: "tool after error", first: verdictScriptTurn{events: failure.events, toolCalls: 1}},
+		{name: "answer before error", first: verdictScriptTurn{text: "answer", providerError: "unknown model"}},
+		{name: "tool before error", first: verdictScriptTurn{toolCalls: 1, providerError: "unknown model"}},
+		{name: "earlier answer", first: verdictScriptTurn{text: "answer"}, next: &failure},
+		{name: "earlier tool", first: verdictScriptTurn{toolCalls: 1}, next: &failure},
+		{name: "earlier manifest", first: verdictScriptTurn{manifest: `{"schemaVersion":1,"verdict":"passed"}`}, next: &failure},
+		{name: "new commit", first: verdictScriptTurn{events: failure.events, push: []string{"refs/heads/work"}}},
+		{name: "earlier error only", first: failure, next: &verdictScriptTurn{}},
+		{name: "latest error only", next: &failure, failed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			platform := newRecordingPlatformServer(t)
+			cfg := scriptedSession{platform: platform, workType: "research", turns: []verdictScriptTurn{tc.first}}
+			if tc.next != nil {
+				cfg.inject = "follow up"
+				cfg.turns = append(cfg.turns, *tc.next)
+			}
+			_, provider := runScriptedSession(t, cfg)
+			if tc.next != nil && len(provider.prompts) != 1 {
+				t.Fatal("expected one follow-up")
+			}
+			body := platform.terminalStatus(t)
+			if tc.failed {
+				if string(body["status"]) != `"failed"` || string(body["failureMode"]) != `"provider-error"` || string(body["upstreamError"]) != `{"httpStatus":404}` || !strings.Contains(string(body["error"]), "unknown model") {
+					t.Fatalf("missing follow-up failure: %s", body)
+				}
+			} else if string(body["status"]) != `"completed"` || body["error"] != nil || body["failureMode"] != nil || body["upstreamError"] != nil {
+				t.Fatalf("expected clean completion: %s", body)
+			}
+		})
+	}
+}
+
+func TestRun_ProviderErrorOutputMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		name, text     string
+		followUp, tool bool
+	}{
+		{"answer", "answer", false, false},
+		{"answer then empty", "", true, false},
+		{"answer then whitespace", " ", true, false},
+		{"empty", "", false, false},
+		{"whitespace", " ", false, false},
+		{"tools only", "", false, true},
+	} {
+		for _, code := range []int{0, 503, 404} {
+			for _, checkout := range []string{"clean", "commit", "unreadable"} {
+				t.Run(fmt.Sprintf("%s/%d/%s", tc.name, code, checkout), func(t *testing.T) {
+					platform := newRecordingPlatformServer(t)
+					cfg := scriptedSession{platform: platform, workType: "research", teardown: true, rescueDir: t.TempDir()}
+					if tc.followUp {
+						cfg.inject = "follow up"
+						cfg.turns = []verdictScriptTurn{{text: "answer"}}
+					}
+					last := verdictScriptTurn{text: tc.text}
+					if tc.tool {
+						last.toolCalls = 1
+					}
+					message := fmt.Sprintf("provider refused request (%d)", code)
+					if code != 0 {
+						last.events = []agent.Event{agent.SystemEvent{
+							Subtype: agent.SystemSubtypeProviderError,
+							Message: message, Upstream: &agent.UpstreamError{HTTPStatus: code},
+						}}
+					}
+					switch checkout {
+					case "commit":
+						last.push = []string{"refs/heads/work"}
+					case "unreadable":
+						last.files = map[string]string{".git/config": "[broken"}
+					}
+					cfg.turns = append(cfg.turns, last)
+					res, provider := runScriptedSession(t, cfg)
+					if tc.followUp && len(provider.prompts) != 1 {
+						t.Fatal("missing follow-up")
+					}
+					body := platform.terminalStatus(t)
+					wantFailure := code != 0 && !tc.followUp && strings.TrimSpace(tc.text) == "" && !tc.tool && checkout != "commit"
+					if wantFailure {
+						if string(body["status"]) != `"failed"` || string(body["failureMode"]) != `"provider-error"` || !strings.Contains(string(body["error"]), message) {
+							t.Errorf("expected provider failure, got status=%s error=%s", body["status"], body["error"])
+						}
+						if checkout == "unreadable" {
+							if _, err := os.Stat(res.rescueTargets[0].path); err != nil {
+								t.Errorf("checkout not retained: %v", err)
+							}
+						}
+					} else if string(body["status"]) != `"completed"` {
+						t.Errorf("expected completion, got status=%s", body["status"])
+					}
+					if tc.followUp && res.Summary != "answer" {
+						t.Errorf("lost earlier answer, got %q", res.Summary)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestCommitInspectionTimeoutInvalid(t *testing.T) {
+	for _, d := range []time.Duration{-1, 2*time.Minute + 1} {
+		if _, err := New(Options{CommitInspectionTimeout: d}); err == nil || !strings.Contains(err.Error(), "CommitInspectionTimeout") {
+			t.Errorf("timeout %v: got %v", d, err)
+		}
+	}
+}
+
+func TestRun_ProviderErrorCommitInspection(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		warn    bool
+		push    []string
+		timeout time.Duration
+	}{
+		{"warning with commit", true, []string{"refs/heads/work"}, 0},
+		{"warning without commit", true, nil, 0},
+		{"inspection timeout", false, nil, time.Nanosecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.warn {
+				dir := t.TempDir()
+				writeFile(t, dir, "gitconfig", "[core]\nfsyncObjectFiles = true\n")
+				t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(dir, "gitconfig"))
+			}
+			platform := newRecordingPlatformServer(t)
+			turn := verdictScriptTurn{push: tc.push, events: []agent.Event{agent.SystemEvent{
+				Subtype: agent.SystemSubtypeProviderError, Message: "service unavailable",
+				Upstream: &agent.UpstreamError{HTTPStatus: 503},
+			}}}
+			res, _ := runScriptedSession(t, scriptedSession{
+				platform: platform, workType: "research", teardown: true, rescueDir: t.TempDir(),
+				commitInspectionTimeout: tc.timeout, turns: []verdictScriptTurn{turn},
+			})
+			body := platform.terminalStatus(t)
+			if tc.push != nil {
+				if string(body["status"]) != `"completed"` {
+					t.Errorf("verified commit: status=%s", body["status"])
+				}
+			} else if string(body["status"]) != `"failed"` || string(body["failureMode"]) != `"provider-error"` {
+				t.Errorf("expected provider failure, got %s", body["status"])
+			}
+			if res.commitUnknown != (tc.timeout != 0) {
+				t.Errorf("commitUnknown=%v", res.commitUnknown)
+			}
+			if tc.timeout != 0 {
+				if _, err := captureHeadSHA(t.Context(), res.rescueTargets[0].path); err != nil {
+					t.Error("readable checkout not retained")
+				}
+			}
+		})
+	}
+}
+
+func TestCommitInspectionTimeoutBounds(t *testing.T) {
+	base := minimalRunner(t)
+	for input, want := range map[time.Duration]time.Duration{0: 10 * time.Second, 2 * time.Minute: 2 * time.Minute} {
+		r, err := New(Options{Registry: base.registry, WorktreeManager: base.wt, Poster: base.poster, CommitInspectionTimeout: input})
+		if err != nil {
+			t.Errorf("timeout %v rejected: %v", input, err)
+		} else if r.commitInspectionTimeout != want {
+			t.Errorf("timeout %v: got %v, want %v", input, r.commitInspectionTimeout, want)
+		}
+	}
+}
+
+func TestRun_ProviderErrorWithBackstop(t *testing.T) {
+	cause := agent.UpstreamError{HTTPStatus: 503, ProviderCode: "unavailable", ProviderMessage: "service unavailable"}
+	failure := agent.SystemEvent{Subtype: agent.SystemSubtypeProviderError, Message: cause.ProviderMessage, Upstream: &cause}
+	for _, tc := range []struct {
+		name, work, mode string
+	}{
+		{"development", "development", FailureProviderError},
+		{"review", "qa", FailureProviderError},
+		{"no repository", "qa", FailureProviderError},
+		{"commit", "qa", ""},
+		{"answer", "qa", ""},
+		{"clean", "development", FailureNoChanges},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			platform := newRecordingPlatformServer(t)
+			turn := verdictScriptTurn{events: []agent.Event{failure}}
+			switch tc.name {
+			case "commit":
+				turn.push = []string{"refs/heads/work"}
+			case "answer":
+				turn.events = []agent.Event{agent.AssistantTextEvent{Text: "answer"}, failure}
+			case "clean":
+				turn.events = nil
+			}
+			res, provider := runScriptedSession(t, scriptedSession{
+				platform: platform, workType: tc.work, backstop: true, turns: []verdictScriptTurn{turn},
+				work: func(q *QueuedWork) {
+					q.ResolvedProfile.AuthMode = agent.AuthBYOK
+					q.ResolvedProfile.Endpoint = &agent.EndpointBinding{Company: agent.CompanyOpenAI}
+					q.ProviderPolicy = json.RawMessage(`{"contractVersion":"provider-policy/v1","digest":"dg","provider":"openai","harness":"stub","loginType":"own_key","switches":{"wake_inject":"off"}}`)
+					if tc.name == "no repository" {
+						q.Repository = ""
+					}
+				},
+			})
+			body := platform.terminalStatus(t)
+			if len(provider.prompts) != 0 {
+				t.Fatal("unexpected retry")
+			}
+			if tc.work == "development" && (res.BackstopReport == nil || !res.BackstopReport.NoChanges) {
+				t.Fatalf("expected no changes from backstop, got %s %s", res.FailureMode, res.Error)
+			}
+			if tc.mode == "" {
+				if string(body["status"]) != `"completed"` {
+					t.Errorf("expected completion, got %s %s", body["status"], body["failureMode"])
+				}
+				return
+			}
+			if string(body["status"]) != `"failed"` || string(body["failureMode"]) != fmt.Sprintf("%q", tc.mode) {
+				t.Errorf("posted status=%s mode=%s, want failed/%s", body["status"], body["failureMode"], tc.mode)
+			}
+			if tc.mode == FailureProviderError {
+				var got agent.UpstreamError
+				if json.Unmarshal(body["upstreamError"], &got) != nil || got != cause || !strings.Contains(string(body["error"]), cause.ProviderMessage) || string(body["resumable"]) != "true" {
+					t.Errorf("expected resumable provider failure, got upstream=%s resumable=%s", body["upstreamError"], body["resumable"])
+				}
+			}
+		})
 	}
 }

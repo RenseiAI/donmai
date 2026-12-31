@@ -2762,6 +2762,16 @@ tailRecovery:
 			}
 		}
 	}
+	// The backstop can report no changes after a refused retry. Preserve
+	// independent failures, but report the cause of an empty turn.
+	completed := res.Status == "completed" && res.FailureMode == ""
+	noChanges := res.Status == "failed" && res.FailureMode == FailureNoChanges
+	if (completed || noChanges) && r.emptyProviderFailure(ctx, res, lastTurn) {
+		res.Status = "failed"
+		res.FailureMode = FailureProviderError
+		res.Error = "the turn ended on a model provider error: " + lastTurn.providerError
+		res.Upstream = agent.CanonicalUpstreamError(lastTurn.upstream)
+	}
 	// Ensure every failed headless run carries structured evidence:
 	// phase/decider, null exit code when unknown, and a bounded
 	// redacted tail. Unavailable upstream details stay nil.
@@ -2845,6 +2855,18 @@ tailRecovery:
 	}
 
 	return res, nil
+}
+
+// Only the latest turn decides the cause, but output from any turn counts.
+// An inconclusive Git check keeps the checkout available for recovery.
+func (r *Runner) emptyProviderFailure(ctx context.Context, res *Result, lastTurn streamObservation) bool {
+	if lastTurn.providerError == "" || res.answered || res.ToolCalls != 0 || res.Manifest != nil ||
+		res.WorkResult != "" || res.ReviewVerdict != "" || res.PullRequestURL != "" {
+		return false
+	}
+	evidence := sessionCommitEvidence(ctx, res.rescueTargets, r.commitInspectionTimeout)
+	res.commitUnknown = evidence == commitUnknown
+	return evidence != newCommit
 }
 
 // consumeEventsWithStallRetries drains the first turn's event stream and,
@@ -3516,10 +3538,14 @@ func (o streamObservation) applyTo(res *Result, providerName agent.ProviderName)
 	// and the WORK_RESULT marker the agent's final message ends with —
 	// still reach the platform's exit event.
 	switch {
-	case o.terminalEvent != nil && o.terminalEvent.Message != "":
+	case o.terminalEvent != nil && strings.TrimSpace(o.terminalEvent.Message) != "":
+		res.answered = true
 		res.Summary = o.terminalEvent.Message
-	case o.lastAssistantText != "" && (o.terminalEvent != nil || res.Summary == ""):
-		res.Summary = o.lastAssistantText
+	case strings.TrimSpace(o.lastAssistantText) != "":
+		res.answered = true
+		if o.terminalEvent != nil || res.Summary == "" {
+			res.Summary = o.lastAssistantText
+		}
 	}
 	// ErrorEvent is a non-recoverable provider terminal, unlike a tool result
 	// with IsError. A follow-up failure must survive the initial turn's success

@@ -541,6 +541,10 @@ type Options struct {
 	// archive cannot be written the workarea is kept instead.
 	RescueDir string
 
+	// CommitInspectionTimeout bounds the final check for new commits across
+	// all checkouts after a provider error. Zero uses 10s. Maximum 2m.
+	CommitInspectionTimeout time.Duration
+
 	// DepsExecer runs the post-acquire repository dependency install
 	// step (loop.go step 2b-bis). Nil uses direct execution with a minimal
 	// environment and bounded process-group cleanup. Tests substitute a fake
@@ -657,6 +661,7 @@ type Runner struct {
 	maxDuration                       time.Duration
 	idleTimeout                       time.Duration
 	providerStallTimeout              time.Duration
+	commitInspectionTimeout           time.Duration
 	providerStallRetries              int
 	preserveOnFail                    bool
 	preserveAlways                    bool
@@ -826,6 +831,12 @@ type CredentialProvider func(context.Context) (RuntimeCredentials, error)
 // New constructs a Runner from opts. Returns an error when any
 // required collaborator is missing.
 func New(opts Options) (*Runner, error) {
+	if opts.CommitInspectionTimeout < 0 || opts.CommitInspectionTimeout > rescueGitTimeout {
+		return nil, fmt.Errorf("runner: CommitInspectionTimeout must be between 0 and %s", rescueGitTimeout)
+	}
+	if opts.CommitInspectionTimeout == 0 {
+		opts.CommitInspectionTimeout = 10 * time.Second
+	}
 	if opts.Registry == nil {
 		return nil, errors.New("runner: Registry is required")
 	}
@@ -886,6 +897,7 @@ func New(opts Options) (*Runner, error) {
 		selectionPolicy:                   selectionPolicy,
 		rescueDir:                         opts.RescueDir,
 		depsExecer:                        opts.DepsExecer,
+		commitInspectionTimeout:           opts.CommitInspectionTimeout,
 		depsInstallTimeout:                opts.DepsInstallTimeout,
 		turnContinuationLimit:             opts.TurnContinuationLimit,
 		turnContinuationCeiling:           opts.TurnContinuationCeiling,
@@ -1103,7 +1115,10 @@ func (r *Runner) run(ctx context.Context, qw QueuedWork, admission *HarnessAdmis
 	// until the final status is known: the lease decision below can flip a
 	// completed session to failed, and sampling evidence before that flip
 	// would drop the failed session's manifest.
-	retainUnpreserved := false
+	retainUnpreserved := res != nil && res.commitUnknown
+	if retainUnpreserved {
+		teardownRequired = false
+	}
 	initialTeardown := teardownRequired
 	var pres *teardownPreservation
 	patchesAttempted := false
