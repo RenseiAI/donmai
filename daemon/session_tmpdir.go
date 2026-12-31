@@ -749,10 +749,8 @@ func (s *WorkerSpawner) cleanupSessionTmpClaim(sessionID string, claim sessionTm
 
 // CleanupSessionTmpDir removes the live scratch-directory claim for a
 // session, whatever generation holds it. It is the terminal-cleanup entry
-// point for owners that only know the session id (the daemon's session-end
-// listener, which covers shim-owned sessions the spawner keeps no process
-// bookkeeping for). A replaced claim is still proven by its marker before
-// removal.
+// point for owners that only know the session id, such as quarantine
+// recovery. Ordinary terminal events use the exact generation's claim.
 func (s *WorkerSpawner) CleanupSessionTmpDir(sessionID string) {
 	s.mu.Lock()
 	claim, ok := s.sessionTmpDirs[sessionID]

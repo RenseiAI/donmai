@@ -261,6 +261,13 @@ func TestControllerLossReadoptsALiveShimBeforeQuarantining(t *testing.T) {
 		return nil
 	})
 	d := f.daemon
+	claim := sessionTmpClaim{Dir: t.TempDir(), Gen: 1}
+	d.shims.mu.Lock()
+	original := d.shims.adopted[f.id]
+	original.launched = true
+	original.sessionTmp = claim
+	d.shims.adopted[f.id] = original
+	d.shims.mu.Unlock()
 	previousGeneration := f.controller.Generation()
 
 	d.releaseShimIfLive(f.id, f.controller, shimStreamCarrierLost)
@@ -290,6 +297,9 @@ func TestControllerLossReadoptsALiveShimBeforeQuarantining(t *testing.T) {
 	entry, err := d.adoptedShimEntry(f.id.OrgID, f.id.SessionID)
 	if err != nil {
 		t.Fatalf("the lineage left the adopted set: %v", err)
+	}
+	if !entry.launched || entry.sessionTmp != claim {
+		t.Error("re-adoption lost the launched session's scratch claim")
 	}
 	if entry.controller == f.controller || entry.controller.Generation() <= previousGeneration {
 		t.Fatalf("adopted entry still names the lost controller (generation %d)", entry.controller.Generation())

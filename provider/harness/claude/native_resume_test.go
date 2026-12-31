@@ -204,3 +204,16 @@ drain:
 		t.Errorf("transcript not staged: %v", err)
 	}
 }
+
+func TestDecoratedConversationLocator(t *testing.T) {
+	dir := t.TempDir()
+	wrapped := agent.DecorateProvider(&Provider{}, func(agent.Spec) []agent.ExtensionDelivery { return nil })
+	locator, ok := wrapped.(agent.ConversationLocator)
+	if !ok {
+		t.Fatal("decorator hid the Claude conversation locator")
+	}
+	state, ok := locator.ConversationState(agent.Spec{Env: map[string]string{"CLAUDE_CONFIG_DIR": dir}}, "thread")
+	if !ok || state.Kind != conversation.StateKindClaudeConfig || state.Path != dir {
+		t.Error("wrapped provider did not locate the configured directory")
+	}
+}

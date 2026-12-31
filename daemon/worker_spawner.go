@@ -367,6 +367,8 @@ type WorkerSpawner struct {
 	// is selecting ctx.Done. It is nil in production.
 	drainBeforeContextSnapshot func()
 
+	beforeSessionCleanup func(SessionEvent) // set before publishing the spawner
+
 	listenersMu sync.Mutex
 	listeners   []func(SessionEvent)
 }
@@ -1430,7 +1432,7 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 		}
 	}
 	// Until ownership transfers to the reaper (direct path) or to the
-	// session-end listener (shim path), an aborted spawn removes what it
+	// launched shim (shim path), an aborted spawn removes what it
 	// created.
 	var sessionTmp sessionTmpClaim
 	sessionTmpCommitted := false
@@ -1500,9 +1502,7 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 			return nil, err
 		}
 		if handled {
-			// The spawner keeps no process bookkeeping for shim-owned
-			// sessions; terminal cleanup of the scratch directory rides
-			// the session-end listener via CleanupSessionTmpDir.
+			// finishAdoptedShim owns the scratch claim until the shim exits.
 			if handle.Ownership == "" {
 				handle.Ownership = afclient.SessionOwnershipShim
 			}
@@ -1906,12 +1906,6 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 			return
 		}
 		ss.cancel()
-		// Terminal scratch cleanup precedes Ended delivery on every path
-		// the reaper owns — success, failure, stop/cancel — so the
-		// session-end signal implies the directory is gone. The cleanup
-		// proves the marker still names this generation before removing
-		// anything.
-		s.cleanupSessionTmpClaim(spec.SessionID, ss.sessionTmp)
 		s.emitAndReleaseSession(spec.SessionID, ss, event)
 	}()
 
@@ -2130,11 +2124,22 @@ func (s *WorkerSpawner) ForceKillSession(id string) error {
 	return nil
 }
 
+// finishSession retains the conversation while the private harness home
+// still exists. Remove only this generation's scratch before any Ended
+// listener runs, even when retention failed.
+func (s *WorkerSpawner) finishSession(event SessionEvent, claim sessionTmpClaim) {
+	if s.beforeSessionCleanup != nil {
+		s.beforeSessionCleanup(event)
+	}
+	s.cleanupSessionTmpClaim(event.Spec.SessionID, claim)
+	s.emit(event)
+}
+
 // emitAndReleaseSession retains exact ownership through synchronous listener
 // delivery. Listener cleanup is therefore generation-safe: it cannot observe a
 // replacement under the same SessionID until the terminal event is complete.
 func (s *WorkerSpawner) emitAndReleaseSession(id string, expected *spawnedSession, event SessionEvent) {
-	s.emit(event)
+	s.finishSession(event, expected.sessionTmp)
 	s.mu.Lock()
 	if s.sessions[id] == expected {
 		delete(s.sessions, id)

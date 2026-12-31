@@ -1222,6 +1222,7 @@ func (d *Daemon) readoptSessionShimOnce(
 		handle:              lost.handle,
 		spec:                lost.spec,
 		launched:            lost.launched,
+		sessionTmp:          lost.sessionTmp,
 		adoption:            evidence,
 		adoptionReceipt:     cloneSessionShimAdoptionReceipt(receipt),
 		consumedRecovery:    newSessionShimConsumedRecovery(preparation, receipt),

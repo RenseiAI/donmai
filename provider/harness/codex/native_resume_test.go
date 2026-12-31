@@ -281,3 +281,17 @@ func TestResumeInteractiveStagesIntoTheSessionHome(t *testing.T) {
 		t.Errorf("argv = %q, want `resume ... %s`", argv, thread)
 	}
 }
+
+func TestDecoratedConversationLocator(t *testing.T) {
+	home := t.TempDir()
+	p := &Provider{config: &codexConfigBoundary{home: home}}
+	wrapped := agent.DecorateProvider(p, func(agent.Spec) []agent.ExtensionDelivery { return nil })
+	locator, ok := wrapped.(agent.ConversationLocator)
+	if !ok {
+		t.Fatal("decorator hid the Codex conversation locator")
+	}
+	state, ok := locator.ConversationState(agent.Spec{}, "thread")
+	if !ok || state.Kind != conversation.StateKindCodexHome || state.Path != home {
+		t.Error("wrapped provider did not locate its private home")
+	}
+}
