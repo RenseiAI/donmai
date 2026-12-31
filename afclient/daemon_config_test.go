@@ -2,9 +2,11 @@ package afclient
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -458,7 +460,15 @@ func TestWriteDaemonYAMLWithCapacity_Anchors(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if err := WriteDaemonYAMLWithCapacity(path, cfg, key, value); err != nil {
+					err = WriteDaemonYAMLWithCapacity(path, cfg, key, value)
+					if !tc.borrowed {
+						data, readErr := os.ReadFile(path)
+						if err == nil || !strings.Contains(err.Error(), "observer.") || readErr != nil || string(data) != seed {
+							t.Fatalf("expected unchanged observer and file, got %v, unchanged=%t", err, string(data) == seed)
+						}
+						return
+					}
+					if err != nil {
 						t.Fatal(err)
 					}
 					readback, err := ReadDaemonYAML(path)
@@ -489,10 +499,7 @@ func TestWriteDaemonYAMLWithCapacity_Anchors(t *testing.T) {
 					if tc.observerMapping {
 						observedKey = field
 					}
-					wantObserver := value
-					if tc.borrowed {
-						wantObserver = 3
-					}
+					const wantObserver = 3
 					if observer[observedKey] != wantObserver {
 						t.Fatalf("observer = %v, want %d: %s", observer[observedKey], wantObserver, data)
 					}
@@ -502,11 +509,74 @@ func TestWriteDaemonYAMLWithCapacity_Anchors(t *testing.T) {
 					if tc.name == "borrowed_capacity_mapping" && decoded["defaults"].(map[string]any)[field] != 3 {
 						t.Fatalf("external mapping target changed: %s", data)
 					}
-					if other, ok := decoded["other"].(map[string]any); ok && other[field] != value {
-						t.Fatalf("owned mapping alias lost updated value: %s", data)
-					}
 				})
 			}
+		}
+	}
+}
+
+// A capacity edit changes one value and leaves the project sections as they
+// are, whichever valid form they have.
+func TestWriteDaemonYAMLWithCapacity_ProjectSections(t *testing.T) {
+	for _, tc := range []struct{ name, projects string }{
+		{"empty lists left out", "projectAdmissionVersion: 2\nprojectAdmissionMode: all-routed\n"},
+		{"default mode written out", "projectAdmissionVersion: 2\nprojectAdmissionMode: enumerated\nenabledProjectIds: [p2, p1]\n"},
+		{"repositories without projects", "projectAdmissionVersion: 2\nenabledProjectIds: [p1]\nrepositories:\n  - projectId: p1\n    repository: https://github.com/example/repo\n"},
+		{"older project without id", "projects:\n  - repoUrl: github.com/example/repo\n"},
+		{"project with a git helper", "projects:\n  - id: p1\n    repository: github.com/example/repo\n    git:\n      credentialHelper: helper\n"},
+	} {
+		for _, key := range []string{"capacity.maxConcurrentSessions", "capacity.poolMaxDiskGb", "repoKeeper.maxDiskGb"} {
+			t.Run(tc.name+"/"+key, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "daemon.yaml")
+				before := "machine:\n  id: host-a\ncapacity:\n  poolMaxDiskGb: 7\n  other: kept\nrepoKeeper:\n  maxDiskGb: 7\n" + tc.projects
+				if err := os.WriteFile(path, []byte(before), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cfg, err := ReadDaemonYAML(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := WriteDaemonYAMLWithCapacity(path, cfg, key, 0); err != nil {
+					t.Fatal(err)
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var want, got map[string]any
+				if err := errors.Join(yaml.Unmarshal([]byte(before), &want), yaml.Unmarshal(raw, &got)); err != nil {
+					t.Fatal(err)
+				}
+				block, field, _ := strings.Cut(key, ".")
+				want[block].(map[string]any)[field] = 0
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("saved %v, want %v", got, want)
+				}
+			})
+		}
+	}
+}
+
+// The two definitions differ only as text, so comparing values cannot tell
+// which one an alias took after the save.
+func TestWriteDaemonYAML_RefusesRepeatedAnchorInProjects(t *testing.T) {
+	const before = "first: &n 01\nprojects: [{id: &n 1, repository: github.com/example/repo}]\nmachine: {id: *n}\ncapacity: {poolMaxDiskGb: 7}\n"
+	path := filepath.Join(t.TempDir(), "daemon.yaml")
+	if err := os.WriteFile(path, []byte(before), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ReadDaemonYAML(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, save := range map[string]func() error{
+		"save": func() error { return WriteDaemonYAML(path, cfg) },
+		"set":  func() error { return WriteDaemonYAMLWithCapacity(path, cfg, "capacity.poolMaxDiskGb", 9) },
+	} {
+		err := save()
+		after, readErr := os.ReadFile(path)
+		if err == nil || !strings.Contains(err.Error(), "repeated anchor") || readErr != nil || string(after) != before {
+			t.Errorf("%s: err=%v, file = %s", name, err, after)
 		}
 	}
 }

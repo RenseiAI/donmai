@@ -445,8 +445,8 @@ func newDaemonStatusCmd(factory daemonClientFactory, bin string) *cobra.Command 
 // Uses plain ANSI (not tui-components primitives — those arrive with the shared theming pass).
 func writeDaemonStatusTable(w io.Writer, r *afclient.DaemonStatusResponse) error {
 	scans := "unavailable"
-	if r.MaxConcurrentScans > 0 {
-		scans = fmt.Sprintf("%d / %d running, %d waiting", r.RunningScans, r.MaxConcurrentScans, r.WaitingScans)
+	if r.MaxConcurrentScans > 0 && r.RunningScans != nil && r.WaitingScans != nil {
+		scans = fmt.Sprintf("%d / %d running, %d waiting", *r.RunningScans, r.MaxConcurrentScans, *r.WaitingScans)
 	}
 	statusColor := ansiColor(r.Status)
 	uptime := formatUptimeSeconds(r.UptimeSeconds)

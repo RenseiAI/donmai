@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/daemon"
 	"github.com/RenseiAI/donmai/installer/servicepriority"
 	"github.com/RenseiAI/donmai/internal/testexec"
 	"gopkg.in/yaml.v3"
@@ -802,7 +803,7 @@ func TestDaemonStatusHumanOutput(t *testing.T) {
 	t.Parallel()
 
 	mock := &mockDaemon{statusResp: fixtureStatusResp()}
-	mock.statusResp.MaxConcurrentScans, mock.statusResp.RunningScans, mock.statusResp.WaitingScans = 2, 1, 3
+	mock.statusResp.MaxConcurrentScans, mock.statusResp.RunningScans, mock.statusResp.WaitingScans = 2, new(1), new(3)
 	buf, err := newTestHostCmd(mock, []string{"status"})
 	if err != nil {
 		t.Fatalf("execute: %v", err)
@@ -840,7 +841,7 @@ func TestDaemonStatusJSONOutput(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &resp); err != nil {
 		t.Fatalf("output not valid JSON: %v\n%s", err, buf.String())
 	}
-	if resp.MaxConcurrentScans != 2 || resp.RunningScans != 1 || resp.WaitingScans != 3 {
+	if resp.MaxConcurrentScans != 2 || resp.RunningScans == nil || *resp.RunningScans != 1 || resp.WaitingScans == nil || *resp.WaitingScans != 3 {
 		t.Error("missing JSON scan counts")
 	}
 	if resp.MachineID != "mac-studio-test" {
@@ -2195,5 +2196,82 @@ func TestHostSetPreservesScanLimit(t *testing.T) {
 		if err != nil || !strings.Contains(string(data), line+"\n") || !strings.Contains(string(data), "poolMaxDiskGb: 8") {
 			t.Fatalf("expected %s alongside disk limit, got %q (%v)", line, data, err)
 		}
+	}
+}
+
+func TestDaemonStatusScanPresence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, response, table string
+	}{
+		{"older", "{}", "unavailable"},
+		{"running only", `{"maxConcurrentScans":2,"runningScans":0}`, "unavailable"},
+		{"waiting only", `{"maxConcurrentScans":2,"waitingScans":0}`, "unavailable"},
+		{"idle", `{"maxConcurrentScans":2,"runningScans":0,"waitingScans":0}`, "0 / 2 running, 0 waiting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockDaemon{statusResp: fixtureStatusResp()}
+			if err := json.Unmarshal([]byte(tc.response), mock.statusResp); err != nil {
+				t.Fatal(err)
+			}
+			buf, err := newTestHostCmd(mock, []string{"status", "--json"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(buf.Bytes(), &fields); err != nil {
+				t.Fatal(err)
+			}
+			var sent map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(tc.response), &sent); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"maxConcurrentScans", "runningScans", "waitingScans"} {
+				if !bytes.Equal(fields[key], sent[key]) {
+					t.Errorf("%s = %s, want %s", key, fields[key], sent[key])
+				}
+			}
+			buf, err = newTestHostCmd(mock, []string{"status"})
+			if err != nil || !strings.Contains(buf.String(), tc.table) {
+				t.Fatalf("want %q in table, got %s (%v)", tc.table, buf, err)
+			}
+		})
+	}
+}
+
+func TestDaemonSetIndirectAliases(t *testing.T) {
+	for _, tc := range []struct{ name, seed, changed string }{
+		{"nested", "repoKeeper: {maxDiskGb: &disk 7}\ndefaults: &limits {poolMaxDiskGb: *disk}\ncapacity: *limits\n", "capacity.poolMaxDiskGb"},
+		{"shadowed", "defaults: &n 1\nprojects: [{id: &n 4, repository: stub}]\nlimits: &limits {maxConcurrentScans: *n}\ncapacity: *limits\n", "repeated anchor"},
+		{"independent", "defaults: &limits {poolMaxDiskGb: 7}\ncapacity: *limits\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "daemon.yaml")
+			seed := "machine: {id: fixture}\norchestrator: {url: stub}\n" + tc.seed
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before, err := daemon.LoadConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = newTestHostCmd(&mockDaemon{setCapResp: &afclient.SetCapacityResponse{OK: true}}, []string{"set", "--config", path, "repoKeeper.maxDiskGb", "9"})
+			if tc.changed != "" {
+				data, readErr := os.ReadFile(path)
+				if err == nil || !strings.Contains(err.Error(), tc.changed) || !strings.Contains(err.Error(), "by hand") || readErr != nil || string(data) != seed {
+					t.Errorf("want refusal naming %s and unchanged file, got %v, unchanged=%t", tc.changed, err, string(data) == seed)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			after, err := daemon.LoadConfig(path)
+			if err != nil || after.Capacity != before.Capacity {
+				t.Fatalf("daemon capacity changed or reload failed (%v)", err)
+			}
+			cfg, err := afclient.ReadDaemonYAML(path)
+			if err != nil || tc.changed == "" && cfg.RepoKeeper.MaxDiskGb != 9 {
+				t.Fatalf("unexpected client readback (%v)", err)
+			}
+		})
 	}
 }
