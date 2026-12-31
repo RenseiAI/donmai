@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 
 	"github.com/RenseiAI/donmai/internal/gitexec"
+	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 )
 
@@ -205,7 +207,8 @@ func (m *Manager) FetchBranch(ctx context.Context, dst, repoURL, sessionID, bran
 }
 
 // ContinuedBranchTip reads the dispatched remote outside the agent checkout.
-// Without managed authentication, use only the session's numbered Git config.
+// Without managed authentication it uses the worker's environment, whose
+// credential helpers may need it, with the session's numbered Git config.
 func (m *Manager) ContinuedBranchTip(ctx context.Context, remote, branch string, config []string) (string, bool) {
 	args := []string{"ls-remote", "--heads", "--", remote, "refs/heads/" + branch}
 	var out []byte
@@ -216,7 +219,8 @@ func (m *Manager) ContinuedBranchTip(ctx context.Context, remote, branch string,
 		//nolint:gosec // fixed git operation with a literal remote after --.
 		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = "/"
-		cmd.Env = append(publicationGitEnv("", ""), config...)
+		cmd.Env = append(runtimeenv.FilterRunnerOnly(os.Environ()), "GIT_CONFIG_PARAMETERS=", "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
+		cmd.Env = append(cmd.Env, config...)
 		out, err = cmd.Output()
 	}
 	if err != nil {
