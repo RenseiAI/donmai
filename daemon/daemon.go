@@ -399,25 +399,12 @@ type Options struct {
 	// header lets auth travel per invocation instead of being baked into the
 	// persisted remote URL, so the token never lands in .git/config.
 	//
-	// IMPORTANT — this field is a declarative contract surface, NOT an
-	// auto-thread. The OSS daemon does not itself construct the per-session
-	// worktree Manager: it spawns `donmai agent run` as a subprocess, and that
-	// subprocess builds the runner + worktree.Manager (see afcli/agent_run.go).
-	// Because the Manager lives in another process, the daemon cannot wire this
-	// callback into it directly, and setting daemon.Options.GitAuth here has no
-	// in-process effect on its own.
+	// The daemon passes this resolver to the repository keeper and move
+	// checkpoint operations. With no resolver, checkpoints use the same
+	// URL-scoped inherited authorization as publication.
 	//
-	// The seam that actually applies hardening is runtime/worktree.Options.GitAuth
-	// (applied via internal/gitexec.HardenedEnv): when set on the Manager, each
-	// git invocation runs with the hardened env, and a clone of a URL carrying
-	// embedded userinfo clones the userinfo-stripped URL and relies on the
-	// injected http.extraHeader for auth. An embedder that wants hardening must
-	// thread its resolver into the worktree Manager it constructs (or into the
-	// spawn path it owns) — this daemon field exists so the embedder can carry
-	// that resolver alongside the rest of its Options without restating the type.
-	//
-	// The OSS binary leaves this nil, the worktree seam stays inert, and
-	// standalone behaviour is byte-identical to before.
+	// The agent subprocess constructs its own worktree Manager. Embedders
+	// must configure runtime/worktree.Options.GitAuth separately there.
 	GitAuth GitAuth
 
 	// RepoKeeperScope resolves the credential scope for one remote for the
@@ -683,6 +670,12 @@ type Daemon struct {
 	// updates the usage route folds in. Nil until Start wires it;
 	// stopped by Stop.
 	quotaPoller *quotaPoller
+
+	// moveSessions tracks live cooperative session-move bindings keyed by
+	// session ID (ADR-2026-11-23 D2 step 3, D5, D10).
+	moveSessionsMu sync.Mutex
+	moveSessions   map[string]*MoveSessionBinding
+	moveInProgress map[string]bool
 
 	// observationScan bounds host-observation rescans and remembers the
 	// last two completed scans for the new marks.

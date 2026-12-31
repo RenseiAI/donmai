@@ -2,10 +2,14 @@ package sessionshim
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/movebudget"
+	"github.com/RenseiAI/donmai/shimwire"
 )
 
 // defaultInProcessStopGrace bounds how long InProcessRunner.Stop waits after
@@ -26,6 +30,16 @@ func WithStopGrace(d time.Duration) InProcessRunnerOption {
 	}
 }
 
+// InProcessMoveHooks wires a live headless runner's cooperative session-move
+// stop controller into InProcessRunner so StopWithReason and MoveControl reach
+// the active harness handle without circular imports between sessionshim and
+// runner.
+type InProcessMoveHooks struct {
+	Prepare func(ctx context.Context, stopBound time.Duration) (HeadlessMovePrepareResult, error)
+	Abort   func()
+	Commit  func(ctx context.Context) error
+}
+
 // InProcessRunner adapts an in-process runner run to RunnerProcess for
 // headless shim ownership (where the worker process hosts the shim in process).
 //
@@ -41,10 +55,12 @@ type InProcessRunner struct {
 	done      chan struct{}
 	doneOnce  sync.Once
 
-	mu     sync.Mutex
-	pgids  map[int]struct{}
-	exit   RunnerExit
-	exitOK bool
+	mu        sync.Mutex
+	pgids     map[int]struct{}
+	exit      RunnerExit
+	exitOK    bool
+	moveHooks *InProcessMoveHooks
+	prepared  bool
 
 	// Injectable OS hooks for deterministic testing. Nil uses the real OS calls.
 	selfPgrp func() int
@@ -124,15 +140,19 @@ func (r *InProcessRunner) RegisterHarnessPID(pid int) {
 // HarnessGroupsReaped immediately after Stop never race a reparented descendant
 // still being reaped after SIGKILL.
 func (r *InProcessRunner) Stop(ctx context.Context) error {
+	grace := r.stopGrace
+	if grace <= 0 {
+		grace = defaultInProcessStopGrace
+	}
+	return r.stop(ctx, grace)
+}
+
+func (r *InProcessRunner) stop(ctx context.Context, grace time.Duration) error {
 	if r.cancel != nil {
 		r.cancel()
 	}
 	r.signalRegisteredGroups(syscall.SIGTERM)
 
-	grace := r.stopGrace
-	if grace <= 0 {
-		grace = defaultInProcessStopGrace
-	}
 	if r.waitDoneAndGroupsGone(ctx, grace) {
 		return nil
 	}
@@ -141,6 +161,105 @@ func (r *InProcessRunner) Stop(ctx context.Context) error {
 	}
 	r.signalRegisteredGroups(syscall.SIGKILL)
 	return r.waitDoneAndGroupsGoneUntilCtx(ctx)
+}
+
+// Compile-time assertions: InProcessRunner satisfies HeadlessMoveStopper and
+// HeadlessMoveCoordinator.
+var (
+	_ HeadlessMoveStopper     = (*InProcessRunner)(nil)
+	_ HeadlessMoveCoordinator = (*InProcessRunner)(nil)
+)
+
+// SetMoveHooks installs cooperative session-move stop hooks on r once the
+// runner has spawned its live harness handle.
+func (r *InProcessRunner) SetMoveHooks(hooks InProcessMoveHooks) {
+	if r == nil {
+		return
+	}
+	copyHooks := hooks
+	r.mu.Lock()
+	r.moveHooks = &copyHooks
+	r.mu.Unlock()
+}
+
+// PrepareMoveStop executes Phase 1 of a headless cooperative session-move stop:
+// stop starting new turns, wait up to stopBound for active tool calls, record
+// any timed-out tool calls in LostWork, and interrupt/quiesce before the daemon
+// captures the git move checkpoint.
+func (r *InProcessRunner) PrepareMoveStop(ctx context.Context, stopBound time.Duration) (HeadlessMovePrepareResult, error) {
+	if r == nil {
+		return HeadlessMovePrepareResult{}, errors.New("sessionshim: nil in-process runner")
+	}
+	r.mu.Lock()
+	hooks := r.moveHooks
+	r.mu.Unlock()
+	if hooks == nil || hooks.Prepare == nil {
+		return HeadlessMovePrepareResult{}, errors.New("sessionshim: headless runner has no cooperative move hooks installed")
+	}
+	res, err := hooks.Prepare(ctx, stopBound)
+	if err != nil {
+		return HeadlessMovePrepareResult{}, err
+	}
+	r.mu.Lock()
+	r.prepared = true
+	r.mu.Unlock()
+	return res, nil
+}
+
+// AbortMoveStop reverses Phase 1 if the daemon's move checkpoint push fails so
+// the predecessor keeps running.
+func (r *InProcessRunner) AbortMoveStop() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	hooks := r.moveHooks
+	r.prepared = false
+	r.mu.Unlock()
+	if hooks != nil && hooks.Abort != nil {
+		hooks.Abort()
+	}
+}
+
+// StopWithReason implements HeadlessMoveStopper: when stopping for
+// StopReasonSessionMove with cooperative move hooks wired, runs the cooperative
+// commit path (and prepare if not already run) before cancelling the runner
+// context and reaping harness process groups.
+func (r *InProcessRunner) StopWithReason(ctx context.Context, reason shimwire.StopReason) error {
+	if r == nil {
+		return nil
+	}
+	if reason == shimwire.StopReasonSessionMove {
+		r.mu.Lock()
+		hooks := r.moveHooks
+		wasPrepared := r.prepared
+		r.prepared = false
+		r.mu.Unlock()
+		if hooks != nil {
+			if !wasPrepared && hooks.Prepare != nil {
+				if _, err := hooks.Prepare(ctx, movebudget.Remaining(ctx)); err != nil {
+					r.AbortMoveStop()
+					return err
+				}
+			}
+			if hooks.Commit != nil {
+				// Leave time for process-group teardown after the adapter stops.
+				commitCtx, cancel := movebudget.Phase(ctx, 5)
+				err := hooks.Commit(commitCtx)
+				cancel()
+				if err != nil {
+					// Only a direct refusal proves Stop was never attempted.
+					if _, refused := err.(interface{ MoveRefusalCode() string }); refused {
+						r.AbortMoveStop()
+					}
+					return err
+				}
+			}
+		}
+		// Leave half of teardown for SIGKILL and proof of exit.
+		return r.stop(ctx, movebudget.Remaining(ctx)/2)
+	}
+	return r.Stop(ctx)
 }
 
 // HarnessGroupsReaped reports whether every registered harness process group is

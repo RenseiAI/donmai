@@ -254,17 +254,18 @@ func (r GapReason) Known() bool {
 // StopReason is the closed set of typed reasons a controller may stop a shim.
 type StopReason string
 
-// The closed v1 stop-reason registry.
+// The closed stop-reason registry.
 const (
-	StopOperator     StopReason = "operator"      // an operator asked for it
-	StopPolicy       StopReason = "policy"        // no-progress / duration policy
-	StopHostShutdown StopReason = "host_shutdown" // the machine is going away
+	StopOperator          StopReason = "operator"      // an operator asked for it
+	StopPolicy            StopReason = "policy"        // no-progress / duration policy
+	StopHostShutdown      StopReason = "host_shutdown" // the machine is going away
+	StopReasonSessionMove StopReason = "session_move"  // cooperative stop for a session move
 )
 
-// Known reports whether r is an assigned v1 stop reason.
+// Known reports whether r is an assigned stop reason.
 func (r StopReason) Known() bool {
 	switch r {
-	case StopOperator, StopPolicy, StopHostShutdown:
+	case StopOperator, StopPolicy, StopHostShutdown, StopReasonSessionMove:
 		return true
 	default:
 		return false

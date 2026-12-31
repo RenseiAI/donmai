@@ -137,3 +137,18 @@ func TestBuildCellsRejectsHostOutsideHarnessDrivesHosts(t *testing.T) {
 		})
 	}
 }
+
+func TestMoveCapsCannotWidenHarness(t *testing.T) {
+	_, h, err := buildHarnesses()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ep := buildEndpoints()
+	yes := true
+	for name, caps := range map[string]*CapsOverride{"interrupt": {SupportsInterrupt: &yes}, "transcriptRead": {SupportsTranscriptRead: &yes}} {
+		cell := HarnessEndpointCell{Harness: agent.HarnessOllama, Endpoint: agent.CompanyLocal, Host: agent.HostLocal, Protocol: agent.ProtoOllama, Transport: agent.TransportDirectAPI, AuthModes: []agent.AuthMode{agent.AuthLocal}, Caps: caps}
+		if _, err := buildCells([]HarnessEndpointCell{cell}, h, ep); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s override: %v", name, err)
+		}
+	}
+}

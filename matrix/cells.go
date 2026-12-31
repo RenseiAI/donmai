@@ -87,6 +87,8 @@ type CapsOverride struct {
 	EmitsSubagentEvents     *bool `json:"subagents,omitempty"`
 	SupportsReasoningEffort *bool `json:"reasoningEffort,omitempty"`
 	SupportsServiceSpeed    *bool `json:"serviceSpeed,omitempty"`
+	SupportsInterrupt       *bool `json:"interrupt,omitempty"`
+	SupportsTranscriptRead  *bool `json:"transcriptRead,omitempty"`
 }
 
 // HarnessEndpointCell is one hand-authored valid cell — a (harness × endpoint

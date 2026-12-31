@@ -508,6 +508,7 @@ Localhost-only (binds 127.0.0.1). Endpoints:
 | `GET    /api/daemon/sessions`          | List active session handles (incl. selected-repository `worktreePath`, additive `workareaRoot`, project, and repository enrichment) |
 | `POST   /api/daemon/sessions`          | Accept a session (test entrypoint) |
 | `GET    /api/daemon/sessions/<id>`     | **F.2.8** — per-session detail for the spawned worker |
+| `POST   /api/daemon/sessions/<id>/move-stop` | Prepare, publish a checkpoint for `moveId`, then stop. Optional `timeoutMs` bounds the entire move (positive integer milliseconds, default 180000). Explicit `stopBoundMs` and `ptyQuietIntervalMs` cannot exceed it. Expiry before Commit aborts the move. An unconfirmed stop retains the checkpoint for recovery. |
 | `POST   /api/daemon/sessions/<id>/stop`| Per-session kill: terminate one session + free its slot (200 on stop, 404 if unknown). Siblings unaffected — the HOL-isolation cancel path |
 | `POST   /api/daemon/sessions/<id>/conversation` | The session's runner reports its harness conversation (session credential); see "Native resume of an ended session" |
 | `GET    /api/daemon/sessions/<id>/conversation` | The durable conversation record, readable after the session ends |

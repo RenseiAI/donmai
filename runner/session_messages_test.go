@@ -1101,7 +1101,7 @@ func TestInjectableHandoverError(t *testing.T) {
 	h.err = errors.New("write failed")
 	res := &Result{}
 	deliver := func() bool {
-		_, running := r.deliverSessionMessages(t.Context(), nil, h, agent.Spec{}, qw, res, m, nil)
+		_, running := r.deliverSessionMessages(t.Context(), nil, nil, h, agent.Spec{}, qw, res, m, nil)
 		return running
 	}
 	if deliver() || !m.any() || !slices.Equal(report.got, []string{"m1:inject_failed"}) {
@@ -1348,7 +1348,7 @@ func TestInjectablePolicyNotice(t *testing.T) {
 	defer m.close(false)
 	m.offer(message("m1"))
 	h := newIdleHandle()
-	_, running := r.deliverSessionMessages(t.Context(), nil, h, agent.Spec{}, qw, &Result{}, m, nil)
+	_, running := r.deliverSessionMessages(t.Context(), nil, nil, h, agent.Spec{}, qw, &Result{}, m, nil)
 	if running || h.injectCount() != 0 {
 		t.Fatal("refused message reached the handle")
 	}
@@ -1414,7 +1414,7 @@ func TestResumeOnlyTakeoverBeforeCancellation(t *testing.T) {
 	report := &reportedMessages{}
 	m.reportTo(report)
 	m.offer(message("m1"))
-	_, running := r.deliverSessionMessages(t.Context(), p, newIdleHandle(), agent.Spec{}, l.work, &Result{}, m, pulser)
+	_, running := r.deliverSessionMessages(t.Context(), nil, p, newIdleHandle(), agent.Spec{}, l.work, &Result{}, m, pulser)
 	if running || len(p.resumed) != 1 || len(report.got) != 0 || m.ledger.get("m1").State != messageSending {
 		t.Fatalf("running=%t attempts=%d refused=%v reports=%v ledger=%+v", running, len(p.resumed), p.refused, report.got, m.ledger.get("m1"))
 	}
@@ -1760,6 +1760,300 @@ func TestMixedOfferSettlement(t *testing.T) {
 	_, _ = l.run(t)
 	assertMessages(t, p, "listed single")
 	assertOutcomes(t, server, "listed:turn_unfinished", "single:delivered")
+}
+
+func TestMoveDuringMessageRetry(t *testing.T) {
+	for _, outcome := range []string{"abort", "commit", "timeout"} {
+		t.Run(outcome, func(t *testing.T) {
+			server := newMessageServer(t, message("m1"))
+			l, p := newMessageLaunch(t, server)
+			p.resumeErrs = []error{errors.New("connection failed")}
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			first := make(chan struct{})
+			release := make(chan struct{})
+			retry := make(chan struct{}, 1)
+			var c *HeadlessMoveController
+			l.h.runner.onMoveControllerReady = func(ctrl *HeadlessMoveController) { c = ctrl }
+			p.onResume = func() bool {
+				if len(p.resumed) == 1 {
+					close(first)
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+				} else {
+					retry <- struct{}{}
+				}
+				return false
+			}
+			done := make(chan struct{})
+			var res *Result
+			var runErr error
+			go func() {
+				defer close(done)
+				res, runErr = l.h.runner.Run(ctx, l.work)
+			}()
+			select {
+			case <-first:
+			case <-ctx.Done():
+				t.Fatal("first resume never started")
+			}
+			if outcome == "timeout" {
+				_, err := c.Prepare(ctx, 20*time.Millisecond)
+				var refusal *MoveStopRefusalError
+				if !errors.As(err, &refusal) || refusal.Code != MoveRefusalSafePointTimeout || !c.CanStartNewTurn() {
+					t.Errorf("expected safe point timeout during resume, got %v", err)
+					c.Abort()
+				}
+				close(release)
+			} else {
+				prepared := make(chan error, 1)
+				go func() {
+					_, err := c.Prepare(ctx, 2*time.Second)
+					prepared <- err
+				}()
+				for c.CanStartNewTurn() && ctx.Err() == nil {
+					time.Sleep(time.Millisecond)
+				}
+				close(release)
+				select {
+				case err := <-prepared:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-ctx.Done():
+					t.Fatal("prepare never completed")
+				}
+				select {
+				case <-retry:
+					t.Error("message retried during prepare")
+				case <-time.After(100 * time.Millisecond):
+				}
+				if outcome == "commit" {
+					if _, err := c.Commit(ctx, time.Second); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					c.Abort()
+				}
+			}
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("runner did not finish")
+			}
+			if outcome == "commit" {
+				if len(p.resumed) != 1 || res.MessageTurns != 0 || !errors.Is(runErr, context.Canceled) {
+					t.Fatalf("attempts=%d turns=%d err=%v", len(p.resumed), res.MessageTurns, runErr)
+				}
+			} else {
+				if runErr != nil || res.MessageTurns != 1 {
+					t.Fatalf("turns=%d err=%v", res.MessageTurns, runErr)
+				}
+				assertMessages(t, p, "m1", "m1")
+				assertOutcomes(t, server, "m1:delivered")
+			}
+		})
+	}
+}
+
+func TestPreparedMoveHoldsMessages(t *testing.T) {
+	for _, approved := range []bool{true, false} {
+		for _, outcome := range []string{"abort", "commit"} {
+			t.Run(fmt.Sprintf("approved=%t/%s", approved, outcome), func(t *testing.T) {
+				server := newMessageServer(t, message("m1"), message("m2"), message("m3"))
+				l, p := newMessageLaunch(t, server)
+				if approved {
+					l.approve(t)
+				}
+				res := runDuringMove(t, l, p, outcome)
+				if outcome == "commit" {
+					for _, status := range server.outcomes() {
+						if status == "delivered" {
+							t.Fatal("message acknowledged on commit")
+						}
+					}
+					if len(p.resumed) != 0 || res.MessageTurns != 0 {
+						t.Fatal("message delivered on commit")
+					}
+				} else {
+					if res.MessageTurns != 3 {
+						t.Fatalf("got %d message turns after abort", res.MessageTurns)
+					}
+					assertMessages(t, p, "m1", "m2", "m3")
+				}
+			})
+		}
+	}
+}
+
+func TestPreparedMoveFollowUp(t *testing.T) {
+	for name, first := range followUpEndings {
+		t.Run(name, func(t *testing.T) {
+			l, p := newFollowUpLaunch(t, first)
+			runDuringMove(t, l, p, "abort")
+			if len(p.resumed) == 0 {
+				t.Fatal("no follow-up after abort")
+			}
+		})
+	}
+	t.Run("commit", func(t *testing.T) {
+		l, p := newFollowUpLaunch(t, followUpEndings["unfinished"])
+		runDuringMove(t, l, p, "commit")
+		if len(p.resumed) != 0 {
+			t.Fatal("continued after commit")
+		}
+	})
+	for _, outcome := range []string{"stop-error", "cancel"} {
+		t.Run(outcome, func(t *testing.T) {
+			l, p := newFollowUpLaunch(t, followUpEndings["unfinished"])
+			runDuringMove(t, l, p, outcome)
+			if len(p.resumed) != 0 {
+				t.Fatalf("unexpected resumes: %d", len(p.resumed))
+			}
+		})
+	}
+	t.Run("memory", func(t *testing.T) {
+		l, p := newMessageLaunch(t, newMessageServer(t, heartbeat.InjectPayload{DeliveryID: "block", Text: "buffered memory"}))
+		p.caps.SupportsMessageInjection = true
+		runDuringMove(t, l, p, "abort")
+		if len(p.resumed) != 1 || !strings.Contains(p.resumed[0].Prompt, "buffered memory") {
+			t.Fatal("missing memory after abort")
+		}
+	})
+	t.Run("stall", func(t *testing.T) {
+		l, p := newFollowUpLaunch(t, "")
+		l.h.runner.providerStallTimeout = 25 * time.Millisecond
+		l.h.runner.providerStallRetries = 1
+		l.h.runner.providerRetryBackoff = func(int) time.Duration { return 0 }
+		l.h.runner.skipSteering = true
+		p.endless = func() {}
+		res := runDuringMove(t, l, p, "abort")
+		if res.TurnContinuations == nil || res.TurnContinuations.Retried != 1 {
+			t.Fatal("missing stall retry")
+		}
+	})
+}
+
+func runDuringMove(t *testing.T, l *preparedLaunch, p *followUpProvider, outcome string) *Result {
+	t.Helper()
+	ready := make(chan *HeadlessMoveController, 1)
+	resumed := make(chan struct{}, 1)
+	p.onResume = func() bool {
+		select {
+		case resumed <- struct{}{}:
+		default:
+		}
+		return false
+	}
+	l.h.runner.onMoveControllerReady = func(c *HeadlessMoveController) {
+		if p.endless != nil {
+			h := c.currentHandle().(*idleHandle)
+			h.events = make(chan agent.Event, 3)
+			h.events <- agent.InitEvent{SessionID: h.sid}
+			h.events <- agent.ToolUseEvent{ToolUseID: "call", ToolName: "read"}
+			h.events <- agent.ToolResultEvent{ToolUseID: "call", ToolName: "read"}
+		}
+		if _, err := c.Prepare(t.Context(), time.Second); err != nil || c.CanStartNewTurn() {
+			t.Errorf("prepare: %v", err)
+		}
+		ready <- c
+	}
+	done := make(chan struct{})
+	var res *Result
+	var err error
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	go func() {
+		defer close(done)
+		res, err = l.h.runner.Run(ctx, l.work)
+	}()
+	var c *HeadlessMoveController
+	select {
+	case c = <-ready:
+	case <-done:
+		t.Fatalf("run failed before prepare: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("prepare timeout")
+	}
+	select {
+	case <-done:
+		t.Error("run returned during prepare")
+	case <-resumed:
+		t.Error("turn started during prepare")
+	case <-time.After(400 * time.Millisecond):
+	}
+	switch outcome {
+	case "cancel":
+		cancel()
+	case "stop-error":
+		h := newFakeInterruptibleHandle()
+		h.stopFn = func(context.Context) error { return context.DeadlineExceeded }
+		c.SetHandle(h)
+		if _, e := c.Commit(t.Context(), time.Second); !errors.Is(e, context.DeadlineExceeded) {
+			t.Fatalf("stop error: %v", e)
+		}
+	case "commit":
+		if _, e := c.Commit(t.Context(), time.Second); e != nil {
+			t.Fatal(e)
+		}
+	default:
+		c.Abort()
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("move did not release run")
+	}
+	if outcome == "commit" || outcome == "cancel" || outcome == "stop-error" {
+		if !errors.Is(err, context.Canceled) || res.FailureMode != FailureTimeout || res.BackstopReport != nil {
+			t.Fatalf("commit did not cancel run: %v", err)
+		}
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+type moveWaitContext struct {
+	context.Context
+	onWait func()
+}
+
+func (c moveWaitContext) Done() <-chan struct{} {
+	c.onWait()
+	return c.Context.Done()
+}
+
+func TestResumeOnlyTakeoverDuringMoveWait(t *testing.T) {
+	server := newMessageServer(t)
+	server.refuse = true
+	l, p := newMessageLaunch(t, server)
+	pulser, err := heartbeat.New(heartbeat.Config{SessionID: l.work.SessionID, WorkerID: "worker", IssueID: "issue", BaseURL: server.URL, AuthToken: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := l.h.runner
+	m := r.newSessionMessages(l.work.SessionID, true)
+	defer m.close(true)
+	report := &reportedMessages{}
+	m.reportTo(report)
+	m.offer(message("m1"))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// Trigger takeover when awaitTurn selects on cancellation behind the gate.
+	wait := moveWaitContext{ctx, sync.OnceFunc(func() {
+		if err := pulser.ConfirmOwnership(ctx); !errors.Is(err, heartbeat.ErrLostOwnership) {
+			t.Fatalf("confirm ownership = %v", err)
+		}
+		cancel()
+	})}
+	ctrl := &HeadlessMoveController{turnGate: make(chan struct{})}
+	_, running := r.deliverSessionMessages(wait, ctrl, p, newIdleHandle(), agent.Spec{}, l.work, &Result{}, m, pulser)
+	if running || len(p.resumed) != 0 || len(report.got) != 0 || m.ledger.get("m1").State != "" {
+		t.Fatal("pending message settled after takeover")
+	}
 }
 
 func TestMessageAfterResumeAnswer(t *testing.T) {

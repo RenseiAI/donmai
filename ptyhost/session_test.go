@@ -11,6 +11,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
@@ -190,6 +191,26 @@ func TestStopTerminates(t *testing.T) {
 	waitDone(t, s, testlimit.Hang)
 	if exit, ok := s.Exit(); !ok || !exit.BySignal() {
 		t.Errorf("Exit = %+v ok=%v, want a signal exit after Stop", exit, ok)
+	}
+}
+
+func TestMoveSignalDeadline(t *testing.T) {
+	s := mustSpawn(t, Spec{Command: []string{"sh", "-c", "trap '' TERM; printf ready; exec sleep 30"}})
+	sub, err := s.Subscribe(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Close() }()
+	nextFrameOfType(t, sub, attachwire.TypeOutput, 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	sig, cancelSig := movebudget.SignalPhase(ctx)
+	defer cancelSig()
+	if err := s.Stop(sig); err != nil {
+		t.Fatal(err)
+	}
+	if exit, ok := s.Exit(); !ok || exit.Signal != "SIGKILL" || sig.Err() != nil {
+		t.Fatalf("exit=%+v ready=%v signal deadline=%v", exit, ok, sig.Err())
 	}
 }
 

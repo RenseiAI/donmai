@@ -91,6 +91,16 @@ type HarnessCaps struct {
 	// needs no support.
 	SupportsServiceSpeed bool `json:"serviceSpeed"`
 
+	// SupportsInterrupt declares that the harness can cooperatively interrupt
+	// an active turn at a safe point (Handle implementing Interruptible).
+	SupportsInterrupt bool `json:"interrupt,omitempty"`
+
+	// SupportsTranscriptRead declares that the harness's PTY adapter can read
+	// and normalize the harness's own transcript at stop to complete the
+	// session record and compute completeness (Handle implementing
+	// TranscriptReader).
+	SupportsTranscriptRead bool `json:"transcriptRead,omitempty"`
+
 	// SupportsInteractivePTY declares an ADDITIONAL spawn mode (W4,
 	// interactive-attach-v1): this harness can be spawned under a PTY
 	// (agent.Spec.Interactive != nil; see agent/interactive.go) running its

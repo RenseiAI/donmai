@@ -1591,6 +1591,13 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 		}
 	}()
 
+	moveCtrl := NewHeadlessMoveController(handle, caps)
+	r.setActiveMoveController(qw.SessionID, moveCtrl)
+	defer r.clearActiveMoveController(qw.SessionID)
+	if r.onMoveControllerReady != nil {
+		r.onMoveControllerReady(moveCtrl)
+	}
+
 	// Current-step status beacons ride the session progress endpoint from
 	// Spawn materialization to the run's end: Report on every step change,
 	// Close with the terminal step when the run ends. The reporter starts
@@ -1869,7 +1876,7 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 		// A dispatched stage retry policy governs stall retries too.
 		stallFollowUps.limit = qw.Retry.Retries
 	}
-	streamRes, streamErr := r.consumeEventsWithStallRetries(ctx, streamCtx, provider, &handle, runnerStatePath, qw, res, enforcer, sink, traceProcessor, spec, stallFollowUps, beacons)
+	streamRes, streamErr := r.consumeEventsWithStallRetries(ctx, streamCtx, moveCtrl, provider, &handle, runnerStatePath, qw, res, enforcer, sink, traceProcessor, spec, stallFollowUps, beacons)
 	// budgetStop is the budget cap that ended the session, once one did: the
 	// provider is stopped and no further turn starts. The turn it ended is
 	// still resolved below (its manifest, verdict and pull request) so the
@@ -1993,6 +2000,17 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 	// observation (a memory inject, the pull request nudge, a
 	// continuation or a retry) rather than the first turn's.
 	lastTurnFollowUp := false
+	checkTurn := func(err error) error {
+		if err != nil {
+			_, _, stopErr := r.classifyStreamStop(qw, res, handle, enforcer, pulser, lostOwnership, streamObservation{}, err)
+			res.Cost = enforcer.cost()
+			if stopErr != nil {
+				return stopErr
+			}
+			return err
+		}
+		return nil
+	}
 	// deliverMessages gives the session what arrived for it during the last
 	// turn, as a turn of its own, until nothing waits. Like every follow-up it
 	// starts no turn once a budget cap or the agent's refusal ended the work,
@@ -2017,7 +2035,10 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 				quotaUsedUp(lastTurn.upstream) {
 				break
 			}
-			next, running := r.deliverSessionMessages(streamCtx, provider, handle, spec, qw, res, messages, pulser)
+			if err := checkTurn(moveCtrl.waitForTurn(streamCtx)); err != nil {
+				return true, err
+			}
+			next, running := r.deliverSessionMessages(streamCtx, moveCtrl, provider, handle, spec, qw, res, messages, pulser)
 			handle = next
 			if !running {
 				// A wake can outlast the stream. No turn will consume the
@@ -2182,10 +2203,14 @@ tailRecovery:
 			)
 			break tailRecovery
 		case tailSteer:
+			if err := checkTurn(moveCtrl.beginTurn(streamCtx)); err != nil {
+				return res, err
+			}
 			followUps.steered = true
 			res.SteeringTriggered = true
 			beacons.Report(ctx, StatusBeaconSteering)
 			newHandle, err := r.attemptSteering(ctx, provider, handle, spec, caps, qw, steerView, res)
+			moveCtrl.finishTurnStart(newHandle)
 			if err != nil {
 				r.logger.Warn("steering failed", "sessionId", qw.SessionID, "err", err)
 				followUps.noteNotDelivered(err)
@@ -2277,8 +2302,12 @@ tailRecovery:
 				"limit", narration.limit,
 			)
 		}
+		if err := checkTurn(moveCtrl.beginTurn(streamCtx)); err != nil {
+			return res, err
+		}
 		newHandle, delivered, err := r.deliverFollowUp(ctx, provider, handle, spec, caps, qw, prompt)
 		handle = newHandle
+		moveCtrl.finishTurnStart(handle)
 		if err != nil || !delivered {
 			r.logger.Warn("follow-up prompt not delivered; ending tail recovery",
 				"sessionId", qw.SessionID, "err", err)
@@ -2365,6 +2394,12 @@ tailRecovery:
 		}
 	}
 
+	// Even a turn with no follow-up must not publish after a committed move.
+	if !moveCtrl.CanStartNewTurn() {
+		if err := checkTurn(moveCtrl.waitForTurn(streamCtx)); err != nil {
+			return res, err
+		}
+	}
 	// Amend-existing-branch contract: on ref-bearing runs, skip gh pr create — the
 	// fix lands on the existing branch/PR, not a new one.
 	backstopEligible := !repositoryFree && shouldBackstopFor(res, qw.requiresPR())
@@ -2833,6 +2868,7 @@ tailRecovery:
 func (r *Runner) consumeEventsWithStallRetries(
 	ctx context.Context,
 	streamCtx context.Context,
+	moveCtrl *HeadlessMoveController,
 	provider agent.Provider,
 	handle *agent.Handle,
 	worktreePath string,
@@ -2901,6 +2937,9 @@ func (r *Runner) consumeEventsWithStallRetries(
 			}
 			return obs, werr
 		}
+		if err := moveCtrl.beginTurn(streamCtx); err != nil {
+			return streamObservation{}, err
+		}
 		// Stop the hung request before resuming: resumeWithDirective
 		// stops the turn itself, but naming the abort here keeps the
 		// stall path explicit when that rail is reused elsewhere.
@@ -2908,6 +2947,7 @@ func (r *Runner) consumeEventsWithStallRetries(
 		_ = (*handle).Stop(stopCtx)
 		stopCancel()
 		next, resumed, rerr := r.resumeWithDirective(ctx, provider, *handle, spec, qw, retryPrompt, nil)
+		moveCtrl.finishTurnStart(next)
 		if rerr != nil || !resumed {
 			r.logger.Warn("stalled model request could not resume a new turn; failing the seat as a provider error",
 				"sessionId", qw.SessionID,
@@ -3892,6 +3932,7 @@ func (r *Runner) consumeEventsWithin(
 					res.GenerationIDs = collectGenerationID(res.GenerationIDs, correlatedEvent)
 				}
 				trackToolEvent(correlatedEvent)
+				r.observeMoveEvent(qw.SessionID, correlatedEvent)
 				appendJSONL(correlatedEvent)
 				r.observeEvent(correlatedEvent, &obs, worktreePath, qw, beacons)
 				// Forward sparse quota updates to the admitting daemon:

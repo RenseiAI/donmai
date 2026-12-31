@@ -221,6 +221,7 @@
         "toolPermissionFormat": "claude",
         "streamingTransport": "ndjson",
         "serviceSpeed": true,
+        "transcriptRead": true,
         "interactivePty": true,
         "multiRepositoryWorkareaProtocols": [
           "session-root-v1"

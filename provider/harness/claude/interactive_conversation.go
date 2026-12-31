@@ -3,9 +3,11 @@ package claude
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -172,13 +174,74 @@ func (t *interactiveConversationTailer) sweep() []agent.Event {
 	return events
 }
 
+// readFull reads every owned transcript file from byte 0 to EOF and returns
+// the normalized events together with completeness and any gaps observed
+// (unreadable file or torn/malformed trailing line). Used by
+// interactiveHandle.ReadTranscript at a cooperative session-move stop.
+func (t *interactiveConversationTailer) readFull(ctx context.Context) (agent.TranscriptReadResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return agent.TranscriptReadResult{}, err
+	}
+	if t.hook == nil {
+		return agent.TranscriptReadResult{Completeness: agent.TranscriptCompletenessNone}, nil
+	}
+	paths, gaps := t.sessionTranscripts()
+	paths = oldestFirst(paths)
+	if len(paths) == 0 {
+		return agent.TranscriptReadResult{Completeness: agent.TranscriptCompletenessNone}, nil
+	}
+	seen := make(map[string]struct{})
+	var events []agent.Event
+	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return agent.TranscriptReadResult{}, err
+		}
+		f, err := openTranscript(path)
+		if err != nil {
+			gaps = append(gaps, fmt.Sprintf("open transcript %s: %v", filepath.Base(path), err))
+			continue
+		}
+		reader := bufio.NewReader(f)
+		for {
+			if err := ctx.Err(); err != nil {
+				_ = f.Close()
+				return agent.TranscriptReadResult{}, err
+			}
+			line, readErr := reader.ReadBytes('\n')
+			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+				if !json.Valid(trimmed) {
+					gaps = append(gaps, fmt.Sprintf("invalid record in %s", filepath.Base(path)))
+				} else {
+					events = append(events, mapConversationLine(trimmed, seen, t.since)...)
+				}
+			}
+			if readErr != nil {
+				if readErr != io.EOF {
+					gaps = append(gaps, fmt.Sprintf("read transcript %s: %v", filepath.Base(path), readErr))
+				}
+				break
+			}
+		}
+		_ = f.Close()
+	}
+	completeness, outGaps := agent.ComputeTranscriptCompleteness(true, nil, events, gaps, false)
+	return agent.TranscriptReadResult{
+		Events:       events,
+		Completeness: completeness,
+		Gaps:         outGaps,
+	}, nil
+}
+
 // sweepCapped is sweep with a more flag reporting that a cap left input
 // pending for a later sweep.
 func (t *interactiveConversationTailer) sweepCapped() (events []agent.Event, more bool) {
 	if t.hook == nil {
 		return nil, false
 	}
-	paths := t.sessionTranscripts()
+	paths, _ := t.sessionTranscripts()
 	if len(paths) == 0 {
 		return nil, false
 	}
@@ -211,14 +274,10 @@ func (t *interactiveConversationTailer) sweepCapped() (events []agent.Event, mor
 // path the hook named plus the subagent files beside it. The hook locator
 // read also records newly named paths, so a conversation clear is picked
 // up on the next sweep.
-func (t *interactiveConversationTailer) sessionTranscripts() []string {
-	var named []string
-	if path, ok, err := t.hook.transcriptPath(); err == nil && ok {
-		named = t.hook.namedTranscripts()
-		_ = path
-	} else {
-		named = t.hook.namedTranscripts()
-	}
+func (t *interactiveConversationTailer) sessionTranscripts() ([]string, []string) {
+	_, _, _ = t.hook.transcriptPath()
+	named := t.hook.namedTranscripts()
+	var gaps []string
 	seen := make(map[string]struct{}, len(named)*2)
 	var out []string
 	for _, path := range named {
@@ -226,27 +285,23 @@ func (t *interactiveConversationTailer) sessionTranscripts() []string {
 			seen[path] = struct{}{}
 			out = append(out, path)
 		}
-		for _, sub := range subagentTranscriptPaths(path) {
+		dir := filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents")
+		entries, err := os.ReadDir(dir)
+		if err != nil && !os.IsNotExist(err) {
+			gaps = append(gaps, fmt.Sprintf("list subagents for %s: %v", filepath.Base(path), err))
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
+				continue
+			}
+			sub := filepath.Join(dir, entry.Name())
 			if _, dup := seen[sub]; !dup {
 				seen[sub] = struct{}{}
 				out = append(out, sub)
 			}
 		}
 	}
-	return out
-}
-
-// subagentTranscriptPaths lists the subagent transcripts beside path, the
-// same files the exit usage sum reads (<transcript minus .jsonl>/
-// subagents/*.jsonl). A glob failure yields nothing: the session file
-// itself is still tailed.
-func subagentTranscriptPaths(path string) []string {
-	subagents, err := filepath.Glob(filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents", "*.jsonl"))
-	if err != nil {
-		return nil
-	}
-	sort.Strings(subagents)
-	return subagents
+	return out, gaps
 }
 
 // oldestFirst orders transcript paths oldest-modification first so one
