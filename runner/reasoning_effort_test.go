@@ -10,9 +10,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runtime/state"
@@ -143,7 +143,7 @@ func TestRun_PostsReasoningEffortActivity(t *testing.T) {
 			}
 			qw.Repository = makeBareRepo(t)
 
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			if _, runErr := r.Run(ctx, qw); runErr != nil {
 				t.Fatalf("Run: %v", runErr)

@@ -13,9 +13,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestNew_BinaryMissingReturnsProviderUnavailable(t *testing.T) {
@@ -395,7 +397,7 @@ func TestProvider_SequentialDifferentMCPConfigsAreBothApplied(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Spawn(%s): %v", name, err)
 		}
-		_ = drainEvents(t, h.Events(), 5*time.Second)
+		_ = drainEvents(t, h.Events(), testlimit.Hang)
 	}
 
 	spawnAndDrain("alpha")
@@ -432,7 +434,7 @@ func TestProvider_EmptyMCPBaselineIsWrittenAndVerifiedBeforeThreadStart(t *testi
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	_ = drainEvents(t, h.Events(), 5*time.Second)
+	_ = drainEvents(t, h.Events(), testlimit.Hang)
 
 	fs.mu.Lock()
 	methods := append([]string(nil), fs.methods...)
@@ -533,7 +535,7 @@ func TestProvider_WaitsForMCPInventoryBeforeThreadStart(t *testing.T) {
 
 	p, err := New(Options{
 		skipProcess: true, stdinOverride: stdinW, stdoutOverride: stdoutR,
-		verifyMCPReadback: true, RPCTimeout: 125 * time.Millisecond,
+		verifyMCPReadback: true, RPCTimeout: testlimit.Hang,
 	})
 	if err != nil {
 		fs.close()
@@ -566,95 +568,97 @@ func TestProvider_WaitsForMCPInventoryBeforeThreadStart(t *testing.T) {
 }
 
 func TestProvider_MCPStartupTimeoutFailsBeforeThreadStart(t *testing.T) {
-	fs, stdinW, stdoutR := newFakeServer()
-	var active map[string]any
-	var statusCalls atomic.Int32
-	var threadStarted atomic.Bool
-	const secret = "mcp-activation-secret-must-not-leak"
-	go func() {
-		dec := json.NewDecoder(fs.stdin)
-		for {
-			var msg map[string]any
-			if err := dec.Decode(&msg); err != nil {
-				return
-			}
-			method, _ := msg["method"].(string)
-			idRaw, hasID := msg["id"]
-			switch {
-			case method == "initialize" && hasID:
-				fs.replyOK(t, idRaw)
-			case method == "config/batchWrite" && hasID:
-				params, _ := msg["params"].(map[string]any)
-				edits, _ := params["edits"].([]any)
-				edit, _ := edits[0].(map[string]any)
-				active, _ = edit["value"].(map[string]any)
-				fs.write(t, map[string]any{"jsonrpc": "2.0", "id": idRaw, "result": map[string]any{
-					"filePath": params["filePath"], "status": "ok", "version": "fake",
-				}})
-			case method == "config/read" && hasID:
-				fs.write(t, map[string]any{"jsonrpc": "2.0", "id": idRaw, "result": map[string]any{
-					"config": map[string]any{codexMCPConfigKeyPath: active}, "origins": map[string]any{},
-				}})
-			case method == "mcpServerStatus/list" && hasID:
-				statusCalls.Add(1)
-				data := fakeMCPStatusData(map[string]any{
-					"ready":      map[string]any{},
-					"waiting":    map[string]any{},
-					"unexpected": map[string]any{},
-				})
-				for _, server := range data {
-					if server["name"] == "waiting" {
-						server["serverInfo"] = nil
-					}
+	synctest.Test(t, func(t *testing.T) {
+		fs, stdinW, stdoutR := newFakeServer()
+		var active map[string]any
+		var statusCalls atomic.Int32
+		var threadStarted atomic.Bool
+		const secret = "mcp-activation-secret-must-not-leak"
+		go func() {
+			dec := json.NewDecoder(fs.stdin)
+			for {
+				var msg map[string]any
+				if err := dec.Decode(&msg); err != nil {
+					return
 				}
-				fs.write(t, map[string]any{"jsonrpc": "2.0", "id": idRaw, "result": map[string]any{"data": data}})
-			case method == "thread/start" && hasID:
-				threadStarted.Store(true)
-				fs.replyOK(t, idRaw)
-			case hasID:
-				fs.replyOK(t, idRaw)
+				method, _ := msg["method"].(string)
+				idRaw, hasID := msg["id"]
+				switch {
+				case method == "initialize" && hasID:
+					fs.replyOK(t, idRaw)
+				case method == "config/batchWrite" && hasID:
+					params, _ := msg["params"].(map[string]any)
+					edits, _ := params["edits"].([]any)
+					edit, _ := edits[0].(map[string]any)
+					active, _ = edit["value"].(map[string]any)
+					fs.write(t, map[string]any{"jsonrpc": "2.0", "id": idRaw, "result": map[string]any{
+						"filePath": params["filePath"], "status": "ok", "version": "fake",
+					}})
+				case method == "config/read" && hasID:
+					fs.write(t, map[string]any{"jsonrpc": "2.0", "id": idRaw, "result": map[string]any{
+						"config": map[string]any{codexMCPConfigKeyPath: active}, "origins": map[string]any{},
+					}})
+				case method == "mcpServerStatus/list" && hasID:
+					statusCalls.Add(1)
+					data := fakeMCPStatusData(map[string]any{
+						"ready":      map[string]any{},
+						"waiting":    map[string]any{},
+						"unexpected": map[string]any{},
+					})
+					for _, server := range data {
+						if server["name"] == "waiting" {
+							server["serverInfo"] = nil
+						}
+					}
+					fs.write(t, map[string]any{"jsonrpc": "2.0", "id": idRaw, "result": map[string]any{"data": data}})
+				case method == "thread/start" && hasID:
+					threadStarted.Store(true)
+					fs.replyOK(t, idRaw)
+				case hasID:
+					fs.replyOK(t, idRaw)
+				}
 			}
+		}()
+
+		p, err := New(Options{
+			skipProcess: true, stdinOverride: stdinW, stdoutOverride: stdoutR,
+			verifyMCPReadback: true, RPCTimeout: 125 * time.Millisecond,
+		})
+		if err != nil {
+			fs.close()
+			t.Fatalf("New: %v", err)
 		}
-	}()
+		t.Cleanup(func() {
+			_ = p.Shutdown(context.Background())
+			fs.close()
+		})
 
-	p, err := New(Options{
-		skipProcess: true, stdinOverride: stdinW, stdoutOverride: stdoutR,
-		verifyMCPReadback: true, RPCTimeout: 125 * time.Millisecond,
+		_, err = p.Spawn(t.Context(), agent.Spec{
+			Prompt: "must not start", Cwd: t.TempDir(),
+			MCPServers: []agent.MCPServerConfig{
+				{Name: "ready", Command: "server"},
+				{Name: "waiting", Command: "server", Env: map[string]string{"TOKEN": secret}},
+				{Name: "absent", Command: "server"},
+			},
+		})
+		var adaptationErr *agent.ToolAdaptationError
+		if !errors.Is(err, agent.ErrSpawnFailed) || !errors.As(err, &adaptationErr) {
+			t.Fatalf("Spawn error = %v, want typed pre-thread MCP denial", err)
+		}
+		wantDetail := `isolated config activation deadline exceeded; ready=["ready"]; uninitialized=["waiting"]; absent=["absent"]; unexpected=1`
+		if adaptationErr.Detail != wantDetail {
+			t.Fatalf("adaptation detail = %q, want %q", adaptationErr.Detail, wantDetail)
+		}
+		if strings.Contains(adaptationErr.Detail, secret) {
+			t.Fatalf("adaptation detail leaked MCP configuration secret: %q", adaptationErr.Detail)
+		}
+		if threadStarted.Load() {
+			t.Fatal("thread/start was sent before the required MCP server initialized")
+		}
+		if statusCalls.Load() < 2 {
+			t.Fatalf("mcpServerStatus/list calls = %d, want polling before timeout", statusCalls.Load())
+		}
 	})
-	if err != nil {
-		fs.close()
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = p.Shutdown(context.Background())
-		fs.close()
-	})
-
-	_, err = p.Spawn(t.Context(), agent.Spec{
-		Prompt: "must not start", Cwd: t.TempDir(),
-		MCPServers: []agent.MCPServerConfig{
-			{Name: "ready", Command: "server"},
-			{Name: "waiting", Command: "server", Env: map[string]string{"TOKEN": secret}},
-			{Name: "absent", Command: "server"},
-		},
-	})
-	var adaptationErr *agent.ToolAdaptationError
-	if !errors.Is(err, agent.ErrSpawnFailed) || !errors.As(err, &adaptationErr) {
-		t.Fatalf("Spawn error = %v, want typed pre-thread MCP denial", err)
-	}
-	wantDetail := `isolated config activation deadline exceeded; ready=["ready"]; uninitialized=["waiting"]; absent=["absent"]; unexpected=1`
-	if adaptationErr.Detail != wantDetail {
-		t.Fatalf("adaptation detail = %q, want %q", adaptationErr.Detail, wantDetail)
-	}
-	if strings.Contains(adaptationErr.Detail, secret) {
-		t.Fatalf("adaptation detail leaked MCP configuration secret: %q", adaptationErr.Detail)
-	}
-	if threadStarted.Load() {
-		t.Fatal("thread/start was sent before the required MCP server initialized")
-	}
-	if statusCalls.Load() < 2 {
-		t.Fatalf("mcpServerStatus/list calls = %d, want polling before timeout", statusCalls.Load())
-	}
 }
 
 func TestListActiveMCPServers_PaginatesReadyInventory(t *testing.T) {
@@ -835,7 +839,7 @@ func TestHandle_StopReportsMCPReadbackCleanupFailureAndPoisonsProvider(t *testin
 	if strings.Contains(err.Error(), secretSentinel) {
 		t.Fatalf("Stop error leaked config readback: %v", err)
 	}
-	events := drainEvents(t, h.Events(), time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	// The InitEvent comes from the thread/start response; the cleanup
 	// failure is the only event Stop adds.
 	if len(events) != 2 || events[0].Kind() != agent.EventInit {
@@ -1050,7 +1054,7 @@ func TestProvider_AppServerCrashFailsLiveHandles(t *testing.T) {
 		fs.close()
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "hi", Cwd: "/tmp/wt", Autonomous: true})
 	if err != nil {
@@ -1059,7 +1063,7 @@ func TestProvider_AppServerCrashFailsLiveHandles(t *testing.T) {
 
 	// After the simulated crash the events channel should close
 	// and emit an ErrorEvent with code app_server_crashed.
-	got := drainEvents(t, h.Events(), 5*time.Second)
+	got := drainEvents(t, h.Events(), testlimit.Hang)
 	var sawCrash bool
 	for _, ev := range got {
 		if ee, ok := ev.(agent.ErrorEvent); ok && ee.Code == "app_server_crashed" {
@@ -1069,7 +1073,7 @@ func TestProvider_AppServerCrashFailsLiveHandles(t *testing.T) {
 	if !sawCrash {
 		t.Fatalf("expected app_server_crashed ErrorEvent, got: %v", kindsOf(got))
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		_, statErr := os.Stat(ownedHome)
 		if os.IsNotExist(statErr) {
@@ -1117,7 +1121,7 @@ func TestHandle_AppServerCrashReportsConfigDestructionFailure(t *testing.T) {
 	p.client = nil
 	h.failNow(errors.New("synthetic app-server crash"))
 
-	events := drainEvents(t, h.Events(), time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	if len(events) != 1 {
 		t.Fatalf("crash events = %v, want one cleanup failure", kindsOf(events))
 	}

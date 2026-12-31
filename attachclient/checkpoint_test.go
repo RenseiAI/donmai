@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 type checkpointSourceFixture struct {
@@ -77,7 +78,7 @@ func TestContinuationOpenPropagatesCancellation(t *testing.T) {
 		if received != ctx {
 			t.Fatal("caller context was replaced")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("source was not invoked")
 	}
 	cancel()
@@ -86,7 +87,7 @@ func TestContinuationOpenPropagatesCancellation(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancellation=%v", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("source cancellation did not return")
 	}
 	if len(source.SubscribeSeqs()) != 0 {

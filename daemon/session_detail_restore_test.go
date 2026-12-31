@@ -815,7 +815,6 @@ func TestAdoptedSessionDetailRefreshInterleaving(t *testing.T) {
 
 			f := newShimSpawnFixture(t, func(cfg *SessionShimConfig) {
 				cfg.OrgID = tc.sessionOrg
-				cfg.Orphan.Deadline = 30 * time.Second
 			})
 			lease, ok := f.daemon.sessionDetails.Reserve(sessionID, tc.launchWorker, tc.launchToken)
 			if !ok {
@@ -956,7 +955,6 @@ func TestAdoptedSessionRegistrationStampingViaStart(t *testing.T) {
 
 	f := newShimSpawnFixture(t, func(cfg *SessionShimConfig) {
 		cfg.OrgID = orgID
-		cfg.Orphan.Deadline = 30 * time.Second
 	})
 	lease, ok := f.daemon.sessionDetails.Reserve(sessionID, oldWorker, oldToken)
 	if !ok {

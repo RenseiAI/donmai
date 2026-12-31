@@ -41,6 +41,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
 )
@@ -130,7 +131,7 @@ func TestWriterQuiescence_OrdinaryQuiescedReleaseArchivesBeforeDisposal(t *testi
 	}
 	// Step 4+5: the reaper drives provider release — archive commits
 	// first, disposal follows.
-	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 32, 30*time.Second); err != nil {
+	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 32, testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	if archiveCalls != 1 {
@@ -183,7 +184,7 @@ func TestWriterQuiescence_UnquiescedReleaseProceedsAsUnquiescedEvidence(t *testi
 		t.Fatal(err)
 	}
 	claimAndAcknowledge(t, manager, lease)
-	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 32, 30*time.Second); err != nil {
+	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 32, testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	if archivedQuiesced {
@@ -313,7 +314,7 @@ func TestWriterQuiescence_ExpiryReapsThroughReleasePending(t *testing.T) {
 	}
 	// Before expiry the reaper has nothing actionable: the lease stays
 	// active and the source survives.
-	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 32, time.Second); err != nil {
+	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 32, testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	active, err := manager.TerminalLease(lease.LeaseID)
@@ -333,7 +334,7 @@ func TestWriterQuiescence_ExpiryReapsThroughReleasePending(t *testing.T) {
 	// record expiry as the release reason, move to release-pending, and
 	// drive the same archive-then-dispose provider path.
 	current = current.Add(workarea.DefaultLeaseDuration + time.Second)
-	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 32, time.Second); err != nil {
+	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 32, testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	if archiveCalls != 1 {
@@ -446,7 +447,7 @@ func TestWriterQuiescence_RestartAfterReleasePendingResumesProviderRelease(t *te
 	// the reaper would stay parked and the quiescence-carry check below
 	// would never run (the prior GREEN-on-mutant gap).
 	current = current.Add(workarea.DefaultReleaseRetryBase + time.Second)
-	if _, err := restarted.ReapExpiredTerminalLeases(context.Background(), 32, 30*time.Second); err != nil {
+	if _, err := restarted.ReapExpiredTerminalLeases(context.Background(), 32, testlimit.Hang); err != nil {
 		t.Fatalf("restarted reaper attempt: %v", err)
 	}
 	if !archivedByRestart {

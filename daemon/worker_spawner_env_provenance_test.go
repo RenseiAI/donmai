@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 )
 
@@ -148,7 +149,7 @@ func TestComposeEnv_EmptyFilteredParentDoesNotReinherit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 		defer cancel()
 		// Bind the current test executable after fixed-argument construction.
 		cmd := exec.CommandContext(ctx, "/donmai-env-probe", "-test.run=^TestComposeEnv_EmptyFilteredParentDoesNotReinherit$", "--", assert)
@@ -163,7 +164,7 @@ func TestComposeEnv_EmptyFilteredParentDoesNotReinherit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	// Bind the current test executable after fixed-argument construction.
 	cmd := exec.CommandContext(ctx, "/donmai-env-probe", "-test.run=^TestComposeEnv_EmptyFilteredParentDoesNotReinherit$", "--", producer)

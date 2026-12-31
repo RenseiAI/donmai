@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -163,31 +164,33 @@ func TestRetryDelayUpperBoundSaturates(t *testing.T) {
 // proving the retry loop sleeps at least the server value rather than an
 // early wakeup.
 func TestRetrySleepsJitteredDelay(t *testing.T) {
-	defer func(restore func(int64) int64) { retryJitterIntn = restore }(retryJitterIntn)
-	retryJitterIntn = func(int64) int64 { return 0 }
-	calls := 0
-	c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
-		calls++
-		if calls == 1 {
-			w.Header().Set("Retry-After", "2")
-			w.WriteHeader(429)
-			_, _ = w.Write([]byte(`{"errors":[{"message":"budget exhausted"}]}`))
-			return
+	synctest.Test(t, func(t *testing.T) {
+		defer func(restore func(int64) int64) { retryJitterIntn = restore }(retryJitterIntn)
+		retryJitterIntn = func(int64) int64 { return 0 }
+		calls := 0
+		c := newSimulatedClient(func(w http.ResponseWriter, _ *http.Request) {
+			calls++
+			if calls == 1 {
+				w.Header().Set("Retry-After", "2")
+				w.WriteHeader(429)
+				_, _ = w.Write([]byte(`{"errors":[{"message":"budget exhausted"}]}`))
+				return
+			}
+			writeGQLData(w, `{"teams":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}`)
+		})
+		start := time.Now()
+		if _, err := c.ListTeams(context.Background()); err != nil {
+			t.Fatalf("err = %v", err)
 		}
-		writeGQLData(w, `{"teams":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}`)
+		if calls != 2 {
+			t.Fatalf("calls = %d, want 2", calls)
+		}
+		elapsed := time.Since(start)
+		if elapsed < 2*time.Second {
+			t.Fatalf("retried before Retry-After: retry slept %v for a 2s Retry-After", elapsed)
+		}
+		if elapsed >= 3*time.Second {
+			t.Fatalf("retry slept %v, want ~2s for a 2s Retry-After with minimum jitter draw", elapsed)
+		}
 	})
-	start := time.Now()
-	if _, err := c.ListTeams(context.Background()); err != nil {
-		t.Fatalf("err = %v", err)
-	}
-	if calls != 2 {
-		t.Fatalf("calls = %d, want 2", calls)
-	}
-	elapsed := time.Since(start)
-	if elapsed < 2*time.Second {
-		t.Fatalf("retried before Retry-After: retry slept %v for a 2s Retry-After", elapsed)
-	}
-	if elapsed >= 3*time.Second {
-		t.Fatalf("retry slept %v, want ~2s for a 2s Retry-After with minimum jitter draw", elapsed)
-	}
 }

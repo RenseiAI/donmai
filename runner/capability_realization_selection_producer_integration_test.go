@@ -17,6 +17,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/executioncell"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runtime/worktree"
@@ -341,7 +342,7 @@ func (c *producerIntegrationComposition) prepare(
 
 func (c *producerIntegrationComposition) run(t *testing.T, runtimeWork dualSelectionRuntimeWork) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	got, err := c.runner.RunAdmitted(ctx, runtimeWork.work, runtimeWork.admission)
 	if !errors.Is(err, errDualSelectionRuntimeSpawn) || got == nil || got.Status != "failed" {
@@ -423,7 +424,7 @@ func TestStandaloneSelectionProducerToConsumerRuntimeAcceptance(t *testing.T) {
 		wg.Add(1)
 		go func(runtimeWork dualSelectionRuntimeWork) {
 			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			got, runErr := composition.runner.RunAdmitted(ctx, runtimeWork.work, runtimeWork.admission)
 			if !errors.Is(runErr, errDualSelectionRuntimeSpawn) || got == nil || got.Status != "failed" {

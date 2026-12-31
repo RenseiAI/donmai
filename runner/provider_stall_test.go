@@ -6,10 +6,60 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
+
+// stallWindow is the window of the stall detector in the scripted sessions. It
+// passes on their manual clock only, so a busy machine cannot make it pass.
+const stallWindow = 50 * time.Millisecond
+
+// stallClock is the manual clock of a scripted session.
+type stallClock struct{ *idleManualClock }
+
+func newStallClock() stallClock { return stallClock{newIdleManualClock()} }
+
+// hang makes the window pass that runs after a tool result.
+func (c stallClock) hang(t *testing.T) {
+	if c.await(t, "the stall window to run", func() bool { return len(c.running(stallWindow)) > 0 }) {
+		c.pass(t.Context(), stallWindow)
+	}
+}
+
+// answer sends a sign of life inside the window that runs after a tool result,
+// and then lets the time of that window pass.
+func (c stallClock) answer(t *testing.T, events chan<- agent.Event, sign agent.Event) {
+	if c.await(t, "the stall window to run", func() bool { return len(c.running(stallWindow)) > 0 }) {
+		c.stream(t, events, sign)
+	}
+}
+
+// stream sends a sign of life, after which no window may run.
+func (c stallClock) stream(t *testing.T, events chan<- agent.Event, sign agent.Event) {
+	seen := c.resets()
+	events <- sign
+	if c.await(t, "the sign of life to be read", func() bool { return c.resets() > seen }) && c.pass(t.Context(), stallWindow) {
+		t.Error("the stall window still ran after a sign of life")
+	}
+}
+
+// await polls until cond holds or the test is over. It runs on a provider's
+// goroutine, so it cannot end the test.
+func (c stallClock) await(t *testing.T, what string, cond func() bool) bool {
+	for end := time.Now().Add(testlimit.Hang); !cond(); time.Sleep(time.Millisecond) {
+		if t.Context().Err() != nil {
+			return false
+		}
+		if time.Now().After(end) {
+			t.Errorf("waited %v for %s", testlimit.Hang, what)
+			return false
+		}
+	}
+	return true
+}
 
 // stallScriptProvider plays one scripted session where the FIRST turn's
 // provider never responds: after the tool result its events channel stays
@@ -31,6 +81,8 @@ type stallScriptProvider struct {
 	// replayed tool result: nil stalls again (silence), anything else is
 	// emitted after that result.
 	agent.HarnessProvider
+	t           *testing.T
+	clock       stallClock
 	resumeTurns [][]agent.Event
 	stops       atomic.Int32
 	resumes     atomic.Int32
@@ -47,6 +99,9 @@ func (p *stallScriptProvider) Spawn(_ context.Context, _ agent.Spec) (agent.Hand
 	// Then silence: the provider accepted the follow-up model request and
 	// never responds. The channel stays open so the idle watchdog — not a
 	// channel close — owns the silence.
+	if p.clock.idleManualClock != nil {
+		testlimit.Beside(p.t, func() { p.clock.hang(p.t) })
+	}
 	return h, nil
 }
 
@@ -77,6 +132,9 @@ func (p *stallScriptProvider) Resume(_ context.Context, sessionID string, _ agen
 	for _, ev := range turn {
 		h.events <- ev
 	}
+	if turn == nil {
+		testlimit.Beside(p.t, func() { p.clock.hang(p.t) })
+	}
 	return h, nil
 }
 
@@ -103,7 +161,10 @@ func (h *stallScriptHandle) Stop(_ context.Context) error {
 // provider request — so the ONLY signal that moves the seat is the stall
 // detector firing, the hung request being stopped, and the turn resuming.
 func TestRun_StalledProviderRequestIsRetriedAndCompletes(t *testing.T) {
+	clock := newStallClock()
 	provider := &stallScriptProvider{
+		t:     t,
+		clock: clock,
 		resumeTurns: [][]agent.Event{
 			{
 				agent.AssistantTextEvent{Text: "Done.\nWORK_RESULT: passed"},
@@ -115,7 +176,8 @@ func TestRun_StalledProviderRequestIsRetriedAndCompletes(t *testing.T) {
 		workType:             WorkTypeQAStr,
 		repository:           followUpRepository,
 		pulls:                map[int]string{7: pullAtSessionCommit},
-		providerStallTimeout: 50 * time.Millisecond,
+		providerStallTimeout: stallWindow,
+		idleClock:            clock,
 		providerStallRetries: 2,
 		provider: func(base agent.HarnessProvider) agent.Provider {
 			provider.HarnessProvider = base
@@ -148,7 +210,10 @@ func TestRun_StalledProviderRequestIsRetriedAndCompletes(t *testing.T) {
 // is shortened so the test never waits on the production default: each
 // resumed turn stalls again and exhausts the bound long before it.
 func TestRun_StalledProviderRequestExhaustedFailsAsProviderError(t *testing.T) {
+	clock := newStallClock()
 	provider := &stallScriptProvider{
+		t:     t,
+		clock: clock,
 		resumeTurns: [][]agent.Event{
 			// The resumed turn stalls too: silence, no terminal.
 			nil,
@@ -160,7 +225,8 @@ func TestRun_StalledProviderRequestExhaustedFailsAsProviderError(t *testing.T) {
 		workType:             WorkTypeQAStr,
 		repository:           followUpRepository,
 		pulls:                map[int]string{7: pullAtSessionCommit},
-		providerStallTimeout: 50 * time.Millisecond,
+		providerStallTimeout: stallWindow,
+		idleClock:            clock,
 		providerStallRetries: 2,
 		idleTimeout:          30 * time.Second,
 		provider: func(base agent.HarnessProvider) agent.Provider {
@@ -185,7 +251,10 @@ func TestRun_StalledProviderRequestExhaustedFailsAsProviderError(t *testing.T) {
 // seat without resuming. It drives the PRODUCTION entry point
 // (Runner.Run).
 func TestRun_StalledProviderRequestDisabledSkipsRetries(t *testing.T) {
+	clock := newStallClock()
 	provider := &stallScriptProvider{
+		t:     t,
+		clock: clock,
 		resumeTurns: [][]agent.Event{
 			{
 				agent.AssistantTextEvent{Text: "Done.\nWORK_RESULT: passed"},
@@ -197,7 +266,8 @@ func TestRun_StalledProviderRequestDisabledSkipsRetries(t *testing.T) {
 		workType:             WorkTypeQAStr,
 		repository:           followUpRepository,
 		pulls:                map[int]string{7: pullAtSessionCommit},
-		providerStallTimeout: 50 * time.Millisecond,
+		providerStallTimeout: stallWindow,
+		idleClock:            clock,
 		providerStallRetries: -1,
 		idleTimeout:          time.Hour,
 		provider: func(base agent.HarnessProvider) agent.Provider {
@@ -216,37 +286,38 @@ func TestRun_StalledProviderRequestDisabledSkipsRetries(t *testing.T) {
 
 // detector at the consumeEvents level: post-tool silence with no tool
 // call in flight flags providerStall (not just noProgress), while the
-// idle watchdog still owns the outer window. Driven by wall-clock timers
-// at millisecond scale so no manual-clock handshake is involved. The
+// idle watchdog still owns the outer window. The time is simulated. The
 // script opens with a tool call and its result: the detector only arms
 // after a tool result, never on pre-tool silence.
 func TestConsumeEvents_StallDetectorFiresWithoutToolCallInFlight(t *testing.T) {
 	t.Parallel()
-	r := minimalRunner(t)
-	r.idleTimeout = 10 * time.Second
-	r.providerStallTimeout = 30 * time.Millisecond
+	r := minimalRunner(t) // Its server listens on a socket, so it stays outside the simulated time.
+	synctest.Test(t, func(t *testing.T) {
+		r.idleTimeout = 10 * time.Second
+		r.providerStallTimeout = 30 * time.Millisecond
 
-	events := make(chan agent.Event, 4)
-	events <- agent.ToolUseEvent{ToolName: "bash", ToolUseID: "call-1"}
-	events <- agent.ToolResultEvent{ToolName: "bash", ToolUseID: "call-1", Content: "ok"}
-	handle := &fakeHandle{events: events}
-	wpath := t.TempDir()
-	qw := QueuedWork{QueuedWork: queuedWorkBase("STALL-1")}
+		events := make(chan agent.Event, 4)
+		events <- agent.ToolUseEvent{ToolName: "bash", ToolUseID: "call-1"}
+		events <- agent.ToolResultEvent{ToolName: "bash", ToolUseID: "call-1", Content: "ok"}
+		handle := &fakeHandle{events: events}
+		wpath := t.TempDir()
+		qw := QueuedWork{QueuedWork: queuedWorkBase("STALL-1")}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	enforcer := NewBudgetEnforcer(nil, time.Now())
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
+		defer cancel()
+		enforcer := NewBudgetEnforcer(nil, time.Now())
 
-	obs, err := r.consumeEvents(ctx, handle, wpath, qw, nil, enforcer, noopSink{}, nil, nil)
-	if !obs.providerStall {
-		t.Fatalf("obs.providerStall = false; want true (silence with no tool in flight is a stall)")
-	}
-	if obs.noProgress {
-		t.Fatalf("obs.noProgress = true; want false (the stall is its own signal, not the idle cut-off)")
-	}
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v; want context.Canceled (detector cancels the stream ctx)", err)
-	}
+		obs, err := r.consumeEvents(ctx, handle, wpath, qw, nil, enforcer, noopSink{}, nil, nil)
+		if !obs.providerStall {
+			t.Fatalf("obs.providerStall = false; want true (silence with no tool in flight is a stall)")
+		}
+		if obs.noProgress {
+			t.Fatalf("obs.noProgress = true; want false (the stall is its own signal, not the idle cut-off)")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v; want context.Canceled (detector cancels the stream ctx)", err)
+		}
+	})
 }
 
 // TestConsumeEvents_SlowToolDoesNotTripStallDetector is the invariant: a
@@ -271,7 +342,7 @@ func TestConsumeEvents_SlowToolDoesNotTripStallDetector(t *testing.T) {
 		err error
 	}
 	done := make(chan consumeResult, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	go func() {
 		enforcer := NewBudgetEnforcer(nil, time.Now())
@@ -303,7 +374,7 @@ func TestConsumeEvents_SlowToolDoesNotTripStallDetector(t *testing.T) {
 	var res consumeResult
 	select {
 	case res = <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("consumeEvents did not return after the tool result and terminal event")
 	}
 	if res.err != nil {
@@ -324,65 +395,66 @@ func TestConsumeEvents_SlowToolDoesNotTripStallDetector(t *testing.T) {
 // The stream opens with bare silence — no tool call, no tool result —
 // and the turn completes after several stall windows. The detector stays
 // disarmed throughout: only the outer idle watchdog owns pre-tool
-// silence. Wall-clock at millisecond scale so the test models a real
-// slow stream rather than a manual-clock handshake.
+// silence. The time is simulated.
 func TestConsumeEvents_PreToolSilenceNeverTripsStallDetector(t *testing.T) {
 	t.Parallel()
-	r := minimalRunner(t)
-	r.idleTimeout = 10 * time.Second
-	r.providerStallTimeout = 30 * time.Millisecond
+	r := minimalRunner(t) // Its server listens on a socket, so it stays outside the simulated time.
+	synctest.Test(t, func(t *testing.T) {
+		r.idleTimeout = 10 * time.Second
+		r.providerStallTimeout = 30 * time.Millisecond
 
-	events := make(chan agent.Event, 4)
-	handle := &fakeHandle{events: events}
-	wpath := t.TempDir()
-	qw := QueuedWork{QueuedWork: queuedWorkBase("STALL-3")}
+		events := make(chan agent.Event, 4)
+		handle := &fakeHandle{events: events}
+		wpath := t.TempDir()
+		qw := QueuedWork{QueuedWork: queuedWorkBase("STALL-3")}
 
-	type consumeResult struct {
-		obs streamObservation
-		err error
-	}
-	done := make(chan consumeResult, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	go func() {
-		enforcer := NewBudgetEnforcer(nil, time.Now())
-		obs, err := r.consumeEvents(ctx, handle, wpath, qw, nil, enforcer, noopSink{}, nil, nil)
-		done <- consumeResult{obs: obs, err: err}
-	}()
+		type consumeResult struct {
+			obs streamObservation
+			err error
+		}
+		done := make(chan consumeResult, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
+		defer cancel()
+		go func() {
+			enforcer := NewBudgetEnforcer(nil, time.Now())
+			obs, err := r.consumeEvents(ctx, handle, wpath, qw, nil, enforcer, noopSink{}, nil, nil)
+			done <- consumeResult{obs: obs, err: err}
+		}()
 
-	// Several stall windows elapse with no tool result yet; the detector
-	// must stay disarmed, so the stream stays alive. The idle watchdog
-	// owns pre-tool silence and only re-arms on observed events, so the
-	// count stays at zero throughout — the assertion is the absence of
-	// an early return below, after real time for the wall-clock stall
-	// window to elapse twice over.
-	time.Sleep(100 * time.Millisecond)
-	select {
-	case res := <-done:
-		t.Fatalf("consumeEvents returned early: err = %v, providerStall = %v; want pre-tool silence to keep the stream alive", res.err, res.obs.providerStall)
-	default:
-	}
+		// Several stall windows elapse with no tool result yet; the detector
+		// must stay disarmed, so the stream stays alive. The idle watchdog
+		// owns pre-tool silence and only re-arms on observed events, so the
+		// count stays at zero throughout — the assertion is the absence of
+		// an early return below, after the time of the stall window has
+		// elapsed three times over.
+		time.Sleep(100 * time.Millisecond)
+		select {
+		case res := <-done:
+			t.Fatalf("consumeEvents returned early: err = %v, providerStall = %v; want pre-tool silence to keep the stream alive", res.err, res.obs.providerStall)
+		default:
+		}
 
-	// The generation lands after the silence: text, then terminal. The
-	// turn completes with no stall flagged.
-	events <- agent.AssistantTextEvent{Text: "Done.\nWORK_RESULT: passed"}
-	events <- agent.ResultEvent{Success: true, Message: "Done.\nWORK_RESULT: passed"}
+		// The generation lands after the silence: text, then terminal. The
+		// turn completes with no stall flagged.
+		events <- agent.AssistantTextEvent{Text: "Done.\nWORK_RESULT: passed"}
+		events <- agent.ResultEvent{Success: true, Message: "Done.\nWORK_RESULT: passed"}
 
-	var res consumeResult
-	select {
-	case res = <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("consumeEvents did not return after the assistant text and terminal event")
-	}
-	if res.err != nil {
-		t.Fatalf("consumeEvents: %v; want nil (pre-tool silence must not trip the stall detector)", res.err)
-	}
-	if res.obs.providerStall {
-		t.Fatalf("obs.providerStall = true; want false (pre-tool silence is a healthy generation, not a stalled request)")
-	}
-	if !res.obs.terminalSuccess {
-		t.Fatalf("obs.terminalSuccess = false; want true (turn completed after the generation landed)")
-	}
+		var res consumeResult
+		select {
+		case res = <-done:
+		case <-time.After(testlimit.Hang):
+			t.Fatal("consumeEvents did not return after the assistant text and terminal event")
+		}
+		if res.err != nil {
+			t.Fatalf("consumeEvents: %v; want nil (pre-tool silence must not trip the stall detector)", res.err)
+		}
+		if res.obs.providerStall {
+			t.Fatalf("obs.providerStall = true; want false (pre-tool silence is a healthy generation, not a stalled request)")
+		}
+		if !res.obs.terminalSuccess {
+			t.Fatalf("obs.terminalSuccess = false; want true (turn completed after the generation landed)")
+		}
+	})
 }
 
 // TestConsumeEvents_ModelOutputAfterToolResultDisarmsStallDetector pins
@@ -390,60 +462,62 @@ func TestConsumeEvents_PreToolSilenceNeverTripsStallDetector(t *testing.T) {
 // window, any model output — assistant text, a usage report, progress or
 // sub-agent lifecycle — disarms it. A healthy response that arrives just
 // inside the window must not be cut off by the timer firing right after
-// it. Wall-clock at millisecond scale: the text lands 20ms into a 100ms
+// it. In simulated time the text lands 20ms into a 100ms
 // window, and the turn then stays silent past the window end.
 func TestConsumeEvents_ModelOutputAfterToolResultDisarmsStallDetector(t *testing.T) {
 	t.Parallel()
-	r := minimalRunner(t)
-	r.idleTimeout = 10 * time.Second
-	r.providerStallTimeout = 100 * time.Millisecond
+	r := minimalRunner(t) // Its server listens on a socket, so it stays outside the simulated time.
+	synctest.Test(t, func(t *testing.T) {
+		r.idleTimeout = 10 * time.Second
+		r.providerStallTimeout = 100 * time.Millisecond
 
-	events := make(chan agent.Event, 8)
-	handle := &fakeHandle{events: events}
-	wpath := t.TempDir()
-	qw := QueuedWork{QueuedWork: queuedWorkBase("STALL-4")}
+		events := make(chan agent.Event, 8)
+		handle := &fakeHandle{events: events}
+		wpath := t.TempDir()
+		qw := QueuedWork{QueuedWork: queuedWorkBase("STALL-4")}
 
-	type consumeResult struct {
-		obs streamObservation
-		err error
-	}
-	done := make(chan consumeResult, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	go func() {
-		enforcer := NewBudgetEnforcer(nil, time.Now())
-		obs, err := r.consumeEvents(ctx, handle, wpath, qw, nil, enforcer, noopSink{}, nil, nil)
-		done <- consumeResult{obs: obs, err: err}
-	}()
+		type consumeResult struct {
+			obs streamObservation
+			err error
+		}
+		done := make(chan consumeResult, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
+		defer cancel()
+		go func() {
+			enforcer := NewBudgetEnforcer(nil, time.Now())
+			obs, err := r.consumeEvents(ctx, handle, wpath, qw, nil, enforcer, noopSink{}, nil, nil)
+			done <- consumeResult{obs: obs, err: err}
+		}()
 
-	// The tool call runs, then its result arms the window.
-	events <- agent.ToolUseEvent{ToolName: "bash", ToolUseID: "slow-1"}
-	events <- agent.ToolResultEvent{ToolName: "bash", ToolUseID: "slow-1", Content: "ok"}
+		// The tool call runs, then its result arms the window.
+		events <- agent.ToolUseEvent{ToolName: "bash", ToolUseID: "slow-1"}
+		events <- agent.ToolResultEvent{ToolName: "bash", ToolUseID: "slow-1", Content: "ok"}
 
-	// Model output arrives inside the window and disarms the detector;
-	// the turn then stays silent past the window end without flagging.
-	time.Sleep(20 * time.Millisecond)
-	events <- agent.AssistantTextEvent{Text: "working through it"}
-	time.Sleep(200 * time.Millisecond)
-	select {
-	case res := <-done:
-		t.Fatalf("consumeEvents returned early: err = %v, providerStall = %v; want model output to disarm the detector", res.err, res.obs.providerStall)
-	default:
-	}
+		// Model output arrives inside the window and disarms the detector;
+		// the turn then stays silent past the window end without flagging.
+		time.Sleep(20 * time.Millisecond)
+		events <- agent.AssistantTextEvent{Text: "working through it"}
+		time.Sleep(200 * time.Millisecond)
+		select {
+		case res := <-done:
+			t.Fatalf("consumeEvents returned early: err = %v, providerStall = %v; want model output to disarm the detector", res.err, res.obs.providerStall)
+		default:
+		}
 
-	events <- agent.ResultEvent{Success: true}
-	var res consumeResult
-	select {
-	case res = <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("consumeEvents did not return after the terminal event")
-	}
-	if res.err != nil {
-		t.Fatalf("consumeEvents: %v; want nil (model output after the tool result must disarm the detector)", res.err)
-	}
-	if res.obs.providerStall {
-		t.Fatalf("obs.providerStall = true; want false (the model answered; there is no hung request)")
-	}
+		events <- agent.ResultEvent{Success: true}
+		var res consumeResult
+		select {
+		case res = <-done:
+		case <-time.After(testlimit.Hang):
+			t.Fatal("consumeEvents did not return after the terminal event")
+		}
+		if res.err != nil {
+			t.Fatalf("consumeEvents: %v; want nil (model output after the tool result must disarm the detector)", res.err)
+		}
+		if res.obs.providerStall {
+			t.Fatalf("obs.providerStall = true; want false (the model answered; there is no hung request)")
+		}
+	})
 }
 
 // slowStreamScriptProvider replays the review probe's shape NARROWED to
@@ -460,6 +534,8 @@ func TestConsumeEvents_ModelOutputAfterToolResultDisarmsStallDetector(t *testing
 // asserts the FIRST turn is never aborted, i.e. resumes stays zero.
 type slowStreamScriptProvider struct {
 	agent.HarnessProvider
+	t       *testing.T
+	clock   stallClock
 	resumes atomic.Int32
 }
 
@@ -468,18 +544,14 @@ func (p *slowStreamScriptProvider) Spawn(_ context.Context, _ agent.Spec) (agent
 	h.events <- agent.InitEvent{SessionID: "slow-stream-session"}
 	h.events <- agent.ToolUseEvent{ToolName: "bash", ToolUseID: "call-1", Input: map[string]any{"command": "go test ./..."}}
 	h.events <- agent.ToolResultEvent{ToolName: "bash", ToolUseID: "call-1", Content: "ok"}
-	// Healthy generation: a model output tick arrives well inside the
-	// window and disarms the detector, then the answer lands after a
-	// further silence the disarmed detector ignores. The sleeps are
-	// wall-clock at millisecond scale so the test models a real slow
-	// stream rather than a manual-clock handshake.
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		h.events <- agent.AssistantTextEvent{Text: "working through it"}
-		time.Sleep(200 * time.Millisecond)
+	// Healthy generation: a model output tick arrives inside the window
+	// and disarms the detector, then the answer lands after a further
+	// silence the disarmed detector ignores.
+	testlimit.Beside(p.t, func() {
+		p.clock.answer(p.t, h.events, agent.AssistantTextEvent{Text: "working through it"})
 		h.events <- agent.AssistantTextEvent{Text: "Done.\nWORK_RESULT: passed"}
 		h.events <- agent.ResultEvent{Success: true, Message: "Done.\nWORK_RESULT: passed"}
-	}()
+	})
 	return h, nil
 }
 
@@ -514,12 +586,14 @@ func (h *slowStreamScriptHandle) Stop(_ context.Context) error { return nil }
 // and no regenerated turn. It drives the PRODUCTION entry point
 // (Runner.Run).
 func TestRun_SlowHealthyGenerationAfterToolResultIsNotRetried(t *testing.T) {
-	provider := &slowStreamScriptProvider{}
+	clock := newStallClock()
+	provider := &slowStreamScriptProvider{t: t, clock: clock}
 	res, _ := runScriptedSession(t, scriptedSession{
 		workType:             WorkTypeQAStr,
 		repository:           followUpRepository,
 		pulls:                map[int]string{7: pullAtSessionCommit},
-		providerStallTimeout: 50 * time.Millisecond,
+		providerStallTimeout: stallWindow,
+		idleClock:            clock,
 		providerStallRetries: 2,
 		idleTimeout:          30 * time.Second,
 		provider: func(base agent.HarnessProvider) agent.Provider {
@@ -547,7 +621,7 @@ func TestRun_SlowHealthyGenerationAfterToolResultIsNotRetried(t *testing.T) {
 // silence ends at the idle watchdog exactly as before — never as a
 // provider-error stall, and never with a resume.
 func TestRun_StallDetectorDefaultsToDisabled(t *testing.T) {
-	provider := &stallScriptProvider{}
+	provider := &stallScriptProvider{t: t}
 	res, _ := runScriptedSession(t, scriptedSession{
 		workType:   WorkTypeQAStr,
 		repository: followUpRepository,
@@ -626,45 +700,47 @@ func drainWithoutStallDetector(ctx context.Context, t *testing.T, r *Runner, h *
 // window when overlapping drains finish out of order.
 func TestConsumeEvents_TailDrainLeavesOtherSessionsArmed(t *testing.T) {
 	t.Parallel()
-	r := minimalRunner(t)
-	r.idleTimeout = 5 * time.Second
-	r.providerStallTimeout = 50 * time.Millisecond
-	postToolHang := func() *startedHandle {
-		return newStartedHandle(
-			agent.ToolUseEvent{ToolName: "bash", ToolUseID: "call-1"},
-			agent.ToolResultEvent{ToolName: "bash", ToolUseID: "call-1", Content: "ok"},
-		)
-	}
-	firstTurn := func(key string) streamObservation {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		obs, _ := r.consumeEvents(ctx, postToolHang(), t.TempDir(), QueuedWork{QueuedWork: queuedWorkBase(key)}, nil, NewBudgetEnforcer(nil, time.Now()), noopSink{}, nil, nil)
-		return obs
-	}
+	r := minimalRunner(t) // Its server listens on a socket, so it stays outside the simulated time.
+	synctest.Test(t, func(t *testing.T) {
+		r.idleTimeout = 5 * time.Second
+		r.providerStallTimeout = 50 * time.Millisecond
+		postToolHang := func() *startedHandle {
+			return newStartedHandle(
+				agent.ToolUseEvent{ToolName: "bash", ToolUseID: "call-1"},
+				agent.ToolResultEvent{ToolName: "bash", ToolUseID: "call-1", Content: "ok"},
+			)
+		}
+		firstTurn := func(key string) streamObservation {
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
+			defer cancel()
+			obs, _ := r.consumeEvents(ctx, postToolHang(), t.TempDir(), QueuedWork{QueuedWork: queuedWorkBase(key)}, nil, NewBudgetEnforcer(nil, time.Now()), noopSink{}, nil, nil)
+			return obs
+		}
 
-	// Two follow-up drains overlap; the first one started ends first.
-	a, b := newStartedHandle(), newStartedHandle()
-	actx, acancel := context.WithCancel(context.Background())
-	bctx, bcancel := context.WithCancel(context.Background())
-	adone, bdone := make(chan struct{}), make(chan struct{})
-	go drainWithoutStallDetector(actx, t, r, a, adone)
-	<-a.started
-	go drainWithoutStallDetector(bctx, t, r, b, bdone)
-	<-b.started
+		// Two follow-up drains overlap; the first one started ends first.
+		a, b := newStartedHandle(), newStartedHandle()
+		actx, acancel := context.WithCancel(context.Background())
+		bctx, bcancel := context.WithCancel(context.Background())
+		adone, bdone := make(chan struct{}), make(chan struct{})
+		go drainWithoutStallDetector(actx, t, r, a, adone)
+		<-a.started
+		go drainWithoutStallDetector(bctx, t, r, b, bdone)
+		<-b.started
 
-	// While both drains run, another session's first turn stays armed.
-	if obs := firstTurn("STALL-CONCURRENT"); !obs.providerStall {
-		t.Fatalf("providerStall = false (noProgress = %v); want a post-tool hang flagged while another session drains a follow-up", obs.noProgress)
-	}
-	acancel()
-	<-adone
-	bcancel()
-	<-bdone
+		// While both drains run, another session's first turn stays armed.
+		if obs := firstTurn("STALL-CONCURRENT"); !obs.providerStall {
+			t.Fatalf("providerStall = false (noProgress = %v); want a post-tool hang flagged while another session drains a follow-up", obs.noProgress)
+		}
+		acancel()
+		<-adone
+		bcancel()
+		<-bdone
 
-	// After both drains, a later session's first turn is still armed.
-	if obs := firstTurn("STALL-AFTER"); !obs.providerStall {
-		t.Fatalf("providerStall = false (noProgress = %v); want the configured window to survive overlapping follow-up drains", obs.noProgress)
-	}
+		// After both drains, a later session's first turn is still armed.
+		if obs := firstTurn("STALL-AFTER"); !obs.providerStall {
+			t.Fatalf("providerStall = false (noProgress = %v); want the configured window to survive overlapping follow-up drains", obs.noProgress)
+		}
+	})
 }
 
 // TestConsumeEvents_StreamProgressDisarmsStallDetector pins the liveness
@@ -673,61 +749,63 @@ func TestConsumeEvents_TailDrainLeavesOtherSessionsArmed(t *testing.T) {
 // same way model output does. A healthy long generation whose harnesses
 // report deltas while it streams (pi message deltas, codex item deltas,
 // stream-json partial frames) stays alive past the window end; a hung
-// request emits no deltas and still trips it. Wall-clock at millisecond
-// scale, mirroring TestConsumeEvents_ModelOutputAfterToolResultDisarmsStallDetector.
+// request emits no deltas and still trips it. The time is simulated, as in
+// TestConsumeEvents_ModelOutputAfterToolResultDisarmsStallDetector.
 func TestConsumeEvents_StreamProgressDisarmsStallDetector(t *testing.T) {
 	t.Parallel()
-	r := minimalRunner(t)
-	r.idleTimeout = 10 * time.Second
-	r.providerStallTimeout = 100 * time.Millisecond
+	r := minimalRunner(t) // Its server listens on a socket, so it stays outside the simulated time.
+	synctest.Test(t, func(t *testing.T) {
+		r.idleTimeout = 10 * time.Second
+		r.providerStallTimeout = 100 * time.Millisecond
 
-	events := make(chan agent.Event, 8)
-	handle := &fakeHandle{events: events}
-	wpath := t.TempDir()
-	qw := QueuedWork{QueuedWork: queuedWorkBase("STALL-5")}
+		events := make(chan agent.Event, 8)
+		handle := &fakeHandle{events: events}
+		wpath := t.TempDir()
+		qw := QueuedWork{QueuedWork: queuedWorkBase("STALL-5")}
 
-	type consumeResult struct {
-		obs streamObservation
-		err error
-	}
-	done := make(chan consumeResult, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	go func() {
-		enforcer := NewBudgetEnforcer(nil, time.Now())
-		obs, err := r.consumeEvents(ctx, handle, wpath, qw, nil, enforcer, noopSink{}, nil, nil)
-		done <- consumeResult{obs: obs, err: err}
-	}()
+		type consumeResult struct {
+			obs streamObservation
+			err error
+		}
+		done := make(chan consumeResult, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
+		defer cancel()
+		go func() {
+			enforcer := NewBudgetEnforcer(nil, time.Now())
+			obs, err := r.consumeEvents(ctx, handle, wpath, qw, nil, enforcer, noopSink{}, nil, nil)
+			done <- consumeResult{obs: obs, err: err}
+		}()
 
-	// The tool call runs, then its result arms the window.
-	events <- agent.ToolUseEvent{ToolName: "bash", ToolUseID: "slow-1"}
-	events <- agent.ToolResultEvent{ToolName: "bash", ToolUseID: "slow-1", Content: "ok"}
+		// The tool call runs, then its result arms the window.
+		events <- agent.ToolUseEvent{ToolName: "bash", ToolUseID: "slow-1"}
+		events <- agent.ToolResultEvent{ToolName: "bash", ToolUseID: "slow-1", Content: "ok"}
 
-	// A streaming delta arrives inside the window and disarms the
-	// detector; the turn then stays silent past the window end — a live
-	// generation still forming its answer — without flagging.
-	time.Sleep(20 * time.Millisecond)
-	events <- agent.StreamProgressEvent()
-	time.Sleep(200 * time.Millisecond)
-	select {
-	case res := <-done:
-		t.Fatalf("consumeEvents returned early: err = %v, providerStall = %v; want stream progress to disarm the detector", res.err, res.obs.providerStall)
-	default:
-	}
+		// A streaming delta arrives inside the window and disarms the
+		// detector; the turn then stays silent past the window end — a live
+		// generation still forming its answer — without flagging.
+		time.Sleep(20 * time.Millisecond)
+		events <- agent.StreamProgressEvent()
+		time.Sleep(200 * time.Millisecond)
+		select {
+		case res := <-done:
+			t.Fatalf("consumeEvents returned early: err = %v, providerStall = %v; want stream progress to disarm the detector", res.err, res.obs.providerStall)
+		default:
+		}
 
-	events <- agent.ResultEvent{Success: true}
-	var res consumeResult
-	select {
-	case res = <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("consumeEvents did not return after the terminal event")
-	}
-	if res.err != nil {
-		t.Fatalf("consumeEvents: %v; want nil (stream progress after the tool result must disarm the detector)", res.err)
-	}
-	if res.obs.providerStall {
-		t.Fatalf("obs.providerStall = true; want false (deltas are arriving; the request is alive)")
-	}
+		events <- agent.ResultEvent{Success: true}
+		var res consumeResult
+		select {
+		case res = <-done:
+		case <-time.After(testlimit.Hang):
+			t.Fatal("consumeEvents did not return after the terminal event")
+		}
+		if res.err != nil {
+			t.Fatalf("consumeEvents: %v; want nil (stream progress after the tool result must disarm the detector)", res.err)
+		}
+		if res.obs.providerStall {
+			t.Fatalf("obs.providerStall = true; want false (deltas are arriving; the request is alive)")
+		}
+	})
 }
 
 // TestConsumeEvents_StreamProgressKeepsSlowGenerationAlive is the
@@ -739,12 +817,14 @@ func TestConsumeEvents_StreamProgressDisarmsStallDetector(t *testing.T) {
 // progress-only silence. It drives the PRODUCTION entry point
 // (Runner.Run).
 func TestConsumeEvents_StreamProgressKeepsSlowGenerationAlive(t *testing.T) {
-	provider := &progressTickProvider{}
+	clock := newStallClock()
+	provider := &progressTickProvider{t: t, clock: clock}
 	res, _ := runScriptedSession(t, scriptedSession{
 		workType:             WorkTypeQAStr,
 		repository:           followUpRepository,
 		pulls:                map[int]string{7: pullAtSessionCommit},
-		providerStallTimeout: 50 * time.Millisecond,
+		providerStallTimeout: stallWindow,
+		idleClock:            clock,
 		providerStallRetries: 2,
 		idleTimeout:          30 * time.Second,
 		provider: func(base agent.HarnessProvider) agent.Provider {
@@ -775,6 +855,8 @@ func TestConsumeEvents_StreamProgressKeepsSlowGenerationAlive(t *testing.T) {
 // at once; the test asserts the FIRST turn is never aborted.
 type progressTickProvider struct {
 	agent.HarnessProvider
+	t       *testing.T
+	clock   stallClock
 	resumes atomic.Int32
 }
 
@@ -783,14 +865,14 @@ func (p *progressTickProvider) Spawn(_ context.Context, _ agent.Spec) (agent.Han
 	h.events <- agent.InitEvent{SessionID: "progress-tick-session"}
 	h.events <- agent.ToolUseEvent{ToolName: "bash", ToolUseID: "call-1", Input: map[string]any{"command": "go test ./..."}}
 	h.events <- agent.ToolResultEvent{ToolName: "bash", ToolUseID: "call-1", Content: "ok"}
-	go func() {
-		for i := 0; i < 5; i++ {
-			time.Sleep(20 * time.Millisecond)
-			h.events <- agent.StreamProgressEvent()
+	testlimit.Beside(p.t, func() {
+		p.clock.answer(p.t, h.events, agent.StreamProgressEvent())
+		for range 4 {
+			p.clock.stream(p.t, h.events, agent.StreamProgressEvent())
 		}
 		h.events <- agent.AssistantTextEvent{Text: "Done.\nWORK_RESULT: passed"}
 		h.events <- agent.ResultEvent{Success: true, Message: "Done.\nWORK_RESULT: passed"}
-	}()
+	})
 	return h, nil
 }
 

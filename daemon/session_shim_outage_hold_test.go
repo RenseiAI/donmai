@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/fakeclock"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -267,9 +268,12 @@ func TestFixedHoldEndsWhenComposingLayerLetsGo(t *testing.T) {
 // hold retries past the spent budget, the daemon keeps extending the shim's
 // orphan clock, so the shim does not reap a harness the daemon can still see.
 func TestFixedHoldKeepsOrphanKeepaliveRunning(t *testing.T) {
+	t.Parallel()
 	const orphanDeadline = time.Second
+	clock := fakeclock.New(time.Unix(1_800_000_000, 0))
 	held := &heldPastWindowCounter{answer: func() bool { return true }}
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
+		shared:         clock,
 		policy:         SessionShimReadoptionPolicy{Attempts: 2, Backoff: 50 * time.Millisecond},
 		lineageLive:    alwaysLive,
 		heldPastWindow: held.predicate,
@@ -286,8 +290,16 @@ func TestFixedHoldKeepsOrphanKeepaliveRunning(t *testing.T) {
 	lost := f.lostEntry(t)
 	f.waitForOrphanArmed(t, readoptionGuard)
 
-	if got := f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 0); got != readoptionSucceeded {
+	started := clock.Now()
+	var got sessionShimReadoptionDisposition
+	f.runOnClock(t, clock, windowIdle(clock), func() {
+		got = f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 0)
+	})
+	if got != readoptionSucceeded {
 		t.Fatalf("disposition = %d, want readoptionSucceeded (%d)", got, readoptionSucceeded)
+	}
+	if held := clock.Now().Sub(started); held <= orphanDeadline {
+		t.Fatalf("the hold took %s, want more than the shim's %s deadline", held, orphanDeadline)
 	}
 	if extensions := f.daemon.sessionShimKeepaliveObservations(f.id).extensions; extensions == 0 {
 		t.Fatal("the hold ran past the budget without ever extending the shim's orphan clock")
@@ -486,33 +498,37 @@ func TestFixedHoldSkipsTheHoldWhenTheShimIsAlreadyGone(t *testing.T) {
 // keepalive that kept extending would hold the released harness through the
 // whole backoff and withdraw it under the spent-budget outcome instead.
 //
-// Real clock, not parallel: the subject is a real shim's real orphan timer.
+// The shim is a real one, and its orphan timer runs on the daemon's clock.
 func TestFixedHoldKeepaliveStopsOnTheFirstTickAfterTheHoldEnds(t *testing.T) {
+	t.Parallel()
 	const (
 		orphanDeadline = 3 * time.Second
 		backoff        = 9 * time.Second // > orphanDeadline: only the keepalive holds the harness
 		releaseAfter   = 2500 * time.Millisecond
 	)
-	var held atomic.Bool
-	held.Store(true)
+	clock := fakeclock.New(time.Unix(1_800_000_000, 0))
+	started := clock.Now()
+	held := &heldUntil{clock: clock, release: started.Add(releaseAfter)}
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
+		shared: clock,
 		policy: SessionShimReadoptionPolicy{Attempts: 1, Backoff: backoff},
 		orphan: sessionshim.OrphanPolicy{
 			Deadline: orphanDeadline, TerminationGrace: 200 * time.Millisecond, PropagationMargin: 0,
 		},
 		adoption:       refusingCarrier(),
 		lineageLive:    alwaysLive,
-		heldPastWindow: func(context.Context, sessionshim.Identity) bool { return held.Load() },
+		heldPastWindow: held.predicate,
 	})
 	lost := f.lostEntry(t)
 	f.waitForOrphanArmed(t, readoptionGuard)
-	started := time.Now()
-	release := time.AfterFunc(releaseAfter, func() { held.Store(false) })
-	t.Cleanup(func() { release.Stop() })
 
-	if got := f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 0); got != readoptionLineageGone {
+	var got sessionShimReadoptionDisposition
+	f.runOnClock(t, clock, held.idle(f), func() {
+		got = f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 0)
+	})
+	if got != readoptionLineageGone {
 		t.Fatalf("disposition = %d after %s, want readoptionLineageGone (%d): the keepalive kept a released lineage's harness alive through the backoff",
-			got, time.Since(started), readoptionLineageGone)
+			got, clock.Now().Sub(started), readoptionLineageGone)
 	}
 }
 

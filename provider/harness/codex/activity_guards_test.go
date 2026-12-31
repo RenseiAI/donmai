@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/activityrelay"
 )
 
@@ -56,8 +57,8 @@ func TestSpawnInteractive_ActivityRelayFailureFailsClosed(t *testing.T) {
 	_, err = SpawnInteractive(context.Background(), Options{
 		CodexBin:                      self,
 		configTempDir:                 boundaryRoot,
-		HandshakeTimeout:              10 * time.Second,
-		RPCTimeout:                    5 * time.Second,
+		HandshakeTimeout:              testlimit.Hang,
+		RPCTimeout:                    testlimit.Hang,
 		interactiveMCPInventoryRunner: inventoryRunnerFor(t, mcpServers),
 		interactiveAuthSeeder: func(_ context.Context, _ string, ownedHome string, _ interactiveCodexAuthProjection) error {
 			return os.WriteFile(filepath.Join(ownedHome, codexAuthFileName), []byte(`{"auth_mode":"apikey"}`), 0o600)
@@ -148,8 +149,8 @@ func TestSpawnInteractive_ActivityAppendValidateFailureFailsClosed(t *testing.T)
 	_, err = SpawnInteractive(context.Background(), Options{
 		CodexBin:                      self,
 		configTempDir:                 boundaryRoot,
-		HandshakeTimeout:              10 * time.Second,
-		RPCTimeout:                    5 * time.Second,
+		HandshakeTimeout:              testlimit.Hang,
+		RPCTimeout:                    testlimit.Hang,
 		interactiveMCPInventoryRunner: breakingRunner,
 		interactiveAuthSeeder: func(_ context.Context, _ string, ownedHome string, _ interactiveCodexAuthProjection) error {
 			return os.WriteFile(filepath.Join(ownedHome, codexAuthFileName), []byte(`{"auth_mode":"apikey"}`), 0o600)
@@ -287,8 +288,8 @@ func TestSpawnInteractive_UnnamedActivitySeatWrapsActivityHandle(t *testing.T) {
 	h, err := SpawnInteractive(context.Background(), Options{
 		CodexBin:                      self,
 		configTempDir:                 boundaryRoot,
-		HandshakeTimeout:              10 * time.Second,
-		RPCTimeout:                    5 * time.Second,
+		HandshakeTimeout:              testlimit.Hang,
+		RPCTimeout:                    testlimit.Hang,
 		interactiveMCPInventoryRunner: inventoryRunnerFor(t, mcpServers),
 		interactiveAuthSeeder: func(_ context.Context, _ string, ownedHome string, _ interactiveCodexAuthProjection) error {
 			return os.WriteFile(filepath.Join(ownedHome, codexAuthFileName), []byte(`{"auth_mode":"apikey"}`), 0o600)
@@ -310,7 +311,7 @@ func TestSpawnInteractive_UnnamedActivitySeatWrapsActivityHandle(t *testing.T) {
 		t.Fatal("unnamed activity handle reports no home")
 	}
 	// Drain to the terminal so the session cleans up.
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-wrapper.Events():
@@ -352,7 +353,7 @@ func TestWrapActivityHandle_CoarseSlotsSurviveRelayFlood(t *testing.T) {
 	w := wrapActivityHandle(inner, relay)
 	// Never drain: let the 1s sweeps run against the full relay, then give
 	// them two extra ticks past saturation and assert the reservation held.
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for len(w.events) < cap(w.events)-activityCoarseEventSlots && time.Now().Before(deadline) {
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -364,7 +365,7 @@ func TestWrapActivityHandle_CoarseSlotsSurviveRelayFlood(t *testing.T) {
 	// relay saturating the remainder. Relay lines precede it in FIFO order,
 	// so drain until the Init arrives.
 	inner.events <- agent.InitEvent{}
-	initDeadline := time.After(10 * time.Second)
+	initDeadline := time.After(testlimit.Hang)
 	foundInit := false
 	for !foundInit {
 		select {
@@ -375,7 +376,7 @@ func TestWrapActivityHandle_CoarseSlotsSurviveRelayFlood(t *testing.T) {
 		}
 	}
 	close(inner.events)
-	drainDeadline := time.After(10 * time.Second)
+	drainDeadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-w.Events():

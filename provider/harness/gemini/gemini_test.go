@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeEnv returns a Getenv stub that reads from the supplied map.
@@ -541,8 +542,8 @@ func TestHandle_Stop_ClosesChannel(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Stop: %v", err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatalf("Stop did not return within 10s with no turn run")
+	case <-time.After(testlimit.Hang):
+		t.Fatalf("Stop did not return with no turn run")
 	}
 
 	// The driver must exit and close the events channel. Bounded: a
@@ -557,8 +558,8 @@ func TestHandle_Stop_ClosesChannel(t *testing.T) {
 	}()
 	select {
 	case <-drainDone:
-	case <-time.After(30 * time.Second):
-		t.Fatalf("events channel did not close within 30s after Stop")
+	case <-time.After(testlimit.Hang):
+		t.Fatalf("events channel did not close after Stop")
 	}
 }
 

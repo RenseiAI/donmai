@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestWithEffortEnv pins the environment half of the effort contract: the
@@ -233,7 +234,7 @@ func TestSpawn_Headless_ForcesEffortEnvWhenStamped(t *testing.T) {
 				t.Fatalf("Spawn: %v", err)
 			}
 			t.Cleanup(func() { _ = h.Stop(t.Context()) })
-			_ = drainAllWithIdle(t, h.Events(), 5*time.Second, 45*time.Second)
+			_ = drainAll(t, h.Events())
 			gotEnv, err := os.ReadFile(filepath.Join(dir, "effort-env"))
 			if err != nil {
 				t.Fatalf("read recorded effort env: %v", err)
@@ -256,7 +257,7 @@ func TestSpawn_Headless_ForcesEffortEnvWhenStamped(t *testing.T) {
 
 func waitForExit(t *testing.T, h agent.Handle) {
 	t.Helper()
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-h.Events():

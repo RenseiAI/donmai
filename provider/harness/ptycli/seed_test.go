@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 type seedTestSession struct {
@@ -103,7 +104,7 @@ func TestDeliverSeed_CancellationStopsBlockedWrite(t *testing.T) {
 	go func() { done <- DeliverSeed(ctx, handle, session, "seed") }()
 	select {
 	case <-started:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("seed write did not start")
 	}
 	cancel()
@@ -112,7 +113,7 @@ func TestDeliverSeed_CancellationStopsBlockedWrite(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("DeliverSeed error = %v, want context.Canceled", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("cancellation did not unblock seed delivery")
 	}
 	if got := handle.stops.Load(); got != 1 {

@@ -11,13 +11,14 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
 func TestV5ContinuationRoundTrip(t *testing.T) {
 	f := startShimHelper(t, Identity{OrgID: "org-checkpoint", SessionID: "session-checkpoint"}, 0)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	result, err := Adopt(ctx, AdoptOptions{Registry: f.registry, ControllerID: "checkpoint-controller", ProtocolMin: shimwire.V1, ProtocolMax: shimwire.V5, RequireFullHostFrames: true, ExpectedWorkarea: func(Identity) string { return f.workarea }})
 	if err != nil {
@@ -121,7 +122,7 @@ func TestV5ContinuationPostExitAndLegacyRefusal(t *testing.T) {
 		}
 		exit := awaitFinalScreenExit(t, c)
 		awaitFinalScreenSignal(t, sh.finalScreenWindowStarted, "final screen window not ready")
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		checkpoint, err := c.InspectContinuation(ctx, attachwire.ContinuationSchema)
 		if err != nil {
@@ -197,7 +198,7 @@ func TestV5ContinuationDeadlineWhileWriterBackpressured(t *testing.T) {
 		close(writer.release)
 		select {
 		case <-writer.finished:
-		case <-time.After(time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Error("checkpoint sender did not release")
 		}
 	})
@@ -208,7 +209,7 @@ func TestV5ContinuationDeadlineWhileWriterBackpressured(t *testing.T) {
 	go func() { _, err := c.InspectContinuation(ctx, attachwire.ContinuationSchema); result <- err }()
 	select {
 	case <-writer.entered:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("checkpoint request was not attempted")
 	}
 	cancel()
@@ -217,7 +218,7 @@ func TestV5ContinuationDeadlineWhileWriterBackpressured(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("backpressured cancellation=%v", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("deadline waited for network writer")
 	}
 	c.checkpointMu.Lock()

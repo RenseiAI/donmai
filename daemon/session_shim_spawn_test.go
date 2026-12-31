@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -24,7 +25,9 @@ import (
 	"github.com/RenseiAI/donmai/attachwire"
 	attachwirev2 "github.com/RenseiAI/donmai/attachwire/v2"
 	"github.com/RenseiAI/donmai/daemon/seatbudget"
+	"github.com/RenseiAI/donmai/internal/fakeclock"
 	"github.com/RenseiAI/donmai/internal/testisolation"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
@@ -208,7 +211,7 @@ func TestOnAdoptionSnapshotDoesNotReplayOrdinaryFramesBeforeActivation(t *testin
 	})
 	enableHostedFullHostFramesForTest(t, replacement, "test-org")
 	t.Cleanup(replacement.ReleaseAdoptedSessionShims)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := replacement.adoptSessionShims(ctx); err != nil {
 		t.Fatalf("replacement adoption with >64 replay frames: %v", err)
@@ -233,7 +236,6 @@ func TestOnAdoptionSnapshotDoesNotReplayOrdinaryFramesBeforeActivation(t *testin
 
 func TestConsumedAdoptedCandidateRecoveryCompletesPublicationAndActivationWithoutSecondSnapshot(t *testing.T) {
 	f := newShimSpawnFixture(t)
-	f.daemon.opts.SessionShim.Orphan.Deadline = 30 * time.Second
 	spec := f.interactiveSpec("consumed-candidate-recovery")
 	if _, err := f.daemon.spawner.AcceptWork(spec); err != nil {
 		t.Fatalf("AcceptWork: %v", err)
@@ -506,7 +508,7 @@ func TestConsumedRecoveryHeartbeatReleasesBlockedV3ProgressAfterCarrierActive(t 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 	})
@@ -516,7 +518,7 @@ func TestConsumedRecoveryHeartbeatReleasesBlockedV3ProgressAfterCarrierActive(t 
 	// the first frame after the Resize, would then land ahead of the `ack:`
 	// answer the post-active assertions look for. Wait for the harness to
 	// own the terminal before any input can be written.
-	echoDeadline := time.Now().Add(5 * time.Second)
+	echoDeadline := time.Now().Add(testlimit.Hang)
 	for {
 		screen, _, snapshotErr := shim.Session().Snapshot()
 		if snapshotErr != nil {
@@ -547,7 +549,7 @@ func TestConsumedRecoveryHeartbeatReleasesBlockedV3ProgressAfterCarrierActive(t 
 			t.Fatalf("pre-stage frame = %+v", event)
 		}
 		preStageAck = event.Seq
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("first controller did not receive pre-stage Marker")
 	}
 	if err := firstController.Heartbeat(preStageAck); err != nil {
@@ -564,7 +566,7 @@ func TestConsumedRecoveryHeartbeatReleasesBlockedV3ProgressAfterCarrierActive(t 
 			event.Seq != highWater || !bytes.Equal(event.FrameBytes, retainedSnapshot.Encode()) {
 			t.Fatalf("retained Snapshot event = %+v", event)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("first controller did not receive retained Snapshot")
 	}
 	first.Close()
@@ -649,7 +651,7 @@ func TestConsumedRecoveryHeartbeatReleasesBlockedV3ProgressAfterCarrierActive(t 
 				}()
 				go func() {
 					<-outputWritten
-					deadline := time.Now().Add(5 * time.Second)
+					deadline := time.Now().Add(testlimit.Hang)
 					for time.Now().Before(deadline) {
 						_, last, snapshotErr := shim.Session().Snapshot()
 						if snapshotErr != nil {
@@ -733,7 +735,7 @@ func TestConsumedRecoveryHeartbeatReleasesBlockedV3ProgressAfterCarrierActive(t 
 		select {
 		case result := <-attempts:
 			completed[result.name] = result.err
-		case <-time.After(5 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("blocked attempts completed = %+v", completed)
 		}
 	}
@@ -742,7 +744,7 @@ func TestConsumedRecoveryHeartbeatReleasesBlockedV3ProgressAfterCarrierActive(t 
 			t.Fatalf("%s after activation: %v", name, err)
 		}
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		externalMu.Lock()
 		complete := len(durableFrames) >= 3 && durableFrames[len(durableFrames)-1].FrameType == attachwire.TypeMarker
@@ -776,7 +778,7 @@ func TestConsumedRecoveryHeartbeatReleasesBlockedV3ProgressAfterCarrierActive(t 
 		t.Fatalf("post-active frames omitted PTY Output: %+v", durable)
 	}
 	wantFinal := highWater + uint64(len(durable))
-	deadline = time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if recovery.SessionShimForwardedSeq(id.OrgID, id.SessionID) == wantFinal && readAck() == wantFinal {
 			break
@@ -899,6 +901,72 @@ const (
 // Linux installs a failure-only numeric snapshot; other platforms do nothing.
 var shimPTYFailureDiagnostic = func(error) {}
 
+// envDaemonShimHelperClock names a file with the time, in nanoseconds, that has
+// passed for the helper's orphan timer. Unset, the timer runs on real time. See
+// shimSpawnFixture.stopShimTime.
+const envDaemonShimHelperClock = "DONMAI_TEST_SHIM_HELPER_CLOCK"
+
+// startDaemonShimHelperOnClock is sessionshim.StartFromEnv with an orphan timer
+// that follows the clock file.
+func startDaemonShimHelperOnClock(launch sessionshim.Launch, spec ptyhost.Spec, workarea, path string) (*sessionshim.Shim, error) {
+	registry, err := sessionshim.NewRegistry(launch.RegistryDir)
+	if err != nil {
+		return nil, err
+	}
+	clock := fakeclock.New(time.Now())
+	go func() {
+		for passed := time.Duration(0); ; time.Sleep(5 * time.Millisecond) {
+			raw, err := os.ReadFile(path) //nolint:gosec // G304: the fixture's own file
+			if err != nil {
+				continue
+			}
+			if total, err := time.ParseDuration(string(raw)); err == nil && total > passed {
+				clock.Advance(total - passed)
+				passed = total
+			}
+		}
+	}()
+	return sessionshim.Start(sessionshim.Options{
+		Identity: launch.Identity, Registry: registry, Spec: spec, WorkareaPath: workarea,
+		Orphan: launch.Orphan, ProcessEpoch: launch.ProcessEpoch, Logger: slog.Default(),
+		Now:       clock.Now,
+		AfterFunc: func(d time.Duration, fn func()) sessionshim.OrphanTimer { return clock.AfterFunc(d, fn) },
+	})
+}
+
+// stopShimTime starts the shims launched from here on with an orphan timer that
+// stands still until passShimTime, so a busy machine cannot let a shim end itself.
+func (f *shimSpawnFixture) stopShimTime() {
+	f.daemon.spawner.opts.BaseEnv[envDaemonShimHelperClock] = f.shimClockPath()
+}
+
+func (f *shimSpawnFixture) shimClockPath() string {
+	return filepath.Join(filepath.Dir(f.registry), "clock")
+}
+
+// passShimTime lets d pass for the orphan timers of the shims. It is called once.
+func (f *shimSpawnFixture) passShimTime(t *testing.T, d time.Duration) {
+	t.Helper()
+	next := f.shimClockPath() + ".next"
+	if err := os.WriteFile(next, []byte(d.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, f.shimClockPath()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// outliveOrphanDeadline lets the shim of id end itself: its controller is gone,
+// and the time it waits for another one passes.
+func (f *shimSpawnFixture) outliveOrphanDeadline(t *testing.T, registry *sessionshim.Registry, id sessionshim.Identity) {
+	t.Helper()
+	waitFor(t, testlimit.Hang, "the shim to wait for a controller", func() bool {
+		record, err := registry.Get(id)
+		return err == nil && record.OrphanDeadlineUnixNano != 0
+	})
+	f.passShimTime(t, f.daemon.opts.SessionShim.Orphan.Deadline+time.Second)
+}
+
 func runDaemonShimHelper() int {
 	launch, err := sessionshim.LaunchFromEnv(os.Getenv)
 	if err != nil {
@@ -933,8 +1001,13 @@ func runDaemonShimHelper() int {
 		fmt.Fprintln(os.Stderr, "daemon shim helper: executable:", err)
 		return 1
 	}
-	shim, err := sessionshim.StartFromEnv(launch,
-		ptyhost.Spec{Command: echoArgv, Env: daemonShimEchoEnv()}, workarea)
+	spec := ptyhost.Spec{Command: echoArgv, Env: daemonShimEchoEnv()}
+	var shim *sessionshim.Shim
+	if path := os.Getenv(envDaemonShimHelperClock); path != "" {
+		shim, err = startDaemonShimHelperOnClock(launch, spec, workarea, path)
+	} else {
+		shim, err = sessionshim.StartFromEnv(launch, spec, workarea)
+	}
 	if err != nil {
 		shimPTYFailureDiagnostic(err)
 		fmt.Fprintln(os.Stderr, "daemon shim helper: start:", err)
@@ -1658,9 +1731,6 @@ func TestFailedDynamicActivationRetiresOnlyAfterExactTerminalProof(t *testing.T)
 	var terminals []SessionShimTerminalEvidence
 	f := newShimSpawnFixture(t, func(cfg *SessionShimConfig) {
 		cfg.Readoption = SessionShimReadoptionPolicy{Disabled: true}
-		// Short, because this test waits for the shim to end itself, but long
-		// enough to look at the quarantine first.
-		cfg.Orphan.Deadline = 5 * time.Second
 		cfg.OnTerminalEvidence = func(_ context.Context, evidence SessionShimTerminalEvidence) error {
 			terminalMu.Lock()
 			defer terminalMu.Unlock()
@@ -1668,6 +1738,7 @@ func TestFailedDynamicActivationRetiresOnlyAfterExactTerminalProof(t *testing.T)
 			return nil
 		}
 	})
+	f.stopShimTime()
 	d := f.daemon
 	d.setState(StateRunning)
 	d.shims.adoptionComplete = true
@@ -1678,17 +1749,17 @@ func TestFailedDynamicActivationRetiresOnlyAfterExactTerminalProof(t *testing.T)
 	probe := &dynamicPublicationProbe{}
 	probe.carrierEpoch.Store(120)
 	configureDynamicPublicationProbe(t, d, probe)
+	spec := f.interactiveSpec("failed-activation-terminal")
+	id := f.identity(spec.SessionID)
 	d.opts.SessionShim.OnAdoptionPublished = func(context.Context, SessionShimAdoptionPublication) ([]SessionShimCarrierActivationReceipt, error) {
 		return nil, errors.New("injected post-publication activation refusal")
 	}
 
-	spec := f.interactiveSpec("failed-activation-terminal")
 	if _, err := d.spawner.AcceptWork(spec); err != nil {
 		t.Fatalf("committed launch returned an error that could invite duplicate execution: %v", err)
 	}
-	id := f.identity(spec.SessionID)
 	var quarantined sessionshim.QuarantinedSession
-	waitFor(t, 5*time.Second, "failed activation to enter exact quarantine", func() bool {
+	waitFor(t, testlimit.Hang, "failed activation to enter exact quarantine", func() bool {
 		d.shims.mu.RLock()
 		defer d.shims.mu.RUnlock()
 		if len(d.shims.adopted) != 0 || len(d.shims.quarantined) != 1 {
@@ -1729,6 +1800,7 @@ func TestFailedDynamicActivationRetiresOnlyAfterExactTerminalProof(t *testing.T)
 		t.Fatal("a sibling incarnation tombstone released the failed activation")
 	}
 
+	f.outliveOrphanDeadline(t, registry, id)
 	var exact sessionshim.Tombstone
 	waitFor(t, time.Minute, "the failed shim's exact group-reaped tombstone", func() bool {
 		var getErr error
@@ -1738,14 +1810,24 @@ func TestFailedDynamicActivationRetiresOnlyAfterExactTerminalProof(t *testing.T)
 	d.shims.mu.RLock()
 	stillHeldBeforeHandoff := len(d.shims.quarantined) == 1 && len(d.shims.adopted) == 0
 	d.shims.mu.RUnlock()
-	if !stillHeldBeforeHandoff {
+	handedOff := func() []SessionShimTerminalEvidence {
+		terminalMu.Lock()
+		defer terminalMu.Unlock()
+		return append([]SessionShimTerminalEvidence(nil), terminals...)
+	}
+	if !stillHeldBeforeHandoff && len(handedOff()) == 0 {
 		t.Fatal("capacity was released before the exact terminal proof was durably handed off")
 	}
 
-	d.reconcileQuarantinedTombstones()
-	terminalMu.Lock()
-	reported := append([]SessionShimTerminalEvidence(nil), terminals...)
-	terminalMu.Unlock()
+	// Every heartbeat makes such a pass. One alone leaves the report to a pass
+	// that holds it, and for a moment after a pass that found no proof.
+	waitFor(t, testlimit.Hang, "the durable terminal handoff", func() bool {
+		d.reconcileQuarantinedTombstones()
+		d.shims.mu.RLock()
+		defer d.shims.mu.RUnlock()
+		return len(handedOff()) != 0 && len(d.shims.quarantined) == 0
+	})
+	reported := handedOff()
 	if len(reported) != 1 || reported[0].Tombstone != exact || !reported[0].Tombstone.GroupReaped {
 		t.Fatalf("durable terminal reports = %+v, want the exact group-reaped proof once", reported)
 	}
@@ -1870,7 +1952,7 @@ func (f *shimSpawnFixture) exchange(t *testing.T, id sessionshim.Identity, token
 		t.Fatalf("WriteAdoptedSessionShimInput: %v", err)
 	}
 	want := "ack:" + token
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		out, seq := f.events.output(id)
 		if strings.Contains(out, want) {
@@ -1991,7 +2073,7 @@ func TestExactSessionShimControlRefFencesReplacementAuthority(t *testing.T) {
 	if err := f.daemon.WriteAdoptedSessionShimInputFor(ref, []byte("exact-control\r")); err != nil {
 		t.Fatalf("current control reference input: %v", err)
 	}
-	waitFor(t, 10*time.Second, "current control-reference input", func() bool {
+	waitFor(t, testlimit.Hang, "current control-reference input", func() bool {
 		output, _ := f.events.output(id)
 		return strings.Contains(output, "ack:exact-control")
 	})
@@ -2130,7 +2212,7 @@ func TestExactSessionShimControlRefEmitsOneActiveSnapshot(t *testing.T) {
 				t.Fatalf("%s raw Snapshot changed: frame=%+v err=%v event=%+v", label, frame, decodeErr, event)
 			}
 			return event
-		case <-time.After(5 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("timed out waiting for %s Snapshot", label)
 			return sessionshim.ControllerEvent{}
 		}
@@ -2328,7 +2410,7 @@ func TestSessionShimAdoptionAndTerminalCallbacksCarryExactCorrelation(t *testing
 		if evidence.Adoption.SnapshotProxy != nil {
 			t.Fatal("terminal evidence retained the ephemeral adoption SnapshotProxy")
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for terminal evidence callback")
 	}
 }
@@ -2408,7 +2490,7 @@ func TestStopAndTerminalCleanupAfterAdoption(t *testing.T) {
 		t.Fatal("StopSession did not route to the adopted shim")
 	}
 
-	waitFor(t, 30*time.Second, "the adopted session to reach a terminal outcome", func() bool {
+	waitFor(t, testlimit.Hang, "the adopted session to reach a terminal outcome", func() bool {
 		return d.SessionShimOccupancy() == 0
 	})
 
@@ -2426,11 +2508,11 @@ func TestStopAndTerminalCleanupAfterAdoption(t *testing.T) {
 	// Both halves, and in this order: the liveness claim is withdrawn first, then
 	// the proof is disposed. Asserting only that the tombstone is gone would pass
 	// against a registry still advertising a live shim for a session that ended.
-	waitFor(t, 15*time.Second, "the discovery record to be withdrawn", func() bool {
+	waitFor(t, testlimit.Hang, "the discovery record to be withdrawn", func() bool {
 		_, err := registry.Get(id)
 		return err != nil
 	})
-	waitFor(t, 15*time.Second, "the tombstone to be disposed after the outcome was recorded", func() bool {
+	waitFor(t, testlimit.Hang, "the tombstone to be disposed after the outcome was recorded", func() bool {
 		_, err := registry.GetTombstone(id)
 		return err != nil
 	})
@@ -2497,7 +2579,7 @@ func TestShimLaunchLifecycleTransfersPreSpawnCleanupExactlyOnce(t *testing.T) {
 	var terminal SessionEvent
 	select {
 	case terminal = <-ended:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for shim SessionEventEnded")
 	}
 	if terminal.Spec.SessionID != spec.SessionID {
@@ -2509,7 +2591,7 @@ func TestShimLaunchLifecycleTransfersPreSpawnCleanupExactlyOnce(t *testing.T) {
 	if terminal.Handle.State != SessionTerminated {
 		t.Errorf("Ended state = %q, want %q after Stop", terminal.Handle.State, SessionTerminated)
 	}
-	waitFor(t, 15*time.Second, "terminal lifecycle release", func() bool {
+	waitFor(t, testlimit.Hang, "terminal lifecycle release", func() bool {
 		return d.SessionShimOccupancy() == 0
 	})
 	if got := endCalls.Load(); got != 1 {
@@ -2532,12 +2614,10 @@ func TestShimLaunchLifecycleTransfersPreSpawnCleanupExactlyOnce(t *testing.T) {
 }
 
 func TestShimControllerDisconnectDoesNotEmitTerminalLifecycle(t *testing.T) {
-	// Short, because this test waits for the shim to end itself, but long enough
-	// to look at the controller gap first.
 	f := newShimSpawnFixture(t, func(cfg *SessionShimConfig) {
-		cfg.Orphan.Deadline = 5 * time.Second
 		cfg.Readoption.Disabled = true // or the live shim would be taken back
 	})
+	f.stopShimTime()
 	d := f.daemon
 	d.spawner.opts.ShimOwns = d.shimOwnsSession
 
@@ -2559,7 +2639,7 @@ func TestShimControllerDisconnectDoesNotEmitTerminalLifecycle(t *testing.T) {
 	if err := entry.controller.Close(); err != nil {
 		t.Fatalf("close controller: %v", err)
 	}
-	waitFor(t, 5*time.Second, "controller gap quarantine", func() bool {
+	waitFor(t, testlimit.Hang, "controller gap quarantine", func() bool {
 		return len(d.AdoptedSessionShims()) == 0 && len(d.QuarantinedSessions()) == 1
 	})
 	if got := d.SessionShimOccupancy(); got != 1 {
@@ -2604,6 +2684,7 @@ func TestShimControllerDisconnectDoesNotEmitTerminalLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRegistry: %v", err)
 	}
+	f.outliveOrphanDeadline(t, registry, id)
 	var tombstone sessionshim.Tombstone
 	waitFor(t, time.Minute, "orphan tombstone after controller gap", func() bool {
 		var err error
@@ -2640,7 +2721,7 @@ func TestShimControllerDisconnectDoesNotEmitTerminalLifecycle(t *testing.T) {
 	// that REPEATED projections never resurrect a withdrawn charge, so they
 	// assert the settled answer — after the owning handoff, not across it.
 	d.SessionShimOccupancy()
-	waitFor(t, 30*time.Second, "the owning reconcile to hand off the restored tombstone", func() bool {
+	waitFor(t, testlimit.Hang, "the owning reconcile to hand off the restored tombstone", func() bool {
 		return d.SessionShimOccupancy() == 0 && len(d.QuarantinedSessions()) == 0
 	})
 	var reconcileReaders sync.WaitGroup
@@ -2657,7 +2738,7 @@ func TestShimControllerDisconnectDoesNotEmitTerminalLifecycle(t *testing.T) {
 		}()
 	}
 	reconcileReaders.Wait()
-	waitFor(t, 5*time.Second, "safe tombstone quarantine reconciliation", func() bool {
+	waitFor(t, testlimit.Hang, "safe tombstone quarantine reconciliation", func() bool {
 		return d.SessionShimOccupancy() == 0 && len(d.QuarantinedSessions()) == 0
 	})
 	proof := d.SessionShimTerminalProof(id.OrgID, id.SessionID)
@@ -2827,7 +2908,7 @@ func TestForwardedSequenceIsRecordedNotAllocated(t *testing.T) {
 	id := f.identity("sess-seq")
 	f.exchange(t, id, "seq")
 
-	waitFor(t, 20*time.Second, "the daemon to record a forwarded sequence", func() bool {
+	waitFor(t, testlimit.Hang, "the daemon to record a forwarded sequence", func() bool {
 		return d.SessionShimForwardedSeq(id.OrgID, id.SessionID) > 0
 	})
 	if got := d.SessionShimForwardedSeq(id.OrgID, "not-a-session"); got != 0 {
@@ -2870,7 +2951,7 @@ func TestForwardedSequenceRejectsDurableCarrierError(t *testing.T) {
 	if err := f.daemon.WriteAdoptedSessionShimInput(id.OrgID, id.SessionID, []byte("carrier-error\r")); err != nil {
 		t.Fatalf("WriteAdoptedSessionShimInput: %v", err)
 	}
-	waitFor(t, 5*time.Second, "the observer to receive the rejected frame", func() bool {
+	waitFor(t, testlimit.Hang, "the observer to receive the rejected frame", func() bool {
 		out, _ := f.events.output(id)
 		return strings.Contains(out, "carrier-error")
 	})
@@ -2893,7 +2974,7 @@ func TestRestartFenceRetainsTheAdoptionResumeCursor(t *testing.T) {
 	}
 	id := f.identity("sess-resume-fence")
 	f.exchange(t, id, "resume-fence")
-	waitFor(t, 20*time.Second, "the first daemon to record forwarded output", func() bool {
+	waitFor(t, testlimit.Hang, "the first daemon to record forwarded output", func() bool {
 		return first.SessionShimForwardedSeq(id.OrgID, id.SessionID) > 0
 	})
 	lastForwarded := first.SessionShimForwardedSeq(id.OrgID, id.SessionID)
@@ -2912,7 +2993,7 @@ func TestRestartFenceRetainsTheAdoptionResumeCursor(t *testing.T) {
 				return 0
 			},
 			Orphan: sessionshim.OrphanPolicy{
-				Deadline:          2 * time.Second,
+				Deadline:          10 * testlimit.Hang,
 				TerminationGrace:  500 * time.Millisecond,
 				PropagationMargin: 0,
 			},
@@ -2937,7 +3018,6 @@ func TestRestartFenceRetainsTheAdoptionResumeCursor(t *testing.T) {
 
 func TestStartupAdoptionReleasesEachScopeOnlyAfterExactHeartbeat(t *testing.T) {
 	f := newShimSpawnFixture(t)
-	f.daemon.opts.SessionShim.Orphan.Deadline = 15 * time.Second
 	const primaryOrg, satelliteOrg, emptyOrg = "org-restart-primary", "org-restart-satellite", "org-restart-empty"
 	for i, orgID := range []string{primaryOrg, satelliteOrg} {
 		spec := f.interactiveSpec(fmt.Sprintf("restart-multi-%d", i+1))
@@ -3113,9 +3193,6 @@ func TestStartupAdoptionReleasesEachScopeOnlyAfterExactHeartbeat(t *testing.T) {
 // already ran and refused.
 func TestStartupAdoptionQuarantinesARefusedLineageThenRehydratesOnRetry(t *testing.T) {
 	f := newShimSpawnFixture(t)
-	// Give two replacement attempts ample room before the shim-owned orphan
-	// deadline. The first is deliberately refused by the composing callback.
-	f.daemon.opts.SessionShim.Orphan.Deadline = 15 * time.Second
 	spec := f.interactiveSpec("sess-startup-callback")
 	if _, err := f.daemon.spawner.AcceptWork(spec); err != nil {
 		t.Fatalf("AcceptWork: %v", err)
@@ -3247,7 +3324,7 @@ func TestStartupAdoptionQuarantinesARefusedLineageThenRehydratesOnRetry(t *testi
 	if err := replacement.StopAdoptedSessionShim(id.OrgID, id.SessionID, shimwire.StopHostShutdown); err != nil {
 		t.Fatalf("StopAdoptedSessionShim: %v", err)
 	}
-	waitFor(t, 30*time.Second, "replacement terminal cleanup", func() bool {
+	waitFor(t, testlimit.Hang, "replacement terminal cleanup", func() bool {
 		return replacement.SessionShimOccupancy() == 0
 	})
 }
@@ -3279,12 +3356,12 @@ func TestAdmissionRefusesWorkAgainstShimHeldCapacity(t *testing.T) {
 		Projects:              []ProjectConfig{{ID: "p1", Repository: "https://example.invalid/x/y"}},
 		EnabledProjectIDs:     []string{"p1"},
 		MaxConcurrentSessions: 2,
-		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 30"},
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 		ExternalOccupancy:     func() int { return held },
 	})
 	s.Resume()
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_ = s.DrainContext(ctx)
 	})
@@ -3465,7 +3542,7 @@ func TestLaunchedSessionCarriesContractEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sessionShimRegistry: %v", err)
 	}
-	waitFor(t, 20*time.Second, "the launched record to carry epoch 1", func() bool {
+	waitFor(t, testlimit.Hang, "the launched record to carry epoch 1", func() bool {
 		rec, err := registry.Get(id)
 		return err == nil && rec.ProcessEpoch == 1
 	})
@@ -3488,7 +3565,7 @@ func TestLaunchedSessionCarriesContractEpoch(t *testing.T) {
 	if _, err := f.daemon.spawner.AcceptWork(spec2); err != nil {
 		t.Fatalf("AcceptWork for the relaunch: %v", err)
 	}
-	waitFor(t, 20*time.Second, "the relaunched record to carry epoch 5", func() bool {
+	waitFor(t, testlimit.Hang, "the relaunched record to carry epoch 5", func() bool {
 		rec, err := registry.Get(id2)
 		return err == nil && rec.ProcessEpoch == 5
 	})

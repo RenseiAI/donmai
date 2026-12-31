@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestTokenRefresher_ProactiveRefreshBeforeExpiry covers the headline
@@ -38,7 +40,7 @@ func TestTokenRefresher_ProactiveRefreshBeforeExpiry(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		select {
 		case <-refreshed:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("refresh %d never fired", i+1)
 		}
 	}
@@ -77,7 +79,7 @@ func TestTokenRefresher_RetryAfterFailure(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		select {
 		case <-refreshed:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("attempt %d never fired (failure must reschedule a retry)", i+1)
 		}
 	}
@@ -106,7 +108,7 @@ func TestTokenRefresher_UnknownExpiryAssumesTTL(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		select {
 		case <-refreshed:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("refresh %d never fired under assumed TTL", i+1)
 		}
 	}
@@ -235,7 +237,7 @@ func TestTokenRefresher_SimulatedSleepRefreshesOnNextWake(t *testing.T) {
 
 	select {
 	case <-refreshed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Refresh never fired after the wall clock jumped past expiry-lead")
 	}
 	if got := calls.Load(); got != 1 {
@@ -355,7 +357,7 @@ func TestTokenRefresher_UnknownExpiryGatedUntilAssumedBoundary(t *testing.T) {
 
 	select {
 	case <-refreshed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Refresh never fired after the wall clock jumped past the assumed expiry-lead")
 	}
 	if got := calls.Load(); got != 1 {

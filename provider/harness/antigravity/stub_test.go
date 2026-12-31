@@ -97,6 +97,7 @@ package antigravity
 //	             stubHold or until a second session/prompt arrives, which
 //	             steers it: the turn answers "steered: <text>", the steering
 //	             prompt is answered, then the turn
+//	show <x>     answers as "hold <x>" does, then ends the turn
 //	recall       answers the session's prior prompts
 //
 // Started as `-p ...` instead of `acp`, the stub is the headless program
@@ -118,6 +119,8 @@ import (
 	"time"
 
 	"golang.org/x/term"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 const (
@@ -168,7 +171,7 @@ type stubReport struct {
 }
 
 // stubHold is how long a "hold" turn waits for a steering prompt.
-const stubHold = 3 * time.Second
+const stubHold = 10 * testlimit.Hang
 
 // stubSteer is a steering prompt handed to a held turn.
 type stubSteer struct {
@@ -582,6 +585,9 @@ func (a *stubAgent) prompt(m stubMsg) {
 	switch {
 	case strings.HasPrefix(text, "hold "):
 		a.hold(m, sid, strings.TrimPrefix(text, "hold "))
+	case strings.HasPrefix(text, "show "):
+		a.show(sid, strings.TrimPrefix(text, "show "))
+		end("end_turn")
 	case text == "recall":
 		a.mu.Lock()
 		history := strings.Join(a.history, " | ")
@@ -876,13 +882,20 @@ func (a *stubAgent) steer(m stubMsg) bool {
 	}
 }
 
-// hold runs a "hold" turn: see the file comment.
-func (a *stubAgent) hold(m stubMsg, sid, x string) {
+// show answers x, after the prior prompts of a resumed session.
+func (a *stubAgent) show(sid, x string) {
 	a.mu.Lock()
 	prefix := ""
 	if a.resumed && len(a.history) > 0 {
 		prefix = "resumed after: " + strings.Join(a.history, " | ") + "; "
 	}
+	a.mu.Unlock()
+	a.chunk(sid, "m1", prefix+x)
+}
+
+// hold runs a "hold" turn: see the file comment.
+func (a *stubAgent) hold(m stubMsg, sid, x string) {
+	a.mu.Lock()
 	ch := a.holding
 	a.mu.Unlock()
 	release := func() {
@@ -891,7 +904,7 @@ func (a *stubAgent) hold(m stubMsg, sid, x string) {
 		a.mu.Unlock()
 	}
 	end := func(reason string) { a.result(m.ID, map[string]any{"stopReason": reason}) }
-	a.chunk(sid, "m1", prefix+x)
+	a.show(sid, x)
 	select {
 	case st := <-ch:
 		release()

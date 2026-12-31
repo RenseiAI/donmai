@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeStdio is a bidirectional in-memory stdio pair used to test the
@@ -101,7 +103,7 @@ func TestClient_RequestResponseCorrelation(t *testing.T) {
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	for _, method := range []string{"alpha", "beta", "gamma"} {
@@ -152,7 +154,7 @@ func TestClient_ConcurrentRequests(t *testing.T) {
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	var wg sync.WaitGroup
@@ -216,7 +218,7 @@ func TestClient_NotificationDispatch(t *testing.T) {
 		if n.Method != "thread/started" {
 			t.Fatalf("expected thread/started, got %q", n.Method)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("thread subscriber timed out")
 	}
 	select {
@@ -224,7 +226,7 @@ func TestClient_NotificationDispatch(t *testing.T) {
 		if n.Method != "system/heartbeat" {
 			t.Fatalf("expected system/heartbeat, got %q", n.Method)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("global subscriber timed out")
 	}
 }
@@ -254,7 +256,7 @@ func TestClient_ServerRequestRoutesViaThreadId(t *testing.T) {
 		if len(n.ServerRequestID) == 0 {
 			t.Fatalf("expected server request id to be populated")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("server-request handler timed out")
 	}
 }
@@ -308,7 +310,7 @@ func TestClient_RPCErrorReturnsTypedError(t *testing.T) {
 		})
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_, err := c.Request(ctx, "doesNotExist", nil, time.Second)
 	if err == nil {
@@ -347,7 +349,7 @@ func TestClient_RequestWithRetry_StopsOnNonTransient(t *testing.T) {
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_, err := c.RequestWithRetry(ctx, "missing", nil, time.Second)
 	if err == nil {
@@ -393,7 +395,7 @@ func TestClient_RequestWithRetry_Transient(t *testing.T) {
 
 	// Use a short ctx-bound retry to keep tests fast — backoff would
 	// be 1s+2s. We override perAttempt and accept the tighter window.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := c.RequestWithRetry(ctx, "flaky", nil, time.Second)
 	if err != nil {
@@ -433,7 +435,7 @@ func TestClient_StopRejectsPendingRequests(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected non-nil error after Stop")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("pending request not released after Stop")
 	}
 }

@@ -23,6 +23,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/executioncell"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runner"
 )
 
@@ -91,8 +92,8 @@ func TestPollService_DispatchesWork(t *testing.T) {
 	go func() { wg.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("OnWork never invoked within 3s")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("OnWork never invoked")
 	}
 
 	mu.Lock()
@@ -108,8 +109,6 @@ func TestPollService_DispatchesWork(t *testing.T) {
 	}
 }
 
-// TestPollService_EmptyWorkNoDispatch confirms that when work[] is empty,
-// OnWork is not invoked at all.
 func TestPollServiceStopContextBoundsBlockedCallbackAndLaterCallJoins(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -132,7 +131,7 @@ func TestPollServiceStopContextBoundsBlockedCallbackAndLaterCallJoins(t *testing
 	p.Start()
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("poll callback did not enter")
 	}
 
@@ -147,9 +146,13 @@ func TestPollServiceStopContextBoundsBlockedCallbackAndLaterCallJoins(t *testing
 	}
 }
 
+// TestPollService_EmptyWorkNoDispatch confirms that when work[] is empty,
+// OnWork is not invoked at all.
 func TestPollService_EmptyWorkNoDispatch(t *testing.T) {
 	t.Parallel()
+	var polls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		polls.Add(1)
 		_ = json.NewEncoder(w).Encode(PollResponse{Work: []PollWorkItem{}})
 	}))
 	t.Cleanup(srv.Close)
@@ -166,7 +169,8 @@ func TestPollService_EmptyWorkNoDispatch(t *testing.T) {
 		},
 	})
 	p.Start()
-	time.Sleep(1500 * time.Millisecond) // let two ticks happen
+	// A third poll means that the loop is through with the first two answers.
+	testlimit.Wait(t, "a third poll", func() bool { return polls.Load() >= 3 })
 	p.Stop()
 
 	if got := calls.Load(); got != 0 {
@@ -214,8 +218,8 @@ func TestPollService_401TriggersReregister(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("OnReregister never fired within 3s")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("OnReregister never fired")
 	}
 
 	if got := reregistered.Load(); got < 1 {
@@ -269,8 +273,8 @@ func TestPollService_404TriggersReregisterWithWorkerNotFoundReason(t *testing.T)
 
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("OnReregister never fired within 3s")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("OnReregister never fired")
 	}
 
 	reasonMu.Lock()
@@ -319,8 +323,8 @@ func TestPollService_401PassesCorrectReason(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("OnReregister never fired within 3s")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("OnReregister never fired")
 	}
 
 	reasonMu.Lock()
@@ -511,7 +515,7 @@ func TestPollService_DaemonIntegration(t *testing.T) {
 	// Wait for the poll loop to dispatch the work item and the spawner to
 	// transition through started → ended (the stub /bin/sh worker exits
 	// immediately).
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if hits.Load() >= 1 {
 			break
@@ -526,7 +530,7 @@ func TestPollService_DaemonIntegration(t *testing.T) {
 	}
 	select {
 	case <-heartbeatComplete:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("heartbeat endpoint never completed")
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/RenseiAI/donmai/gateway/pool"
 	"github.com/RenseiAI/donmai/gateway/token"
 	"github.com/RenseiAI/donmai/gateway/upstream"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeUpstream is an httptest OpenAI-compatible /chat/completions endpoint. It
@@ -380,7 +381,7 @@ func TestGateway_BindRejectsUnsupportedSurface(t *testing.T) {
 // happens after the response is written; give it a brief, bounded window).
 func waitEvents(t *testing.T, sink *costfeed.MemorySink, n int) []costfeed.Event {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		evs := sink.Events()
 		if len(evs) >= n {
@@ -437,7 +438,7 @@ func TestGateway_ThinkingEffortForwarded(t *testing.T) {
 		if effort != "high" {
 			t.Errorf("upstream reasoning_effort = %q, want high (normalized round trip)", effort)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("upstream never received request")
 	}
 }

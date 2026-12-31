@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/internal/fakeclock"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -49,7 +50,7 @@ func startHeldShimWith(t *testing.T, clock *fakeclock.Clock, refuseHolds bool) (
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 	})
@@ -414,7 +415,7 @@ func TestHoldDuringRecordSync(t *testing.T) {
 	}
 	shim.recordMu.Lock()
 	defer shim.recordMu.Unlock()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	for range 2 {
 		clock.Advance(time.Second)
@@ -443,7 +444,7 @@ func TestHoldDuringRecordSync(t *testing.T) {
 	}
 	shim.recordMu.Unlock()
 	defer shim.recordMu.Lock()
-	for limit := time.Now().Add(3 * time.Second); time.Now().Before(limit); time.Sleep(time.Millisecond) {
+	for limit := time.Now().Add(testlimit.Hang); time.Now().Before(limit); time.Sleep(time.Millisecond) {
 		_, err := reg.readEntry(holdName(id, rec.ShimID, rec.ProcessEpoch))
 		if errors.Is(err, os.ErrNotExist) {
 			got, err := reg.Get(id)
@@ -489,7 +490,7 @@ func TestHoldSurvivesFailedFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for limit := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
+	for limit := time.Now().Add(testlimit.Hang); ; time.Sleep(time.Millisecond) {
 		shim.recordMu.Lock()
 		shim.mu.Lock()
 		queued := shim.holdFlushQueued

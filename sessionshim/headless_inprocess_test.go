@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
@@ -64,7 +65,7 @@ func TestInProcessRunnerStopSignalsOnlyHarnessGroupsAndNeverOwnGroup(t *testing.
 		},
 		{
 			name:      "ignores sigterm escalates to sigkill",
-			cmdArgs:   []string{"/bin/sh", "-c", "trap '' TERM; sleep 60"},
+			cmdArgs:   []string{"/bin/sh", "-c", "trap '' TERM; sleep 600"},
 			stopGrace: 150 * time.Millisecond,
 		},
 	}
@@ -114,7 +115,7 @@ func TestInProcessRunnerStopSignalsOnlyHarnessGroupsAndNeverOwnGroup(t *testing.
 				time.Sleep(150 * time.Millisecond)
 			}
 
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer stopCancel()
 			if err := r.Stop(stopCtx); err != nil {
 				t.Fatalf("Stop: %v", err)
@@ -153,7 +154,7 @@ func TestInProcessRunnerStopNeverCallsKillOnOwnGroupEvenWithDirectHook(t *testin
 	r.mu.Unlock()
 	r.Finish(RunnerExit{})
 
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer stopCancel()
 	if err := r.Stop(stopCtx); err != nil {
 		t.Fatalf("Stop: %v", err)
@@ -193,7 +194,7 @@ func TestInProcessRunnerStopWaitsForHarnessGroupReapAfterDone(t *testing.T) {
 	fakePGID := syscall.Getpgrp() + 10000
 	r.RegisterHarnessPGID(fakePGID)
 
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer stopCancel()
 	if err := r.Stop(stopCtx); err != nil {
 		t.Fatalf("Stop: %v", err)

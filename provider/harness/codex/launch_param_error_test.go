@@ -6,9 +6,9 @@ import (
 	"io"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestAnnotateLaunchRPCError_NamesRejectedParameterAndPreservesUnwrap(t *testing.T) {
@@ -190,8 +190,8 @@ func TestHandleTurnFailed_WorkspaceRequirementsRejectionNamesParameter(t *testin
 		stdinOverride:    cliW,
 		stdoutOverride:   cliR,
 		stderrOverride:   io.NopCloser(strings.NewReader("")),
-		HandshakeTimeout: 5 * time.Second,
-		RPCTimeout:       5 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
+		RPCTimeout:       testlimit.Hang,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -213,7 +213,7 @@ func TestHandleTurnFailed_WorkspaceRequirementsRejectionNamesParameter(t *testin
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	events := drainEvents(t, h.Events(), 5*time.Second)
+	events := drainEvents(t, h.Events(), testlimit.Hang)
 	var result *agent.ResultEvent
 	for _, ev := range events {
 		if r, ok := ev.(agent.ResultEvent); ok {

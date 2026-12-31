@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 )
 
@@ -552,7 +553,7 @@ func TestRun_StepHeartbeatsCarryNonDecreasingUsage(t *testing.T) {
 	platform.stepBeatNotify = make(chan struct{}, 64)
 	const (
 		firstTurnInputTokens = int64(300)
-		beatTimeout          = 10 * time.Second
+		beatTimeout          = testlimit.Hang
 	)
 	// stepInputsAtLeast decodes every recorded step-heartbeat body and
 	// returns the input-token totals of the beats carrying usage at or

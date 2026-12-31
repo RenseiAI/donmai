@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -111,7 +112,7 @@ func TestPendingPersistenceReceiptKeepsTheShimConnectionAndRetries(t *testing.T)
 
 	select {
 	case <-ctrl.settled:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("the acknowledger stopped retrying a pending receipt after %d attempts", ctrl.attempts())
 	}
 
@@ -124,7 +125,7 @@ func TestPendingPersistenceReceiptKeepsTheShimConnectionAndRetries(t *testing.T)
 		t.Fatalf("acknowledgement attempts = %d, want the %d pending answers plus the confirming one",
 			attempts, ctrl.pendingAnswers)
 	}
-	waitForCondition(t, 5*time.Second, "the cursor to advance after the shim confirmed it", func() bool {
+	waitForCondition(t, testlimit.Hang, "the cursor to advance after the shim confirmed it", func() bool {
 		return acknowledger.highWater() == 7
 	})
 	// The stall escalated the delay, which is what a backoff is for.
@@ -139,7 +140,7 @@ func TestPendingPersistenceReceiptKeepsTheShimConnectionAndRetries(t *testing.T)
 	// condition that cleared long ago.
 	ctrl.stallAgain(1)
 	acknowledger.record(8)
-	waitForCondition(t, 10*time.Second, "the second stall to clear", func() bool {
+	waitForCondition(t, testlimit.Hang, "the second stall to clear", func() bool {
 		return acknowledger.highWater() == 8
 	})
 	if used := acknowledger.receiptBackoffUsed(); used != sessionShimAdoptionBatchCommitBaseBackoff {
@@ -184,14 +185,14 @@ func TestPendingReceiptSentinelIsDistinguishedFromARealPersistenceFailure(t *tes
 
 			select {
 			case <-ctrl.answered:
-			case <-time.After(10 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("the acknowledger never attempted the cursor acknowledgement")
 			}
 			// A dropping answer returns from the loop; a pending one does not,
 			// so the negative has to outlast a retry it forbids rather than
 			// join a goroutine that will never end.
 			if tc.wantDropped {
-				waitForCondition(t, 10*time.Second, "the connection to be dropped", func() bool {
+				waitForCondition(t, testlimit.Hang, "the connection to be dropped", func() bool {
 					return ctrl.dropped() > 0
 				})
 				return

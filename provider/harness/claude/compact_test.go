@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 )
@@ -188,7 +187,7 @@ func TestAutoMemoryDisabledOnEverySpawnMode(t *testing.T) {
 			t.Fatalf("Spawn: %v", err)
 		}
 		t.Cleanup(func() { _ = h.Stop(t.Context()) })
-		_ = drainAllWithIdle(t, h.Events(), 5*time.Second, 45*time.Second)
+		_ = drainAll(t, h.Events())
 		assertAutomemSet(t, dir)
 	})
 

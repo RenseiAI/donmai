@@ -20,6 +20,7 @@ import (
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/daemon"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/statehome"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
@@ -283,7 +284,7 @@ func TestDaemonRunSkippedWizardStartsDefaultStub(t *testing.T) {
 				select {
 				case <-done:
 					joined = true
-				case <-time.After(5 * time.Second):
+				case <-time.After(testlimit.Hang):
 					quiescenceUnknown = true
 					t.Error("owned daemon command did not join after cancellation; quiescence unknown")
 				}
@@ -291,7 +292,7 @@ func TestDaemonRunSkippedWizardStartsDefaultStub(t *testing.T) {
 
 			origin := "http://127.0.0.1:" + strconv.Itoa(port)
 			client := &http.Client{Timeout: 300 * time.Millisecond}
-			deadline := time.NewTimer(8 * time.Second)
+			deadline := time.NewTimer(testlimit.Hang)
 			defer deadline.Stop()
 			for {
 				resp, requestErr := client.Get(origin + "/healthz")
@@ -325,7 +326,7 @@ func TestDaemonRunSkippedWizardStartsDefaultStub(t *testing.T) {
 				if runErr != nil {
 					t.Fatalf("owned stub daemon exit: %v", runErr)
 				}
-			case <-time.After(12 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("owned stub daemon did not join after control stop")
 			}
 		})
@@ -677,7 +678,7 @@ func TestDaemonRunControlAuth_FailsClosedEndToEnd(t *testing.T) {
 		t.Fatalf("server Start: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 	})
@@ -766,7 +767,7 @@ func TestStartTerminalReplayLoopsDrainsBothKinds(t *testing.T) {
 	startTerminalReplayLoops(ctx, manager, auth)
 	// Both loops replay immediately on start; the standalone record must
 	// send on that first pass, well before the 5s interval matters.
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for sent.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)
 	}

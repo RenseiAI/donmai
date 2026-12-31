@@ -9,6 +9,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestStateOf(t *testing.T) {
@@ -109,7 +111,7 @@ func TestEndsAfterRefusedSignal(t *testing.T) {
 // exits before its child, from the start until the leader is reaped.
 func TestInspect_FollowsRealGroup(t *testing.T) {
 	t.Parallel()
-	cmd := exec.Command("/bin/sh", "-c", "sleep 60 & read -r _; exit 0")
+	cmd := exec.Command("/bin/sh", "-c", "sleep 600 & read -r _; exit 0")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -130,7 +132,7 @@ func TestInspect_FollowsRealGroup(t *testing.T) {
 		t.Helper()
 		var got State
 		var err error
-		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		for deadline := time.Now().Add(testlimit.Hang); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 			if got, err = Inspect(group); err != nil {
 				t.Fatal(err)
 			}
@@ -142,7 +144,7 @@ func TestInspect_FollowsRealGroup(t *testing.T) {
 	}
 	waitFor(State{Anchored: true, LeaderRunning: true, WritersRunning: true})
 	// Wait for the child, so the leader cannot exit before it exists.
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(testlimit.Hang); ; time.Sleep(time.Millisecond) {
 		members, err := readMembers(group)
 		if err != nil {
 			t.Fatal(err)

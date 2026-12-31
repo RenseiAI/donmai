@@ -10,6 +10,7 @@ import (
 
 	"github.com/RenseiAI/donmai/attachclient/attachtest"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // This file pins the §13 ring-miss fix: a relay-state-loss stop (most commonly
@@ -72,7 +73,7 @@ func TestDegradedPostRewindPastLocalRingIsResetNotTerminal(t *testing.T) {
 	}
 	h := &host{cfg: cfg, log: cfg.Logger}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_, rerr := h.runDegraded(ctx, tok, cl, time.Time{})
 
@@ -94,7 +95,7 @@ func TestRingMissOnWSSResetsAndReattachesFresh(t *testing.T) {
 	})
 	h.sess.PushOutput([]byte("boot"))
 	waitBound(t, h.relay)
-	if !waitFor(func() bool { return h.relay.Head() >= 1 }, 3*time.Second) {
+	if !waitFor(func() bool { return h.relay.Head() >= 1 }, testlimit.Hang) {
 		t.Fatalf("initial WSS frame never delivered (head=%d)", h.relay.Head())
 	}
 
@@ -114,7 +115,7 @@ func TestRingMissOnWSSResetsAndReattachesFresh(t *testing.T) {
 	if !waitFor(func() bool {
 		h.sess.PushOutput([]byte("after-reset"))
 		return h.relay.Head() >= 2
-	}, 4*time.Second) {
+	}, testlimit.Hang) {
 		t.Fatalf("client did not recover after WSS ring-miss reset (head=%d)", h.relay.Head())
 	}
 
@@ -141,7 +142,7 @@ func TestRingMissOnDegradedSSEResetsWithoutResumeFrom(t *testing.T) {
 	})
 	h.sess.PushOutput([]byte("boot"))
 	waitBound(t, h.relay)
-	if !waitFor(func() bool { return h.relay.Head() >= 1 }, 3*time.Second) {
+	if !waitFor(func() bool { return h.relay.Head() >= 1 }, testlimit.Hang) {
 		t.Fatalf("initial degraded frame never delivered (head=%d)", h.relay.Head())
 	}
 
@@ -158,7 +159,7 @@ func TestRingMissOnDegradedSSEResetsWithoutResumeFrom(t *testing.T) {
 	if !waitFor(func() bool {
 		h.sess.PushOutput([]byte("after-reset"))
 		return h.relay.Head() >= 2
-	}, 4*time.Second) {
+	}, testlimit.Hang) {
 		t.Fatalf("degraded client did not recover after ring-miss reset (head=%d)", h.relay.Head())
 	}
 
@@ -200,11 +201,11 @@ func TestRepeatedRingMissNeverTerminatesAndResubscribesFresh(t *testing.T) {
 		h.relay.SendToHost(mustFrame(t, attachwire.ControlError{
 			Code: attachwire.CodeRingMiss, Message: "relay restarted, ring lost", Retryable: false,
 		}))
-		if !waitFor(func() bool { return len(h.sess.SubscribeSeqs()) > prevSubs }, 3*time.Second) {
+		if !waitFor(func() bool { return len(h.sess.SubscribeSeqs()) > prevSubs }, testlimit.Hang) {
 			t.Fatalf("bounce %d: host never re-subscribed after ring-miss reset (subscribeSeqs=%v)", i, h.sess.SubscribeSeqs())
 		}
 		prevSubs = len(h.sess.SubscribeSeqs())
-		if !waitFor(func() bool { return h.relay.HostBound() && h.relay.HostBinds() > binds }, 3*time.Second) {
+		if !waitFor(func() bool { return h.relay.HostBound() && h.relay.HostBinds() > binds }, testlimit.Hang) {
 			t.Fatalf("bounce %d: the replacement host leg never bound (binds=%d, before the bounce=%d)", i, h.relay.HostBinds(), binds)
 		}
 
@@ -231,7 +232,7 @@ func TestRepeatedRingMissNeverTerminatesAndResubscribesFresh(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunHost returned %v after repeated ring-miss + Exit, want nil", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("RunHost did not return after Exit")
 	}
 }
@@ -248,7 +249,7 @@ func TestRelayRestartDuringSessionSurvivesAndReattaches(t *testing.T) {
 	})
 	h.sess.PushOutput([]byte("before-restart"))
 	waitBound(t, h.relay)
-	if !waitFor(func() bool { return h.relay.Head() >= 1 }, 3*time.Second) {
+	if !waitFor(func() bool { return h.relay.Head() >= 1 }, testlimit.Hang) {
 		t.Fatalf("initial frame never delivered (head=%d)", h.relay.Head())
 	}
 
@@ -260,13 +261,13 @@ func TestRelayRestartDuringSessionSurvivesAndReattaches(t *testing.T) {
 	case <-time.After(250 * time.Millisecond):
 	}
 
-	if !waitFor(func() bool { return h.relay.HostBound() }, 4*time.Second) {
+	if !waitFor(func() bool { return h.relay.HostBound() }, testlimit.Hang) {
 		t.Fatal("host leg never rebound after the simulated relay restart")
 	}
 	if !waitFor(func() bool {
 		h.sess.PushOutput([]byte("after-restart"))
 		return h.relay.Head() >= 1
-	}, 4*time.Second) {
+	}, testlimit.Hang) {
 		t.Fatalf("session did not resume streaming after the relay restart (head=%d)", h.relay.Head())
 	}
 
@@ -276,7 +277,7 @@ func TestRelayRestartDuringSessionSurvivesAndReattaches(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunHost returned %v after a relay restart + Exit, want nil", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("RunHost did not return after Exit")
 	}
 }

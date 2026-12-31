@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // child_env_real_binary_test.go — real `pi` evidence for the allowlisted
@@ -405,7 +406,7 @@ func TestRealBinary_CredentialFamiliesAuthenticateThroughFile(t *testing.T) {
 				t.Fatalf("Spawn: %v", err)
 			}
 			t.Cleanup(func() { _ = h.Stop(context.Background()) })
-			_ = drainToResult(t, h, 45*time.Second)
+			_ = drainToResult(t, h, testlimit.Hang)
 
 			probe.assertNoLeak(t)
 			authMu.Lock()

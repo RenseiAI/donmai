@@ -18,6 +18,7 @@ import (
 
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/daemon/seatbudget"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
@@ -135,9 +136,9 @@ func runDaemonHeadlessLauncherHelper() int {
 			EnableHeadlessOwnership: true,
 			OrgID:                   "test-org",
 			RegistryDir:             cfg.Registry,
-			LaunchTimeout:           30 * time.Second,
+			LaunchTimeout:           testlimit.Hang,
 			Orphan: sessionshim.OrphanPolicy{
-				Deadline:          30 * time.Second,
+				Deadline:          10 * testlimit.Hang,
 				TerminationGrace:  2 * time.Second,
 				PropagationMargin: 0,
 			},
@@ -405,7 +406,7 @@ func TestHeadlessSwitchOnWithoutKillScopeFallsBackToDirectLaunch(t *testing.T) {
 				Projects:              []ProjectConfig{{ID: "p1", Repository: "https://example.invalid/x/y"}},
 				EnabledProjectIDs:     []string{"p1"},
 				MaxConcurrentSessions: 2,
-				WorkerCommand:         []string{"/bin/sleep", "30"},
+				WorkerCommand:         []string{"/bin/sleep", "600"},
 				WorktreeParentDir:     dir,
 			})
 			d.spawner.opts.ShimOwns = d.shimOwnsSession
@@ -485,9 +486,9 @@ func TestHeadlessShimLaunchDetachedRecordAndSpawnerCount(t *testing.T) {
 			EnableHeadlessOwnership: true,
 			OrgID:                   "test-org",
 			RegistryDir:             registryDir,
-			LaunchTimeout:           30 * time.Second,
+			LaunchTimeout:           testlimit.Hang,
 			Orphan: sessionshim.OrphanPolicy{
-				Deadline:          30 * time.Second,
+				Deadline:          10 * testlimit.Hang,
 				TerminationGrace:  2 * time.Second,
 				PropagationMargin: 0,
 			},
@@ -582,7 +583,7 @@ func TestHeadlessShimLaunchDetachedRecordAndSpawnerCount(t *testing.T) {
 	if err := d.StopAdoptedSessionShim("test-org", spec.SessionID, shimwire.StopPolicy); err != nil {
 		t.Fatalf("StopAdoptedSessionShim: %v", err)
 	}
-	waitFor(t, 5*time.Second, "first headless session ended", func() bool {
+	waitFor(t, testlimit.Hang, "first headless session ended", func() bool {
 		return d.SessionShimOccupancy() == 0
 	})
 
@@ -629,7 +630,7 @@ func TestHeadlessShimLaunchDetachedRecordAndSpawnerCount(t *testing.T) {
 			OrgID:                   "test-org",
 			RegistryDir:             registryDir,
 			Orphan: sessionshim.OrphanPolicy{
-				Deadline:          30 * time.Second,
+				Deadline:          10 * testlimit.Hang,
 				TerminationGrace:  2 * time.Second,
 				PropagationMargin: 0,
 			},
@@ -660,7 +661,7 @@ func TestHeadlessShimLaunchDetachedRecordAndSpawnerCount(t *testing.T) {
 	if err := replacement.StopAdoptedSessionShim("test-org", sessionID, shimwire.StopPolicy); err != nil {
 		t.Fatalf("stop adopted headless shim: %v", err)
 	}
-	waitFor(t, 5*time.Second, "adopted headless session cleaned up", func() bool {
+	waitFor(t, testlimit.Hang, "adopted headless session cleaned up", func() bool {
 		return replacement.SessionShimOccupancy() == 0
 	})
 }

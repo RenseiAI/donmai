@@ -13,10 +13,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 const (
@@ -103,7 +103,7 @@ func TestEndpointBoundLaneA_LMStudioConformance(t *testing.T) {
 			defer server.Close()
 
 			p := &Provider{binary: binary, configTempDir: configRoot}
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 			defer cancel()
 			h, err := p.Spawn(ctx, agent.Spec{
 				Prompt: "reply exactly once",

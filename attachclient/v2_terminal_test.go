@@ -6,10 +6,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	attachwirev2 "github.com/RenseiAI/donmai/attachwire/v2"
 	"github.com/coder/websocket"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestV2HostCandidateDoneAndErrOnIdleCarrierClose(t *testing.T) {
@@ -22,7 +23,7 @@ func TestV2HostCandidateDoneAndErrOnIdleCarrierClose(t *testing.T) {
 			return
 		}
 		defer conn.CloseNow() //nolint:errcheck // fixture owns the connection
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		if _, _, err := conn.Read(ctx); err != nil {
 			serverErr <- err
@@ -34,7 +35,7 @@ func TestV2HostCandidateDoneAndErrOnIdleCarrierClose(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	candidate, err := DialV2HostCandidate(ctx, V2HostConfig{
 		AttachURL:        strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
@@ -69,7 +70,7 @@ func TestV2HostCandidateClosePublishesStableTerminalState(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	t.Cleanup(server.Close)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	candidate, err := DialV2HostCandidate(ctx, V2HostConfig{
 		AttachURL:        strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",

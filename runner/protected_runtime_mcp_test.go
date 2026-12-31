@@ -14,6 +14,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/executioncell"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runtime/worktree"
@@ -895,7 +896,7 @@ func TestProtectedRuntimeMCPDualSelectionRunsExactV1AndV2SequentiallyAndConcurre
 	}
 
 	runOne := func(runtimeWork dualSelectionRuntimeWork) error {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		result, runErr := run.RunAdmitted(ctx, runtimeWork.work, runtimeWork.admission)
 		if !errors.Is(runErr, errDualSelectionRuntimeSpawn) || result == nil || result.Status != "failed" {
@@ -1202,7 +1203,7 @@ func TestProtectedRuntimeMCPChildRefusesDowngradeAndRotatedBearerBeforeSpawn(t *
 func TestProtectedRuntimeMCPAbsentSelectorPreservesLegacyNonReceiptRun(t *testing.T) {
 	harness := newRunnerHarness(t)
 	qw := harness.queuedWork("REN-PROTECTED-MCP-LEGACY")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	got, err := harness.runner.Run(ctx, qw)
 	if err != nil {
@@ -1236,7 +1237,7 @@ func TestProtectedRuntimeMCPConfiguredSelectorPreservesOrdinaryLegacyRun(t *test
 		t.Fatal(err)
 	}
 	qw := harness.queuedWork("CONFIGURED-PROTECTED-ORDINARY-LEGACY")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	got, err := run.Run(ctx, qw)
 	if err != nil {

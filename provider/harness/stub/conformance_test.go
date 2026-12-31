@@ -7,6 +7,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/agent/conformance"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestRoundtrip_ConformsToTerminalEventContract wires the shared
@@ -23,7 +24,7 @@ func TestRoundtrip_ConformsToTerminalEventContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	h, err := p.Spawn(ctx, agent.Spec{
@@ -34,7 +35,7 @@ func TestRoundtrip_ConformsToTerminalEventContract(t *testing.T) {
 	}
 
 	var events []agent.Event
-	deadline := time.NewTimer(2 * time.Second)
+	deadline := time.NewTimer(testlimit.Hang)
 	defer deadline.Stop()
 loop:
 	for {

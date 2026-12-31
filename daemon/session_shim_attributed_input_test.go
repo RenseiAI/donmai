@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -222,7 +223,7 @@ func TestSessionShimAttributedInputForFallsBackBelowV4(t *testing.T) {
 	if err := d.WriteAdoptedSessionShimInputAttributedFor(ref, attachwire.SystemNudgeUserID, []byte("fallback-token\r")); err != nil {
 		t.Fatalf("WriteAdoptedSessionShimInputAttributedFor (fallback): %v", err)
 	}
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if out, _ := f.events.output(id); strings.Contains(out, "ack:fallback-token") {
 			return

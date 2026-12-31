@@ -9,9 +9,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestResolveFastMode(t *testing.T) {
@@ -160,7 +160,7 @@ func TestSpawn_Headless_FastModeEchoesServedSpeed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "hello", Cwd: dir, Speed: agent.SpeedFast})
 	if err != nil {

@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
@@ -70,7 +72,7 @@ func TestV6CorpusHeadlessRangeMeetsAReleasedControllerAsMismatch(t *testing.T) {
 		t.Fatalf("Put headless record: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := Adopt(ctx, AdoptOptions{Registry: reg, ControllerID: "released-controller"})
 	if err != nil {
@@ -180,7 +182,7 @@ func TestV6CorpusHeadlessRecordOnALowerRangeIsRefused(t *testing.T) {
 		t.Fatalf("Get headless record on [%d,%d] = %v, want ErrRecordInvalid", rec.ProtocolMin, rec.ProtocolMax, err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := Adopt(ctx, AdoptOptions{Registry: reg, ControllerID: "older-daemon"})
 	if err != nil {
@@ -243,7 +245,7 @@ func readCredentialResult(t *testing.T, r *shimwire.Reader) shimwire.CredentialR
 			t.Fatalf("ReadVersion(CredentialResult): %v", got.err)
 		}
 		return got.result
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for the shim's credential answer")
 		return shimwire.CredentialResult{}
 	}
@@ -382,7 +384,7 @@ func TestV6CorpusHeadlessReadRefusesEveryPTYType(t *testing.T) {
 				if !frame.Handled {
 					t.Fatalf("%s reached dispatch on a headless connection", mt)
 				}
-			case <-time.After(2 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatalf("%s was not refused by the production read", mt)
 			}
 		})
@@ -447,7 +449,7 @@ func TestV6CorpusControllerPushCorrelatesResults(t *testing.T) {
 	}
 	select {
 	case <-pushDone:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("PushCredential did not complete after the peer answered")
 	}
 	if firstErr != nil || first.Status != shimwire.CredentialSuccess {
@@ -513,7 +515,7 @@ func TestV6CorpusControllerPushRefusesStaleGeneration(t *testing.T) {
 		if !errors.Is(err, shimwire.ErrSnapshotRefused) {
 			t.Fatalf("stale push = %v, want ErrSnapshotRefused", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("PushCredential did not complete after the stale answer")
 	}
 	_ = controller.Close()
@@ -565,7 +567,7 @@ func TestV6CorpusHeadlessExitAcknowledgementWait(t *testing.T) {
 		if ev.HeadlessExit.Cause != shimwire.HeadlessExitCompleted || ev.HeadlessExit.OutboxKey != "org/sess/attempt-2" {
 			t.Fatalf("terminal observation = %+v", ev.HeadlessExit)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("HeadlessExit never arrived as a controller event")
 	}
 	if controller.ObservedHeadlessExit() == nil {
@@ -603,7 +605,7 @@ func TestV6CorpusHeadlessExitAcknowledgementWait(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AcknowledgeHeadlessExit: %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("acknowledgement did not complete after the receipt")
 	}
 	_ = controller.Close()
@@ -627,10 +629,7 @@ func TestV6CorpusShimSendsHeadlessExitAndTheAckEndsTheWaitEarly(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := Identity{OrgID: "org-v6-corpus", SessionID: "sess-exit-delivery"}
-	// The finalize bound follows the termination grace; keep it short so the
-	// test fails fast if the ack stops ending the wait early, and assert
-	// against it rather than a second number picked beside it.
-	const grace = 8 * time.Second
+	waiting := make(chan struct{}, 2)
 	shim, err := StartHeadless(HeadlessOptions{
 		Identity: id, Registry: registry, Runner: runner,
 		WorkareaPath: dir + "/workarea",
@@ -638,16 +637,21 @@ func TestV6CorpusShimSendsHeadlessExitAndTheAckEndsTheWaitEarly(t *testing.T) {
 		OutboxState:  HeadlessOutboxPending,
 		Orphan: OrphanPolicy{
 			Deadline:          30 * time.Second,
-			TerminationGrace:  grace,
+			TerminationGrace:  8 * time.Second,
 			PropagationMargin: 0,
 		},
 		ProcessEpoch: 1,
+		// The finalize wait has no end of its own here: only the ack ends it.
+		courtesyAfter: func(time.Duration) <-chan time.Time {
+			waiting <- struct{}{}
+			return nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("StartHeadless: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 		_ = shim.Close()
@@ -657,7 +661,7 @@ func TestV6CorpusShimSendsHeadlessExitAndTheAckEndsTheWaitEarly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	ctrl, err := Dial(ctx, rec, ControllerOptions{Workload: WorkloadHeadless, ControllerID: "controller-exit-delivery"})
 	if err != nil {
@@ -690,42 +694,42 @@ func TestV6CorpusShimSendsHeadlessExitAndTheAckEndsTheWaitEarly(t *testing.T) {
 		if !ev.HeadlessExit.GroupReaped {
 			t.Fatal("terminal observation does not prove the harness group reaped")
 		}
-	case <-time.After(15 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("HeadlessExit never arrived after a fenced Stop")
 	}
+
+	select {
+	case <-shim.TerminalDone():
+	case <-time.After(testlimit.Hang):
+		t.Fatal("no terminal observation after a fenced Stop")
+	}
+	// The shim waits, and beside it a second waiter whose end can be seen.
+	testlimit.Receive(t, "the finalize wait", waiting)
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		shim.waitForDurableAck(headlessTerminalSeq, time.Hour)
+	}()
+	testlimit.Receive(t, "the second wait", waiting)
 
 	// The acknowledgement is the generation-fenced Heartbeat the
 	// controller sends after durably recording the terminal evidence —
 	// here the observation itself is the evidence. The shim's finalize
 	// wait is waitForDurableAck(1), which returns exactly when the
-	// shim-side cursor reaches 1; the heartbeat path advances that cursor
-	// synchronously before answering, so a wait that still runs its full
-	// bound after this ack means the receipt never landed. The bound to
-	// beat is the finalize wait's own: 2s here against its 8s.
-	started := time.Now()
+	// shim-side cursor reaches 1.
 	if err := ctrl.AcknowledgeHeadlessExit(ctx); err != nil {
 		t.Fatalf("AcknowledgeHeadlessExit: %v", err)
 	}
 	select {
-	case <-shim.TerminalDone():
-	case <-time.After(15 * time.Second):
-		t.Fatal("no terminal observation after a fenced Stop")
+	case <-ended:
+	case <-time.After(testlimit.Hang):
+		t.Fatal("the controller ack did not end the finalize wait")
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		shim.recordMu.Lock()
-		acked := shim.ackedSeq
-		shim.recordMu.Unlock()
-		if acked >= headlessTerminalSeq {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the controller ack did not advance the shim's acknowledgement cursor; the finalize wait runs its full bound")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if waited := time.Since(started); waited >= grace {
-		t.Fatalf("ack wait ran %s, want earlier than the %s finalize bound", waited, grace)
+	shim.recordMu.Lock()
+	acked := shim.ackedSeq
+	shim.recordMu.Unlock()
+	if acked != headlessTerminalSeq {
+		t.Fatalf("acknowledgement cursor = %d, want %d", acked, headlessTerminalSeq)
 	}
 
 	tomb, err := registry.GetTombstone(id)
@@ -743,28 +747,24 @@ func TestV6CorpusShimSendsHeadlessExitAndTheAckEndsTheWaitEarly(t *testing.T) {
 // wait finalizeTerminal spends — with a short bound.
 func TestV6CorpusFinalizeWaitTimesOut(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		shim := &Shim{ackNotify: make(chan struct{}), courtesyAfter: time.After}
+		started := time.Now()
+		shim.waitForDurableAck(1, 100*time.Millisecond)
+		if waited := time.Since(started); waited != 100*time.Millisecond {
+			t.Fatalf("finalize wait returned after %s, want the 100ms bound", waited)
+		}
 
-	shim := &Shim{ackNotify: make(chan struct{})}
-	started := time.Now()
-	shim.waitForDurableAck(1, 100*time.Millisecond)
-	if waited := time.Since(started); waited < 100*time.Millisecond {
-		t.Fatalf("finalize wait returned after %s, want at least the 100ms bound", waited)
-	}
-
-	// And the wait ends early when the receipt lands: advance the cursor and
-	// wake the waiter the way persistHeartbeatAck does.
-	shim.ackedSeq = 1
-	close(shim.ackNotify)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+		// And the wait ends early when the receipt lands: advance the cursor and
+		// wake the waiter the way persistHeartbeatAck does.
+		shim.ackedSeq = 1
+		close(shim.ackNotify)
+		started = time.Now()
 		shim.waitForDurableAck(1, 5*time.Second)
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("finalize wait did not return after the acknowledgement landed")
-	}
+		if waited := time.Since(started); waited != 0 {
+			t.Fatalf("finalize wait returned %s after the acknowledgement landed, want at once", waited)
+		}
+	})
 }
 
 // TestV6CorpusReleasedTrafficStillAdopts is the byte-identity column at the

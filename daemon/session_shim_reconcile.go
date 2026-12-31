@@ -406,10 +406,16 @@ func (d *Daemon) reconcileSessionShimScope(scope string, budget time.Duration) e
 // re-adoption window has its own wait (sleepSessionShimWindowBackoff) precisely
 // so one clock governs one loop.
 func (d *Daemon) sleepSessionShimReconcileBackoff(backoff time.Duration) bool {
-	timer := time.NewTimer(backoff)
-	defer timer.Stop()
+	var due <-chan time.Time
+	if after := d.shims.reconcileAfter; after != nil {
+		due = after(backoff)
+	} else {
+		timer := time.NewTimer(backoff)
+		defer timer.Stop()
+		due = timer.C
+	}
 	select {
-	case <-timer.C:
+	case <-due:
 		return true
 	case <-d.shims.reconcileStop:
 		return false

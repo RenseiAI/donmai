@@ -11,6 +11,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // writeFakeMuseCLI writes a per-test stand-in host binary and returns
@@ -312,6 +313,11 @@ func assertHeartbeatStopped(t *testing.T, path string) {
 	}
 }
 
+// Only a test of the probe's limit may reach it, and that one uses the product's.
+var productLoginTimeout = hostSessionLoginTimeout
+
+func init() { hostSessionLoginTimeout = 10 * testlimit.Hang }
+
 // TestCheckHostSessionLogin_HangingCLIRefusedWithinTimeout pins the
 // 5 s bound with the production default: a CLI that hangs (and
 // ignores TERM) is refused at about the timeout, and its forked
@@ -330,7 +336,7 @@ func TestCheckHostSessionLogin_HangingCLIRefusedWithinTimeout(t *testing.T) {
 			"trap '' TERM\n"+
 			"sleep 300\n")
 	done := make(chan error, 1)
-	go func() { done <- CheckHostSessionLogin(context.Background(), bin) }()
+	go func() { done <- CheckHostSessionLoginWithin(context.Background(), bin, productLoginTimeout) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, agent.ErrProviderUnavailable) {
@@ -339,7 +345,7 @@ func TestCheckHostSessionLogin_HangingCLIRefusedWithinTimeout(t *testing.T) {
 		if !errors.Is(err, agent.ErrProbeUnfinished) {
 			t.Errorf("hanging CLI error = %v, want it marked unfinished: it says nothing about the CLI", err)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("hanging CLI blocked past the 5 s probe bound")
 	}
 	assertHeartbeatStopped(t, heartbeat)

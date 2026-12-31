@@ -7,9 +7,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/daemon"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runner"
 )
 
@@ -126,7 +126,7 @@ func TestFetchDetailResponseBoundary(t *testing.T) {
 		_, _ = w.Write(over)
 	}))
 	t.Cleanup(srvOver.Close)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if _, err := fetchSessionDetail(ctx, srvOver.Client(), srvOver.URL, "bound-role", ""); err == nil {
 		t.Fatal("1MiB+1 fetch succeeded, want decode error")

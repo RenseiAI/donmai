@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/stepheartbeat"
 )
 
@@ -205,7 +206,7 @@ func TestBestEffortDoesNotCrashOnError(t *testing.T) {
 			}
 
 			// Loop must keep beating past the first failure.
-			deadline := time.Now().Add(2 * time.Second)
+			deadline := time.Now().Add(testlimit.Hang)
 			for time.Now().Before(deadline) && hits.Load() < 2 {
 				time.Sleep(2 * time.Millisecond)
 			}
@@ -243,7 +244,7 @@ func TestPeriodicBeats(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = e.Stop() })
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) && hits.Load() < 3 {
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -308,7 +309,7 @@ func TestContextCancelStops(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Stop after ctx-cancel did not return")
 	}
 }
@@ -437,7 +438,7 @@ func TestCredentialProviderReflectsRotationAcrossTicks(t *testing.T) {
 	// Simulate the daemon-side rotation landing mid-session.
 	rotated.Store(true)
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		latest := auths[len(auths)-1]
@@ -694,7 +695,7 @@ func TestBeatsNeverDecreaseUsage(t *testing.T) {
 	t.Cleanup(func() { _ = e.Stop() })
 	second.Store(true)
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		n := len(bodies)
@@ -833,7 +834,7 @@ func TestBeatsCarryCacheUsage(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = e.Stop() })
 
-			deadline := time.Now().Add(2 * time.Second)
+			deadline := time.Now().Add(testlimit.Hang)
 			for time.Now().Before(deadline) {
 				mu.Lock()
 				n := len(bodies)
@@ -946,14 +947,14 @@ func TestAuthRejectionCount(t *testing.T) {
 		select {
 		case status := <-served:
 			return status
-		case <-time.After(5 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("timed out waiting for the next beat")
 			return 0
 		}
 	}
 	waitCount := func(t *testing.T, want int) {
 		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(testlimit.Hang)
 		for time.Now().Before(deadline) {
 			if e.AuthRejections() == want {
 				return

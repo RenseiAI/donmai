@@ -6,9 +6,11 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // resumeScriptServer is a fake app-server script for the restore path: it
@@ -134,7 +136,7 @@ func TestResume_CapturesThreadIDFromServerState(t *testing.T) {
 
 	p, _ := newResumeTestProvider(t, "thread-owned-1")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: "/tmp/wt", Autonomous: true})
 	if err != nil {
@@ -147,7 +149,7 @@ func TestResume_CapturesThreadIDFromServerState(t *testing.T) {
 		t.Fatalf("SessionID = %q, want the server-state thread id", h.SessionID())
 	}
 	var initID string
-	for _, ev := range drainEvents(t, h.Events(), 10*time.Second) {
+	for _, ev := range drainEvents(t, h.Events(), testlimit.Hang) {
 		if init, ok := ev.(agent.InitEvent); ok {
 			initID = init.SessionID
 		}
@@ -167,7 +169,7 @@ func TestResume_CapturesThreadIDFromServerState(t *testing.T) {
 	if rh.SessionID() != "thread-owned-1" {
 		t.Fatalf("resumed SessionID = %q, want the same thread id", rh.SessionID())
 	}
-	drainEvents(t, rh.Events(), 10*time.Second)
+	drainEvents(t, rh.Events(), testlimit.Hang)
 }
 
 // TestResume_UnknownThreadFailsTypedNotFound pins the never-fresh rule on
@@ -180,7 +182,7 @@ func TestResume_UnknownThreadFailsTypedNotFound(t *testing.T) {
 
 	p, _ := newResumeTestProvider(t, "thread-owned-1")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Resume(ctx, "thread-gone-9", agent.Spec{Prompt: "continue", Cwd: "/tmp/wt"})
 	if h != nil {
@@ -266,23 +268,25 @@ func TestResume_AUserTurnIsNotSentTwice(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			p, fs := newResumeTestProvider(t, "thread-1")
-			p.opts.RPCTimeout = 200 * time.Millisecond
-			fs.mu.Lock()
-			fs.turnStarts = tc.answers
-			fs.mu.Unlock()
-			h, err := p.Resume(t.Context(), "thread-1", agent.Spec{Prompt: "the task", UserTurn: tc.turn, Cwd: "/tmp/wt", Autonomous: true})
-			if h != nil {
-				defer func() { _ = h.Stop(context.Background()) }()
-			}
-			if !errors.Is(err, tc.want) || errors.Is(err, agent.ErrDeliveryUnknown) != (tc.want == agent.ErrDeliveryUnknown) {
-				t.Errorf("err = %v, want %v", err, tc.want)
-			}
-			fs.mu.Lock()
-			defer fs.mu.Unlock()
-			if len(fs.methods) != tc.sent {
-				t.Errorf("sent %d turns, want %d", len(fs.methods), tc.sent)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				p, fs := newResumeTestProvider(t, "thread-1")
+				p.opts.RPCTimeout = 200 * time.Millisecond
+				fs.mu.Lock()
+				fs.turnStarts = tc.answers
+				fs.mu.Unlock()
+				h, err := p.Resume(t.Context(), "thread-1", agent.Spec{Prompt: "the task", UserTurn: tc.turn, Cwd: "/tmp/wt", Autonomous: true})
+				if h != nil {
+					defer func() { _ = h.Stop(context.Background()) }()
+				}
+				if !errors.Is(err, tc.want) || errors.Is(err, agent.ErrDeliveryUnknown) != (tc.want == agent.ErrDeliveryUnknown) {
+					t.Errorf("err = %v, want %v", err, tc.want)
+				}
+				fs.mu.Lock()
+				defer fs.mu.Unlock()
+				if len(fs.methods) != tc.sent {
+					t.Errorf("sent %d turns, want %d", len(fs.methods), tc.sent)
+				}
+			})
 		})
 	}
 }

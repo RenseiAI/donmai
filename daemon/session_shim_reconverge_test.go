@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/executioncell"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -98,9 +99,7 @@ func newReconvergeFixture(ctx context.Context, t *testing.T) (*compositionHarnes
 		f.mu.Unlock()
 		return prepare(orgID, hostID)
 	}
-	// The reconciliation bounds are derived from the callback bound, so
-	// shrinking that one unit keeps the whole loop test-sized.
-	cfg.CallbackTimeout = 200 * time.Millisecond
+	pauseReconciliationBriefly(h.daemon, &cfg)
 	if err := h.daemon.InstallSessionShimComposition(ctx, cfg); err != nil {
 		t.Fatalf("composition install: %v", err)
 	}
@@ -178,11 +177,11 @@ func TestAdvancedRevisionForThisDaemonsOwnBatchIsAdopted(t *testing.T) {
 	// The strand, undone. Pre-fix this never happens: the retained authority
 	// stays at 27 and the reconciliation loop exhausts against a
 	// preparation it cannot satisfy.
-	waitForCondition(t, 10*time.Second, "the daemon to adopt the control plane's advanced revision", func() bool {
+	waitForCondition(t, testlimit.Hang, "the daemon to adopt the control plane's advanced revision", func() bool {
 		receipt, ok := d.SessionShimScopeAuthority(h.orgID)
 		return ok && receipt.AdoptionRevision == "28"
 	})
-	waitForCondition(t, 10*time.Second, "reconciliation to settle", func() bool {
+	waitForCondition(t, testlimit.Hang, "reconciliation to settle", func() bool {
 		return d.reconcilingScopes() == 0
 	})
 
@@ -245,7 +244,7 @@ func TestAdvancedRevisionForSomebodyElsesBatchIsNotAdopted(t *testing.T) {
 	// Never adopted: a revision this daemon cannot prove is the outcome of its
 	// own batch is a revision it must not attest.
 	preparesPast := sessionShimAdoptionPublicationStages + 2
-	waitForCondition(t, 15*time.Second, "reconciliation to keep re-presenting past its derived bound", func() bool {
+	waitForCondition(t, testlimit.Hang, "reconciliation to keep re-presenting past its derived bound", func() bool {
 		return f.preparations() > preparesPast
 	})
 	if receipt, ok := d.SessionShimScopeAuthority(h.orgID); !ok || receipt.AdoptionRevision != "27" {
@@ -274,7 +273,7 @@ func TestAdvancedRevisionForSomebodyElsesBatchIsNotAdopted(t *testing.T) {
 	f.setCommit(func(batch SessionShimAdoptionBatch) (SessionShimAdoptionBatchReceipt, error) {
 		return confirmedReceipt(batch, "29"), nil
 	})
-	waitForCondition(t, 15*time.Second, "the daemon to re-present its projection at the advanced revision", func() bool {
+	waitForCondition(t, testlimit.Hang, "the daemon to re-present its projection at the advanced revision", func() bool {
 		receipt, ok := d.SessionShimScopeAuthority(h.orgID)
 		return ok && receipt.AdoptionRevision == "29"
 	})
@@ -286,7 +285,7 @@ func TestAdvancedRevisionForSomebodyElsesBatchIsNotAdopted(t *testing.T) {
 	}
 	// Converged: the condition clears from the diagnostics surface, so a stuck
 	// host is distinguishable from one that recovered.
-	waitForCondition(t, 5*time.Second, "the re-convergence condition to clear", func() bool {
+	waitForCondition(t, testlimit.Hang, "the re-convergence condition to clear", func() bool {
 		return len(d.SessionShimDiagnostics().Reconverging) == 0
 	})
 }
@@ -342,7 +341,7 @@ func TestAdvanceSurvivesARefusedEchoedReceipt(t *testing.T) {
 		t.Fatalf("retained authority = %+v (%v), want 27 — a refused receipt was retained anyway", receipt, ok)
 	}
 	// And because the classification survived, reconciliation was armed.
-	waitForCondition(t, 5*time.Second, "the re-wrapped advance to arm reconciliation", func() bool {
+	waitForCondition(t, testlimit.Hang, "the re-wrapped advance to arm reconciliation", func() bool {
 		return d.reconcilingScopes() > 0 || len(d.SessionShimDiagnostics().Reconverging) > 0
 	})
 }

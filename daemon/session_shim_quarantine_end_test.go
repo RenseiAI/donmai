@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/conversation"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
@@ -17,9 +18,9 @@ import (
 // no harness process, so the tombstone is the only proof there is.
 func TestSessionEndedByItsShimCanBeResumed(t *testing.T) {
 	f := newShimSpawnFixture(t, func(cfg *SessionShimConfig) {
-		cfg.Orphan.Deadline = 2 * time.Second
 		cfg.Readoption.Disabled = true
 	})
+	f.stopShimTime()
 	d := f.daemon
 	d.opts.ConversationDir = t.TempDir()
 	d.spawner.opts.ShimOwns = d.shimOwnsSession
@@ -43,13 +44,18 @@ func TestSessionEndedByItsShimCanBeResumed(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = entry.controller.Close()
-	waitFor(t, 10*time.Second, "quarantine after the lost connection", func() bool {
+	waitFor(t, testlimit.Hang, "quarantine after the lost connection", func() bool {
 		return len(d.AdoptedSessionShims()) == 0 && len(d.QuarantinedSessions()) == 1
 	})
 	if resp, status := resume(); status != http.StatusConflict || !hasReason(resp.Reasons, conversation.ReasonPredecessorRunning) {
 		t.Errorf("while the harness still runs: status %d, reasons %+v, want %s", status, resp.Reasons, conversation.ReasonPredecessorRunning)
 	}
 
+	registry, err := d.sessionShimRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.outliveOrphanDeadline(t, registry, f.identity(spec.SessionID))
 	waitFor(t, time.Minute, "the orphan deadline to end the session", func() bool {
 		return d.SessionShimOccupancy() == 0
 	})
@@ -57,7 +63,7 @@ func TestSessionEndedByItsShimCanBeResumed(t *testing.T) {
 		resp   *ResumeResponse
 		status int
 	)
-	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(testlimit.Hang); ; time.Sleep(20 * time.Millisecond) {
 		if resp, status = resume(); status == http.StatusOK || time.Now().After(deadline) {
 			break
 		}

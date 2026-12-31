@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeCLIDispatcher is written in TestMain before any test can fork. Each
@@ -24,6 +25,9 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	// Every child process of this package has to be ended by what its test
+	// does, or to answer. A test of a limit itself sets the limit it needs.
+	hostLoginTimeout, modelVersionTimeout, usageProbeLimit = 10*testlimit.Hang, 10*testlimit.Hang, 10*testlimit.Hang
 	code := func() int {
 		// No test here may touch the operator's real CLI config: every
 		// interactive Spawn seeds the workspace-trust record, so the whole
@@ -247,7 +251,7 @@ func TestComplete_InvokesNonAgenticSingleShotArgv(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	ctx, cancel := contextWithTimeout(t, 30*time.Second)
+	ctx, cancel := contextWithTimeout(t, testlimit.Hang)
 	defer cancel()
 	res, err := p.Complete(ctx, agent.OneShotRequest{
 		System:   "extract triples",
@@ -328,7 +332,7 @@ func TestComplete_ToolsFlagIsLastAndEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := contextWithTimeout(t, 30*time.Second)
+	ctx, cancel := contextWithTimeout(t, testlimit.Hang)
 	defer cancel()
 	if _, err := p.Complete(ctx, agent.OneShotRequest{
 		System:   "sys",
@@ -408,7 +412,7 @@ func TestComplete_EndpointModelWinsOverBareModel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := contextWithTimeout(t, 30*time.Second)
+	ctx, cancel := contextWithTimeout(t, testlimit.Hang)
 	defer cancel()
 	if _, err := p.Complete(ctx, agent.OneShotRequest{
 		Messages: []agent.Message{{Content: "c"}},
@@ -442,7 +446,7 @@ func TestComplete_IsErrorEnvelopeIsAFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := contextWithTimeout(t, 30*time.Second)
+	ctx, cancel := contextWithTimeout(t, testlimit.Hang)
 	defer cancel()
 	_, err = p.Complete(ctx, agent.OneShotRequest{Messages: []agent.Message{{Content: "c"}}})
 	if err == nil {
@@ -478,7 +482,7 @@ func TestComplete_UnparseableOutputIsAFailure(t *testing.T) {
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
-			ctx, cancel := contextWithTimeout(t, 30*time.Second)
+			ctx, cancel := contextWithTimeout(t, testlimit.Hang)
 			t.Cleanup(cancel)
 			if _, err := p.Complete(ctx, agent.OneShotRequest{Messages: []agent.Message{{Content: "c"}}}); err == nil {
 				t.Fatal("expected an error, got a successful completion")
@@ -502,7 +506,7 @@ func TestComplete_TolerantOfLeadingNoise(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := contextWithTimeout(t, 30*time.Second)
+	ctx, cancel := contextWithTimeout(t, testlimit.Hang)
 	defer cancel()
 	res, err := p.Complete(ctx, agent.OneShotRequest{Messages: []agent.Message{{Content: "c"}}})
 	if err != nil {
@@ -525,7 +529,7 @@ func TestComplete_ProjectsCostAndTransport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := contextWithTimeout(t, 30*time.Second)
+	ctx, cancel := contextWithTimeout(t, testlimit.Hang)
 	defer cancel()
 	res, err := p.Complete(ctx, agent.OneShotRequest{
 		Messages:       []agent.Message{{Content: "c"}},
@@ -561,7 +565,7 @@ func TestComplete_ResponseSchemaReachesThePrompt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := contextWithTimeout(t, 30*time.Second)
+	ctx, cancel := contextWithTimeout(t, testlimit.Hang)
 	defer cancel()
 	req := agent.OneShotRequest{
 		Messages:       []agent.Message{{Content: "observation text"}},

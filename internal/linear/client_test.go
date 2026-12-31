@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // newTestClient creates an httptest.Server and a Client pointed at it.
@@ -24,6 +26,12 @@ func newTestClient(t *testing.T, handler http.HandlerFunc) (*Client, *httptest.S
 		HTTPClient: srv.Client(),
 	}
 	return c, srv
+}
+
+// newSimulatedClient returns a client whose requests go to handler without a
+// network, for a test in simulated time.
+func newSimulatedClient(handler http.HandlerFunc) *Client {
+	return &Client{BaseURL: "http://linear", APIKey: "test-fixture-key-not-a-secret", HTTPClient: testlimit.Client(handler)}
 }
 
 // issueJSON returns a JSON object fragment for a single issue node.

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // continuingError is the error a harness reports for the record while its
@@ -89,7 +90,7 @@ func TestConsumeEvents_ErrorTheSessionContinuesPast(t *testing.T) {
 		}
 		done := make(chan consumeResult, 1)
 		wpath := t.TempDir()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		go func() {
 			obs, err := r.consumeEvents(ctx, &fakeHandle{events: events}, wpath, QueuedWork{QueuedWork: queuedWorkBase("CONTINUES-1")}, nil, NewBudgetEnforcer(nil, time.Now()), noopSink{}, nil, nil)
@@ -123,7 +124,7 @@ func TestConsumeEvents_ErrorTheSessionContinuesPast(t *testing.T) {
 		var res consumeResult
 		select {
 		case res = <-done:
-		case <-time.After(10 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("consumeEvents did not return after the tool result and terminal event")
 		}
 		if res.err != nil || res.obs.noProgress {

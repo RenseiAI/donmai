@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/codeintelhost"
 	mcpserver "github.com/RenseiAI/donmai/runtime/mcp/server"
 )
@@ -90,7 +91,7 @@ func TestNewCodeHostCmdRequiredFlags(t *testing.T) {
 	full := map[string]string{
 		"catalog":   "/tmp/does-not-matter.yaml",
 		"state-dir": "/tmp/does-not-matter-state",
-		"issuer":    "rensei-platform",
+		"issuer":    "example-platform",
 		"audience":  "rensei-code-intel-host",
 	}
 	cases := []struct {
@@ -219,7 +220,7 @@ func TestRunCodeHostPropagatesSecretLookupError(t *testing.T) {
 	err := runCodeHost(cmd, codeHostOptions{
 		catalogPath: filepath.Join(t.TempDir(), "unused.yaml"),
 		stateDir:    t.TempDir(),
-		issuer:      "rensei-platform",
+		issuer:      "example-platform",
 		audience:    "rensei-code-intel-host",
 	})
 	if err == nil {
@@ -238,7 +239,7 @@ func TestRunCodeHostPropagatesCatalogLoadError(t *testing.T) {
 	err := runCodeHost(cmd, codeHostOptions{
 		catalogPath: missing,
 		stateDir:    t.TempDir(),
-		issuer:      "rensei-platform",
+		issuer:      "example-platform",
 		audience:    "rensei-code-intel-host",
 	})
 	if err == nil {
@@ -285,7 +286,7 @@ func TestRunCodeHostPropagatesPoolValidationError(t *testing.T) {
 	err := runCodeHost(cmd, codeHostOptions{
 		catalogPath:  catalogPath,
 		stateDir:     t.TempDir(),
-		issuer:       "rensei-platform",
+		issuer:       "example-platform",
 		audience:     "rensei-code-intel-host",
 		maxWorkareas: 0, // invalid: NewPool requires a positive bound
 	})
@@ -323,7 +324,7 @@ func TestRunCodeHostBuildsAndDrainsOnContextCancel(t *testing.T) {
 		done <- runCodeHost(cmd, codeHostOptions{
 			catalogPath:        catalogPath,
 			stateDir:           t.TempDir(),
-			issuer:             "rensei-platform",
+			issuer:             "example-platform",
 			audience:           "rensei-code-intel-host",
 			listen:             "127.0.0.1:0",
 			maxWorkareas:       1,
@@ -343,7 +344,7 @@ func TestRunCodeHostBuildsAndDrainsOnContextCancel(t *testing.T) {
 		if err != nil {
 			t.Errorf("runCodeHost() error = %v, want nil after a clean drain", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("runCodeHost() did not return after context cancellation; shutdown appears to hang")
 	}
 }
@@ -412,7 +413,7 @@ func TestDrainCodeHostReturnsNilOnCleanDrain(t *testing.T) {
 		t.Fatalf("NewPool() error = %v", err)
 	}
 	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second}
-	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutCtx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	if err := drainCodeHost(shutCtx, srv, pool); err != nil {

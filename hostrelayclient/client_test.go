@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/hostrelay"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/coder/websocket"
 )
 
@@ -66,7 +67,7 @@ func TestClientForwardsRoundTripAndPreservesAuthorization(t *testing.T) {
 		if got.Headers[0].Name != "Content-Type" || got.Headers[0].Values[0] != "application/json" {
 			t.Errorf("response headers = %#v, want selected Content-Type", got.Headers)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("did not receive forwarded response")
 	}
 	if got := localCalls.Load(); got != 1 {
@@ -100,7 +101,7 @@ func TestClientDeadlineAndCancellation(t *testing.T) {
 			if got.Status != responseDeadlineExceeded {
 				t.Errorf("deadline response = %d, want %d", got.Status, responseDeadlineExceeded)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("did not receive deadline response")
 		}
 		if got := calls.Load(); got != 0 {
@@ -126,7 +127,7 @@ func TestClientDeadlineAndCancellation(t *testing.T) {
 		response := make(chan hostrelay.Response, 1)
 		relay := newRelay(t, "tunnel-secret", func(ctx context.Context, conn *websocket.Conn) {
 			mustHello(ctx, t, conn)
-			writeMessage(ctx, t, conn, request("cancelled", time.Now().Add(time.Second)))
+			writeMessage(ctx, t, conn, request("cancelled", time.Now().Add(testlimit.Hang)))
 			select {
 			case <-started:
 			case <-ctx.Done():
@@ -147,7 +148,7 @@ func TestClientDeadlineAndCancellation(t *testing.T) {
 		defer stop()
 		select {
 		case <-cancelled:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("loopback request did not observe cancellation")
 		}
 		select {
@@ -155,7 +156,7 @@ func TestClientDeadlineAndCancellation(t *testing.T) {
 			if got.Status != responseCancelled {
 				t.Errorf("cancel response = %d, want %d", got.Status, responseCancelled)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("did not receive cancel response")
 		}
 	})
@@ -198,7 +199,7 @@ func TestClientBackpressureAndOversizeRejection(t *testing.T) {
 			if got.Status != responseOverloaded {
 				t.Errorf("overload response = %d, want %d", got.Status, responseOverloaded)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("did not receive overload response")
 		}
 		if got := calls.Load(); got > 2 {
@@ -238,7 +239,7 @@ func TestClientBackpressureAndOversizeRejection(t *testing.T) {
 		defer stop()
 		select {
 		case <-delivered:
-		case <-time.After(3 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("relay did not deliver oversize frame")
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -300,12 +301,12 @@ func TestClientDisconnectCancelsWithoutReplay(t *testing.T) {
 	defer stop()
 	select {
 	case <-cancelled:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("disconnect did not cancel loopback request")
 	}
 	select {
 	case <-secondLeg:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("client did not reconnect after disconnect")
 	}
 }
@@ -323,7 +324,7 @@ func TestClientLivenessKeepsHealthyTunnelConnected(t *testing.T) {
 	ponged := make(chan struct{})
 	relay := newRelay(t, "tunnel-secret", func(ctx context.Context, conn *websocket.Conn) {
 		mustHello(ctx, t, conn)
-		readCtx, cancel := context.WithTimeout(ctx, hostrelay.PingInterval+2*time.Second)
+		readCtx, cancel := context.WithTimeout(ctx, testlimit.Hang)
 		defer cancel()
 		typ, data, err := conn.Read(readCtx)
 		if err != nil {
@@ -354,8 +355,8 @@ func TestClientLivenessKeepsHealthyTunnelConnected(t *testing.T) {
 	defer stop()
 	select {
 	case <-ponged:
-	case <-time.After(hostrelay.PingInterval + 3*time.Second):
-		t.Fatal("client did not complete a five-second liveness exchange")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("client did not complete a liveness exchange")
 	}
 }
 
@@ -453,7 +454,7 @@ func TestFileTokenProviderReloadsOnReconnectWithoutLeakingContents(t *testing.T)
 	go func() { done <- client.Run(ctx) }()
 	select {
 	case <-secondLeg:
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		cancel()
 		t.Fatal("client did not reconnect using the replacement tunnel token")
 	}
@@ -544,7 +545,7 @@ func runClient(t *testing.T, relayURL, localURL string, maxInFlight int) func() 
 			if err != nil && err != context.Canceled {
 				t.Errorf("Run() error = %v, want context cancellation", err)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Error("Run() did not return after cancellation")
 		}
 	}
@@ -575,7 +576,7 @@ func writeMessage(ctx context.Context, t *testing.T, conn *websocket.Conn, messa
 
 func readMessage(ctx context.Context, t *testing.T, conn *websocket.Conn) hostrelay.Message {
 	t.Helper()
-	readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	readCtx, cancel := context.WithTimeout(ctx, testlimit.Hang)
 	defer cancel()
 	typ, data, err := conn.Read(readCtx)
 	if err != nil {

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/observation"
 	"github.com/RenseiAI/donmai/tempown"
 )
@@ -883,7 +884,7 @@ func TestAntigravitySlot_NoReadAfterStop(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	program, _ := fakeAntigravity(t, antigravitySignedIn, 0, false)
 	d := New(Options{QuotaProbeBinaries: map[string]string{agent.UsageHarnessAntigravity: program}})
-	stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_ = d.Stop(stopCtx)
 	for _, trigger := range []antigravityTriggerCase{antigravitySessionStart, antigravityServerScan, antigravityLocalScan, antigravityPoll} {
@@ -930,7 +931,7 @@ func TestAntigravitySlot_PeriodicReadWaitsOneInterval(t *testing.T) {
 // processGone waits until pid no longer runs. The wait is a hang guard that
 // ends before the adapter's own limit could kill the program instead.
 func processGone(pid int) bool {
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
 			return true

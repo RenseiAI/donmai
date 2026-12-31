@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // --- The four RED-on-revert tests of the breakdown's D1 unit. ---
@@ -478,24 +480,37 @@ func TestPrepareTimeBounds(t *testing.T) {
 // deadline_exceeded, leaving the reserve for the report.
 func TestPrepareKillsAtStepDeadline(t *testing.T) {
 	t.Parallel()
-	f := newFixture(t, fakeManager{installSleep: 30})
-	p, _ := newPreparer(t, Config{Entries: StaticEntries{pnpmEntry("")}})
-	start := time.Now()
-	// The floor reads a clock a minute behind, so it sees the floor; the
-	// real deadline leaves the step two seconds before the reserve.
-	p.now = func() time.Time { return time.Now().Add(-OnlineFloor) }
-	ctx, cancel := context.WithDeadline(context.Background(), start.Add(17*time.Second))
-	defer cancel()
-	rep, err := p.Prepare(ctx, f.request())
-	e := wantCode(t, err, CodeDeadlineExceeded)
+	f := newFixture(t, fakeManager{installSleep: 600})
+	p, counter := newPreparer(t, Config{Entries: StaticEntries{pnpmEntry("")}})
+	ctx, pass := testlimit.Deadline(context.Background())
+	defer pass()
+	type outcome struct {
+		rep *Report
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		rep, err := p.Prepare(ctx, f.request())
+		done <- outcome{rep, err}
+	}()
+	testlimit.Wait(t, "the hung install", func() bool {
+		_, err := os.Stat(filepath.Join(f.logs, "install.env"))
+		return err == nil
+	})
+	counter.mu.Lock()
+	step := counter.deadlines[len(counter.deadlines)-1]
+	counter.mu.Unlock()
+	if deadline, _ := ctx.Deadline(); !step.Equal(deadline.Add(-Reserve)) {
+		t.Fatalf("the install has until %s before the budget end, want the %s reserve", deadline.Sub(step), Reserve)
+	}
+	pass()
+	got := testlimit.Receive(t, "the report on the killed install", done)
+	e := wantCode(t, got.err, CodeDeadlineExceeded)
 	if e.Step != stepInstall {
 		t.Fatalf("step = %q, want install", e.Step)
 	}
-	if elapsed := time.Since(start); elapsed > 10*time.Second {
-		t.Fatalf("Prepare returned after %s; the hung install was not killed at the step deadline", elapsed)
-	}
-	if rep.Entries[0].Path != PathFailed {
-		t.Fatalf("path = %s, want failed", rep.Entries[0].Path)
+	if got.rep.Entries[0].Path != PathFailed {
+		t.Fatalf("path = %s, want failed", got.rep.Entries[0].Path)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runtime/workarea"
@@ -133,7 +134,7 @@ func TestRunPersistsExactProjectionAndReleasesAfterAcknowledgement(t *testing.T)
 	if err != nil || outcome.Outcome != workarea.AcknowledgementApplied {
 		t.Fatalf("outcome=%+v err=%v", outcome, err)
 	}
-	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, time.Second); err != nil {
+	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(lease.WorkareaPath); !os.IsNotExist(err) {
@@ -196,7 +197,7 @@ func TestRunOutboxReplaysByteIdenticallyAfterManagerRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	considered, err := recovered.ReplayTerminalResults(context.Background(), 1, 5*time.Second, poster.TerminalStatusSender(runnerLeaseSessionID))
+	considered, err := recovered.ReplayTerminalResults(context.Background(), 1, testlimit.Hang, poster.TerminalStatusSender(runnerLeaseSessionID))
 	if err != nil || considered != 1 {
 		t.Fatalf("considered=%d err=%v", considered, err)
 	}
@@ -254,7 +255,7 @@ func TestRequestedLeaseSurvivesPreserveAlwaysAndArchivesOnRelease(t *testing.T) 
 		InvocationID: runnerLeaseInvocationID, ClaimID: runnerLeaseClaimID, LeaseID: lease.LeaseID,
 		SessionID: lease.SessionID, TerminalResultID: lease.TerminalResultID, WorkareaID: lease.WorkareaID,
 	})
-	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, time.Second); err != nil {
+	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	if !archived.Load() {
@@ -359,7 +360,7 @@ func TestRunPostsCommittedArchiveReferenceBesideLease(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, time.Second); err != nil {
+	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	released, err := manager.TerminalLease(lease.LeaseID)

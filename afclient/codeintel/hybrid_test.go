@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // ── test fixtures ────────────────────────────────────────────────────────────
@@ -338,12 +340,17 @@ func TestApplyHybridSearch_APIFailure_FallsBackToBM25(t *testing.T) {
 // timeout bounds the wait, and the result still falls back to BM25.
 func TestApplyHybridSearch_Timeout_FallsBackAndDoesNotHang(t *testing.T) {
 	resetEmbedCache(t)
+	release := make(chan struct{})
 	voyage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case <-release: // after the call
+		case <-time.After(testlimit.Hang):
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"data":[]}`))
 	}))
 	defer voyage.Close()
+	defer close(release)
 
 	withEnv(t, "VOYAGE_AI_API_KEY", "test-voyage-key")
 	withEnv(t, "COHERE_API_KEY", "")
@@ -361,7 +368,7 @@ func TestApplyHybridSearch_Timeout_FallsBackAndDoesNotHang(t *testing.T) {
 	})
 	elapsed := time.Since(start)
 
-	if elapsed > 2*time.Second {
+	if elapsed >= testlimit.Hang {
 		t.Fatalf("applyHybridSearch took too long (%s) — looks like it hung", elapsed)
 	}
 	for i := range in {

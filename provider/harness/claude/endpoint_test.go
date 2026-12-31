@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestApplyEndpoint_Table exercises the Spec.Endpoint → CLI env projection
@@ -265,7 +266,7 @@ func TestProvider_Spawn_EndpointEnvReachesSubprocess(t *testing.T) {
 	}
 	defer func() { _ = h.Stop(t.Context()) }()
 
-	deadline := time.After(30 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	var text string
 	for text == "" {
 		select {

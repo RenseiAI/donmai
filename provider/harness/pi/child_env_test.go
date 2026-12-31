@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 )
 
@@ -453,7 +454,7 @@ func TestHeadlessSpawn_SentinelTableAbsentFromExecEnv(t *testing.T) {
 	fake := fakeArgvRecorderPi(t, dir)
 	p, err := New(Options{
 		PiBin:            fake,
-		HandshakeTimeout: 30 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
 		VersionProbe:     func(context.Context, string) (string, error) { return PinnedVersion, nil },
 	})
 	if err != nil {
@@ -461,7 +462,7 @@ func TestHeadlessSpawn_SentinelTableAbsentFromExecEnv(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	spawnErr := make(chan error, 1)
 	go func() {
@@ -473,8 +474,8 @@ func TestHeadlessSpawn_SentinelTableAbsentFromExecEnv(t *testing.T) {
 		spawnErr <- err
 	}()
 
-	_ = waitForArgvRecord(t, filepath.Join(dir, "argv"), 20*time.Second)
-	envRaw := waitForArgvRecord(t, filepath.Join(dir, "child-env"), 20*time.Second)
+	_ = waitForArgvRecord(t, filepath.Join(dir, "argv"), testlimit.Hang)
+	envRaw := waitForArgvRecord(t, filepath.Join(dir, "child-env"), testlimit.Hang)
 	execEnv := envSliceMap(strings.Split(strings.TrimSpace(envRaw), "\n"))
 	credentials, environment := readCredentialFileSections(t, execEnv[credentialFileEnvVar])
 	cancel()
@@ -483,7 +484,7 @@ func TestHeadlessSpawn_SentinelTableAbsentFromExecEnv(t *testing.T) {
 		if err == nil {
 			t.Fatal("Spawn against a handshake-silent fake unexpectedly succeeded")
 		}
-	case <-time.After(20 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Spawn did not return after context cancellation")
 	}
 

@@ -19,6 +19,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/daemon"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runner"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 )
@@ -55,7 +56,7 @@ func startBootstrapDaemon(t *testing.T) (*daemon.Daemon, *daemon.Server, func())
 		ControlToken:        "bootstrap-operator-token",
 		// Long-lived stub worker so the seeded session stays resident
 		// through the bootstrap fetch.
-		SpawnerOptions: daemon.SpawnerOptions{WorkerCommand: []string{"sleep", "10"}},
+		SpawnerOptions: daemon.SpawnerOptions{WorkerCommand: []string{"sleep", "600"}},
 	})
 	if err := d.Start(context.Background()); err != nil {
 		t.Fatal(err)
@@ -65,9 +66,12 @@ func startBootstrapDaemon(t *testing.T) (*daemon.Daemon, *daemon.Server, func())
 		t.Fatal(err)
 	}
 	cleanup := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
+		for _, session := range d.Spawner().ActiveSessions() {
+			d.Spawner().StopSession(session.SessionID)
+		}
 		_ = d.Stop(ctx)
 	}
 	return d, srv, cleanup
@@ -126,7 +130,7 @@ func TestAgentRunBootstrapEndToEnd(t *testing.T) {
 	stated := seedBootstrapSession(t, d, platform.URL, "bootstrap-e2e")
 
 	daemonURL := "http://" + srv.Addr()
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: testlimit.Hang}
 
 	// 1. The production fetch with the stated credential returns the full
 	// detail, including the runtime credentials.
@@ -179,7 +183,7 @@ func TestAgentRunBootstrapEndToEnd(t *testing.T) {
 	defer slog.SetDefault(prevLogger)
 	cmd := &cobra.Command{}
 	cmd.SetOut(testBootstrapDiscard{})
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	err = runAgentRun(ctx, cmd, &agentRunOpts{
 		sessionID: "bootstrap-e2e",
@@ -218,7 +222,7 @@ func TestAgentRunBootstrapReadTokenScoped(t *testing.T) {
 	seedBootstrapSession(t, d, "https://platform.example.com", "scoped-b")
 
 	daemonURL := "http://" + srv.Addr()
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: testlimit.Hang}
 	other, err := fetchSessionDetail(context.Background(), client, daemonURL, "scoped-b", tokA)
 	if err != nil {
 		t.Fatalf("cross-session fetch: %v", err)

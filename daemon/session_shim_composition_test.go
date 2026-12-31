@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestDaemonReadinessDoesNotWaitOnTheDurableSessionComposition is the whole
@@ -60,7 +61,7 @@ func TestDaemonReadinessDoesNotWaitOnTheDurableSessionComposition(t *testing.T) 
 	case <-entered:
 	case err := <-installDone:
 		t.Fatalf("composition install returned before reaching adoption: %v", err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("composition install never reached the adoption pass")
 	}
 
@@ -73,7 +74,7 @@ func TestDaemonReadinessDoesNotWaitOnTheDurableSessionComposition(t *testing.T) 
 		t.Fatalf("control API status during a hung composition = %#v, want %q",
 			status["status"], afclient.DaemonReady)
 	}
-	if startDuration > 5*time.Second {
+	if startDuration > testlimit.Hang {
 		t.Fatalf("Start took %s — readiness is still coupled to something slow", startDuration)
 	}
 
@@ -100,7 +101,7 @@ func TestDaemonReadinessDoesNotWaitOnTheDurableSessionComposition(t *testing.T) 
 	case <-inlineEntered:
 	case err := <-inlineStarted:
 		t.Fatalf("inline control: Start returned before its composition ran: %v", err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("inline control: composition never ran")
 	}
 	select {

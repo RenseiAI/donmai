@@ -15,13 +15,14 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // shortTempSocketPath returns a unix-socket path inside /tmp whose
 // total length stays under macOS's 104-char sun_path ceiling. The
 // default t.TempDir() on macOS lives under /var/folders/... which
-// routinely blows past that limit. Mirrors the helper in
-// rensei-tui/daemon/credentials/socket_test.go.
+// routinely blows past that limit.
 func shortTempSocketPath(t *testing.T) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "afc-creds-")
@@ -602,7 +603,7 @@ func TestDaemonMalformedINITIALFallsBack(t *testing.T) {
 	opts := Options{
 		SessionID:          "s",
 		SocketPathOverride: fs.path,
-		HandshakeTimeout:   500 * time.Millisecond,
+		HandshakeTimeout:   testlimit.Hang,
 		environFn:          func() []string { return []string{"AFTER_FALLBACK=yes"} },
 	}
 	loader, err := New(t.Context(), opts)
@@ -633,7 +634,7 @@ func TestDaemonWrongTypeINITIALFallsBack(t *testing.T) {
 		SessionID:          "s",
 		Capability:         capability,
 		SocketPathOverride: fs.path,
-		HandshakeTimeout:   500 * time.Millisecond,
+		HandshakeTimeout:   testlimit.Hang,
 		Logger:             logger,
 		environFn:          func() []string { return nil },
 	})
@@ -783,8 +784,8 @@ func TestDaemonSubscribeUpdateAndUnsubscribe(t *testing.T) {
 
 	select {
 	case <-got:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("subscriber did not receive UPDATE within 2s")
+	case <-time.After(testlimit.Hang):
+		t.Fatalf("subscriber did not receive UPDATE")
 	}
 
 	capability.mu.Lock()
@@ -848,7 +849,7 @@ func TestDaemonMultipleSubscribers(t *testing.T) {
 	for i := range 2 {
 		select {
 		case <-signals[i]:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("subscriber %d did not receive UPDATE", i)
 		}
 	}
@@ -896,7 +897,7 @@ func TestDaemonUpdateAppliesBlocklist(t *testing.T) {
 		if d["GOOD"] != "ok" {
 			t.Fatalf("subscriber missing GOOD: %v", d)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("subscriber did not receive UPDATE")
 	}
 
@@ -953,7 +954,7 @@ func TestDaemonServerBYEEndsPumpCleanly(t *testing.T) {
 	// Wait for the pump to exit (readerDone closes).
 	select {
 	case <-loader.readerDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("pump did not exit after server BYE")
 	}
 }

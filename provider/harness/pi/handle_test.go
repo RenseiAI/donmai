@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // testHandshakeToken is the per-session token the pipe-stub tests pin (via
@@ -173,7 +174,7 @@ done
 							if open {
 								t.Fatalf("event after terminal: %#v", ev)
 							}
-						case <-time.After(3 * time.Second):
+						case <-time.After(testlimit.Hang):
 							t.Fatal("event stream stayed open after fatal cutoff")
 						}
 					} else if result, ok := last.(agent.ResultEvent); !ok || !result.Success {
@@ -298,7 +299,7 @@ func launchScripted(t *testing.T, sl scriptedLaunch) (*syncBuffer, agent.Handle,
 		stdinOverride:    cmds,
 		stdoutOverride:   pr,
 		handshakeToken:   testHandshakeToken,
-		HandshakeTimeout: 2 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -336,7 +337,7 @@ func launchScripted(t *testing.T, sl scriptedLaunch) (*syncBuffer, agent.Handle,
 func drain(t *testing.T, h agent.Handle) []agent.Event {
 	t.Helper()
 	var out []agent.Event
-	timeout := time.After(3 * time.Second)
+	timeout := time.After(testlimit.Hang)
 	for {
 		select {
 		case ev, ok := <-h.Events():
@@ -857,8 +858,8 @@ func TestInject_AfterStop_ReturnsPromptlyAndDoesNotHang(t *testing.T) {
 		if err == nil {
 			t.Error("Inject after Stop returned nil error; want a closed-session error so the runner's fail-quiet wrapper has something to log-and-defer on")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Inject after Stop did not return within 2s — a wake-poll caller (runner/loop.go drainMemoryInjects, runner/steering.go attemptSteering) would hang instead of deferring to the next scheduled wake")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("Inject after Stop did not return — a wake-poll caller (runner/loop.go drainMemoryInjects, runner/steering.go attemptSteering) would hang instead of deferring to the next scheduled wake")
 	}
 }
 

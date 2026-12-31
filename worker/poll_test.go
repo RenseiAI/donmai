@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // newRegisteredClient returns a Client pointed at srv with WorkerID and
@@ -210,8 +212,7 @@ func TestPollLoop_FiresAtInterval(t *testing.T) {
 		done <- c.PollLoop(ctx, 10*time.Millisecond, func(_ WorkItem) error { return nil })
 	}()
 
-	// Let 2-3 ticks fire.
-	time.Sleep(60 * time.Millisecond)
+	testlimit.Wait(t, "a second poll", func() bool { return atomic.LoadInt32(&polls) >= 2 })
 	cancel()
 
 	select {
@@ -219,7 +220,7 @@ func TestPollLoop_FiresAtInterval(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PollLoop err = %v, want nil", err)
 		}
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("PollLoop did not return after ctx cancel")
 	}
 
@@ -238,21 +239,20 @@ func TestPollLoop_CtxCancelled(t *testing.T) {
 	c := newRegisteredClient(srv)
 	ctx, cancel := context.WithCancel(context.Background())
 
+	// The next tick is an hour away: only the cancellation can end the loop.
 	done := make(chan error, 1)
-	interval := 20 * time.Millisecond
 	go func() {
-		done <- c.PollLoop(ctx, interval, func(_ WorkItem) error { return nil })
+		done <- c.PollLoop(ctx, time.Hour, func(_ WorkItem) error { return nil })
 	}()
 
 	cancel()
 
-	// Must shut down within one tick.
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("PollLoop err = %v, want nil", err)
 		}
-	case <-time.After(interval + 200*time.Millisecond):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("PollLoop did not return within one tick of ctx cancel")
 	}
 }
@@ -282,7 +282,7 @@ func TestPollLoop_RuntimeJWTExpiredExitsLoop(t *testing.T) {
 		if !errors.Is(err, ErrRuntimeJWTExpired) {
 			t.Errorf("errors.Is(err, ErrRuntimeJWTExpired) = false (err = %v)", err)
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("PollLoop did not exit on 401")
 	}
 
@@ -323,7 +323,7 @@ func TestPollLoop_HandlerErrorDoesNotStopLoop(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PollLoop err = %v, want nil", err)
 		}
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("PollLoop did not return after ctx cancel")
 	}
 
@@ -360,7 +360,7 @@ func TestPollLoop_TransientServerErrorsKeepGoing(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PollLoop err = %v, want nil (5xx should not stop the loop)", err)
 		}
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("PollLoop did not return after ctx cancel")
 	}
 

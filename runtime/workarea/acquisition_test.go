@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 const acquisitionProcessHelperEnv = "DONMAI_TEST_ACQUISITION_PROCESS_HELPER"
@@ -64,7 +66,7 @@ func TestAcquisitionStoreProcessHelper(t *testing.T) {
 	if err := parentRoot.WriteFile("ready-"+suffix, []byte("ready"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := waitForAcquisitionTestRootFile(parentRoot, "process-start", 10*time.Second); err != nil {
+	if err := waitForAcquisitionTestRootFile(parentRoot, "process-start", testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	acquisition, beginErr := store.Begin("same-process-session", "wa_process_"+suffix, RootPath(filepath.Join(parent, "process-root-"+suffix)), "repo", "")
@@ -80,7 +82,7 @@ func TestAcquisitionStoreProcessHelper(t *testing.T) {
 	if err := parentRoot.Rename(temporaryResultName, resultName); err != nil {
 		t.Fatal(err)
 	}
-	if err := waitForAcquisitionTestRootFile(parentRoot, "process-release", 10*time.Second); err != nil {
+	if err := waitForAcquisitionTestRootFile(parentRoot, "process-release", testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	if acquisition != nil {
@@ -128,7 +130,7 @@ func TestAcquisitionStoreEnforcesSessionUniquenessAcrossProcesses(t *testing.T) 
 		children = append(children, current)
 	}
 	for _, current := range children {
-		if err := waitForAcquisitionTestFile(current.ready, 10*time.Second); err != nil {
+		if err := waitForAcquisitionTestFile(current.ready, testlimit.Hang); err != nil {
 			t.Fatalf("helper not ready: %v (%s)", err, current.output.String())
 		}
 	}
@@ -137,7 +139,7 @@ func TestAcquisitionStoreEnforcesSessionUniquenessAcrossProcesses(t *testing.T) 
 	}
 	successes, failures := 0, 0
 	for _, current := range children {
-		if err := waitForAcquisitionTestFile(current.result, 10*time.Second); err != nil {
+		if err := waitForAcquisitionTestFile(current.result, testlimit.Hang); err != nil {
 			t.Fatalf("helper produced no result: %v (%s)", err, current.output.String())
 		}
 		body, err := os.ReadFile(current.result)
@@ -919,7 +921,7 @@ func TestReadExistingReadyRecordsSharesLockWithExclusiveWriter(t *testing.T) {
 	}
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("readback did not return after the writer lock released")
 	}
 	if readErr != nil || len(records) != 1 {

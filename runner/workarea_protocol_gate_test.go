@@ -9,10 +9,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 )
 
@@ -114,7 +114,7 @@ func TestRunLegacyWorkItemRemainsFlatWithoutSessionRootNegotiation(t *testing.T)
 	h := newRunnerHarness(t)
 	qw := h.queuedWork("LEGACY-WORKAREA")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -151,7 +151,7 @@ func TestRunNegotiatedDeclarationSelectsExactRepositoryAndBindsAuthority(t *test
 		Select: &workarea.RepositoryFilter{Kind: workarea.RepositoryFilterNamed, Name: "context"},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {

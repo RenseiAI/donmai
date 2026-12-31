@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 )
 
@@ -201,7 +202,7 @@ func TestShimPausesItsHarnessAndPublishesTheDegradationEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 		_ = shim.Close()
@@ -284,7 +285,7 @@ func TestShimPausesItsHarnessAndPublishesTheDegradationEndToEnd(t *testing.T) {
 
 	// And the sidecar does not outlive the shim that published it: a state left
 	// behind would be read as a live degradation by the next daemon to look.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := shim.Terminate(ctx); err != nil {
 		t.Fatalf("terminate: %v", err)
@@ -339,7 +340,7 @@ func TestStartNeverMutatesTheCallersFlowControl(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			_ = shim.Terminate(ctx)
 			_ = shim.Close()

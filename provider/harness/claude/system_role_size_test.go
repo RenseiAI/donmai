@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // No declared role-byte cap on this adapter; each successful probe below is
@@ -51,13 +51,13 @@ func TestSpawn_LongRoleReachesChildArgv(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: dir, Autonomous: true, SystemPromptAppend: role})
 		if err != nil {
 			cancel()
 			t.Fatalf("size %d: Spawn: %v", size, err)
 		}
-		_ = drainAllWithIdle(t, h.Events(), 5*time.Second, 30*time.Second)
+		_ = drainAll(t, h.Events())
 		_ = h.Stop(context.Background())
 		cancel()
 		raw, err := os.ReadFile(filepath.Join(dir, "argv.raw"))

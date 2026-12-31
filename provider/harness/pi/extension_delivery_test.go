@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // This file is the materialization/admission half of the D8 fixture family for
@@ -601,7 +602,7 @@ func TestSpawn_Interactive_AdditionalExtensionRealBarePTYRegistersAndExecutesToo
 	if err != nil {
 		t.Fatalf("New(real pi): %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, spec)
 	if err != nil {
@@ -615,7 +616,7 @@ func TestSpawn_Interactive_AdditionalExtensionRealBarePTYRegistersAndExecutesToo
 
 	select {
 	case <-stub.fixtureReceived:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		screen, _, snapshotErr := capable.InteractiveSession().Snapshot()
 		t.Fatalf("timed out waiting for the fixture tool result; snapshot=%+v snapshotErr=%v", screen, snapshotErr)
 	}

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -102,7 +103,7 @@ func TestTerminalRefusalDoesNotDropTheShimConnection(t *testing.T) {
 
 			select {
 			case <-ctrl.answered:
-			case <-time.After(10 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("the acknowledger never attempted the cursor acknowledgement")
 			}
 			// The loop returns after a refusal either way, so joining it is what
@@ -114,7 +115,7 @@ func TestTerminalRefusalDoesNotDropTheShimConnection(t *testing.T) {
 			}()
 			select {
 			case <-joined:
-			case <-time.After(10 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("the acknowledger goroutine never returned after the refusal")
 			}
 			if got := ctrl.dropped(); (got > 0) != tc.wantDropped {
@@ -182,7 +183,7 @@ func TestTerminalRefusalMidStreamStillEndsThroughTheExit(t *testing.T) {
 		// the shim's own terminal proof to land. Everything after this point is
 		// a genuinely post-terminal exchange on a live stream.
 		close(gateReached)
-		deadline := time.Now().Add(30 * time.Second)
+		deadline := time.Now().Add(testlimit.Hang)
 		for {
 			if _, tombErr := registry.GetTombstone(evID); tombErr == nil {
 				break
@@ -218,7 +219,7 @@ func TestTerminalRefusalMidStreamStillEndsThroughTheExit(t *testing.T) {
 	if _, err := d.spawner.AcceptWork(f.interactiveSpec("sess-terminal-refusal")); err != nil {
 		t.Fatalf("AcceptWork: %v", err)
 	}
-	waitFor(t, 30*time.Second, "the launched session to be adopted", func() bool {
+	waitFor(t, testlimit.Hang, "the launched session to be adopted", func() bool {
 		_, err := d.adoptedShimEntry(id.OrgID, id.SessionID)
 		return err == nil
 	})
@@ -234,7 +235,7 @@ func TestTerminalRefusalMidStreamStillEndsThroughTheExit(t *testing.T) {
 	}
 	select {
 	case <-gateReached:
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("the consume loop never reached the gate frame")
 	}
 	if !d.StopSession(id.SessionID) {
@@ -258,7 +259,7 @@ func TestTerminalRefusalMidStreamStillEndsThroughTheExit(t *testing.T) {
 	if q := d.QuarantinedSessions(); len(q) != 0 {
 		t.Fatalf("a refusal that carried a published terminal proof quarantined the lineage anyway: %+v", q)
 	}
-	waitFor(t, 30*time.Second, "the lifecycle end to be emitted", func() bool {
+	waitFor(t, testlimit.Hang, "the lifecycle end to be emitted", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return lifecycleEnds == 1

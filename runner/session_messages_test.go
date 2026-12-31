@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 )
@@ -576,7 +577,7 @@ func TestAServerHearsThatATurnHasBegun(t *testing.T) {
 			l, p := newMessageLaunch(t, server)
 			l.h.runner.hbInterval = time.Hour
 			p.onResume = func() bool { return true } // The turn never ends.
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 			defer cancel()
 			var begun []string
 			server.refresh = func() {
@@ -1522,7 +1523,7 @@ func TestMessageRefreshDeadline(t *testing.T) {
 							if !errors.Is(stream.Err(), context.DeadlineExceeded) {
 								t.Fatalf("stream ended with %v", stream.Err())
 							}
-						case <-time.After(5 * time.Second):
+						case <-time.After(testlimit.Hang):
 							t.Fatal("stage deadline did not reach the stream")
 						}
 					}

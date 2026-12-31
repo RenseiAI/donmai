@@ -17,6 +17,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/agent/conformance"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeEnv returns a Getenv stub that reads from the supplied map.
@@ -249,7 +250,7 @@ func TestProvider_Spawn_HTTPMode_AttachUnreachable(t *testing.T) {
 	t.Parallel()
 	// Attach mode: binary is empty, endpoint points at a dead port.
 	p := &Provider{endpoint: "http://127.0.0.1:1", apiKey: ""}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "anything"})
 	if h != nil {
@@ -498,7 +499,7 @@ func TestProvider_ExternalAttachEndpointFailsBeforeAdaptationOrSession(t *testin
 func TestProvider_Spawn_BinaryNotFound(t *testing.T) {
 	t.Parallel()
 	p := &Provider{binary: "/nonexistent/opencode-fake-binary"}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "hello"})
 	if h != nil {
@@ -580,7 +581,7 @@ func TestProvider_Spawn_FakeCLI_NDJSON(t *testing.T) {
 	// generous timeout exists only as a -race + full-suite-load safety
 	// net so fork/exec + scanner setup latency under contention doesn't
 	// time-bomb a deterministic NDJSON fixture.
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "list files"})
@@ -643,7 +644,7 @@ func TestProvider_Spawn_SuccessfulRun_ExactlyOneTerminal(t *testing.T) {
 	scriptPath := writeFakeOpenCodeScript(t)
 	p := &Provider{binary: scriptPath}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "list files"})
@@ -652,16 +653,9 @@ func TestProvider_Spawn_SuccessfulRun_ExactlyOneTerminal(t *testing.T) {
 	}
 	defer func() { _ = h.Stop(context.Background()) }()
 
-	// Drain ALL events the reader emits. The fixture stream is finite and
-	// the subprocess exits after step_finish; the handle keeps the events
-	// channel open until Stop, so we read past the terminal ResultEvent
-	// with an idle window to capture any spurious post-terminal event
-	// (rather than let Stop's channel close race it away). The window is 5s
-	// (not 2s) so fork/exec + bufio.Scanner setup under -race + full-suite
-	// load cannot elapse the idle timer before the first line reaches the
-	// consumer — the W0-flagged flake this test shares with the claude
-	// conformance test (12-work-breakdown.md W0 item 2 completion note).
-	events := drainWithIdle(ctx, h, 5*time.Second)
+	// Read past the terminal event to capture a spurious one after it (rather
+	// than let Stop's channel close race it away).
+	events := drainPastTerminal(ctx, h)
 
 	if err := conformance.CheckTerminalContract(events); err != nil {
 		t.Errorf("terminal-event contract violated: %v\nevents: %s", err, kindsOf(events))
@@ -673,15 +667,14 @@ func TestProvider_Spawn_SuccessfulRun_ExactlyOneTerminal(t *testing.T) {
 	}
 }
 
-// drainWithIdle collects events from h until the events channel closes,
-// ctx fires, or no event arrives within idle. The opencode handle keeps
-// its channel open after the subprocess exits (Stop closes it), so an
-// idle gap is how the test observes that the reader has emitted everything
-// it will — including any erroneous post-terminal event.
-func drainWithIdle(ctx context.Context, h agent.Handle, idle time.Duration) []agent.Event {
+// drainPastTerminal collects events from h until the events channel closes, ctx
+// ends, or nothing arrives for a second after a terminal event. The opencode
+// handle keeps its channel open after the subprocess exits (Stop closes it), so
+// a quiet moment is how the test observes that the reader has emitted everything
+// it is going to emit.
+func drainPastTerminal(ctx context.Context, h agent.Handle) []agent.Event {
 	var got []agent.Event
-	timer := time.NewTimer(idle)
-	defer timer.Stop()
+	var quiet <-chan time.Time
 	for {
 		select {
 		case ev, ok := <-h.Events():
@@ -689,14 +682,11 @@ func drainWithIdle(ctx context.Context, h agent.Handle, idle time.Duration) []ag
 				return got
 			}
 			got = append(got, ev)
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
+			switch ev.(type) {
+			case agent.ResultEvent, agent.ErrorEvent:
+				quiet = time.After(time.Second)
 			}
-			timer.Reset(idle)
-		case <-timer.C:
+		case <-quiet:
 			return got
 		case <-ctx.Done():
 			return got
@@ -1020,7 +1010,7 @@ func TestProvider_Resume_Wired(t *testing.T) {
 		endpoint:      "http://attached.invalid",
 		clientFactory: func(_, _ string) serverClient { return fc },
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Resume(ctx, "ses_resumed", agent.Spec{Prompt: "continue", Cwd: t.TempDir()})
 	if err != nil {

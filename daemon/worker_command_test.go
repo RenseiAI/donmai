@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestDefaultWorkerCommand_ReturnsNilUnderGoTest verifies the test-
@@ -231,7 +232,7 @@ func TestSpawner_DoesNotRecursivelySpawnTestBinary(t *testing.T) {
 	// Guard is verified by completion under the package's existing
 	// 60s timeout; if the guard fails, the test binary recurses and
 	// hangs. Spin briefly until the /bin/sh stub exits.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for s.ActiveCount() > 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}

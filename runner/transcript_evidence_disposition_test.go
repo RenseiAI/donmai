@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runtime/worktree"
@@ -139,7 +139,7 @@ func TestTranscriptEvidence_LeasedFailureFollowsLeaseViaRun(t *testing.T) {
 			qw.SessionID = "5b1d0c2e-7a44-4c1b-9e3f-2d6a8f0b1c55"
 			qw.Repository = makeBareRepo(t)
 			qw.WorkType = "research"
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			res, err := r.Run(ctx, qw)
 			if res == nil || res.Status != "failed" || res.FailureMode != FailureTerminalWorkareaLease {

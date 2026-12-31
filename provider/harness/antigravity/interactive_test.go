@@ -127,7 +127,7 @@ func (f *fixture) spawnInteractive(spec agent.Spec) (*interactiveHandle, agent.I
 	f.t.Helper()
 	// ptycli binds the PTY child's lifetime to the spawn context (watchCtx),
 	// so keep ctx alive until test cleanup rather than cancelling on return.
-	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	ctx, cancel := context.WithCancel(context.Background())
 	h, err := f.provider.Spawn(ctx, spec)
 	if err != nil {
 		cancel()

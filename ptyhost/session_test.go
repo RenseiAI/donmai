@@ -11,6 +11,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // ---- shared test helpers ---------------------------------------------------
@@ -22,7 +23,7 @@ func mustSpawn(t *testing.T, spec Spec) *Session {
 		t.Fatalf("Spawn: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = s.Stop(ctx)
 	})
@@ -58,11 +59,11 @@ func nextFrameOfType(t *testing.T, sub agent.InteractiveSubscription, typ attach
 	}
 }
 
-// collectOutput reads Output-frame payloads from a channel for up to d and
-// returns them concatenated.
-func collectOutput(frames <-chan attachwire.Frame, d time.Duration) []byte {
+// collectOutput reads Output-frame payloads from a channel until they contain want
+// and returns them concatenated.
+func collectOutput(frames <-chan attachwire.Frame, want string) []byte {
 	var out []byte
-	deadline := time.After(d)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case f, ok := <-frames:
@@ -71,6 +72,9 @@ func collectOutput(frames <-chan attachwire.Frame, d time.Duration) []byte {
 			}
 			if f.Type == attachwire.TypeOutput {
 				out = append(out, attachwire.DecodeOutput(f.Payload).Data...)
+			}
+			if bytes.Contains(out, []byte(want)) {
+				return out
 			}
 		case <-deadline:
 			return out
@@ -92,7 +96,7 @@ func TestCPRConformance(t *testing.T) {
 		Command: []string{exe},
 		Env:     []string{"PTYHOST_TEST_ROLE=cpr"},
 	})
-	waitDone(t, s, 15*time.Second)
+	waitDone(t, s, testlimit.Hang)
 	exit, ok := s.Exit()
 	if !ok {
 		t.Fatal("Exit not reported")
@@ -106,7 +110,7 @@ func TestCPRConformance(t *testing.T) {
 // (max-seq) frame, and the exit code is captured (§12.2).
 func TestExitOrdering(t *testing.T) {
 	s := mustSpawn(t, Spec{Command: []string{"sh", "-c", "printf hello; exit 3"}})
-	waitDone(t, s, 10*time.Second)
+	waitDone(t, s, testlimit.Hang)
 
 	sub, err := s.Subscribe(0)
 	if err != nil {
@@ -160,11 +164,11 @@ func TestExitOrdering(t *testing.T) {
 // TestSignalDeath: a process killed by SIGKILL reports exitCode 137 and signal
 // name "SIGKILL" (§12.2 128+signum convention).
 func TestSignalDeath(t *testing.T) {
-	s := mustSpawn(t, Spec{Command: []string{"sleep", "30"}})
+	s := mustSpawn(t, Spec{Command: []string{"sleep", "600"}})
 	// Give the child a moment to start, then SIGKILL its process group directly.
 	time.Sleep(200 * time.Millisecond)
 	signalProcessGroup(s.cmd, syscall.SIGKILL)
-	waitDone(t, s, 10*time.Second)
+	waitDone(t, s, testlimit.Hang)
 
 	exit, ok := s.Exit()
 	if !ok {
@@ -177,13 +181,13 @@ func TestSignalDeath(t *testing.T) {
 
 // TestStopTerminates: Stop drives the child to a signal Exit and closes Done.
 func TestStopTerminates(t *testing.T) {
-	s := mustSpawn(t, Spec{Command: []string{"sleep", "30"}})
+	s := mustSpawn(t, Spec{Command: []string{"sleep", "600"}})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // force immediate SIGKILL escalation
 	if err := s.Stop(ctx); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	waitDone(t, s, 10*time.Second)
+	waitDone(t, s, testlimit.Hang)
 	if exit, ok := s.Exit(); !ok || !exit.BySignal() {
 		t.Errorf("Exit = %+v ok=%v, want a signal exit after Stop", exit, ok)
 	}
@@ -193,7 +197,7 @@ func TestStopTerminates(t *testing.T) {
 // inStream=false and EmitMarker errors (§12.2).
 func TestPostExitBehavior(t *testing.T) {
 	s := mustSpawn(t, Spec{Command: []string{"sh", "-c", "printf hi"}})
-	waitDone(t, s, 10*time.Second)
+	waitDone(t, s, testlimit.Hang)
 
 	s.mu.Lock()
 	exitSeq := s.exitSeq
@@ -241,7 +245,7 @@ func TestWriteInputReachesChild(t *testing.T) {
 	if _, err := s.WriteInput([]byte("ping\n")); err != nil {
 		t.Fatalf("WriteInput: %v", err)
 	}
-	out := collectOutput(sub.Frames(), 5*time.Second)
+	out := collectOutput(sub.Frames(), "ECHO=ping")
 	if !bytes.Contains(out, []byte("ECHO=ping")) {
 		t.Errorf("output %q does not contain ECHO=ping", out)
 	}
@@ -268,7 +272,8 @@ func TestWriteInputReachesChild(t *testing.T) {
 // actually distinguishes "delayed" from "not delayed".
 func TestWriteAttributedInputSystemPacingAndHumanBypass(t *testing.T) {
 	orig := systemInputPacingGap
-	systemInputPacingGap = 30 * time.Millisecond
+	// A human CR that waited for this gap would end the test at its limit.
+	systemInputPacingGap = 2 * testlimit.Hang
 	t.Cleanup(func() { systemInputPacingGap = orig })
 
 	s := mustSpawn(t, Spec{Command: []string{"cat"}})
@@ -282,10 +287,12 @@ func TestWriteAttributedInputSystemPacingAndHumanBypass(t *testing.T) {
 	}
 	humanElapsed := time.Since(start)
 
+	// The gap runs from the write of the text, so the time starts before it.
+	systemInputPacingGap = 30 * time.Millisecond
+	start = time.Now()
 	if _, err := s.WriteAttributedInput([]byte(attachwire.SystemNudgeUserID), []byte("y")); err != nil {
 		t.Fatalf("WriteAttributedInput(system text): %v", err)
 	}
-	start = time.Now()
 	if _, err := s.WriteAttributedInput([]byte(attachwire.SystemNudgeUserID), []byte("\r")); err != nil {
 		t.Fatalf("WriteAttributedInput(system CR): %v", err)
 	}
@@ -294,8 +301,8 @@ func TestWriteAttributedInputSystemPacingAndHumanBypass(t *testing.T) {
 	if systemElapsed < systemInputPacingGap {
 		t.Errorf("system-attributed CR waited only %v, want >= %v", systemElapsed, systemInputPacingGap)
 	}
-	if humanElapsed >= systemElapsed {
-		t.Errorf("human CR (%v) was not clearly faster than the paced system CR (%v); human input must never be delayed", humanElapsed, systemElapsed)
+	if humanElapsed >= testlimit.Hang {
+		t.Errorf("human CR waited %v; human input must never be delayed", humanElapsed)
 	}
 }
 
@@ -329,7 +336,7 @@ func TestTryWriteNoticeParticipatesInSystemPacingTimeline(t *testing.T) {
 		t.Fatalf("WriteAttributedInput(system CR): %v", err)
 	}
 	elapsed := time.Since(start)
-	waitForBytes(t, sub, "notice\n\r", 10*time.Second)
+	waitForBytes(t, sub, "notice\n\r", testlimit.Hang)
 	if elapsed < systemInputPacingGap {
 		t.Errorf("notice + SYSTEM CR took only %v, want >= %v (a notice must count as a recent write)", elapsed, systemInputPacingGap)
 	}
@@ -354,7 +361,7 @@ func TestWriteAttributedInputThreeFrameNudgeOrderingAcrossANotice(t *testing.T) 
 	if err != nil || !ok {
 		t.Fatalf("TryWriteNotice: ok=%v err=%v", ok, err)
 	}
-	waitForBytes(t, sub, "notice\n", 10*time.Second)
+	waitForBytes(t, sub, "notice\n", testlimit.Hang)
 
 	const clearFrame, text, enter = "\x01\x0b", "nudge", "\r"
 	start := time.Now()
@@ -373,7 +380,7 @@ func TestWriteAttributedInputThreeFrameNudgeOrderingAcrossANotice(t *testing.T) 
 	// currently sits — the earlier call already drained "notice\n" — so what
 	// this call sees is exactly the three nudge frames, in write order, with
 	// nothing spliced between or inside them.
-	got := waitForBytes(t, sub, clearFrame+text+enter, 10*time.Second)
+	got := waitForBytes(t, sub, clearFrame+text+enter, testlimit.Hang)
 	if got != clearFrame+text+enter {
 		t.Fatalf("nudge frames arrived out of order or spliced: %q, want %q", got, clearFrame+text+enter)
 	}
@@ -386,7 +393,7 @@ func TestWriteAttributedInputThreeFrameNudgeOrderingAcrossANotice(t *testing.T) 
 // frame (§8) carrying the exact geometry, and a zero-dimension resize is a
 // framing error.
 func TestResizeEchoAndFraming(t *testing.T) {
-	s := mustSpawn(t, Spec{Command: []string{"sleep", "30"}})
+	s := mustSpawn(t, Spec{Command: []string{"sleep", "600"}})
 	sub, err := s.Subscribe(0)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
@@ -396,7 +403,7 @@ func TestResizeEchoAndFraming(t *testing.T) {
 	if err := s.Resize(100, 40, 8, 16); err != nil {
 		t.Fatalf("Resize: %v", err)
 	}
-	f := nextFrameOfType(t, sub, attachwire.TypeResize, 5*time.Second)
+	f := nextFrameOfType(t, sub, attachwire.TypeResize, testlimit.Hang)
 	if f.Seq == 0 {
 		t.Error("applied-resize echo must be seq-bearing (§8), got header seq 0")
 	}
@@ -419,7 +426,7 @@ func TestResizeEchoAndFraming(t *testing.T) {
 // TestEmitMarkerAndSnapshotLive: a Marker and a live EmitSnapshot both ride the
 // subscription in-sequence (§3.1, §12).
 func TestEmitMarkerAndSnapshotLive(t *testing.T) {
-	s := mustSpawn(t, Spec{Command: []string{"sleep", "30"}})
+	s := mustSpawn(t, Spec{Command: []string{"sleep", "600"}})
 	sub, err := s.Subscribe(0)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
@@ -429,7 +436,7 @@ func TestEmitMarkerAndSnapshotLive(t *testing.T) {
 	if err := s.EmitMarker(agent.MarkerApprovalPending); err != nil {
 		t.Fatalf("EmitMarker: %v", err)
 	}
-	mf := nextFrameOfType(t, sub, attachwire.TypeMarker, 5*time.Second)
+	mf := nextFrameOfType(t, sub, attachwire.TypeMarker, testlimit.Hang)
 	mp, err := attachwire.DecodeMarker(mf.Payload)
 	if err != nil {
 		t.Fatalf("decode marker: %v", err)
@@ -448,7 +455,7 @@ func TestEmitMarkerAndSnapshotLive(t *testing.T) {
 	if frame.Seq == 0 {
 		t.Error("live snapshot must be seq-bearing")
 	}
-	sf := nextFrameOfType(t, sub, attachwire.TypeSnapshot, 5*time.Second)
+	sf := nextFrameOfType(t, sub, attachwire.TypeSnapshot, testlimit.Hang)
 	if sf.Seq != frame.Seq {
 		t.Errorf("snapshot on subscription seq %d != emitted seq %d", sf.Seq, frame.Seq)
 	}

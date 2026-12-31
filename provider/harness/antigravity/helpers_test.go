@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/acp"
 )
 
@@ -28,7 +29,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-const testTimeout = 20 * time.Second
+const testTimeout = testlimit.Hang
 
 var testClient = acp.Implementation{Name: "donmai", Title: "Donmai", Version: "0.0.0-test"}
 
@@ -110,7 +111,7 @@ func newFixture(t *testing.T, mutate func(*Options)) *fixture {
 	f := &fixture{t: t, fsys: &recordingFS{}, cwd: t.TempDir()}
 	f.report = filepath.Join(t.TempDir(), "report.json")
 	f.program = stubProgram(t, "agy")
-	opts := Options{ClientInfo: testClient, BinaryPath: f.program, StopGrace: 5 * time.Second, fsys: f.fsys}
+	opts := Options{ClientInfo: testClient, BinaryPath: f.program, StopGrace: 10 * testlimit.Hang, fsys: f.fsys}
 	if mutate != nil {
 		mutate(&opts)
 	}

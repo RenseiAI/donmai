@@ -206,18 +206,17 @@ func TestTranscriptEvidenceHardening_WriteTimeoutKeepsWorkarea(t *testing.T) {
 	release := make(chan struct{})
 	exited := make(chan struct{})
 	oldWrite := transcriptEvidenceWriteAtomic
+	expire := transcriptEvidenceDeadline(t)
 	transcriptEvidenceWriteAtomic = func(string, string, []byte) error {
+		expire()
 		<-release
 		close(exited)
 		return nil
 	}
-	oldTimeout := transcriptEvidenceIOTimeout
-	transcriptEvidenceIOTimeout = 20 * time.Millisecond
 	t.Cleanup(func() {
 		close(release)
 		<-exited
 		transcriptEvidenceWriteAtomic = oldWrite
-		transcriptEvidenceIOTimeout = oldTimeout
 	})
 	clone, _, base := cloneForRescue(t)
 	writeFile(t, clone, ".agent/transcript.jsonl", "{\"msg\":\"hello\"}\n")
@@ -242,18 +241,17 @@ func TestTranscriptEvidenceHardening_ReadbackTimeoutKeepsWorkarea(t *testing.T) 
 	release := make(chan struct{})
 	exited := make(chan struct{})
 	oldReadback := transcriptEvidenceReadback
+	expire := transcriptEvidenceDeadline(t)
 	transcriptEvidenceReadback = func(string, []byte) error {
+		expire()
 		<-release
 		close(exited)
 		return nil
 	}
-	oldTimeout := transcriptEvidenceIOTimeout
-	transcriptEvidenceIOTimeout = 20 * time.Millisecond
 	t.Cleanup(func() {
 		close(release)
 		<-exited
 		transcriptEvidenceReadback = oldReadback
-		transcriptEvidenceIOTimeout = oldTimeout
 	})
 	clone, _, base := cloneForRescue(t)
 	writeFile(t, clone, ".agent/transcript.jsonl", "{\"msg\":\"hello\"}\n")

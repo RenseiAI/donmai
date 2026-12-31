@@ -9,9 +9,10 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/creack/pty"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestSpawnClassifiesTransientRefusals pins the retry decision table behind
@@ -92,7 +93,7 @@ func TestSpawnSucceedsFirstAttempt(t *testing.T) {
 		Command: []string{exe, "-test.run", "TestSpawnSucceedsFirstAttemptNoop"},
 		Env:     []string{"PTYHOST_TEST_ROLE=noop"},
 	})
-	waitDone(t, s, 10*time.Second)
+	waitDone(t, s, testlimit.Hang)
 	if exit, ok := s.Exit(); !ok || exit.ExitCode != 0 {
 		t.Fatalf("Exit = %+v ok=%v, want a clean exit from the no-op child", exit, ok)
 	}

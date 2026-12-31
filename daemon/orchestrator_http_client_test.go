@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 type recordingOrchestratorTransport struct {
@@ -100,7 +102,7 @@ func TestDaemonOrchestratorHTTPClientThreadsNormalRegistrationRefreshHeartbeatAn
 	}
 	t.Cleanup(func() { _ = daemon.Stop(context.Background()) })
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if registerCalls.Load() >= 2 &&
 			transport.count(http.MethodPost, "/api/workers/"+oldWorker+"/heartbeat") >= 1 &&

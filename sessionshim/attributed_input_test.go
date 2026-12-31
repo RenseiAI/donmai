@@ -1,11 +1,13 @@
 package sessionshim
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
@@ -50,17 +52,9 @@ func waitForAck(t *testing.T, c *Controller, token string, deadline time.Duratio
 // reachable from this package), while the exact same shape sent under an
 // ordinary human userId is not.
 //
-// Both round trips are measured in THIS run and compared to each other
-// rather than against a fixed wall-clock ceiling: an absolute "< N ms" bound
-// on the human case is exactly what flakes under -race on a loaded machine,
-// where scheduling/process jitter alone can push an ordinary round trip past
-// a tight threshold. A real last-hop delay can only make the system case
-// take AT LEAST the production gap — never less — so "human finished well
-// before system, in the SAME run, under the SAME load" is what actually
-// distinguishes "delayed" from "not delayed", and a generous absolute floor
-// on the system case (well under the true ~120ms, so it never itself flakes)
-// confirms a real delay happened at all rather than the two just landing in
-// some order by chance.
+// A paced round trip can never be shorter than the production gap, however slow
+// the machine is. So one human round trip below the gap proves that human input
+// is not paced, and a machine that is too busy for one simply needs more of them.
 //
 // The harness here is a plain `sh` line reader, not a paste-heuristic TUI —
 // it cannot itself demonstrate the "CR swallowed as a literal newline"
@@ -76,37 +70,34 @@ func TestShimAttributedInputSystemPacedHumanImmediate(t *testing.T) {
 
 	const (
 		humanUserID = "user_01hz3k9xyz"
-		// sanityFloor is well under the true ~120ms production gap (so it
-		// never itself flakes under load) but high enough that an ordinary
-		// unpaced round trip (typically low single-digit ms) could not
-		// plausibly clear it by chance.
-		sanityFloor = 40 * time.Millisecond
-		waitBound   = 10 * time.Second
+		pacingGap   = 120 * time.Millisecond // ptyhost's systemInputPacingGap
 	)
+	roundTrip := func(userID, token string) time.Duration {
+		t.Helper()
+		// The gap runs from the write of the text, which may reach the PTY before
+		// this goroutine goes on: the time starts before the text.
+		started := time.Now()
+		if err := fixture.controller.WriteAttributedInput([]byte(userID), []byte(token)); err != nil {
+			t.Fatalf("WriteAttributedInput(%s text): %v", userID, err)
+		}
+		if err := fixture.controller.WriteAttributedInput([]byte(userID), []byte("\r")); err != nil {
+			t.Fatalf("WriteAttributedInput(%s CR): %v", userID, err)
+		}
+		return waitForAck(t, fixture.controller, token, testlimit.Hang).Sub(started)
+	}
 
-	if err := fixture.controller.WriteAttributedInput([]byte(humanUserID), []byte("human-token")); err != nil {
-		t.Fatalf("WriteAttributedInput(human text): %v", err)
+	started := time.Now()
+	for n := 1; ; n++ {
+		elapsed := roundTrip(humanUserID, fmt.Sprintf("human-token-%d.", n))
+		if elapsed < pacingGap {
+			break
+		}
+		if time.Since(started) > testlimit.Hang {
+			t.Fatalf("none of %d human round trips was shorter than %v (the last took %v); human input must never be delayed", n, pacingGap, elapsed)
+		}
 	}
-	humanStart := time.Now()
-	if err := fixture.controller.WriteAttributedInput([]byte(humanUserID), []byte("\r")); err != nil {
-		t.Fatalf("WriteAttributedInput(human CR): %v", err)
-	}
-	humanElapsed := waitForAck(t, fixture.controller, "human-token", waitBound).Sub(humanStart)
-
-	if err := fixture.controller.WriteAttributedInput([]byte(attachwire.SystemNudgeUserID), []byte("system-token")); err != nil {
-		t.Fatalf("WriteAttributedInput(system text): %v", err)
-	}
-	systemStart := time.Now()
-	if err := fixture.controller.WriteAttributedInput([]byte(attachwire.SystemNudgeUserID), []byte("\r")); err != nil {
-		t.Fatalf("WriteAttributedInput(system CR): %v", err)
-	}
-	systemElapsed := waitForAck(t, fixture.controller, "system-token", waitBound).Sub(systemStart)
-
-	if systemElapsed < sanityFloor {
-		t.Errorf("system-attributed round trip took only %v, want >= %v (the last-hop pacing gap)", systemElapsed, sanityFloor)
-	}
-	if humanElapsed >= systemElapsed {
-		t.Errorf("human round trip (%v) was not clearly faster than the paced system round trip (%v); human input must never be delayed", humanElapsed, systemElapsed)
+	if elapsed := roundTrip(attachwire.SystemNudgeUserID, "system-token"); elapsed < pacingGap {
+		t.Errorf("system-attributed round trip took only %v, want >= %v (the last-hop pacing gap)", elapsed, pacingGap)
 	}
 }
 
@@ -130,5 +121,5 @@ func TestControllerWriteAttributedInputFallsBackBelowV4(t *testing.T) {
 	if err := c.WriteAttributedInput([]byte(attachwire.SystemNudgeUserID), []byte("fallback-token\r")); err != nil {
 		t.Fatalf("WriteAttributedInput (fallback): %v", err)
 	}
-	waitForAck(t, c, "fallback-token", 20*time.Second)
+	waitForAck(t, c, "fallback-token", testlimit.Hang)
 }

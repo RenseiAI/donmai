@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // refusalEvent builds an extension-side refusal round-trip: the request the
@@ -157,7 +158,7 @@ func rejectedCallPair(callID string) string {
 func drainToResultOrClose(t *testing.T, h agent.Handle) []agent.Event {
 	t.Helper()
 	var out []agent.Event
-	timeout := time.After(3 * time.Second)
+	timeout := time.After(testlimit.Hang)
 	for {
 		select {
 		case ev, ok := <-h.Events():

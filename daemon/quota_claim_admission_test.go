@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/worker"
 )
 
@@ -457,7 +458,7 @@ func TestQuotaClaimAdmission_MixedHarnessKeepsPolling(t *testing.T) {
 		if landings != 1 {
 			t.Fatalf("landing handler calls = %d, want 1", landings)
 		}
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(testlimit.Hang)
 		for kgs.Load() == 0 && time.Now().Before(deadline) {
 			time.Sleep(10 * time.Millisecond)
 		}

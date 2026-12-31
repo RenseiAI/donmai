@@ -10,10 +10,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/daemon/seatbudget"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -79,7 +81,7 @@ func (f *drainFixture) postDrain(ctx context.Context, body string) <-chan *respo
 // awaitDraining waits until the drain has closed admission.
 func (f *drainFixture) awaitDraining(t *testing.T) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for f.d.State() != StateDraining || f.spawner.IsAccepting() {
 		if time.Now().After(deadline) {
 			t.Fatalf("drain never began: state=%q accepting=%v", f.d.State(), f.spawner.IsAccepting())
@@ -105,7 +107,7 @@ func awaitDrainResponse(t *testing.T, done <-chan *responseDeadlineRecorder) *re
 	select {
 	case rec := <-done:
 		return rec
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("drain handler did not return")
 		return nil
 	}
@@ -259,37 +261,41 @@ func TestDrainExplicitDeadline(t *testing.T) {
 
 	t.Run("deadline elapses", func(t *testing.T) {
 		t.Parallel()
-		f := newDrainFixture(t, nil)
-		start := time.Now()
-		done := f.postDrain(context.Background(), `{"timeoutSeconds":1}`)
-		rec := awaitDrainResponse(t, done)
-		if rec.Code != http.StatusConflict {
-			t.Fatalf("drain status = %d (%s), want 409 incomplete", rec.Code, rec.Body.String())
-		}
-		if f.stops.Load() != 1 {
-			t.Fatalf("StopSession ran %d time(s), want 1 after the explicit deadline", f.stops.Load())
-		}
-		if elapsed := time.Unix(0, f.stopAt.Load()).Sub(start); elapsed < time.Second {
-			t.Fatalf("StopSession ran after %s, before the 1s deadline elapsed", elapsed)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			f := newDrainFixture(t, nil)
+			start := time.Now()
+			done := f.postDrain(context.Background(), `{"timeoutSeconds":1}`)
+			rec := awaitDrainResponse(t, done)
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("drain status = %d (%s), want 409 incomplete", rec.Code, rec.Body.String())
+			}
+			if f.stops.Load() != 1 {
+				t.Fatalf("StopSession ran %d time(s), want 1 after the explicit deadline", f.stops.Load())
+			}
+			if elapsed := time.Unix(0, f.stopAt.Load()).Sub(start); elapsed < time.Second {
+				t.Fatalf("StopSession ran after %s, before the 1s deadline elapsed", elapsed)
+			}
+		})
 	})
 
 	t.Run("newer drain without deadline withdraws it", func(t *testing.T) {
 		t.Parallel()
-		f := newDrainFixture(t, nil)
-		first := f.postDrain(context.Background(), `{"timeoutSeconds":1}`)
-		f.awaitDraining(t)
-		second := f.postDrain(context.Background(), `{}`)
+		synctest.Test(t, func(t *testing.T) {
+			f := newDrainFixture(t, nil)
+			first := f.postDrain(context.Background(), `{"timeoutSeconds":1}`)
+			f.awaitDraining(t)
+			second := f.postDrain(context.Background(), `{}`)
 
-		rec := awaitDrainResponse(t, first)
-		if decodeDrainResponse(t, rec).OK {
-			t.Fatalf("superseded drain reported success: %s", rec.Body.String())
-		}
-		f.assertNoStopFor(t, 1500*time.Millisecond)
-		f.finishSession()
-		if rec := awaitDrainResponse(t, second); rec.Code != http.StatusOK {
-			t.Fatalf("newer drain status = %d (%s), want 200", rec.Code, rec.Body.String())
-		}
+			rec := awaitDrainResponse(t, first)
+			if decodeDrainResponse(t, rec).OK {
+				t.Fatalf("superseded drain reported success: %s", rec.Body.String())
+			}
+			f.assertNoStopFor(t, 1500*time.Millisecond)
+			f.finishSession()
+			if rec := awaitDrainResponse(t, second); rec.Code != http.StatusOK {
+				t.Fatalf("newer drain status = %d (%s), want 200", rec.Code, rec.Body.String())
+			}
+		})
 	})
 }
 
@@ -298,52 +304,56 @@ func TestDrainExplicitDeadline(t *testing.T) {
 // deadline never terminates the session afterwards.
 func TestPauseDuringDrainCancelsPendingTermination(t *testing.T) {
 	t.Parallel()
-	f := newDrainFixture(t, nil)
-	done := f.postDrain(context.Background(), `{"timeoutSeconds":1}`)
-	f.awaitDraining(t)
+	synctest.Test(t, func(t *testing.T) {
+		f := newDrainFixture(t, nil)
+		done := f.postDrain(context.Background(), `{"timeoutSeconds":1}`)
+		f.awaitDraining(t)
 
-	if !f.d.Pause() {
-		t.Fatalf("Pause during drain refused (state %q)", f.d.State())
-	}
-	if f.d.State() != StatePaused || f.spawner.IsAccepting() {
-		t.Fatalf("after Pause state/accepting = (%q, %v), want (paused, false)", f.d.State(), f.spawner.IsAccepting())
-	}
-	rec := awaitDrainResponse(t, done)
-	if resp := decodeDrainResponse(t, rec); resp.OK || !strings.Contains(resp.Message, "pause") {
-		t.Fatalf("drain response after Pause = %s, want a not-OK cancellation by pause", rec.Body.String())
-	}
-	f.assertNoStopFor(t, 1500*time.Millisecond)
-	if f.d.State() != StatePaused {
-		t.Fatalf("state = %q after the withdrawn deadline, want paused", f.d.State())
-	}
-	if f.d.Pause() {
-		t.Fatal("Pause from paused reported a transition")
-	}
+		if !f.d.Pause() {
+			t.Fatalf("Pause during drain refused (state %q)", f.d.State())
+		}
+		if f.d.State() != StatePaused || f.spawner.IsAccepting() {
+			t.Fatalf("after Pause state/accepting = (%q, %v), want (paused, false)", f.d.State(), f.spawner.IsAccepting())
+		}
+		rec := awaitDrainResponse(t, done)
+		if resp := decodeDrainResponse(t, rec); resp.OK || !strings.Contains(resp.Message, "pause") {
+			t.Fatalf("drain response after Pause = %s, want a not-OK cancellation by pause", rec.Body.String())
+		}
+		f.assertNoStopFor(t, 1500*time.Millisecond)
+		if f.d.State() != StatePaused {
+			t.Fatalf("state = %q after the withdrawn deadline, want paused", f.d.State())
+		}
+		if f.d.Pause() {
+			t.Fatal("Pause from paused reported a transition")
+		}
+	})
 }
 
 // TestResumeDuringDrainCancelsPendingTermination pins draining → running.
 func TestResumeDuringDrainCancelsPendingTermination(t *testing.T) {
 	t.Parallel()
-	f := newDrainFixture(t, nil)
-	done := f.postDrain(context.Background(), `{"timeoutSeconds":1}`)
-	f.awaitDraining(t)
+	synctest.Test(t, func(t *testing.T) {
+		f := newDrainFixture(t, nil)
+		done := f.postDrain(context.Background(), `{"timeoutSeconds":1}`)
+		f.awaitDraining(t)
 
-	if err := f.d.ResumeContext(context.Background()); err != nil {
-		t.Fatalf("Resume during drain: %v", err)
-	}
-	if f.d.State() != StateRunning || !f.spawner.IsAccepting() {
-		t.Fatalf("after Resume state/accepting = (%q, %v), want (running, true)", f.d.State(), f.spawner.IsAccepting())
-	}
-	rec := awaitDrainResponse(t, done)
-	if resp := decodeDrainResponse(t, rec); resp.OK || !strings.Contains(resp.Message, "resume") {
-		t.Fatalf("drain response after Resume = %s, want a not-OK cancellation by resume", rec.Body.String())
-	}
-	f.assertNoStopFor(t, 1500*time.Millisecond)
+		if err := f.d.ResumeContext(context.Background()); err != nil {
+			t.Fatalf("Resume during drain: %v", err)
+		}
+		if f.d.State() != StateRunning || !f.spawner.IsAccepting() {
+			t.Fatalf("after Resume state/accepting = (%q, %v), want (running, true)", f.d.State(), f.spawner.IsAccepting())
+		}
+		rec := awaitDrainResponse(t, done)
+		if resp := decodeDrainResponse(t, rec); resp.OK || !strings.Contains(resp.Message, "resume") {
+			t.Fatalf("drain response after Resume = %s, want a not-OK cancellation by resume", rec.Body.String())
+		}
+		f.assertNoStopFor(t, 1500*time.Millisecond)
+	})
 }
 
 func (f *drainFixture) awaitDirectOwnedDraining(t *testing.T) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for f.d.State() != StateDraining || f.d.DrainMode() != afclient.DrainModeDirectOwned || !f.spawner.IsDrainingDirectOwned() {
 		if time.Now().After(deadline) {
 			t.Fatalf("direct_owned drain never began: state=%q drainMode=%q spawnerDirectDrain=%v",
@@ -480,7 +490,7 @@ func TestDrainDirectOwned_LifecycleTable(t *testing.T) {
 			name: "newer all drain supersedes without terminating",
 			supersede: func(t *testing.T, f *drainFixture, _ context.CancelFunc) {
 				second := f.postDrain(context.Background(), `{"mode":"all"}`)
-				deadline := time.Now().Add(2 * time.Second)
+				deadline := time.Now().Add(testlimit.Hang)
 				for (f.d.DrainMode() != afclient.DrainModeAll || f.spawner.IsDrainingDirectOwned()) && time.Now().Before(deadline) {
 					time.Sleep(5 * time.Millisecond)
 				}

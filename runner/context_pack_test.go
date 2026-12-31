@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
@@ -104,7 +105,7 @@ func TestRunContextPackMaterializesBeforeSpawn(t *testing.T) {
 	qw.WorkType = "acceptance"
 	_, raw := testContextPack(t, map[string]string{"notes/guide.md": "hello pack", "AGENTS.md": "instructions"})
 	qw.ContextPack = raw
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil || res.Status != "completed" {
@@ -262,7 +263,7 @@ func TestRunContextPackReachesTerminalStatusPost(t *testing.T) {
 	qw.Repository = makeBareRepo(t)
 	_, raw := testContextPack(t, map[string]string{"doc.md": "negotiated bytes"})
 	qw.ContextPack = raw
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := r.Run(ctx, qw)
 	if err != nil || res.Status != "completed" {

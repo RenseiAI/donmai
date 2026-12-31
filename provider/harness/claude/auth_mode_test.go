@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 )
 
@@ -126,7 +127,7 @@ func spawnAndReadText(t *testing.T, p *Provider, spec agent.Spec) string {
 		t.Fatalf("Spawn: %v", err)
 	}
 	t.Cleanup(func() { _ = h.Stop(t.Context()) })
-	deadline := time.After(30 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case ev, ok := <-h.Events():

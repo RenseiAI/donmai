@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/activity"
 )
 
@@ -384,7 +385,7 @@ func TestMapItem_ReasoningCompleted_PostsThoughtActivity(t *testing.T) {
 
 	poster.Send(context.Background(), se)
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) && hits.Load() == 0 {
 		time.Sleep(5 * time.Millisecond)
 	}

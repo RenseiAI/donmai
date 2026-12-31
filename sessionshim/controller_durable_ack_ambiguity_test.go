@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
@@ -96,7 +97,7 @@ func TestOutstandingDurableAckHoldsTheStallOpenInsteadOfFailingClosed(t *testing
 		if err != nil {
 			t.Fatalf("the held push failed after the consumer drained: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("the held push never completed after the consumer drained")
 	}
 	if b.ambiguityAnchored() {
@@ -126,7 +127,7 @@ func TestAnsweredStallCannotBeReanchoredByItsExpiredTimer(t *testing.T) {
 
 			select {
 			case <-ambiguityCheck:
-			case <-time.After(time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("the stalled producer never reached the expired-timer ambiguity check")
 			}
 			if _, ok := b.pop(); !ok {
@@ -138,7 +139,7 @@ func TestAnsweredStallCannotBeReanchoredByItsExpiredTimer(t *testing.T) {
 				if err != nil {
 					t.Fatalf("the producer failed after the consumer answered its stall: %v", err)
 				}
-			case <-time.After(time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("the producer did not observe the consumer's drain")
 			}
 
@@ -406,7 +407,7 @@ func TestDurableAckAmbiguityBoundIsAbsoluteNotPerStallDeadline(t *testing.T) {
 		if !errors.Is(err, ErrDurableAckAmbiguityBound) {
 			t.Fatalf("push = %v, want ErrDurableAckAmbiguityBound", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("the ambiguity hold never reached its bound; re-anchoring the stall clock also re-anchored the bound")
 	}
 }
@@ -499,7 +500,7 @@ func TestOutstandingDurableAckStillPublishesTheDegradation(t *testing.T) {
 		}
 	case err := <-pushed:
 		t.Fatalf("the push gave up (%v) instead of holding a carrier with an outstanding acknowledgement", err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("a stall held open by an outstanding durable acknowledgement was never published as degraded")
 	}
 
@@ -523,7 +524,7 @@ func TestOutstandingDurableAckStillPublishesTheDegradation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("held push after the consumer drained = %v, want it to land", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("draining did not release the held push")
 	}
 	if got := b.flowState(); got.Degraded {

@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestPollResponse_DecodesBatchWork verifies the batchWork[] array decodes into
@@ -56,11 +58,14 @@ func TestPollResponse_DecodesBatchWork(t *testing.T) {
 // agent item is routed to the agent handler and NEVER to the batch handler.
 // It also verifies that a landingWork item flows through batchHandler (same mux).
 func TestPollLoopWithBatch_LaneIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
+	defer cancel()
 	var served atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		// Serve the work once, then empty so the loop spins without piling up.
+		// Serve the work once. The loop polls again after it has handled all of it.
 		if served.Swap(true) {
+			cancel()
 			_ = json.NewEncoder(w).Encode(PollResponse{})
 			return
 		}
@@ -103,8 +108,6 @@ func TestPollLoopWithBatch_LaneIsolation(t *testing.T) {
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-	defer cancel()
 	_ = c.PollLoopWithBatch(ctx, 10*time.Millisecond, agentHandler, batchHandler)
 
 	if len(agentItems) == 0 || agentItems[0] != "wi_agent" {

@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func newLiveConfiner(t *testing.T, backend Backend, extra ExtraRules) (*Confiner, string) {
@@ -588,7 +589,7 @@ func startLoopbackListener6(t *testing.T, port int) net.Listener {
 			_ = conn.Close()
 		}
 	}()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		conn, err := net.DialTimeout("tcp", net.JoinHostPort("::1", itoaPort(port)), time.Second)
 		if err == nil {
@@ -612,7 +613,7 @@ func closeListener6(listener net.Listener) {
 // connects race nothing.
 func waitLoopbackListener(t *testing.T, port int) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		conn, err := net.DialTimeout("tcp", "127.0.0.1:"+itoaPort(port), time.Second)
 		if err == nil {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 )
 
@@ -22,7 +23,7 @@ func waitForSecondOffer(t *testing.T, platform *recordingPlatformServer) func() 
 		}
 	})
 	return func() {
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(testlimit.Hang)
 		for time.Now().Before(deadline) {
 			platform.mu.Lock()
 			offered := len(platform.pendingInjects) == 0

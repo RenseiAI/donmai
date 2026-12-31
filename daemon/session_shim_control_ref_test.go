@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -173,12 +174,12 @@ func TestRebindKeepsLiveShimWhileReplacementGenerationIsStaged(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("rebind never reached paused adoption after the shim accepted its new generation")
 	}
 	select {
 	case <-old.Done():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("old controller did not receive the shim's generation-replacement EOF")
 	}
 	// The old consumer has now observed EOF while the old entry still owns the
@@ -225,7 +226,7 @@ func TestTransportCarrierLossUsesExistingBoundedRecovery(t *testing.T) {
 	if changed, err := f.daemon.ReportAdoptedSessionShimCarrierTransportLostFor(ref, errors.New("typed transport loss")); err != nil || !changed {
 		t.Fatalf("ReportAdoptedSessionShimCarrierTransportLostFor = %v, %v", changed, err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		entry, err := f.daemon.adoptedShimEntry(f.id.OrgID, f.id.SessionID)
 		if err == nil && entry.controller != old {
@@ -464,7 +465,7 @@ func TestTransportReportActualExitWinsInConsumer(t *testing.T) {
 	f.daemon.shims.afterReleaseShimIfLive = func() { consumed <- struct{}{} }
 	ref := controlRefFor(t, f.daemon, f.id)
 	f.daemon.consumeShimEvents(f.controller)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := f.shim.Terminate(ctx); err != nil {
 		t.Fatal(err)

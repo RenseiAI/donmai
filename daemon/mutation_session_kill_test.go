@@ -36,7 +36,7 @@ func sessionKillMutation(t *testing.T, id, sessionID string) PendingMutation {
 }
 
 func TestApplySessionMutationsKillDuplicateAndWrongOwner(t *testing.T) {
-	d, spawner := newSessionKillTestDaemon(t, []string{"sleep", "30"})
+	d, spawner := newSessionKillTestDaemon(t, []string{"sleep", "600"})
 	if _, err := spawner.AcceptWork(SessionSpec{SessionID: "owned", Repository: "github.com/a/b"}); err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestApplySessionMutationsKillDuplicateAndWrongOwner(t *testing.T) {
 }
 
 func TestApplyPendingMutationsSessionKillPrimary(t *testing.T) {
-	d, spawner := newSessionKillTestDaemon(t, []string{"sleep", "30"})
+	d, spawner := newSessionKillTestDaemon(t, []string{"sleep", "600"})
 	if _, err := spawner.AcceptWork(SessionSpec{SessionID: "primary-owned", Repository: "github.com/a/b"}); err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestApplySessionMutationsAlreadyDeadAndSignalFailure(t *testing.T) {
 	})
 
 	t.Run("signal failure", func(t *testing.T) {
-		d, spawner := newSessionKillTestDaemon(t, []string{"sleep", "30"})
+		d, spawner := newSessionKillTestDaemon(t, []string{"sleep", "600"})
 		if _, err := spawner.AcceptWork(SessionSpec{SessionID: "live", Repository: "github.com/a/b"}); err != nil {
 			t.Fatal(err)
 		}
@@ -107,7 +107,7 @@ func TestApplySessionMutationsAlreadyDeadAndSignalFailure(t *testing.T) {
 
 func TestSessionKillMutationACKsOnNextHeartbeat(t *testing.T) {
 	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "1")
-	d, spawner := newSessionKillTestDaemon(t, []string{"sleep", "30"})
+	d, spawner := newSessionKillTestDaemon(t, []string{"sleep", "600"})
 	if _, err := spawner.AcceptWork(SessionSpec{SessionID: "ack-owned", Repository: "github.com/a/b"}); err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestSessionKillRedeliveryAfterRestartACKsFailure(t *testing.T) {
 
 	// A fresh daemon has no process-local ownership tombstone for the old
 	// session. It must fail closed instead of falsely applying a redelivery.
-	fresh, _ := newSessionKillTestDaemon(t, []string{"sleep", "30"})
+	fresh, _ := newSessionKillTestDaemon(t, []string{"sleep", "600"})
 	var (
 		mu       sync.Mutex
 		requests []heartbeatRequestBody

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -54,7 +55,7 @@ func newReleaseLivenessFixture(t *testing.T) *readoptFixture {
 func (f *readoptFixture) settledLostEntry(t *testing.T) adoptedShim {
 	t.Helper()
 	lost := f.lostEntry(t)
-	waitFor(t, 10*time.Second, "the lost shim's orphan record", func() bool {
+	waitFor(t, testlimit.Hang, "the lost shim's orphan record", func() bool {
 		rec, err := f.registry.Get(f.id)
 		return err == nil && rec.ShimID == lost.shimID &&
 			rec.Phase == shimwire.PhaseOrphaned && rec.OrphanDeadlineUnixNano != 0

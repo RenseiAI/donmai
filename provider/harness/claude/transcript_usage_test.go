@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // usageLine builds one transcript assistant line with the given message id
@@ -395,7 +396,7 @@ func TestStopHookScript_KeepsTheLocatorWithNothingOffered(t *testing.T) {
 // alive briefly so the tailer sweeps while the session runs, as a real REPL
 // does); the transcript is the harness's own fixture.
 func TestWrapInteractiveHandle_ForwardsUsageAndTerminalTotals(t *testing.T) {
-	p := newFakeInteractiveProvider(t, `echo "argv: $@"; sleep 5`)
+	p := newFakeInteractiveProvider(t, `echo "argv: $@"; read -r _`)
 	h, err := p.Spawn(t.Context(), agent.Spec{
 		Prompt:      "hello",
 		Cwd:         t.TempDir(),
@@ -420,8 +421,6 @@ func TestWrapInteractiveHandle_ForwardsUsageAndTerminalTotals(t *testing.T) {
 
 	var usage []agent.LlmCallEvent
 	var terminal *agent.ResultEvent
-	deadline := t.Context()
-	_ = deadline
 	for {
 		select {
 		case ev, ok := <-wrapper.Events():
@@ -430,7 +429,9 @@ func TestWrapInteractiveHandle_ForwardsUsageAndTerminalTotals(t *testing.T) {
 			}
 			switch v := ev.(type) {
 			case agent.LlmCallEvent:
-				usage = append(usage, v)
+				if usage = append(usage, v); len(usage) == 1 {
+					endFakeSession(t, wrapper)
+				}
 			case agent.ResultEvent:
 				cp := v
 				terminal = &cp
@@ -438,7 +439,7 @@ func TestWrapInteractiveHandle_ForwardsUsageAndTerminalTotals(t *testing.T) {
 			if terminal != nil {
 				goto drained
 			}
-		case <-time.After(15 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("timed out waiting for the terminal ResultEvent")
 		}
 	}
@@ -672,7 +673,7 @@ func TestStopHookChannel_UntrustedTranscriptReadsAsUnreported(t *testing.T) {
 				if cost := got.(agent.ResultEvent).Cost; cost != nil {
 					t.Fatalf("terminal cost = %+v; want none (unreported)", *cost)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("exit accounting blocked on the transcript")
 			}
 			if _, err := c.exitUsage(); !errors.Is(err, errTranscriptUntrusted) {
@@ -685,7 +686,7 @@ func TestStopHookChannel_UntrustedTranscriptReadsAsUnreported(t *testing.T) {
 				if n != tc.liveEvents {
 					t.Fatalf("live tail emitted %d events; want %d", n, tc.liveEvents)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("live tail blocked on the transcript")
 			}
 		})

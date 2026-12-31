@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // Consumers under test (production paths, no copies): the yaml watcher
@@ -200,7 +202,7 @@ func runSchedulerTick(t *testing.T, d *Daemon) {
 	if d.runPreparedUpdate != nil {
 		t.Fatal("runPreparedUpdate must stay nil to exercise the production updater branch")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
 	s.ctx = ctx
@@ -298,7 +300,7 @@ func systemOriginDaemon(t *testing.T, cdn *channelCDN) *Daemon {
 func TestUpdateDefaults_ManualUpdateUsesSystemChannelAndOrigin(t *testing.T) {
 	cdn := newChannelCDN(t, map[string]string{"beta": "0.1.0"})
 	d := systemOriginDaemon(t, cdn)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if _, err := d.Update(ctx); err != nil {
 		t.Fatalf("manual update: %v", err)
@@ -313,7 +315,7 @@ func TestUpdateDefaults_HostUpgradeUsesSystemChannelAndOrigin(t *testing.T) {
 	if !d.hostUpgradeSourceConfigured() {
 		t.Fatal("host.upgrade source not configured although the system snapshot names an origin")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if _, err := d.executeHostUpgrade(ctx); err != nil {
 		t.Fatalf("host.upgrade: %v", err)

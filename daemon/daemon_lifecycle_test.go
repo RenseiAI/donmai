@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestDaemonStop_CancelsAndJoinsEnteredLandingWork(t *testing.T) {
@@ -26,7 +28,7 @@ func TestDaemonStop_CancelsAndJoinsEnteredLandingWork(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("landing handler did not enter")
 	}
 
@@ -43,7 +45,7 @@ func TestDaemonStop_CancelsAndJoinsEnteredLandingWork(t *testing.T) {
 		if err != nil {
 			t.Fatalf("handlePollWorkItem: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("landing poll callback did not return")
 	}
 	select {
@@ -92,7 +94,7 @@ func TestDaemonStopDeadlineBoundsLandingAndLaterStopFinishesGeneration(t *testin
 	go func() { landingDone <- d.handlePollWorkItem(PollWorkItem{WorkType: LandingWorkType}, "") }()
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("landing handler did not enter")
 	}
 

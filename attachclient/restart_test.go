@@ -21,6 +21,7 @@ import (
 	"github.com/RenseiAI/donmai/attachclient/attachtest"
 	"github.com/RenseiAI/donmai/attachwire"
 	attachwirev2 "github.com/RenseiAI/donmai/attachwire/v2"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/coder/websocket"
 )
 
@@ -174,7 +175,7 @@ func TestPlannedRelayRestartNeverTerminatesTheHostLeg(t *testing.T) {
 	})
 	h.sess.PushOutput([]byte("boot"))
 	waitBound(t, h.relay)
-	if !waitFor(func() bool { return h.relay.Head() >= 1 }, 3*time.Second) {
+	if !waitFor(func() bool { return h.relay.Head() >= 1 }, testlimit.Hang) {
 		t.Fatalf("initial WSS frame never delivered (head=%d)", h.relay.Head())
 	}
 
@@ -205,7 +206,7 @@ func TestPlannedRelayRestartNeverTerminatesTheHostLeg(t *testing.T) {
 	if !waitFor(func() bool {
 		h.sess.PushOutput([]byte("after-restart"))
 		return h.relay.HostBound() && h.relay.Head() >= 2
-	}, 10*time.Second) {
+	}, testlimit.Hang) {
 		t.Fatalf("the host never came back after the restart ended (bound=%v head=%d)", h.relay.HostBound(), h.relay.Head())
 	}
 	select {
@@ -371,7 +372,7 @@ func TestV2CarrierRedialsAPlannedRestartInsteadOfEndingTheDialLoop(t *testing.T)
 					return
 				}
 				defer conn.CloseNow() //nolint:errcheck
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 				defer cancel()
 				dial := <-dials + 1
 				dials <- dial
@@ -383,7 +384,7 @@ func TestV2CarrierRedialsAPlannedRestartInsteadOfEndingTheDialLoop(t *testing.T)
 			}))
 			t.Cleanup(server.Close)
 
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			cfg := V2HostConfig{
 				AttachURL:        strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
@@ -455,13 +456,13 @@ func TestV2DialRefusedWhileDrainingRetriesWithTheRelaysFloor(t *testing.T) {
 			return
 		}
 		defer conn.CloseNow() //nolint:errcheck
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		serverErr <- serveAcceptedV2Candidate(ctx, conn, snapshot)
 	}))
 	t.Cleanup(server.Close)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	cfg := V2HostConfig{
 		AttachURL:        strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
@@ -503,7 +504,7 @@ func TestBare503IsADialFailureNotAnAnnouncement(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_, err := DialV2HostCandidate(ctx, V2HostConfig{
 		AttachURL:        strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
@@ -548,14 +549,14 @@ func TestBare503StillEarnsTheDegradedFallback(t *testing.T) {
 	})
 	h.sess.PushOutput([]byte("boot"))
 
-	if !waitFor(func() bool { return h.relay.HostBound() }, 10*time.Second) {
+	if !waitFor(func() bool { return h.relay.HostBound() }, testlimit.Hang) {
 		t.Fatal("the host never reached the §14 degraded lane after repeated bare 503s — " +
 			"a 503 with no announcement behind it must not suppress the fallback")
 	}
 	if !waitFor(func() bool {
 		h.sess.PushOutput([]byte("after-bare-503"))
 		return h.relay.HostAckSeq() > 0
-	}, 10*time.Second) {
+	}, testlimit.Hang) {
 		t.Fatalf("the degraded lane bound but never acknowledged a batch (ack=%d)", h.relay.HostAckSeq())
 	}
 	select {
@@ -581,7 +582,7 @@ func TestAnAbsurdRetryAfterCannotParkTheCarrier(t *testing.T) {
 	})
 	h.sess.PushOutput([]byte("boot"))
 	waitBound(t, h.relay)
-	if !waitFor(func() bool { return h.relay.Head() >= 1 }, 3*time.Second) {
+	if !waitFor(func() bool { return h.relay.Head() >= 1 }, testlimit.Hang) {
 		t.Fatalf("initial WSS frame never delivered (head=%d)", h.relay.Head())
 	}
 
@@ -589,8 +590,8 @@ func TestAnAbsurdRetryAfterCannotParkTheCarrier(t *testing.T) {
 
 	// Unclamped this parks the carrier until the heat death of the test suite:
 	// exactly one refusal would ever be recorded.
-	if !waitFor(func() bool { return h.relay.RefusedDials() >= 4 }, 5*time.Second) {
-		t.Fatalf("the drain window saw only %d dials in 5s against an hour-long Retry-After — "+
+	if !waitFor(func() bool { return h.relay.RefusedDials() >= 4 }, testlimit.Hang) {
+		t.Fatalf("the drain window saw only %d dials against an hour-long Retry-After — "+
 			"the honoured floor is not clamped to BackoffMax, so one 503 parked a live carrier",
 			h.relay.RefusedDials())
 	}
@@ -604,7 +605,7 @@ func TestAnAbsurdRetryAfterCannotParkTheCarrier(t *testing.T) {
 	if !waitFor(func() bool {
 		h.sess.PushOutput([]byte("after-absurd-floor"))
 		return h.relay.HostBound() && h.relay.Head() >= 2
-	}, 10*time.Second) {
+	}, testlimit.Hang) {
 		t.Fatalf("the host never came back after the restart ended (bound=%v head=%d)",
 			h.relay.HostBound(), h.relay.Head())
 	}

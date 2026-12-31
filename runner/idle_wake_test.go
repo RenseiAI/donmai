@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/clijsonl"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 )
@@ -98,7 +98,7 @@ func drainWithWaker(t *testing.T, r *Runner, qw QueuedWork, p *wakeProvider, han
 	for i, m := range msgs {
 		payloads[i] = heartbeat.InjectPayload{DeliveryID: fmt.Sprintf("d%d", i), Text: m, Kind: injectKindUser}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	return drainTestMessages(ctx, t, r, p, handle, qw, sink, payloads...)
 }

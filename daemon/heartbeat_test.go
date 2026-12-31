@@ -15,6 +15,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/interview"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestHeartbeatService_ReportsExplicitZeroCapacity(t *testing.T) {
@@ -48,7 +49,7 @@ func TestHeartbeatService_ReportsExplicitZeroCapacity(t *testing.T) {
 	})
 	for _, wanted := range []int{2, 0} {
 		maximum = wanted
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 		err := heartbeat.sendOneResult(ctx)
 		cancel()
 		if err != nil {
@@ -85,7 +86,7 @@ func TestHeartbeatService_StartStop(t *testing.T) {
 		t.Fatal("expected running after Start")
 	}
 	// Wait for the immediate first heartbeat.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) && atomic.LoadInt32(&count) == 0 {
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -157,7 +158,7 @@ func TestHeartbeatService_HitsPlatformEndpoint(t *testing.T) {
 	t.Cleanup(hs.Stop)
 
 	// Wait for the immediate first heartbeat to round-trip.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		got := count
@@ -324,7 +325,7 @@ func TestHeartbeatService_ReregisterOn401(t *testing.T) {
 	hs.Start()
 	t.Cleanup(hs.Stop)
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) && callsAfter.Load() == 0 {
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -386,7 +387,7 @@ func TestHeartbeatService_ReregisterOn404(t *testing.T) {
 	hs.Start()
 	t.Cleanup(hs.Stop)
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) && !gotFresh.Load() {
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -428,10 +429,7 @@ func TestHeartbeatService_ReregisterFailure_NoCredSwap(t *testing.T) {
 	hs.Start()
 	t.Cleanup(hs.Stop)
 
-	deadline := time.Now().Add(1 * time.Second)
-	for time.Now().Before(deadline) && warns.Load() < 2 {
-		time.Sleep(20 * time.Millisecond)
-	}
+	testlimit.Wait(t, "the warning about the failed re-register", func() bool { return warns.Load() >= 2 })
 	gotID, gotJWT := hs.CurrentCredentials()
 	if gotID != "wkr_x" || gotJWT != "old" {
 		t.Errorf("credentials clobbered after failed re-register: (%q, %q)", gotID, gotJWT)
@@ -831,7 +829,7 @@ func TestHeartbeatService_LegacyActiveInteractiveCountOmitsImpossibleTornSample(
 
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("heartbeat did not complete after releasing legacy sample barrier")
 	}
 

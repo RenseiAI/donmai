@@ -15,6 +15,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func hostUpgradeTestDaemon(t *testing.T, store interface {
@@ -60,7 +62,7 @@ func hostUpgradeMutation(id string, params any) PendingMutation {
 
 func waitForHostUpgradeDone(t *testing.T, d *Daemon, id string) hostUpgradeOutcome {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		d.hostUpgradeMu.Lock()
 		outcome, ok := d.hostUpgradeDone[id]
@@ -333,7 +335,7 @@ func TestHostUpgradeSimultaneousSecondRefuses(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("first upgrade did not start")
 	}
 	second := hostUpgradeMutation("up-second", map[string]any{"consented": true})
@@ -397,7 +399,7 @@ func TestHostUpgradePreflightFailureNoSwap(t *testing.T) {
 	d.spawner = NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 2,
-		WorkerCommand:         []string{"sleep", "30"},
+		WorkerCommand:         []string{"sleep", "600"},
 	})
 	t.Cleanup(func() { _ = d.spawner.Drain(time.Second) })
 	if _, err := d.spawner.AcceptWork(SessionSpec{SessionID: "direct", Repository: "github.com/a/b"}); err != nil {
@@ -485,7 +487,7 @@ func TestHostUpgradeHeartbeatProgressDuringDelayedUpdate(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("slow upgrade did not start")
 	}
 	// The next beat must still progress while the update is delayed. A
@@ -504,7 +506,7 @@ func TestHostUpgradeHeartbeatProgressDuringDelayedUpdate(t *testing.T) {
 	var redelivery beatResult
 	select {
 	case redelivery = <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("heartbeat blocked behind delayed update")
 	}
 	if len(redelivery.applied) != 0 || len(redelivery.failures) != 0 {
@@ -544,13 +546,13 @@ func TestHostUpgradeShutdownCancelsAttempt(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("upgrade did not start")
 	}
 	// Drive the production shutdown path: Stop must cancel the in-flight
 	// attempt before waiting on the lifecycle lease. Invoking the cancel
 	// helper directly would bypass this integration.
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer stopCancel()
 	if err := d.Stop(stopCtx); err != nil {
 		t.Fatalf("Stop during in-flight upgrade: %v", err)
@@ -891,7 +893,7 @@ func TestHostUpgradeCrashPendingDoesNotReswap(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("first upgrade did not start")
 	}
 	// Durable intent must exist before the swap completes: a crash here
@@ -1114,38 +1116,37 @@ func TestHostUpgradeConcurrentLedgerNoLostUpdate(t *testing.T) {
 
 func TestHostUpgradeExpiryDuringDownloadRefusesWithoutSwap(t *testing.T) {
 	t.Parallel()
-	d := hostUpgradeTestDaemon(t, nil)
-	var calls atomic.Int32
-	d.runPreparedUpdate = func(context.Context, AutoUpdateConfig, string) (*UpdateResult, error) {
-		calls.Add(1)
-		// Ignore context on purpose: a slow download that runs past consent
-		// must still refuse via the post-execution expiry revalidation.
-		time.Sleep(3 * time.Second)
-		return &UpdateResult{Updated: true, Version: "8.8.8", Reason: "update-applied"}, nil
-	}
-	// RFC3339Nano keeps the sub-second margin: second-precision formatting
-	// can truncate almost a whole second off a 1s margin and flake
-	// admission. A 2s deadline with Nano keeps ~2s of margin while still
-	// expiring before the 3s seam returns.
-	expiresAt := time.Now().Add(2 * time.Second).UTC().Format(time.RFC3339Nano)
-	m := hostUpgradeMutation("up-expiry-download", map[string]any{"consented": true, "expiresAt": expiresAt})
-	if applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{m}); len(applied) != 0 || len(failures) != 0 {
-		t.Fatalf("first applied/failures = %v/%v, want pending (valid at admission)", applied, failures)
-	}
-	outcome := waitForHostUpgradeDone(t, d, "up-expiry-download")
-	if outcome.Applied {
-		t.Fatalf("expired-during-download outcome = %+v, want refusal", outcome)
-	}
-	if !strings.Contains(strings.ToLower(outcome.Error), "expired") {
-		t.Fatalf("failure %q should name expiry", outcome.Error)
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("update calls = %d, want 1 (attempt ran, outcome refused)", got)
-	}
-	applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{m})
-	if len(applied) != 0 || len(failures) != 1 {
-		t.Fatalf("redelivery applied/failures = %v/%v, want failure", applied, failures)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		d := hostUpgradeTestDaemon(t, nil)
+		var calls atomic.Int32
+		d.runPreparedUpdate = func(context.Context, AutoUpdateConfig, string) (*UpdateResult, error) {
+			calls.Add(1)
+			// Ignore context on purpose: a slow download that runs past consent
+			// must still refuse via the post-execution expiry revalidation.
+			time.Sleep(3 * time.Second)
+			return &UpdateResult{Updated: true, Version: "8.8.8", Reason: "update-applied"}, nil
+		}
+		// The consent expires while the 3s seam runs.
+		expiresAt := time.Now().Add(2 * time.Second).UTC().Format(time.RFC3339Nano)
+		m := hostUpgradeMutation("up-expiry-download", map[string]any{"consented": true, "expiresAt": expiresAt})
+		if applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{m}); len(applied) != 0 || len(failures) != 0 {
+			t.Fatalf("first applied/failures = %v/%v, want pending (valid at admission)", applied, failures)
+		}
+		outcome := waitForHostUpgradeDone(t, d, "up-expiry-download")
+		if outcome.Applied {
+			t.Fatalf("expired-during-download outcome = %+v, want refusal", outcome)
+		}
+		if !strings.Contains(strings.ToLower(outcome.Error), "expired") {
+			t.Fatalf("failure %q should name expiry", outcome.Error)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("update calls = %d, want 1 (attempt ran, outcome refused)", got)
+		}
+		applied, failures := d.applyPendingMutations(context.Background(), []PendingMutation{m})
+		if len(applied) != 0 || len(failures) != 1 {
+			t.Fatalf("redelivery applied/failures = %v/%v, want failure", applied, failures)
+		}
+	})
 }
 
 func TestUpdaterRunUpdateExpiredContextDoesNotSwap(t *testing.T) {
@@ -1175,15 +1176,14 @@ func TestUpdaterRunUpdateExpiredContextDoesNotSwap(t *testing.T) {
 	// the fast local download but before verification returns, isolating
 	// the post-verification window (an already-expired context would fail
 	// earlier at download and never reach the rename).
-	deadline := time.Now().Add(300 * time.Millisecond)
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
-	defer cancel()
+	ctx, expire := testlimit.Deadline(context.Background())
+	defer expire()
 	u := NewUpdater(UpdaterOptions{
 		CurrentVersion:    "0.1.0",
 		CurrentBinaryPath: current,
 		Config:            AutoUpdateConfig{Channel: ChannelStable},
 		CDNBase:           srv.URL,
-		Verifier:          hostUpgradeSleepVerifier{delay: time.Second},
+		Verifier:          hostUpgradeSlowVerifier{pass: expire},
 		SkipExit:          true,
 	})
 	res, err := u.RunUpdate(ctx)
@@ -1304,11 +1304,12 @@ func TestHostUpgradeDirectoryNotSyncableRefusesWithoutSwap(t *testing.T) {
 	}
 }
 
-type hostUpgradeSleepVerifier struct{ delay time.Duration }
+// hostUpgradeSlowVerifier takes so long that the deadline passes meanwhile.
+type hostUpgradeSlowVerifier struct{ pass func() }
 
-func (v hostUpgradeSleepVerifier) Verify(_ context.Context, _, _ string) (bool, string) {
-	time.Sleep(v.delay)
-	return true, "test-sleep-verifier"
+func (v hostUpgradeSlowVerifier) Verify(_ context.Context, _, _ string) (bool, string) {
+	v.pass()
+	return true, "test-slow-verifier"
 }
 
 func TestHostUpgradeRetentionPreservesAppliedAcrossFlood(t *testing.T) {
@@ -1427,7 +1428,7 @@ func TestHostUpgradeTwoRequestsSameHeartbeat(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("first upgrade did not start")
 	}
 	close(release)
@@ -1616,7 +1617,7 @@ func TestHostUpgradeDurableBrokenRefusesNewID(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("upgrade did not start")
 	}
 	_ = os.RemoveAll(stateDir)

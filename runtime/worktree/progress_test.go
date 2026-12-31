@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/worktree"
 )
 
@@ -101,7 +102,7 @@ exit 0
 func TestWorktreeProgressObserverDoesNotEmitBytesWhenGitHangs(t *testing.T) {
 	installFakeGitBinary(t, `#!/bin/sh
 # Block silently with zero stdout/stderr output until killed by ctx timeout.
-exec sleep 30
+exec sleep 600
 `)
 
 	var (
@@ -109,6 +110,8 @@ exec sleep 30
 		byteEvents int
 		startEvent int
 	)
+	ctx, pass := testlimit.Deadline(context.Background())
+	defer pass()
 	m, err := worktree.NewManager(worktree.Options{
 		ParentDir: t.TempDir(),
 		ProgressObserver: func(ev worktree.ProgressEvent) {
@@ -117,6 +120,7 @@ exec sleep 30
 				byteEvents++
 			} else {
 				startEvent++
+				time.AfterFunc(200*time.Millisecond, pass) // time for bytes to be reported
 			}
 			mu.Unlock()
 		},
@@ -125,8 +129,6 @@ exec sleep 30
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
 	_, err = m.Provision(ctx, worktree.ProvisionSpec{
 		SessionID: "sess-hung-clone",
 		RepoURL:   "https://example.com/org/repo.git",

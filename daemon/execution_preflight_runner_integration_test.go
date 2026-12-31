@@ -17,6 +17,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/daemon"
 	"github.com/RenseiAI/donmai/executioncell"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
 	providerpi "github.com/RenseiAI/donmai/provider/harness/pi"
@@ -206,7 +207,7 @@ func TestActualProviderViewReceiptPassesV2RegistrationBeforeCredential(t *testin
 	if !bytes.Equal(fsynced, detail.HostAdaptationReceipt) {
 		t.Fatal("registered receipt differs from the exact fsynced bytes")
 	}
-	for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(testlimit.Hang); ; time.Sleep(10 * time.Millisecond) {
 		if _, err := os.Stat(marker); err == nil {
 			break
 		} else if time.Now().After(deadline) {
@@ -607,7 +608,7 @@ func TestPreflightRegistrationRequestPinsAcceptedContractVersion(t *testing.T) {
 					t.Fatalf("codex receipt observed surface = %+v", result.ObservedSurface)
 				}
 			}
-			for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+			for deadline := time.Now().Add(testlimit.Hang); ; time.Sleep(10 * time.Millisecond) {
 				if _, err := os.Stat(marker); err == nil {
 					break
 				} else if time.Now().After(deadline) {

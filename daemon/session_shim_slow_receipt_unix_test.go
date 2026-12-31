@@ -13,12 +13,6 @@ import (
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
-// liveLossOrphanDeadline is how long the shims below keep a session without a
-// controller. A test looks at the session only after more than that.
-const liveLossOrphanDeadline = 8 * time.Second
-
-func shortOrphanDeadline(cfg *SessionShimConfig) { cfg.Orphan.Deadline = liveLossOrphanDeadline }
-
 // TestSessionOutlivesSlowAndRepeatedReceipts pauses a real shim process each time
 // a heartbeat is due. The daemon gives up waiting for the receipt and sends the
 // heartbeat again, so the shim answers late and more than once. After more than
@@ -26,7 +20,8 @@ func shortOrphanDeadline(cfg *SessionShimConfig) { cfg.Orphan.Deadline = liveLos
 func TestSessionOutlivesSlowAndRepeatedReceipts(t *testing.T) {
 	t.Parallel()
 	const pause = 7 * time.Second // over the five seconds the daemon waits
-	f := newShimSpawnFixture(t, shortOrphanDeadline)
+	f := newShimSpawnFixture(t)
+	f.stopShimTime()
 	d := f.daemon
 	d.setState(StateRunning)
 	d.shims.adoptionComplete = true
@@ -71,7 +66,7 @@ func TestSessionOutlivesSlowAndRepeatedReceipts(t *testing.T) {
 		f.exchange(t, id, token)
 		time.Sleep(pause)
 	}
-	time.Sleep(liveLossOrphanDeadline + 2*time.Second)
+	f.passShimTime(t, 2*d.opts.SessionShim.Orphan.Deadline)
 	f.exchange(t, id, "after")
 	if pauses.Load() != rounds {
 		t.Errorf("the shim was paused %d times, want %d", pauses.Load(), rounds)

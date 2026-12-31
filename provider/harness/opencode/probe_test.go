@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // ─── extractVersion / compareVersions (pure helpers) ───────────────────────
@@ -204,7 +204,7 @@ func TestProvider_Spawn_UnverifiedVersion_EmitsSystemEventOnce(t *testing.T) {
 	scriptPath := writeFakeOpenCodeScript(t)
 	p := &Provider{binary: scriptPath, versionUnverified: true}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "list files"})
@@ -236,7 +236,7 @@ func TestProvider_Spawn_VerifiedVersion_NoSystemEvent(t *testing.T) {
 	scriptPath := writeFakeOpenCodeScript(t)
 	p := &Provider{binary: scriptPath, versionUnverified: false}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "list files"})

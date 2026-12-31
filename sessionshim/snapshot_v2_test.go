@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
@@ -65,7 +66,7 @@ func TestV2AuthoritativeSnapshotProxyExactRetryOrderingAndPostExit(t *testing.T)
 
 	var delivered []byte
 	var lastStreamSeq uint64
-	deadline := time.After(10 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for delivered == nil {
 		select {
 		case ev := <-c.Events():
@@ -163,7 +164,7 @@ postExit:
 		t.Fatalf("Stop: %v", err)
 	}
 	var exitSeq uint64
-	exitDeadline := time.After(10 * time.Second)
+	exitDeadline := time.After(testlimit.Hang)
 	for exitSeq == 0 {
 		select {
 		case ev := <-c.Events():

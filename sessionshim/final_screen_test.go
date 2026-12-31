@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -22,7 +23,7 @@ func finalScreenFixture(t *testing.T, version uint32, window time.Duration) (*Sh
 	}
 	sh, err := Start(Options{
 		Identity: Identity{OrgID: "org-final-screen", SessionID: "session-final-screen"}, Registry: reg, ProcessEpoch: 1,
-		Spec: ptyhost.Spec{Command: []string{"/bin/sh", "-c", interactiveFixture}}, Orphan: OrphanPolicy{Deadline: 30 * time.Second, TerminationGrace: 250 * time.Millisecond},
+		Spec: ptyhost.Spec{Command: []string{"/bin/sh", "-c", interactiveFixture}}, Orphan: OrphanPolicy{Deadline: 10 * testlimit.Hang, TerminationGrace: 250 * time.Millisecond},
 		FinalScreenWindow: window, ProtocolMin: shimwire.V1, ProtocolMax: version,
 	})
 	if err != nil {
@@ -41,14 +42,14 @@ func awaitFinalScreenSignal(t *testing.T, signal <-chan struct{}, message string
 	t.Helper()
 	select {
 	case <-signal:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal(message)
 	}
 }
 
 func awaitFinalScreenExit(t *testing.T, c *Controller) shimwire.ExitMsg {
 	t.Helper()
-	timer := time.NewTimer(10 * time.Second)
+	timer := time.NewTimer(testlimit.Hang)
 	defer timer.Stop()
 	for {
 		select {
@@ -182,7 +183,7 @@ func TestClosedShimRefusesPendingWelcome(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = conn.Close() })
-			if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			if err := conn.SetDeadline(time.Now().Add(testlimit.Hang)); err != nil {
 				t.Fatal(err)
 			}
 			reader := shimwire.NewReader(conn)

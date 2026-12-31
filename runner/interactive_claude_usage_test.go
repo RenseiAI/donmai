@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/claude"
 )
 
@@ -52,7 +52,7 @@ exit 0
 	r := minimalRunner(t)
 	qw := QueuedWork{}
 	qw.SessionID = "sidecar-usage"
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	result, err := r.dispatchInteractive(ctx, handle, dir, qw, &Result{SessionID: qw.SessionID}, noopSink{}, nil, nil, agent.NoticeDeliveryPTYNotice)
 	if err != nil {

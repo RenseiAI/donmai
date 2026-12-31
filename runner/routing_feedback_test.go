@@ -11,9 +11,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 )
 
@@ -318,7 +318,7 @@ func TestRecordRoutingFeedback_RunUsesWorkType(t *testing.T) {
 			qw.PlatformURL = srv.URL
 			// This stub turn completes without a PR, verdict or cost.
 			qw.ResolvedProfile.ProviderConfig = map[string]any{"stub.behavior": string(stub.BehaviorResumeSteer)}
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 			defer cancel()
 			res, err := h.runner.Run(ctx, qw)
 			if err != nil {

@@ -68,7 +68,7 @@ func (p *ownedProcess) stop(grace time.Duration) error {
 func (p *ownedProcess) wait() error {
 	exited := make(chan error, 1)
 	go func() { exited <- observeOwnedProcessExit(p.cmd.Process.Pid) }()
-	grace := 5 * time.Second
+	grace := ownedProcessGrace
 	observed := false
 	select {
 	case <-p.request:

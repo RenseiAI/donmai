@@ -22,6 +22,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 )
@@ -404,7 +405,7 @@ func requireProcessGone(t *testing.T, raw string) {
 	if err != nil {
 		t.Fatalf("pid %q: %v", raw, err)
 	}
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(testlimit.Hang); ; time.Sleep(20 * time.Millisecond) {
 		if syscall.Kill(pid, 0) != nil {
 			return
 		}
@@ -473,7 +474,7 @@ func TestBackstopContext(t *testing.T) {
 			if tc.wantStopped {
 				select {
 				case <-ctx.Done():
-				case <-time.After(10 * time.Second):
+				case <-time.After(testlimit.Hang):
 					t.Fatal("the backstop was not stopped")
 				}
 				if cause := context.Cause(ctx); cause != errBackstopStopped {
@@ -502,7 +503,7 @@ func TestRunBackstop_StoppedSessionEndsTheHook(t *testing.T) {
 	defer cancel()
 	go func() {
 		defer close(lost)
-		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		for deadline := time.Now().Add(testlimit.Hang); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			if _, err := os.Stat(p.hookRuns); err == nil {
 				return
 			}

@@ -6,6 +6,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // netPipe is one in-memory stream with both ends owned by the test: the
@@ -172,7 +174,7 @@ func TestV6ProfileRefusalAnswersOnTheWire(t *testing.T) {
 				if !errors.Is(err, ErrMalformed) || !errors.Is(err, ErrProfileRefused) {
 					t.Fatalf("profile read = %v, want ErrProfileRefused and ErrMalformed", err)
 				}
-			case <-time.After(2 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("profile read did not report the refusal")
 			}
 		})
@@ -239,7 +241,7 @@ func TestV6ProfileRefusalAnswersOnTheWire(t *testing.T) {
 			if msg.Type != TypeOutput {
 				t.Fatalf("interactive Output arrived as %s", msg.Type)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("interactive Output was refused; the profile must refuse nothing")
 		}
 	})
@@ -379,7 +381,7 @@ func TestV6CorpusHeadlessReadFrameLevelMalformedIsNotAProfileRefusal(t *testing.
 				if errors.Is(err, ErrProfileRefused) {
 					t.Fatalf("profile read of a %s frame = %v, reported as an answered profile refusal", name, err)
 				}
-			case <-time.After(2 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatalf("profile read of a %s frame did not return", name)
 			}
 		})

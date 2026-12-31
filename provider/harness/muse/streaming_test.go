@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestSpawn_StreamingText(t *testing.T) {
@@ -23,7 +24,7 @@ func TestSpawn_StreamingText(t *testing.T) {
 			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 			defer slog.SetDefault(logger)
 			p, fh := newTestProvider(t, "streaming-text")
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			spec := agent.Spec{Prompt: "work", BaseInstructions: "base", SystemPromptAppend: "append", InitialContext: "memory", Cwd: t.TempDir(), Autonomous: true}
 			var h agent.Handle
@@ -36,7 +37,7 @@ func TestSpawn_StreamingText(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			events := drainEvents(t, h.Events(), 10*time.Second)
+			events := drainEvents(t, h.Events(), testlimit.Hang)
 			var text, reasoning []string
 			var progress int
 			for _, ev := range events {
@@ -306,7 +307,7 @@ func TestConcurrentDrainPreservesToolOrder(t *testing.T) {
 	h.closeEvents()
 	select {
 	case <-drained:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("concurrent drain did not finish")
 	}
 	mu.Lock()
@@ -347,7 +348,7 @@ func TestSpawn_FailedSpawnLeavesNoGoroutine(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected handshake failure, got nil")
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		if runtime.NumGoroutine() <= before {
 			return

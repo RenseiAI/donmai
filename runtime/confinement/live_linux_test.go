@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 )
 
@@ -475,7 +476,7 @@ func TestLinux_InteractiveSeatOwnsItsTerminal(t *testing.T) {
 		}
 		select {
 		case <-session.Done():
-		case <-time.After(30 * time.Second):
+		case <-time.After(testlimit.Hang):
 			_ = session.Stop(context.Background())
 			return "", fmt.Errorf("the seat did not finish after Ctrl-C")
 		}
@@ -619,7 +620,7 @@ func TestLinux_SeatTreeDiesWithTheLauncher(t *testing.T) {
 	case conn = <-accepted:
 	case err := <-launched:
 		t.Fatalf("the seat ended before its orphan connected: %v", err)
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("the seat's orphan never connected")
 	}
 	defer func() { _ = conn.Close() }()

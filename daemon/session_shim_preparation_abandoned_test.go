@@ -583,7 +583,8 @@ func TestAbandonedPreparationReserveIsConfigurable(t *testing.T) {
 func TestConfiguredReserveReachesTheAbandonedPreparationHook(t *testing.T) {
 	t.Parallel()
 	const reserve = 1500 * time.Millisecond
-	given := make(chan time.Duration, 1)
+	var attemptEnds time.Time
+	given := make(chan [2]time.Duration, 1)
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
 		policy: SessionShimReadoptionPolicy{
 			Attempts: 1, AttemptTimeout: 3 * time.Second, AbandonedPreparationReserve: reserve,
@@ -592,13 +593,17 @@ func TestConfiguredReserveReachesTheAbandonedPreparationHook(t *testing.T) {
 			return sessionshim.PreparedAdoption{}, nil
 		},
 		adoption: func(ctx context.Context, _ int) error {
+			attemptEnds, _ = ctx.Deadline()
 			<-ctx.Done()
 			return ctx.Err()
 		},
 	})
+	// A machine that starts the hook late moves the hook's deadline with it, so
+	// the reserve lies between what is left at the start of the hook and what is
+	// left since the end of the attempt.
 	f.daemon.opts.SessionShim.OnAdoptionPreparationAbandoned = func(ctx context.Context, _ SessionShimAbandonedPreparation) {
 		deadline, _ := ctx.Deadline()
-		given <- time.Until(deadline)
+		given <- [2]time.Duration{time.Until(deadline), deadline.Sub(attemptEnds)}
 	}
 	f.daemon.refreshSessionShimIdentity()
 	if got := f.daemon.readoptSessionShimAfterControllerLoss(f.id, f.lostEntry(t), 0); got != readoptionAttemptsSpent {
@@ -606,8 +611,8 @@ func TestConfiguredReserveReachesTheAbandonedPreparationHook(t *testing.T) {
 	}
 	select {
 	case got := <-given:
-		if got < reserve-500*time.Millisecond || got > reserve {
-			t.Fatalf("the hook was given %s, want the configured %s", got, reserve)
+		if got[0] > reserve || got[1] < reserve {
+			t.Fatalf("the hook was given between %s and %s, want the configured %s", got[0], got[1], reserve)
 		}
 	default:
 		t.Fatal("the abandoned preparation was never reported")

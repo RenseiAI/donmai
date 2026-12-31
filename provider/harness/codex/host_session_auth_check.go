@@ -18,6 +18,9 @@ const (
 	maxHostAuthMetadataBytes = 1 << 20
 )
 
+// hostLoginTimeout is a var so that a test can keep it away from what it proves.
+var hostLoginTimeout = 5 * time.Second
+
 var errHostSessionLogin = errors.New("codex host-session ChatGPT login is unavailable")
 
 type hostStatusOwner interface {
@@ -144,7 +147,7 @@ func checkHostSessionLogin(ctx context.Context, binary string, ownerFactory host
 	if err != nil {
 		return errHostSessionLogin
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, hostLoginTimeout)
 	defer cancel()
 	command := exec.Command(binary, "-c", `cli_auth_credentials_store="file"`, "login", "status")
 	// A wrapper may detach a child that keeps stdout/stderr open after the

@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 var errHostAuthorityUnknown = errors.New("host authority unknown: no primary receipt has been delivered")
@@ -240,7 +242,7 @@ func TestPollRefusalDoesNotReconcileDuringFoundingDeclaration(t *testing.T) {
 			// reconcile and withdraw on definite post-install revocation.
 			embedder.refuseReadiness.Store(true)
 			pollCallback()
-			waitForCondition(t, 5*time.Second, "post-install poll refusal to withdraw readiness", func() bool {
+			waitForCondition(t, testlimit.Hang, "post-install poll refusal to withdraw readiness", func() bool {
 				return h.daemon.sessionShimReadinessWithdrawn.Load()
 			})
 		})

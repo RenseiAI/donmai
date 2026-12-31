@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestClient_RequestResponseCorrelation(t *testing.T) {
@@ -42,7 +43,7 @@ func TestClient_RequestResponseCorrelation(t *testing.T) {
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	raw, err := c.Request(ctx, "session/start", map[string]any{"sessionId": "s"}, 5*time.Second)
 	if err != nil {
@@ -75,7 +76,7 @@ func TestClient_SessionRoutingAndServerRequestReceipt(t *testing.T) {
 	_, _ = hostW.Write([]byte(`{"jsonrpc":"2.0","method":"item/delta","params":{"sessionId":"sess-A","itemId":"i","delta":"x","viewCursor":"c"}}` + "\n"))
 	_, _ = hostW.Write([]byte(`{"jsonrpc":"2.0","method":"approval/request","id":7,"params":{"sessionId":"sess-A"}}` + "\n"))
 
-	timeout := time.After(5 * time.Second)
+	timeout := time.After(testlimit.Hang)
 	seenNotif, seenReq := false, false
 	for !(seenNotif && seenReq) {
 		select {
@@ -129,7 +130,7 @@ func TestClient_RPCErrorCarriesKind(t *testing.T) {
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_, err := c.Request(ctx, "session/resume", map[string]any{}, 5*time.Second)
 	if err == nil {

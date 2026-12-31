@@ -13,6 +13,7 @@ import (
 
 	"github.com/RenseiAI/donmai/internal/gitexec"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // Hardening coverage: poisoned-mirror refusal, cross-process create races,
@@ -351,7 +352,7 @@ func TestLeaseHoldsSharedLockAcrossRemove(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Remove after release error = %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Remove did not proceed after the lease released")
 	}
 	if _, err := os.Lstat(filepath.Join(store.stateDir, keeperDirName, mirrorsDirName, digest)); !os.IsNotExist(err) {
@@ -987,7 +988,7 @@ func TestTryRemoveSkipsInProcessBusyMirror(t *testing.T) {
 	var out outcome
 	select {
 	case out = <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		unlock()
 		t.Fatal("TryRemove blocked on a held in-process mirror mutex, want prompt removed=false")
 	}

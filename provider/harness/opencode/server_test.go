@@ -9,9 +9,9 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestFreeLoopbackPort(t *testing.T) {
@@ -33,7 +33,7 @@ func startSleepChild(t *testing.T, endpoint string) *serveChild {
 	if err != nil {
 		t.Skipf("sh not found: %v", err)
 	}
-	cmd := exec.Command(sh, "-c", "sleep 30") //nolint:gosec // G204: test fixture; sh resolved via LookPath
+	cmd := exec.Command(sh, "-c", "sleep 600") //nolint:gosec // G204: test fixture; sh resolved via LookPath
 	configureProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start sleep child: %v", err)
@@ -53,7 +53,7 @@ func TestServeChild_WaitHealthy_Ready(t *testing.T) {
 	child := startSleepChild(t, srv.URL)
 	defer child.stop()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := child.waitHealthy(ctx, ""); err != nil {
 		t.Fatalf("waitHealthy: want nil (server healthy), got %v", err)
@@ -76,7 +76,7 @@ func TestServeChild_WaitHealthy_EarlyExit(t *testing.T) {
 	child := &serveChild{cmd: cmd, endpoint: "http://127.0.0.1:1", logger: slog.Default(), done: make(chan struct{})}
 	go child.reap()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	err = child.waitHealthy(ctx, "")
 	if err == nil {

@@ -162,7 +162,7 @@ func probeUsage(ctx context.Context, binary, configDir string, useDefault bool) 
 	if err != nil {
 		return failed(causeUsageSetup)
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, UsageProbeTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, usageProbeLimit)
 	defer cancel()
 	raw, cause := readUsageControl(probeCtx, binary, baseEnv)
 	if raw == nil {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 type publicationFixture struct {
@@ -61,7 +62,7 @@ func newPublicationFixture(t *testing.T, phase string, abort bool, cleanupHooks 
 		f.release()
 		select {
 		case <-f.finished:
-		case <-time.After(10 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Error("owned archive writer did not finish")
 		}
 	})
@@ -69,7 +70,7 @@ func newPublicationFixture(t *testing.T, phase string, abort bool, cleanupHooks 
 	case <-ready:
 	case <-f.finished:
 		t.Fatalf("actual writer did not reach %s: %v", phase, f.writerErr)
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("actual writer did not reach %s", phase)
 	}
 	entries, err := os.ReadDir(f.root)
@@ -98,7 +99,7 @@ func (f *publicationFixture) finish(t *testing.T) {
 		if f.writerErr != nil {
 			t.Fatal(f.writerErr)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("actual archive publication did not finish")
 	}
 }
@@ -162,7 +163,7 @@ func TestArchivePublicationStagesArePrivateAndReadersResponsive(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-				case <-time.After(5 * time.Second):
+				case <-time.After(testlimit.Hang):
 					t.Fatal("reader blocked behind actual archive writer")
 				}
 			}
@@ -332,7 +333,7 @@ func TestArchivePublicationLegacyCustomAndCorruptIntentCollisions(t *testing.T) 
 				if err != nil {
 					t.Fatal(err)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("non-producer intent blocked legacy listing")
 			}
 			if wa, err := reader.GetV1(id); err != nil || wa.ID != id {
@@ -417,7 +418,7 @@ func TestArchivePublicationAbortRetainsProofUntilManifestUnlinked(t *testing.T) 
 					f.release()
 					select {
 					case <-cleanupReady:
-					case <-time.After(10 * time.Second):
+					case <-time.After(testlimit.Hang):
 						return fmt.Errorf("actual abort cleanup boundary not reached")
 					}
 				}

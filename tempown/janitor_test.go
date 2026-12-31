@@ -219,7 +219,12 @@ func TestSweepTreatsARecentWriteDeepInsideAsInUse(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sub, "fresh"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	report := Sweep(context.Background(), SweepOptions{Root: root, Logger: quiet(), Grace: time.Second})
+	written, err := os.Stat(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := func() time.Time { return written.ModTime().Add(500 * time.Millisecond) }
+	report := Sweep(context.Background(), SweepOptions{Root: root, Logger: quiet(), Grace: time.Second, now: now})
 	if !exists(dir) || report.SkippedYoung != 1 {
 		t.Fatalf("a dir with a fresh nested write was reclaimed or misjudged: exists=%v report=%+v", exists(dir), report)
 	}

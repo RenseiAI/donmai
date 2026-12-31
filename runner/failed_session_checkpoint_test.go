@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 )
@@ -86,7 +87,7 @@ func TestRun_FailedSessionWIPRef(t *testing.T) {
 				}
 				if scenario == "hang" {
 					gitRun(t, cwd, "remote", "set-url", "origin", "ssh://checkpoint.invalid/repo.git")
-					gitRun(t, cwd, "config", "core.sshCommand", "sleep 10; :")
+					gitRun(t, cwd, "config", "core.sshCommand", "sleep 120; :")
 					gitRun(t, cwd, "config", "ssh.variant", "ssh")
 				}
 			}
@@ -104,12 +105,12 @@ func TestRun_FailedSessionWIPRef(t *testing.T) {
 			r.preserveAlways = false
 			r.rescueDir = t.TempDir()
 			qw := QueuedWork{QueuedWork: work, WorkerID: "worker", AuthToken: "tok", PlatformURL: platform.URL, ResolvedProfile: ResolvedProfile{Provider: agent.ProviderStub}}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*testlimit.Hang)
 			defer cancel()
 			start := time.Now()
 			res, runErr := r.Run(ctx, qw)
-			if time.Since(start) > 10*time.Second {
-				t.Fatal("Run exceeded checkpoint bound plus slack")
+			if scenario == "hang" && time.Since(start) >= 2*testlimit.Hang {
+				t.Fatal("Run waited for the hung upload")
 			}
 			body := platform.terminalStatus(t)
 			if scenario == "completed" {

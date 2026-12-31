@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // Fixture transcripts for the interactive conversation tail, in the shape
@@ -408,7 +409,7 @@ func TestInteractiveConversationTailer_TornTailWaitsForTheWriter(t *testing.T) {
 // briefly so the tailers sweep while the session runs, as a real REPL
 // does); the transcript is the harness's own fixture.
 func TestWrapInteractiveHandle_ForwardsConversationAndUsage(t *testing.T) {
-	p := newFakeInteractiveProvider(t, `echo "argv: $@"; sleep 5`)
+	p := newFakeInteractiveProvider(t, `echo "argv: $@"; read -r _`)
 	h, err := p.Spawn(t.Context(), agent.Spec{
 		Prompt:      "hello",
 		Cwd:         t.TempDir(),
@@ -439,6 +440,7 @@ func TestWrapInteractiveHandle_ForwardsConversationAndUsage(t *testing.T) {
 
 	var texts []string
 	var usage int
+	var ended bool
 	var terminal *agent.ResultEvent
 	for {
 		select {
@@ -458,7 +460,11 @@ func TestWrapInteractiveHandle_ForwardsConversationAndUsage(t *testing.T) {
 			if terminal != nil {
 				goto drained
 			}
-		case <-time.After(15 * time.Second):
+			if !ended && len(texts) == 2 && usage == 1 {
+				ended = true
+				endFakeSession(t, wrapper)
+			}
+		case <-time.After(testlimit.Hang):
 			t.Fatal("timed out waiting for the terminal ResultEvent")
 		}
 	}

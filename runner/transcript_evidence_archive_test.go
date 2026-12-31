@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 )
 
@@ -99,7 +100,7 @@ func runTranscriptCrashSession(t *testing.T, body string, rel string) (*Result, 
 	h.runner.preserveAlways = false
 	h.runner.rescueDir = t.TempDir()
 	qw := h.queuedWork("TRANSCRIPT-EVIDENCE")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	// Run returns the terminal error alongside the failed envelope; the
@@ -563,7 +564,7 @@ func TestTranscriptEvidence_FIFORefusedWithoutHang(t *testing.T) {
 		if len(res.PostSessionWarnings) == 0 {
 			t.Fatal("no warning recorded for FIFO swap")
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("preserveUnpublishedWork hung on FIFO swap; want fail-closed refusal")
 	}
 }
@@ -1096,7 +1097,7 @@ func TestTranscriptEvidence_ReadbackFIFOWithoutHang(t *testing.T) {
 			if len(res.PostSessionWarnings) == 0 {
 				t.Fatal("no warning for FIFO evidence")
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("preserve hung on FIFO evidence; want fail-closed refusal")
 		}
 	})
@@ -1113,7 +1114,7 @@ func TestTranscriptEvidence_ReadbackFIFOWithoutHang(t *testing.T) {
 			if err == nil {
 				t.Fatal("readback = nil for FIFO; want refusal")
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("readback blocked on FIFO; want fail-closed refusal")
 		}
 	})
@@ -1349,6 +1350,15 @@ func TestTranscriptEvidence_LongSecretRedacted(t *testing.T) {
 	}
 }
 
+// transcriptEvidenceDeadline puts the evidence I/O deadline into the hands of
+// the test: it passes for the operation that is running when expire is called.
+func transcriptEvidenceDeadline(t *testing.T) (expire func()) {
+	passed := make(chan time.Time, 1)
+	transcriptEvidenceAfter = func(time.Duration) <-chan time.Time { return passed }
+	t.Cleanup(func() { transcriptEvidenceAfter = time.After })
+	return func() { passed <- time.Now() }
+}
+
 // TestTranscriptEvidence_StalledReadFailsClosed pins the finalization
 // deadline: a read that never returns fails closed within the evidence I/O
 // budget, keeping the workarea with a value-free warning instead of hanging
@@ -1359,18 +1369,17 @@ func TestTranscriptEvidence_StalledReadFailsClosed(t *testing.T) {
 	release := make(chan struct{})
 	exited := make(chan struct{})
 	oldRead := transcriptEvidenceReadTail
+	expire := transcriptEvidenceDeadline(t)
 	transcriptEvidenceReadTail = func(*os.File, os.FileInfo, int64) ([]byte, error) {
+		expire()
 		<-release
 		close(exited)
 		return nil, context.DeadlineExceeded
 	}
-	oldTimeout := transcriptEvidenceIOTimeout
-	transcriptEvidenceIOTimeout = 100 * time.Millisecond
 	t.Cleanup(func() {
 		close(release)
 		<-exited
 		transcriptEvidenceReadTail = oldRead
-		transcriptEvidenceIOTimeout = oldTimeout
 	})
 	r := minimalRunner(t)
 	r.rescueDir = t.TempDir()
@@ -1392,7 +1401,7 @@ func TestTranscriptEvidence_StalledReadFailsClosed(t *testing.T) {
 		if len(res.PostSessionWarnings) == 0 {
 			t.Fatal("no warning recorded for stalled read")
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("preserveUnpublishedWork hung on stalled read; want fail-closed timeout")
 	}
 }

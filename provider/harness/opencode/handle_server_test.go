@@ -13,6 +13,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/agent/conformance"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeClient is a programmable serverClient for Lane-B handle tests. Frames
@@ -126,7 +127,7 @@ func TestServerHandle_HappyPath_Conforms(t *testing.T) {
 	t.Parallel()
 	fc := newFakeClient()
 	h := newServerHandle(nil, fc, fc.sessionID, agent.Spec{}, slog.Default())
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := h.start(ctx); err != nil {
 		t.Fatalf("start: %v", err)
@@ -173,13 +174,13 @@ func TestServerHandle_PermissionDecidedBeforeFirstTick(t *testing.T) {
 	}
 	h := newServerHandle(nil, fc, fc.sessionID, agent.Spec{}, slog.Default())
 	h.permInterval = time.Hour // the first pass must not wait for a tick
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := h.start(ctx); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	defer func() { _ = h.Stop(context.Background()) }()
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case ev, ok := <-h.Events():
@@ -214,7 +215,7 @@ func TestServerHandle_PermissionRoundTrip(t *testing.T) {
 	}
 	h := newServerHandle(nil, fc, fc.sessionID, agent.Spec{}, slog.Default())
 	h.permInterval = 15 * time.Millisecond // per-instance; no shared-var race
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := h.start(ctx); err != nil {
 		t.Fatalf("start: %v", err)
@@ -225,7 +226,7 @@ func TestServerHandle_PermissionRoundTrip(t *testing.T) {
 	// drainHandle deliberately stops there, just as a real consumer does.
 	var events []agent.Event
 	observed := make(map[string]bool)
-	permissionCtx, permissionCancel := context.WithTimeout(ctx, 3*time.Second)
+	permissionCtx, permissionCancel := context.WithTimeout(ctx, testlimit.Hang)
 	defer permissionCancel()
 	defer func() { _ = h.Stop(context.Background()) }()
 	for !observed["p-deny"] || !observed["p-allow"] {
@@ -271,7 +272,7 @@ func TestServerHandle_Inject(t *testing.T) {
 	t.Parallel()
 	fc := newFakeClient()
 	h := newServerHandle(nil, fc, fc.sessionID, agent.Spec{}, slog.Default())
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := h.start(ctx); err != nil {
 		t.Fatalf("start: %v", err)
@@ -304,7 +305,7 @@ func TestServerHandle_Inject_AfterOrdinaryTerminal_Lands(t *testing.T) {
 	t.Parallel()
 	fc := newFakeClient()
 	h := newServerHandle(nil, fc, fc.sessionID, agent.Spec{}, slog.Default())
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := h.start(ctx); err != nil {
 		t.Fatalf("start: %v", err)
@@ -355,7 +356,7 @@ func TestServerHandle_Inject_AfterFatalTerminal_FailsClosed(t *testing.T) {
 			t.Parallel()
 			fc := newFakeClient()
 			h := newServerHandle(tc.child, fc, fc.sessionID, agent.Spec{}, slog.Default())
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			if err := h.start(ctx); err != nil {
 				t.Fatalf("start: %v", err)
@@ -388,7 +389,7 @@ func TestServerHandle_StopIdempotentAndAborts(t *testing.T) {
 	t.Parallel()
 	fc := newFakeClient()
 	h := newServerHandle(nil, fc, fc.sessionID, agent.Spec{}, slog.Default())
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := h.start(ctx); err != nil {
 		t.Fatalf("start: %v", err)
@@ -407,7 +408,7 @@ func TestServerHandle_StopIdempotentAndAborts(t *testing.T) {
 		t.Error("Stop did not issue Abort")
 	}
 	// Events channel must be closed after Stop; drain any buffered events.
-	timeout := time.After(2 * time.Second)
+	timeout := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-h.Events():
@@ -439,7 +440,7 @@ func newOwnedConfigServerHandle(t *testing.T, spec agent.Spec) (*Provider, *open
 
 func TestServerHandle_StopAndConcurrentShutdownRemoveOwnedConfig(t *testing.T) {
 	p, boundary, h, _ := newOwnedConfigServerHandle(t, agent.Spec{})
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	if err := h.start(ctx); err != nil {
 		t.Fatalf("start: %v", err)
@@ -501,7 +502,7 @@ func TestProvider_ShutdownRemovesOrphanedOwnedConfig(t *testing.T) {
 // which asserted the opposite — the bug this fixes.)
 func TestServerHandle_OrdinaryTerminalDefersConfigCleanupUntilStop(t *testing.T) {
 	p, boundary, h, fc := newOwnedConfigServerHandle(t, agent.Spec{})
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	if err := h.start(ctx); err != nil {
 		t.Fatalf("start: %v", err)
@@ -528,7 +529,7 @@ func TestServerHandle_OrdinaryTerminalDefersConfigCleanupUntilStop(t *testing.T)
 
 func TestServerHandle_StreamCrashRemovesOwnedConfig(t *testing.T) {
 	_, boundary, h, fc := newOwnedConfigServerHandle(t, agent.Spec{})
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	if err := h.start(ctx); err != nil {
 		t.Fatalf("start: %v", err)
@@ -564,7 +565,7 @@ func TestServerHandle_TerminalCleanupFailureIsObservableAndSecretSafe(t *testing
 		t.Fatalf("stat replacement parent identity: %v", err)
 	}
 	boundary.parentInfo = otherInfo
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	if err := h.start(ctx); err != nil {
 		t.Fatalf("start: %v", err)
@@ -626,7 +627,7 @@ func TestProvider_SpawnServer_AttachWiring(t *testing.T) {
 		Prompt: "do it",
 		Cwd:    cwd,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, spec)
 	if err != nil {

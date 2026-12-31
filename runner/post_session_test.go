@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/result"
 	"github.com/RenseiAI/donmai/runtime/worktree"
@@ -807,7 +808,7 @@ func TestRun_DeferFailureTransitionStallToolCallPreventsDeferral(t *testing.T) {
 	qw.IssueID = "issue-uuid-stall"
 	qw.Repository = makeBareRepo(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := r.Run(ctx, qw)
 	if err != nil && res == nil {

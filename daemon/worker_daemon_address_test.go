@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // lastEnvValue returns the value the exec'd child would see for key.
@@ -402,7 +404,7 @@ func TestNamedInstanceDaemonSpawnsWorkerAtItsOwnAddress(t *testing.T) {
 		t.Fatalf("StartBeforeDaemon: %v", err)
 	}
 	t.Cleanup(func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 		<-errCh
@@ -412,7 +414,7 @@ func TestNamedInstanceDaemonSpawnsWorkerAtItsOwnAddress(t *testing.T) {
 	}
 	srv.DaemonStarted()
 	t.Cleanup(func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		stopCtx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = d.Stop(stopCtx)
 	})

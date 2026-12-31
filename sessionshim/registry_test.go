@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -392,7 +393,7 @@ func TestResumeKeySurvivesEveryRepublishOfALiveShim(t *testing.T) {
 		t.Fatalf("resume key after a second publication = %+v, err=%v", rec.ResumeKey, err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := sh.Terminate(ctx); err != nil {
 		t.Fatalf("Terminate: %v", err)
@@ -892,7 +893,7 @@ func TestTerminalWithdrawalCannotBeUndoneByAnOrphanRepublish(t *testing.T) {
 	sh, err := Start(Options{
 		Identity:     id,
 		Registry:     reg,
-		Spec:         ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 30"}},
+		Spec:         ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 600"}},
 		WorkareaPath: dir,
 		Orphan: OrphanPolicy{
 			Deadline:          time.Hour, // never fires on its own during this test
@@ -910,7 +911,7 @@ func TestTerminalWithdrawalCannotBeUndoneByAnOrphanRepublish(t *testing.T) {
 		t.Fatalf("no record published at start: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := sh.Terminate(ctx); err != nil {
 		t.Fatalf("Terminate: %v", err)

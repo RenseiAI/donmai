@@ -9,9 +9,9 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/mcp"
 )
 
@@ -173,7 +173,7 @@ func TestMCPBridge_RealStdioChildEnvSanitized(t *testing.T) {
 	t.Setenv("ATTACH_URL", "wss://parent.invalid/v1/rooms/room-1")
 
 	report := t.TempDir() + "/env-report.txt"
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	bridge := newMCPBridge(ctx, []agent.MCPServerConfig{{
 		Name:    "real-stdio",

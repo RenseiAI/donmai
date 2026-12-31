@@ -18,6 +18,7 @@ import (
 	"github.com/RenseiAI/donmai/attachclient/attachtest"
 	"github.com/RenseiAI/donmai/attachwire"
 	"github.com/RenseiAI/donmai/internal/interview"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/runtime/activity"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
@@ -93,7 +94,7 @@ func TestRunDispatchTraceHeaders(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 				defer cancel()
 				res, err := h.runner.Run(ctx, qw)
 				if err != nil {
@@ -567,7 +568,7 @@ func TestDispatchTracePropagationDoors(t *testing.T) {
 		}()
 		waitFor := func(cond func() bool, what string) {
 			t.Helper()
-			deadline := time.Now().Add(10 * time.Second)
+			deadline := time.Now().Add(testlimit.Hang)
 			for !cond() && time.Now().Before(deadline) {
 				time.Sleep(5 * time.Millisecond)
 			}
@@ -603,7 +604,7 @@ func TestDispatchTracePropagationDoors(t *testing.T) {
 			if err != context.Canceled {
 				t.Fatalf("RunHost = %v; want context.Canceled", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("RunHost did not return after cancel")
 		}
 	})
@@ -637,7 +638,7 @@ func TestDispatchTracePropagationDoors(t *testing.T) {
 		}()
 		waitFor := func(cond func() bool, what string) {
 			t.Helper()
-			deadline := time.Now().Add(10 * time.Second)
+			deadline := time.Now().Add(testlimit.Hang)
 			for !cond() && time.Now().Before(deadline) {
 				time.Sleep(5 * time.Millisecond)
 			}
@@ -701,7 +702,7 @@ func TestDispatchTracePropagationDoors(t *testing.T) {
 			if err != context.Canceled {
 				t.Fatalf("RunHost = %v; want context.Canceled", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("RunHost did not return after cancel")
 		}
 	})
@@ -766,7 +767,7 @@ func TestDispatchInteractiveTraceCarriesToRelay(t *testing.T) {
 	qw.Traceparent = traceparent
 	qw.Tracestate = traceState
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	type outcome struct {
 		res *Result
@@ -780,7 +781,7 @@ func TestDispatchInteractiveTraceCarriesToRelay(t *testing.T) {
 		resultCh <- outcome{res: out, err: err}
 	}()
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for len(relay.DialHeaders()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -806,7 +807,7 @@ func TestDispatchInteractiveTraceCarriesToRelay(t *testing.T) {
 		if got.res.Status != "completed" {
 			t.Fatalf("status = %q; want completed (%s)", got.res.Status, got.res.Error)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("dispatchInteractive did not return after session exit")
 	}
 }

@@ -21,6 +21,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/executioncell"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/statehome"
 )
 
@@ -389,7 +390,7 @@ func TestRuntimeBindingWorkerOwnerAdmitsCurrentHostedIdentity(t *testing.T) {
 	if strings.Join(gotOrder, ",") != "compile,fsync,register,credential" {
 		t.Fatalf("effect order = %v", gotOrder)
 	}
-	for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(testlimit.Hang); ; time.Sleep(10 * time.Millisecond) {
 		if _, err := os.Stat(marker); err == nil {
 			break
 		} else if time.Now().After(deadline) {
@@ -554,7 +555,7 @@ func TestRuntimeBindingV2MaterializesConfigBeforeSameRegistrationCredentialAndSp
 	if strings.Join(gotOrder, ",") != "compile,requirements,fsync,register,credential" {
 		t.Fatalf("effect order = %v", gotOrder)
 	}
-	for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(testlimit.Hang); ; time.Sleep(10 * time.Millisecond) {
 		raw, readErr := os.ReadFile(marker)
 		if readErr == nil && len(raw) > 0 {
 			if string(raw) != "session-bearer" {
@@ -768,7 +769,7 @@ func TestRuntimeBindingV2RegistersAfterFsyncBeforeCredentialAndSpawn(t *testing.
 	if strings.Join(gotOrder, ",") != "compile,fsync,register,credential" {
 		t.Fatalf("effect order = %v", gotOrder)
 	}
-	for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(testlimit.Hang); ; time.Sleep(10 * time.Millisecond) {
 		if _, err := os.Stat(marker); err == nil {
 			break
 		} else if time.Now().After(deadline) {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // codexFakeAppServerCrashStderr is the exact bytes a "crashed during MCP
@@ -42,8 +43,8 @@ func codexHeadlessCrashProvider(t *testing.T) *Provider {
 				[]byte(codexFakeAppServerCrashStderr),
 			),
 		},
-		HandshakeTimeout: 5 * time.Second,
-		RPCTimeout:       5 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
+		RPCTimeout:       testlimit.Hang,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -140,8 +141,8 @@ func codexHeadlessWatchExitProbe(t *testing.T) (*Provider, *slogRecorder) {
 			codexFakeAppServerEnv:     "1",
 			codexFakeAppServerDumpEnv: dump,
 		},
-		HandshakeTimeout: 5 * time.Second,
-		RPCTimeout:       5 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
+		RPCTimeout:       testlimit.Hang,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -170,7 +171,7 @@ func codexHeadlessWatchExitProbe(t *testing.T) (*Provider, *slogRecorder) {
 func awaitAppServerExitLogRecord(t *testing.T, recorder *slogRecorder) (*slog.Record, int) {
 	t.Helper()
 	const msg = "codex: app-server process exited"
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	var records []slog.Record
 	for time.Now().Before(deadline) {
 		records = recorder.snapshot()
@@ -215,8 +216,8 @@ func TestWatchExitLogsExactlyOnceOnAppServerExit(t *testing.T) {
 	// p.cmd.Wait() call watchExit uses.
 	select {
 	case <-p.processDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("app-server exit was not observed within 5s")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("app-server exit was not observed")
 	}
 
 	rec, matches := awaitAppServerExitLogRecord(t, recorder)

@@ -1,19 +1,24 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -43,7 +48,66 @@ func (h *setupHost) silence(ids ...sessionshim.Identity) (answer func()) {
 		}
 		pids = append(pids, rec.PID)
 	}
+	// Until every thread stands still, a shim can still answer.
+	for _, pid := range pids {
+		waitFor(h.t, readoptionGuard, fmt.Sprintf("process %d to stop", pid), func() bool { return stopped(pid) })
+	}
 	return answer
+}
+
+// stopped reports whether a signal has stopped every thread of a process.
+func stopped(pid int) bool {
+	threads, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/stat", pid))
+	if len(threads) == 0 { // Not Linux.
+		state, err := exec.Command("ps", "-o", "state=", "-p", strconv.Itoa(pid)).Output() //nolint:gosec // G204: a pid of this test.
+		return err == nil && strings.HasPrefix(strings.TrimSpace(string(state)), "T")
+	}
+	return !slices.ContainsFunc(threads, func(path string) bool {
+		stat, err := os.ReadFile(path) //nolint:gosec // G304: a fixed path under /proc.
+		// The state follows the name, which stands in brackets and can hold anything.
+		return err != nil || !strings.HasPrefix(string(stat[bytes.LastIndexByte(stat, ')')+1:]), " T")
+	})
+}
+
+// questions is a clock for the questions a daemon asks its shims. No question ends
+// before its answer, unless expire ends it, so a step that waits for a silent shim
+// never returns.
+type questions struct {
+	mu     sync.Mutex
+	limits []func()
+}
+
+// controlQuestions puts the questions of d under the control of the test. pause
+// stands in for the pause after an answer; nil is the real one.
+func controlQuestions(d *Daemon, pause func() <-chan time.Time) *questions {
+	var q questions
+	d.shims.askClock.Store(&sessionShimAskClock{
+		pause: func(wait time.Duration) <-chan time.Time {
+			if pause == nil {
+				return time.After(wait)
+			}
+			return pause()
+		},
+		limit: func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			ctx, pass := testlimit.Deadline(ctx)
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			q.limits = append(q.limits, pass)
+			return ctx, cancel
+		},
+	})
+	return &q
+}
+
+// expire ends the questions asked so far, as the limit of an exchange does.
+func (q *questions) expire() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, pass := range q.limits {
+		pass()
+	}
+	q.limits = nil
 }
 
 // hide makes one shim unreachable until the returned func is called. No connection
@@ -167,10 +231,6 @@ func (s *setupDaemon) awaitQueue(n int) {
 	})
 }
 
-// silentStart is more than a start over a silent shim costs the other sessions, and
-// less than a daemon used to wait for one.
-const silentStart = 25 * time.Second
-
 // TestHealthySessionsDoNotWaitForASilentShim: the daemon starts while shims do not
 // answer. The other sessions are served meanwhile, and each silent one as soon as
 // its shim answers.
@@ -197,22 +257,27 @@ func TestHealthySessionsDoNotWaitForASilentShim(t *testing.T) {
 			if test.early {
 				answer = h.silence(silent...)
 			}
-			began := time.Now()
 			s.run()
 			if !test.early {
 				answer = h.silence(silent...)
+				// An answer from before the silence may still be on its way.
+				waitFor(t, readoptionGuard, "the questions in flight to end", func() bool {
+					return s.daemon.shims.holdExchanges.Load() == 0
+				})
 			}
 			var log batchLog
 			s.install(s.setup(log.watch(nil)))
-			if took := time.Since(began); took >= silentStart {
-				t.Errorf("the start took %v with a silent shim", took)
-			}
 			s.requireServing(h.ids[test.silent:]...)
 			first := log.all()[0]
 			for _, id := range silent {
 				q, ok := quarantinedIn(first, id)
 				if !ok || q.Reason != sessionshim.QuarantineSocketUnreachable || q.ControllerGeneration != 0 || q.AgeSeconds != 0 || !q.ConsumesCapacity {
 					t.Errorf("the first batch has %s as %+v, want it unreachable since now, with an unknown generation", id, q)
+				}
+				// The dials of a silent shim are what the others would wait for. Only a
+				// shim that was left out has this detail.
+				if want := "the shim does not answer"; q.Detail != want {
+					t.Errorf("the pass has dialed %s: %q, want %q", id, q.Detail, want)
 				}
 				if !s.quarantined(id) {
 					t.Errorf("%s is not quarantined while its shim is silent", id)
@@ -254,18 +319,25 @@ func TestNoQuestionWaitsForASilentShim(t *testing.T) {
 	answer := h.silence(silent)
 	within := func(what string, step func()) {
 		t.Helper()
-		began := time.Now()
-		step()
-		if took := time.Since(began); took >= sessionshim.DefaultKeepAliveTimeout {
-			t.Errorf("%s waited for the silent shim (%v)", what, took)
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			step()
+		}()
+		select {
+		case <-returned:
+		case <-time.After(readoptionGuard):
+			t.Fatalf("%s waits for the silent shim", what)
 		}
 	}
 	d := s.daemon
+	asked := controlQuestions(d, nil)
 	var hold *sessionShimSuccessorHold
 	within("the first hold", func() {
 		hold = d.placeSessionShimHold(resolveSessionShimConfig(s.setup()), registry, nil, nil, false)
 	})
 	t.Cleanup(hold.release)
+	asked.expire()
 	waitFor(t, readoptionGuard, "the first question to end", func() bool {
 		d.shims.mu.RLock()
 		defer d.shims.mu.RUnlock()
@@ -301,6 +373,7 @@ func TestTheFirstQuestionIsNotWaitedForTwice(t *testing.T) {
 	silent, healthy := h.ids[0], h.ids[1]
 	h.silence(silent)
 	d := s.daemon
+	controlQuestions(d, nil)
 	hold := d.placeSessionShimHold(resolveSessionShimConfig(s.setup()), registry, nil, nil, false)
 	t.Cleanup(hold.release)
 	hold.recheckBeforeAdoption()
@@ -344,6 +417,7 @@ func TestARetriedSetupLeavesASilentShimOut(t *testing.T) {
 				placeHold(t, rec, sessionshim.HoldOptions{HolderID: "controller-newer"})
 			}
 			answer := h.silence(silent)
+			controlQuestions(d, nil)
 			next := d.placeSessionShimHold(cfg, registry, first, nil, true)
 			t.Cleanup(next.release)
 			next.recheckBeforeAdoption()
@@ -378,8 +452,25 @@ func TestSlowShimsAreNotSilent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.AfterFunc(2*sessionShimSilentPause, h.silence(h.ids...))
-	hold := s.daemon.placeSessionShimHold(resolveSessionShimConfig(s.setup()), registry, nil, nil, false)
+	answer := h.silence(h.ids...)
+	shims := s.daemon.shims
+	controlQuestions(s.daemon, func() <-chan time.Time {
+		shims.mu.RLock()
+		defer shims.mu.RUnlock()
+		if len(shims.pendingHolds) > 0 {
+			return nil // The other answer comes before the pause ends.
+		}
+		over := make(chan time.Time)
+		close(over)
+		return over // Nobody has answered yet, so this pause must not have begun.
+	})
+	placed := make(chan *sessionShimSuccessorHold, 1)
+	go func() {
+		placed <- s.daemon.placeSessionShimHold(resolveSessionShimConfig(s.setup()), registry, nil, nil, false)
+	}()
+	waitFor(t, readoptionGuard, "both shims to be asked", func() bool { return shims.holdExchanges.Load() == 2 })
+	answer()
+	hold := testlimit.Receive(t, "the hold", placed)
 	t.Cleanup(hold.release)
 	for _, id := range h.ids {
 		if hold.silent(id) {
@@ -952,13 +1043,15 @@ func TestASecondRestartKeepsALateSession(t *testing.T) {
 // TestALateSessionCanEnd covers what ends the wait for a shim that stays silent.
 func TestALateSessionCanEnd(t *testing.T) {
 	t.Parallel()
+	// The deadline of the shims is so long that no session ends by it before its
+	// case does, or before a wait for the case gives up.
+	const deadline = 2 * readoptionGuard
 	for _, test := range []struct {
-		name     string
-		deadline time.Duration
-		end      func(h *setupHost, s *setupDaemon, late sessionshim.Identity)
+		name string
+		end  func(h *setupHost, s *setupDaemon, late sessionshim.Identity)
 	}{
-		{name: "the daemon stops", deadline: readoptionGuard, end: func(_ *setupHost, s *setupDaemon, _ sessionshim.Identity) { s.stop() }},
-		{name: "its shim is gone", deadline: readoptionGuard, end: func(h *setupHost, s *setupDaemon, late sessionshim.Identity) {
+		{name: "the daemon stops", end: func(_ *setupHost, s *setupDaemon, _ sessionshim.Identity) { s.stop() }},
+		{name: "its shim is gone", end: func(h *setupHost, s *setupDaemon, late sessionshim.Identity) {
 			registry, rec := h.record(late)
 			// The shim still runs, and may write its record once more after a hold.
 			waitFor(h.t, readoptionGuard, "the daemon to see that the record is gone", func() bool {
@@ -968,17 +1061,21 @@ func TestALateSessionCanEnd(t *testing.T) {
 				return s.daemon.currentSessionShimHold() == nil
 			})
 		}},
-		{name: "its deadline passes", deadline: setupDeadline, end: func(*setupHost, *setupDaemon, sessionshim.Identity) {}},
+		{name: "its deadline passes", end: func(_ *setupHost, s *setupDaemon, _ sessionshim.Identity) { s.ahead.Store(int64(deadline)) }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			h := newSetupHost(t, 2, test.deadline)
+			h := newSetupHost(t, 2, deadline)
 			s := h.successor("successor")
+			s.daemon.shims.setSessionShimClock(s.now, time.After)
 			h.release()
 			s.run()
 			h.hide(h.ids[0])
 			s.install(s.setup())
 			s.requireServing(h.ids[1])
+			if s.daemon.currentSessionShimHold() == nil {
+				t.Fatal("the hold has ended before its session")
+			}
 			done := make(chan struct{})
 			go func() {
 				defer close(done)

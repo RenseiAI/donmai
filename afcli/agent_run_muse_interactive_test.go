@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestAgentRunRegistry_MuseInteractivePTY_StartInputResizeTeardown proves
@@ -78,7 +79,7 @@ func TestAgentRunRegistry_MuseInteractivePTY_StartInputResizeTeardown(t *testing
 	}
 
 	// Start: the InitEvent arrives once the PTY child is up.
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	select {
 	case event, ok := <-handle.Events():
 		if !ok {
@@ -121,7 +122,7 @@ func TestAgentRunRegistry_MuseInteractivePTY_StartInputResizeTeardown(t *testing
 	// Teardown: the terminal ResultEvent arrives and the stream closes.
 	// The child exits on its own after QUIT; Stop is idempotent cover.
 	gotResult := false
-	limit := time.After(20 * time.Second)
+	limit := time.After(testlimit.Hang)
 loop:
 	for !gotResult {
 		select {
@@ -152,7 +153,7 @@ loop:
 			if !ok {
 				drained = true
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("events channel never closed after teardown")
 		}
 	}
@@ -203,7 +204,7 @@ func writeMuseAuthFixture(t *testing.T) string {
 // the written token.
 func waitForChildBytes(t *testing.T, workdir, want string) {
 	t.Helper()
-	limit := time.Now().Add(15 * time.Second)
+	limit := time.Now().Add(testlimit.Hang)
 	for {
 		body, err := os.ReadFile(filepath.Join(workdir, "input.txt"))
 		if err == nil && strings.Contains(string(body), want) {

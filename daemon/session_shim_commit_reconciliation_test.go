@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -68,6 +69,17 @@ func confirmedReceipt(_ SessionShimAdoptionBatch, revision string) SessionShimAd
 	}
 }
 
+// pauseReconciliationBriefly keeps the reconciliation loop test-sized. Its bounds
+// are DERIVED from the callback bound (backoff = callbackTimeout, budget =
+// adoptionPublicationTimeout = stages × it), and a callback must have all the
+// time a busy machine needs. So only the pause between two attempts is short.
+func pauseReconciliationBriefly(d *Daemon, cfg *SessionShimConfig) {
+	cfg.CallbackTimeout = testlimit.Hang
+	d.shims.reconcileAfter = func(time.Duration) <-chan time.Time { return time.After(reconciliationPause) }
+}
+
+const reconciliationPause = 10 * time.Millisecond
+
 // newReconciliationFixture installs a composition over the fake control plane
 // and leaves the daemon serving at retained revision "revision-1".
 func newReconciliationFixture(ctx context.Context, t *testing.T) (*compositionHarness, *reconciliationFixture) {
@@ -85,11 +97,7 @@ func newReconciliationFixture(ctx context.Context, t *testing.T) (*compositionHa
 		f.mu.Unlock()
 		return commit(batch)
 	})
-	// The reconciliation bounds are DERIVED from the callback bound (backoff =
-	// callbackTimeout, budget = adoptionPublicationTimeout = stages × it), so
-	// shrinking the one unit keeps the whole loop test-sized without inventing
-	// a second number.
-	cfg.CallbackTimeout = 200 * time.Millisecond
+	pauseReconciliationBriefly(h.daemon, &cfg)
 	if err := h.daemon.InstallSessionShimComposition(ctx, cfg); err != nil {
 		t.Fatalf("composition install: %v", err)
 	}
@@ -227,7 +235,7 @@ func TestAmbiguousArmCommitReconcilesToTheCommittedRevision(t *testing.T) {
 	// The strand, undone: the daemon learns the committed revision through the
 	// refresher and republishes; presenting revision-1 forever is the pre-fix
 	// failure this wait times out on.
-	waitForCondition(t, 5*time.Second, "the retained authority to reach the reconciled revision", func() bool {
+	waitForCondition(t, testlimit.Hang, "the retained authority to reach the reconciled revision", func() bool {
 		receipt, ok := d.SessionShimScopeAuthority(h.orgID)
 		return ok && receipt.AdoptionRevision == "revision-3"
 	})
@@ -400,7 +408,7 @@ func TestBeatRevisionStaleTriggersReconciliation(t *testing.T) {
 		t.Fatal("a beat presenting a superseded revision was acknowledged — the fixture proves nothing")
 	}
 
-	waitForCondition(t, 5*time.Second, "the heartbeat refusal to drive reconciliation", func() bool {
+	waitForCondition(t, testlimit.Hang, "the heartbeat refusal to drive reconciliation", func() bool {
 		receipt, ok := d.SessionShimScopeAuthority(h.orgID)
 		return ok && receipt.AdoptionRevision == "revision-6"
 	})
@@ -442,10 +450,8 @@ func TestRefusedBatchCommitKeepsTodaysBehavior(t *testing.T) {
 		t.Fatalf("a decoded refusal armed %d reconciliation passes, want none", got)
 	}
 
-	// A negative that has to outlast the loop it forbids: the reconciliation
-	// backoff unit is callbackTimeout, so three of them is longer than any
-	// immediately-armed pass would stay silent.
-	time.Sleep(3 * d.sessionShimConfig().callbackTimeout())
+	// A negative that has to outlast the loop it forbids.
+	time.Sleep(20 * reconciliationPause)
 	if got := len(h.refreshes()); got != refreshesBefore {
 		t.Fatalf("a decoded refusal drove %d credential refreshes, want none", got-refreshesBefore)
 	}
@@ -490,11 +496,11 @@ func TestReconciliationExhaustsItsDerivedBoundAndKeepsServing(t *testing.T) {
 	}
 
 	wantCommits := commitsBefore + 1 + sessionShimAdoptionPublicationStages
-	waitForCondition(t, 10*time.Second, "the reconciliation loop to spend its derived attempt bound", func() bool {
+	waitForCondition(t, testlimit.Hang, "the reconciliation loop to spend its derived attempt bound", func() bool {
 		return len(f.committedBatches()) >= wantCommits && d.reconcilingScopes() == 0
 	})
 	// Outlast one more would-be backoff+attempt: the bound must hold, not lag.
-	time.Sleep(3 * d.sessionShimConfig().callbackTimeout())
+	time.Sleep(20 * reconciliationPause)
 	if got := len(f.committedBatches()); got != wantCommits {
 		t.Fatalf("republish commits = %d, want exactly %d — the initial ambiguous trigger plus the "+
 			"derived attempt bound (sessionShimAdoptionPublicationStages)", got-commitsBefore, wantCommits-commitsBefore)
@@ -567,11 +573,11 @@ func TestScheduleSessionShimReconciliationArmsOnePassPerScope(t *testing.T) {
 	}
 	close(release)
 
-	waitForCondition(t, 5*time.Second, "the armed pass to republish at the committed revision", func() bool {
+	waitForCondition(t, testlimit.Hang, "the armed pass to republish at the committed revision", func() bool {
 		receipt, ok := d.SessionShimScopeAuthority(h.orgID)
 		return ok && receipt.AdoptionRevision == "revision-2"
 	})
-	waitForCondition(t, 5*time.Second, "the pass to disarm once it converged", func() bool {
+	waitForCondition(t, testlimit.Hang, "the pass to disarm once it converged", func() bool {
 		return d.reconcilingScopes() == 0
 	})
 	f.mu.Lock()

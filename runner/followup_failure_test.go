@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 )
 
@@ -127,7 +128,7 @@ func TestRun_FollowupFailureControlsTerminalEnvelope(t *testing.T) {
 			h.runner.hbInterval = 5 * time.Millisecond
 			qw := h.queuedWork("followup-terminal")
 			qw.WorkType = "research"
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			res, err := h.runner.Run(ctx, qw)
 			if err != nil {

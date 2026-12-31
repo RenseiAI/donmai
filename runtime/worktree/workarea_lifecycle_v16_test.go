@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
 )
@@ -184,7 +185,7 @@ func TestCacheSeedMaterializesDistinctSessionGenerations(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := first.ReapExpiredTerminalLeases(context.Background(), 1, time.Second); err != nil {
+	if _, err := first.ReapExpiredTerminalLeases(context.Background(), 1, testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(firstLayout.Root.String()); !os.IsNotExist(err) {
@@ -297,7 +298,7 @@ func TestNestedTerminalArchiveCapturesRootBeforeAuthorizedDisposal(t *testing.T)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, time.Second); err != nil {
+	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	if !archived {

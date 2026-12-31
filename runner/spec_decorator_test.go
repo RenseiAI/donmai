@@ -6,9 +6,9 @@ import (
 	"encoding/hex"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 )
 
@@ -103,7 +103,7 @@ func TestSpecDecorator_ReachesRealSpawnConstructionPath(t *testing.T) {
 
 	qw := h.queuedWork("SPEC-DECORATOR-SPAWN")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -160,7 +160,7 @@ func TestSpecDecorator_ReachesRealResumeConstructionPath(t *testing.T) {
 		t.Fatalf("Resolve: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	handle, err := resolved.Resume(ctx, "prior-session-id", agent.Spec{Prompt: "continue"})
 	if err != nil {
@@ -196,7 +196,7 @@ func TestSpecDecorator_NoDecoratorRegisteredIsExactPassthrough(t *testing.T) {
 	h := newRunnerHarness(t)
 	qw := h.queuedWork("SPEC-DECORATOR-PASSTHROUGH")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/conversation"
 )
 
@@ -241,7 +242,7 @@ func TestConversationEndLockWaiter(t *testing.T) {
 	lock := d.conversationLocks["pred"]
 	acquired := make(chan func(), 1)
 	go func() { acquired <- d.lockPredecessor("pred") }()
-	waitForCondition(t, time.Second, "queued predecessor waiter", func() bool {
+	waitForCondition(t, testlimit.Hang, "queued predecessor waiter", func() bool {
 		d.conversationLocksMu.Lock()
 		defer d.conversationLocksMu.Unlock()
 		return lock.users == 2

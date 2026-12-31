@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestWithProviderHTTPHeaders(t *testing.T) {
@@ -69,7 +70,7 @@ func TestProvider_SpawnAndResume_CustomHeadersReachSubprocess(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 		var text string
-		deadline := time.After(30 * time.Second)
+		deadline := time.After(testlimit.Hang)
 		for text == "" {
 			select {
 			case ev, open := <-h.Events():

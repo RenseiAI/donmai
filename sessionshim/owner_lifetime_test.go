@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 )
 
@@ -72,7 +73,7 @@ func TestOwnerLifetimeJoinsReservedStartupAndSealsNewStarts(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-			case <-time.After(10 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("owner drain did not finish")
 			}
 			if err := <-startupErr; err != nil {

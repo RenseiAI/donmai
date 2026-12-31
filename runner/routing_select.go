@@ -54,8 +54,9 @@ func routingSelectorEnabled() bool {
 
 // routingSelectTimeout caps the session-start provider-selection round-trip.
 // Kept tight (3s) because it blocks step 1 of runLoop; on any slowness we fall
-// back to the statically-resolved provider rather than stall the spawn.
-const routingSelectTimeout = 3 * time.Second
+// back to the statically-resolved provider rather than stall the spawn. A
+// variable so tests do not depend on it.
+var routingSelectTimeout = 3 * time.Second
 
 // routingSelectRequest mirrors the request body of the session's
 // routing-select endpoint.

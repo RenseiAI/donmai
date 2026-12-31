@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 )
 
@@ -85,7 +86,7 @@ func TestLaunchers_StripInheritedEngineControls(t *testing.T) {
 	// PTY lane: the same recorder under the interactive launcher.
 	ptyFile := filepath.Join(t.TempDir(), "pty-env")
 	ptyArgv := []string{"sh", "-c", "env > " + ptyFile + "; exit 0"}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if code, err := InteractiveLauncher()(ctx, ptyArgv, trusted, t.TempDir()); err != nil || code != 0 {
 		t.Fatalf("interactive launch = %d, %v", code, err)
@@ -139,7 +140,7 @@ func TestLaunchers_TrustedPlanBindingsSurviveFiltering(t *testing.T) {
 
 	ptyFile := filepath.Join(t.TempDir(), "pty-env")
 	ptyArgv := []string{"sh", "-c", "env > " + ptyFile + "; exit 0"}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if code, err := InteractiveLauncher()(ctx, ptyArgv, callerEnv, t.TempDir()); err != nil || code != 0 {
 		t.Fatalf("interactive launch = %d, %v", code, err)
@@ -184,7 +185,7 @@ func TestLaunchers_InheritedProbeDoesNotTriggerProbeMode(t *testing.T) {
 	}
 	_ = os.Remove(handshake)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	ptyCode, err := InteractiveLauncher()(ctx, argv, nil, dir)
 	if err != nil {

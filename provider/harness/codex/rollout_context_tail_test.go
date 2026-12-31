@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/executionevent"
 )
 
@@ -53,7 +54,7 @@ func TestHandle_StartLaunchesContextTail(t *testing.T) {
 	home := p.config.home
 	completeTurn := fs.holdTurnCompletion(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "x", Cwd: t.TempDir()})
 	if err != nil {
@@ -76,7 +77,7 @@ func TestHandle_StartLaunchesContextTail(t *testing.T) {
 	})
 	completeTurn()
 
-	timeout := time.NewTimer(10 * time.Second)
+	timeout := time.NewTimer(testlimit.Hang)
 	defer timeout.Stop()
 	var delivered bool
 	for {
@@ -266,7 +267,7 @@ func TestRolloutContextTail_RunStopsOnCancel(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("run did not return after cancel")
 	}
 }
@@ -285,7 +286,7 @@ func TestRolloutContextTail_RunStopsWithHandle(t *testing.T) {
 	close(closed)
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("run did not return after the handle closed")
 	}
 }

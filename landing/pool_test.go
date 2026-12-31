@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeWorktrees is a worktreeManager that records add/remove calls and the
@@ -362,7 +364,7 @@ func TestPoolStartLoopStops(t *testing.T) {
 	// Stop on the first empty poll (after the queue drains).
 	p.sleep = func(context.Context, time.Duration) { p.Stop() }
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := p.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)

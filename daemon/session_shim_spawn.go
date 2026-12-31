@@ -2712,7 +2712,7 @@ func (d *Daemon) consumeShimEventsGated(ctrl *sessionshim.Controller, gate *shim
 			}
 			if cfg.OnSessionEventDurableBatch != nil && durable != nil && fullHostFrames &&
 				isShimBatchOutput(ev) && len(ev.FrameBytes) <= attachclient.DurableOutputBatchMaxBytes {
-				batch, next := collectShimOutputBatch(ctrl.Events(), ev)
+				batch, next := collectShimOutputBatch(ctrl.Events(), ev, d.shims.newBatchTimer())
 				pending = next
 				valid := ev.Seq > lastSeq
 				for i, event := range batch {
@@ -3031,14 +3031,19 @@ func isShimBatchOutput(ev sessionshim.ControllerEvent) bool {
 	return ev.Kind == sessionshim.EventHostFrame && ev.FrameType == attachwire.TypeOutput
 }
 
-func collectShimOutputBatch(events <-chan sessionshim.ControllerEvent, first sessionshim.ControllerEvent) ([]sessionshim.ControllerEvent, *sessionshim.ControllerEvent) {
-	return collectShimOutputBatchWithTimer(events, first, &realOutputBatchTimer{timer: time.NewTimer(shimOutputBatchFlushDelay)})
+// newBatchTimer starts the flush deadline of one output window: the real one,
+// unless a test has set another.
+func (s *sessionShimState) newBatchTimer() outputBatchTimer {
+	if s.batchTimer != nil {
+		return s.batchTimer()
+	}
+	return &realOutputBatchTimer{timer: time.NewTimer(shimOutputBatchFlushDelay)}
 }
 
-// collectShimOutputBatchWithTimer gathers one output window the same way the
-// production pump does, except the flush deadline is injected. A test advances
-// the deadline deterministically; production always passes the real timer.
-func collectShimOutputBatchWithTimer(events <-chan sessionshim.ControllerEvent, first sessionshim.ControllerEvent, timer outputBatchTimer) ([]sessionshim.ControllerEvent, *sessionshim.ControllerEvent) {
+// collectShimOutputBatch gathers one output window until the flush deadline of
+// timer. A test advances the deadline deterministically; production always
+// passes the real timer.
+func collectShimOutputBatch(events <-chan sessionshim.ControllerEvent, first sessionshim.ControllerEvent, timer outputBatchTimer) ([]sessionshim.ControllerEvent, *sessionshim.ControllerEvent) {
 	batch := []sessionshim.ControllerEvent{first}
 	size := len(first.FrameBytes)
 	defer timer.Stop()

@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestCallMCPTool_ChildEnvSanitized(t *testing.T) {
@@ -32,7 +32,7 @@ func TestCallMCPTool_ChildEnvSanitized(t *testing.T) {
 		t.Fatalf("chmod fake MCP server: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	result, err := callMCPTool(ctx, agent.MCPServerConfig{
 		Name:    "fake",

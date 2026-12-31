@@ -62,6 +62,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 const (
@@ -183,7 +184,7 @@ func runOneLoadSession(binPath, cwd string, i int) sessionLatency {
 	}
 	defer func() { _ = h.Stop(context.Background()) }()
 
-	if _, err := waitForTerminal(h, 15*time.Second); err != nil {
+	if _, err := waitForTerminal(h, testlimit.Hang); err != nil {
 		return sessionLatency{idx: i, spawn: spawnLatency, err: fmt.Errorf("initial turn: %w", err)}
 	}
 
@@ -191,7 +192,7 @@ func runOneLoadSession(binPath, cwd string, i int) sessionLatency {
 	if err := h.Inject(context.Background(), "steer nonce "+strconv.Itoa(i)); err != nil {
 		return sessionLatency{idx: i, spawn: spawnLatency, err: fmt.Errorf("Inject: %w", err)}
 	}
-	if _, err := waitForTerminal(h, 15*time.Second); err != nil {
+	if _, err := waitForTerminal(h, testlimit.Hang); err != nil {
 		return sessionLatency{idx: i, spawn: spawnLatency, err: fmt.Errorf("inject turn: %w", err)}
 	}
 	injectLatency := time.Since(injectStart)
@@ -298,7 +299,7 @@ func TestScaleLoad_RealBinary_OptionalSample(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sample %d: Spawn against the real pi binary: %v", i, err)
 		}
-		if _, err := waitForTerminal(h, 20*time.Second); err != nil {
+		if _, err := waitForTerminal(h, testlimit.Hang); err != nil {
 			t.Fatalf("sample %d: initial turn: %v", i, err)
 		}
 		_ = h.Stop(context.Background())

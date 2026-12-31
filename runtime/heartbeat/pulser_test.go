@@ -17,6 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 )
 
@@ -125,7 +126,7 @@ func TestThreeStrikeTrips(t *testing.T) {
 	select {
 	case <-p.LostOwnership():
 		// good
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("LostOwnership did not fire after 3 failures (strikes=%d, hits=%d)",
 			p.Strikes(), hits.Load())
 	}
@@ -167,7 +168,7 @@ func TestStrikeResetsOnSuccess(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = p.Stop() })
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if p.LastTick() != 0 && p.Strikes() == 0 {
 			break
@@ -211,7 +212,7 @@ func TestRefreshedFalseCountsAsFailure(t *testing.T) {
 
 	select {
 	case <-p.LostOwnership():
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("LostOwnership did not fire on refreshed=false")
 	}
 }
@@ -256,7 +257,7 @@ func TestStopSignalClosesLostOwnershipImmediately(t *testing.T) {
 	select {
 	case <-p.LostOwnership():
 		// good — fired immediately
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("LostOwnership did not fire on stop=true (hits=%d, strikes=%d)",
 			hits.Load(), p.Strikes())
 	}
@@ -307,7 +308,7 @@ func TestRefreshedFalseDoesNotSetStopRequested(t *testing.T) {
 
 	select {
 	case <-p.LostOwnership():
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("LostOwnership did not fire on refreshed=false")
 	}
 	if p.StopRequested() {
@@ -372,7 +373,7 @@ func TestContextCancelStops(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Stop after ctx-cancel did not return")
 	}
 }
@@ -568,7 +569,7 @@ func TestInjectPayloadFiresOnInjectAndAcks(t *testing.T) {
 	t.Cleanup(func() { _ = p.Stop() })
 
 	// (a) OnInject fired with the decoded payload.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		got := len(received)
@@ -593,7 +594,7 @@ func TestInjectPayloadFiresOnInjectAndAcks(t *testing.T) {
 	}
 
 	// (b) the NEXT request carries ackedInject == the prior DeliveryID.
-	deadline = time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if got := capturedAcked.Load(); got != nil && *got != "" {
 			break
@@ -662,7 +663,7 @@ func TestInjectNotAppliedOnRefreshedFalse(t *testing.T) {
 	// for a buggy implementation to have fired OnInject.
 	select {
 	case <-p.LostOwnership():
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("LostOwnership did not fire on refreshed=false")
 	}
 	if injectFired.Load() {
@@ -724,7 +725,7 @@ func TestInjectRejectedByConsumerStaysUnacked(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = p.Stop() })
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) && !sawAck.Load() {
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -786,7 +787,7 @@ func TestInjectWithNoConsumerIsNeverAcked(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) && offers.Load() < 3 {
 		time.Sleep(2 * time.Millisecond)
 	}
@@ -1048,7 +1049,7 @@ func TestHeartbeatLossFatalityBySessionClass(t *testing.T) {
 				select {
 				case <-p.LostOwnership():
 					// fail-fast preserved
-				case <-time.After(2 * time.Second):
+				case <-time.After(testlimit.Hang):
 					t.Fatalf("LostOwnership did not fire (strikes=%d)", p.Strikes())
 				}
 				return
@@ -1057,7 +1058,7 @@ func TestHeartbeatLossFatalityBySessionClass(t *testing.T) {
 			// Drive the failure well past the fuse threshold — the
 			// compressed-time equivalent of a >65s partition (>= 2x the
 			// 3-strike fuse) — and require ownership intact throughout.
-			if !waitFor(t, 2*time.Second, func() bool { return p.Strikes() >= 6 }) {
+			if !waitFor(t, testlimit.Hang, func() bool { return p.Strikes() >= 6 }) {
 				t.Fatalf("strikes did not accumulate past the fuse, got %d", p.Strikes())
 			}
 			select {
@@ -1083,57 +1084,58 @@ func TestHeartbeatLossFatalityBySessionClass(t *testing.T) {
 // clears, LastTick advances).
 func TestInteractivePartitionRecovery(t *testing.T) {
 	t.Parallel()
-
-	const failedTicks = 5
-	var hits atomic.Int64
-	srv := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
-		if hits.Add(1) <= failedTicks {
-			http.Error(w, "partition", http.StatusServiceUnavailable)
-			return
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			failedTicks = 5
+			interval    = 30 * time.Second
+		)
+		var hits atomic.Int64
+		p, err := heartbeat.New(heartbeat.Config{
+			SessionID: "s1",
+			BaseURL:   "https://example.org",
+			HTTPClient: &http.Client{Transport: pulseTransport(func(*http.Request) (*http.Response, error) {
+				status := http.StatusOK
+				if hits.Add(1) <= failedTicks {
+					status = http.StatusServiceUnavailable
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"refreshed":true}`))}, nil
+			})},
+			Interval:           interval,
+			MaxAttemptsPerTick: 1,
+			StrikesUntilLost:   3,
+			SessionClass:       heartbeat.SessionClassInteractive,
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"refreshed": true})
+		if err := p.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		// after lets that many further ticks end and requires what they leave behind.
+		after := func(ticks, wantHits, wantStrikes int, wantDegraded bool) {
+			t.Helper()
+			time.Sleep(time.Duration(ticks) * interval)
+			synctest.Wait()
+			if hits.Load() != int64(wantHits) || p.Strikes() != wantStrikes || p.Degraded() != wantDegraded || (p.LastTick() != 0) != (wantStrikes == 0) {
+				t.Errorf("hits = %d, strikes = %d, degraded = %t, last tick = %d; want %d, %d, %t",
+					hits.Load(), p.Strikes(), p.Degraded(), p.LastTick(), wantHits, wantStrikes, wantDegraded)
+			}
+			select {
+			case <-p.LostOwnership():
+				t.Fatal("LostOwnership fired across a recoverable partition")
+			default:
+			}
+		}
+		// Start makes the first tick. The partition heals only after the fuse would
+		// have tripped.
+		after(failedTicks-1, failedTicks, failedTicks, true)
+		// The first successful tick clears everything, and the loop goes on.
+		after(1, failedTicks+1, 0, false)
+		after(1, failedTicks+2, 0, false)
+		if err := p.Stop(); err != nil {
+			t.Error(err)
+		}
 	})
-
-	p, err := heartbeat.New(heartbeat.Config{
-		SessionID:          "s1",
-		BaseURL:            srv.URL,
-		HTTPClient:         srv.Client(),
-		Interval:           5 * time.Millisecond,
-		MaxAttemptsPerTick: 1,
-		StrikesUntilLost:   3,
-		Sleep:              func(time.Duration) {},
-		SessionClass:       heartbeat.SessionClassInteractive,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := p.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = p.Stop() })
-
-	// The partition heals only after the fuse would have tripped; the
-	// pulser must still get there and recover.
-	if !waitFor(t, 2*time.Second, func() bool { return p.LastTick() != 0 && p.Strikes() == 0 }) {
-		t.Fatalf("heartbeat did not resume after the partition healed (hits=%d strikes=%d lastTick=%d)",
-			hits.Load(), p.Strikes(), p.LastTick())
-	}
-	if p.Degraded() {
-		t.Error("Degraded() = true after recovery; must clear on the first successful tick")
-	}
-	select {
-	case <-p.LostOwnership():
-		t.Fatal("LostOwnership fired across a recoverable partition")
-	default:
-	}
-
-	// Beating continues at cadence after recovery — the loop did not exit.
-	after := hits.Load()
-	if !waitFor(t, 2*time.Second, func() bool { return hits.Load() > after }) {
-		t.Fatalf("heartbeat loop stopped ticking after recovery (hits stuck at %d)", after)
-	}
 }
 
 // TestInteractiveRefusedRefreshFirstTickRecovery pins the post-wake shape:
@@ -1182,7 +1184,7 @@ func TestInteractiveRefusedRefreshFirstTickRecovery(t *testing.T) {
 		t.Error("StopRequested = true on refreshed=false; only stop:true may set it")
 	}
 
-	if !waitFor(t, 2*time.Second, func() bool { return p.LastTick() != 0 && p.Strikes() == 0 }) {
+	if !waitFor(t, testlimit.Hang, func() bool { return p.LastTick() != 0 && p.Strikes() == 0 }) {
 		t.Fatalf("heartbeat did not resume after refresh was accepted again (hits=%d strikes=%d)",
 			hits.Load(), p.Strikes())
 	}
@@ -1226,7 +1228,7 @@ func TestInteractiveStopTrueStillFatal(t *testing.T) {
 	select {
 	case <-p.LostOwnership():
 		// good — explicit stop remains fatal for interactive
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("LostOwnership did not fire on stop=true for interactive class")
 	}
 	if !p.StopRequested() {
@@ -1299,7 +1301,7 @@ func TestDeadLetterInjectReachesTheProducerAndNeverAcks(t *testing.T) {
 
 	p.DeadLetterInject("dlv-undeliverable", "channel-not-driven")
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		got := len(reported)
@@ -1445,7 +1447,7 @@ func TestCredentialProviderReflectsRotationAcrossTicks(t *testing.T) {
 	// Simulate the daemon-side rotation landing mid-session.
 	rotated.Store(true)
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		latest := auths[len(auths)-1]
@@ -1585,7 +1587,7 @@ func TestPulser_SetAckObserverRebinds(t *testing.T) {
 	defer func() { _ = p.Stop() }()
 
 	// Phase 1: ticks fire with no observer — posts accumulate, nothing observed.
-	if !waitFor(t, 5*time.Second, func() bool { return posts.Load() >= 2 }) {
+	if !waitFor(t, testlimit.Hang, func() bool { return posts.Load() >= 2 }) {
 		t.Fatal("no lock-refresh posts with nil observer")
 	}
 
@@ -1600,7 +1602,7 @@ func TestPulser_SetAckObserverRebinds(t *testing.T) {
 		if tick <= 0 {
 			t.Fatalf("rebound observer got non-positive tick %d", tick)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("rebound observer never fired")
 	}
 	select {
@@ -1613,7 +1615,7 @@ func TestPulser_SetAckObserverRebinds(t *testing.T) {
 	// but no further observation fires.
 	before := posts.Load()
 	p.SetAckObserver(nil)
-	if !waitFor(t, 5*time.Second, func() bool { return posts.Load() > before }) {
+	if !waitFor(t, testlimit.Hang, func() bool { return posts.Load() > before }) {
 		t.Fatal("no lock-refresh posts after clearing observer")
 	}
 	select {
@@ -1697,7 +1699,7 @@ func TestLastFailureStatusRetainsTheTrippingStatus(t *testing.T) {
 
 		select {
 		case <-p.LostOwnership():
-		case <-time.After(2 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("LostOwnership did not fire (strikes=%d)", p.Strikes())
 		}
 		if got := p.LastFailureStatus(); got != http.StatusUnauthorized {
@@ -1733,7 +1735,7 @@ func TestLastFailureStatusRetainsTheTrippingStatus(t *testing.T) {
 
 		select {
 		case <-p.LostOwnership():
-		case <-time.After(2 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("LostOwnership did not fire (strikes=%d)", p.Strikes())
 		}
 		if got := p.LastFailureStatus(); got != http.StatusInternalServerError {
@@ -1766,7 +1768,7 @@ func TestLastFailureStatusRetainsTheTrippingStatus(t *testing.T) {
 
 		select {
 		case <-p.LostOwnership():
-		case <-time.After(5 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("LostOwnership did not fire (strikes=%d)", p.Strikes())
 		}
 		if got := p.LastFailureStatus(); got != 0 {
@@ -1852,7 +1854,7 @@ func TestFailureStatusClearedOnRecovery(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = p.Stop() })
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for p.LastFailureStatus() != http.StatusUnauthorized {
 		if time.Now().After(deadline) {
 			t.Fatalf("LastFailureStatus() = %d; want 401 after the failed tick", p.LastFailureStatus())
@@ -1861,7 +1863,7 @@ func TestFailureStatusClearedOnRecovery(t *testing.T) {
 	}
 
 	phase.Store(1)
-	deadline = time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(testlimit.Hang)
 	for p.Strikes() != 0 {
 		if time.Now().After(deadline) {
 			t.Fatalf("Strikes() = %d; want 0 after recovery", p.Strikes())
@@ -1924,7 +1926,7 @@ func refusedAfterFailureReportsBare(t *testing.T, recoverFirst bool) {
 		HTTPClient:         srv.Client(),
 		Interval:           5 * time.Millisecond,
 		MaxAttemptsPerTick: 2,
-		StrikesUntilLost:   10, // never the fuse: the refused close wins
+		StrikesUntilLost:   1 << 30, // never the fuse: the refused close wins
 		Sleep:              func(time.Duration) { time.Sleep(50 * time.Millisecond) },
 	})
 	if err != nil {
@@ -1937,7 +1939,7 @@ func refusedAfterFailureReportsBare(t *testing.T, recoverFirst bool) {
 	}
 	t.Cleanup(func() { _ = p.Stop() })
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for p.LastFailureStatus() != http.StatusUnauthorized {
 		if time.Now().After(deadline) {
 			t.Fatalf("LastFailureStatus() = %d; want 401 after the failed tick", p.LastFailureStatus())
@@ -1947,7 +1949,7 @@ func refusedAfterFailureReportsBare(t *testing.T, recoverFirst bool) {
 
 	if recoverFirst {
 		phase.Store(1)
-		deadline = time.Now().Add(5 * time.Second)
+		deadline = time.Now().Add(testlimit.Hang)
 		for p.Strikes() != 0 {
 			if time.Now().After(deadline) {
 				t.Fatalf("Strikes() = %d; want 0 after recovery", p.Strikes())
@@ -1976,7 +1978,7 @@ func refusedAfterFailureReportsBare(t *testing.T, recoverFirst bool) {
 	phase.Store(2)
 	select {
 	case <-recorded:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("LostOwnership did not fire on refused refresh (strikes=%d status=%d)", p.Strikes(), p.LastFailureStatus())
 	}
 	if atClose != 0 {
@@ -2034,7 +2036,7 @@ func TestTransportAfterAuthFailureRetainsZero(t *testing.T) {
 
 	select {
 	case <-p.LostOwnership():
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("LostOwnership did not fire (strikes=%d status=%d hits=%d)", p.Strikes(), p.LastFailureStatus(), hits.Load())
 	}
 	if got := p.LastFailureStatus(); got != 0 {
@@ -2093,7 +2095,7 @@ func TestRepeatedCredentialRejectionIsLoggedOnceAtError(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = p.Stop() })
-			if !waitFor(t, 5*time.Second, func() bool { return hits.Load() > tc.failures && p.Strikes() == 0 }) {
+			if !waitFor(t, testlimit.Hang, func() bool { return hits.Load() > tc.failures && p.Strikes() == 0 }) {
 				t.Fatalf("heartbeat did not recover (hits=%d strikes=%d)", hits.Load(), p.Strikes())
 			}
 			_ = p.Stop()
@@ -2136,11 +2138,19 @@ func TestConfirmOwnership(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			// The deadline passes while a request is never answered, or after a
+			// number of requests that only a claim refused every time reaches.
+			ctx, expire := testlimit.Deadline(context.Background())
+			t.Cleanup(expire)
 			var asked atomic.Int64
 			srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
-				a := tc.answers[min(int(asked.Add(1)), len(tc.answers))-1]
-				if a.status == 0 { // never answered
+				n := int(asked.Add(1))
+				a := tc.answers[min(n, len(tc.answers))-1]
+				if a.status == 0 || n == 20 {
 					_, _ = io.Copy(io.Discard, r.Body)
+					expire()
+				}
+				if a.status == 0 { // never answered
 					<-r.Context().Done()
 					return
 				}
@@ -2154,8 +2164,6 @@ func TestConfirmOwnership(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
 			if err := p.ConfirmOwnership(ctx); errors.Is(err, heartbeat.ErrLostOwnership) != tc.wantLost {
 				t.Errorf("ConfirmOwnership = %v; want lost %t", err, tc.wantLost)
 			}

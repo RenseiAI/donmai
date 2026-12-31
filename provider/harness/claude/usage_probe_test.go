@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeUsageCLI writes a /bin/sh script standing in for the claude
@@ -212,7 +213,7 @@ func TestProbeUsage_HangingReadIsAnUnansweredFailure(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "fake-claude-usage.sh")
 	script := "#!/bin/sh\n" +
-		"sleep 30\n" +
+		"sleep 600\n" +
 		"exit 0\n"
 	if err := writeFakeCLIFile(path+".fixture", script); err != nil {
 		t.Fatalf("write fake cli fixture: %v", err)
@@ -220,8 +221,8 @@ func TestProbeUsage_HangingReadIsAnUnansweredFailure(t *testing.T) {
 	if err := os.Link(fakeCLIDispatcher, path); err != nil { //nolint:gosec // atomically publishes a hard-linked test fixture
 		t.Fatalf("publish fake cli dispatcher: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
+	ctx, expire := testlimit.Deadline(t.Context())
+	time.AfterFunc(500*time.Millisecond, expire)
 	accountID, probed, _ := ProbeUsage(ctx, path)
 	if probed.Unavailable == nil || probed.Unavailable.Reason != agent.UsageUnavailableProbeFailed {
 		t.Fatalf("probed = %+v, want probeFailed", probed.Unavailable)

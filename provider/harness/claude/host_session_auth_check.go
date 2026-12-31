@@ -16,10 +16,10 @@ import (
 	"github.com/RenseiAI/donmai/tempown"
 )
 
-const (
-	hostLoginTimeout   = 5 * time.Second
-	hostLoginOutputMax = 16 << 10
-)
+const hostLoginOutputMax = 16 << 10
+
+// hostLoginTimeout is a var so that a test can keep it away from what it proves.
+var hostLoginTimeout = 5 * time.Second
 
 type boundedHostLoginOutput struct{ buffer bytes.Buffer }
 

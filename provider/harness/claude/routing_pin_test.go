@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // This file pins the provider-routing guard: the session launcher re-states
@@ -189,7 +190,7 @@ func TestSpawn_Headless_RepoBaseURLCannotRedirectTheBearer(t *testing.T) {
 	}
 	defer func() { _ = h.Stop(context.Background()) }()
 
-	deadline := time.After(30 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		if raw, err := os.ReadFile(filepath.Join(workdir, "resolved-url.txt")); err == nil {
 			if got := strings.TrimSpace(string(raw)); got != "" {
@@ -744,7 +745,7 @@ printf '%s\n' "$@" > "$PWD/argv.txt"
 	}
 	defer func() { _ = h.Stop(context.Background()) }()
 
-	deadline := time.After(30 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		if raw, err := os.ReadFile(filepath.Join(workdir, "divert.txt")); err == nil {
 			if got := strings.TrimSpace(string(raw)); got != "" {
@@ -952,7 +953,7 @@ printf '%s\n' "$@" > "$PWD/argv.txt"
 // exactly one terminal event rather than on channel close.
 func waitForHeadlessTerminal(t *testing.T, h agent.Handle) {
 	t.Helper()
-	deadline := time.After(30 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case ev, ok := <-h.Events():

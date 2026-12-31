@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestLocalHeldOccupancyDeduplicatesOwnedAndReservedIdentities(t *testing.T) {
@@ -54,7 +56,7 @@ func TestLocalHeldOccupancyDuringEndedListenerRetainsOneSlot(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("owned process did not reach ended listener")
 	}
 	// The callback released its own lock before reentering the spawner. The
@@ -69,7 +71,7 @@ func TestLocalHeldOccupancyDuringEndedListenerRetainsOneSlot(t *testing.T) {
 	unblock()
 	select {
 	case <-released:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("owned process not released")
 	}
 	if err := s.SetMaxConcurrentSessions(1); err != nil {

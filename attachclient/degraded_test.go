@@ -12,6 +12,7 @@ import (
 
 	"github.com/RenseiAI/donmai/attachclient/attachtest"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // startDegradedHost starts a RunHost that must fall back to the degraded lane
@@ -49,7 +50,7 @@ func TestDegradedFallbackStreamsViaPOST(t *testing.T) {
 
 	// The degraded SSE-down GET binds the host leg; POST-up delivers the frames.
 	waitBound(t, h.relay)
-	if !waitFor(func() bool { return h.relay.Head() >= 3 }, 3*time.Second) {
+	if !waitFor(func() bool { return h.relay.Head() >= 3 }, testlimit.Hang) {
 		t.Fatalf("degraded POST-up did not deliver frames (head=%d)", h.relay.Head())
 	}
 	if got := h.relay.HostAckSeq(); got != 3 {
@@ -63,7 +64,7 @@ func TestDegradedFallbackStreamsViaPOST(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunHost (degraded) returned %v, want nil", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("RunHost (degraded) did not return after Exit")
 	}
 }
@@ -120,6 +121,7 @@ func TestDegradedPersistentSSE401BacksOffRecoversAndCancels(t *testing.T) {
 	sess := newFakeSession(1)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
+	started := time.Now()
 	go func() {
 		done <- RunHost(ctx, HostConfig{
 			AttachURL: strings.Replace(srv.URL, "http://", "ws://", 1) + basePath,
@@ -138,9 +140,11 @@ func TestDegradedPersistentSSE401BacksOffRecoversAndCancels(t *testing.T) {
 	// bearer. The degraded SSE leg must hand that failure back to RunHost's
 	// reconnect backoff instead of spinning inside openHostSSE.
 	time.Sleep(220 * time.Millisecond)
-	if got := sseRequests.Load(); got < 2 || got > 12 {
+	testlimit.Wait(t, "a second SSE request", func() bool { return sseRequests.Load() >= 2 })
+	got, elapsed := sseRequests.Load(), time.Since(started)
+	if most := 2 + int64(elapsed/(20*time.Millisecond)); got > most {
 		cancel()
-		t.Fatalf("SSE request count=%d during persistent 401; want bounded [2,12]", got)
+		t.Fatalf("SSE request count=%d in %v of persistent 401; want at most %d", got, elapsed, most)
 	}
 
 	// Once the provisioner makes a replacement available, the next top-level
@@ -148,13 +152,13 @@ func TestDegradedPersistentSSE401BacksOffRecoversAndCancels(t *testing.T) {
 	sourceToken.Store(replacement)
 	select {
 	case <-admitted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		cancel()
 		t.Fatal("degraded SSE did not recover after token replacement")
 	}
 	select {
 	case <-postAccepted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		cancel()
 		t.Fatal("degraded POST-up did not use the replacement token")
 	}
@@ -165,7 +169,7 @@ func TestDegradedPersistentSSE401BacksOffRecoversAndCancels(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("RunHost returned %v after cancellation; want context.Canceled", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("RunHost did not cancel promptly after degraded recovery")
 	}
 }
@@ -214,12 +218,12 @@ func TestDegradedPostRewind409(t *testing.T) {
 	// Wait until the client has subscribed at the current head (5) before
 	// producing frame 6, so the firstSeq=6 batch (vs the relay's ack 0)
 	// deterministically triggers the 409 rewind rather than racing the head read.
-	if !waitFor(func() bool { return sess.SubscriberCount() >= 1 }, 3*time.Second) {
+	if !waitFor(func() bool { return sess.SubscriberCount() >= 1 }, testlimit.Hang) {
 		t.Fatal("client never subscribed to the session")
 	}
 	sess.PushOutput([]byte("f6")) // head = 6 → triggers the firstSeq=6 batch → 409
 
-	if !waitFor(func() bool { return relay.Head() >= 6 && relay.HostAckSeq() >= 6 }, 3*time.Second) {
+	if !waitFor(func() bool { return relay.Head() >= 6 && relay.HostAckSeq() >= 6 }, testlimit.Hang) {
 		t.Fatalf("degraded rewind did not deliver frames 1..6 (head=%d ack=%d)", relay.Head(), relay.HostAckSeq())
 	}
 	assertContiguousUnique(t, relay.RingSeqs())
@@ -230,7 +234,7 @@ func TestDegradedPostRewind409(t *testing.T) {
 		if err != nil {
 			t.Fatalf("runDegraded returned %v, want nil", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("runDegraded did not return after Exit")
 	}
 }
@@ -244,7 +248,7 @@ func TestDegradedBatchIDIdempotentOnDroppedResponse(t *testing.T) {
 
 	// The first applied POST's 200 is dropped; the client retries the SAME
 	// batchId; the relay de-duplicates → the frames are applied exactly once.
-	if !waitFor(func() bool { return h.relay.Head() >= 3 }, 3*time.Second) {
+	if !waitFor(func() bool { return h.relay.Head() >= 3 }, testlimit.Hang) {
 		t.Fatalf("frames not delivered after dropped-response retry (head=%d)", h.relay.Head())
 	}
 	assertContiguousUnique(t, h.relay.RingSeqs()) // no double-apply
@@ -255,7 +259,7 @@ func TestDegradedBatchIDIdempotentOnDroppedResponse(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunHost returned %v, want nil", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("RunHost did not return after Exit")
 	}
 }
@@ -272,14 +276,14 @@ func TestDegradedSSEInputDedup(t *testing.T) {
 	h.relay.SendToHost(dupFrame)
 	h.relay.SendToHost(dupFrame)
 
-	if !waitFor(func() bool { return len(h.sess.Inputs()) >= 1 }, 3*time.Second) {
+	if !waitFor(func() bool { return len(h.sess.Inputs()) >= 1 }, testlimit.Hang) {
 		t.Fatal("first SSE Input never reached WriteInput")
 	}
 	// A genuinely new keystroke still lands.
 	next := attachwire.InputPayload{InputSeq: 2, PenGeneration: 0, UserID: []byte("user-A"), Data: []byte("next")}
 	h.relay.SendToHost(attachwire.Frame{Type: attachwire.TypeInput, Payload: next.Encode()})
 
-	if !waitFor(func() bool { return len(h.sess.Inputs()) >= 2 }, 3*time.Second) {
+	if !waitFor(func() bool { return len(h.sess.Inputs()) >= 2 }, testlimit.Hang) {
 		t.Fatalf("second (distinct) SSE Input never reached WriteInput (got %d)", len(h.sess.Inputs()))
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -301,7 +305,7 @@ func TestDegradedUpgradeBackToWSS(t *testing.T) {
 	h.sess.PushOutput([]byte("2"))
 	h.sess.PushOutput([]byte("3"))
 	waitBound(t, h.relay)
-	if !waitFor(func() bool { return h.relay.Head() >= 3 }, 3*time.Second) {
+	if !waitFor(func() bool { return h.relay.Head() >= 3 }, testlimit.Hang) {
 		t.Fatalf("degraded stream did not reach head 3 (head=%d)", h.relay.Head())
 	}
 
@@ -312,7 +316,7 @@ func TestDegradedUpgradeBackToWSS(t *testing.T) {
 	// Post-upgrade frames flow over WSS with no seq reset (carrier-invisible).
 	h.sess.PushOutput([]byte("4"))
 	h.sess.PushOutput([]byte("5"))
-	if !waitFor(func() bool { return h.relay.Head() >= 5 }, 3*time.Second) {
+	if !waitFor(func() bool { return h.relay.Head() >= 5 }, testlimit.Hang) {
 		t.Fatalf("post-upgrade frames not delivered over WSS (head=%d)", h.relay.Head())
 	}
 	assertContiguousUnique(t, h.relay.RingSeqs()) // no host-seq regression across the switch
@@ -323,7 +327,7 @@ func TestDegradedUpgradeBackToWSS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunHost returned %v, want nil after upgrade-back + Exit", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("RunHost did not return after upgrade-back + Exit")
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/conversation"
 )
 
@@ -173,7 +174,7 @@ func TestResume_InteractiveNativeResumeLaunchesWithResume(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = h.Stop(context.Background()) })
 	var first agent.Event
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 drain:
 	for {
 		select {

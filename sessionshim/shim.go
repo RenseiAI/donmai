@@ -82,6 +82,8 @@ type Options struct {
 	// is an unsynchronized cross-goroutine write with no happens-before edge —
 	// a data race whether or not a given run happens to lose it.
 	onTerminalCourtesy func()
+	// courtesyAfter is the same-package test seam on Shim of the same name.
+	courtesyAfter func(time.Duration) <-chan time.Time
 	// postInstallFailure is a nil-default same-package test seam. It is called
 	// only after controller installation and before loop ownership transfers.
 	postInstallFailure func(string) error
@@ -246,6 +248,10 @@ type Shim struct {
 	// goroutine that reads it. Assigning it on a returned Shim would be an
 	// unsynchronized cross-goroutine write.
 	onTerminalCourtesy func()
+	// courtesyAfter times the courtesy windows after the terminal proof. It is
+	// time.After in every production build; a test that must tell an answered
+	// window from an expired one decides itself when they expire.
+	courtesyAfter      func(time.Duration) <-chan time.Time
 	postInstallFailure func(string) error
 }
 
@@ -633,8 +639,12 @@ func serve(opts Options) (core *Shim, opened servedSocket, err error) {
 		ackNotify:                make(chan struct{}),
 
 		onTerminalCourtesy: opts.onTerminalCourtesy,
+		courtesyAfter:      opts.courtesyAfter,
 		postInstallFailure: opts.postInstallFailure,
 		refuseHolds:        opts.refuseHolds,
+	}
+	if core.courtesyAfter == nil {
+		core.courtesyAfter = time.After
 	}
 	opened = servedSocket{ln: ln, path: socketPath}
 	return core, opened, nil
@@ -923,13 +933,9 @@ func (s *Shim) finalizeTerminal() error {
 		// bounded flush opportunity, then close a stalled controller so the
 		// courtesy cannot deadlock behind socket backpressure.
 		flushBound := s.finalizeWaitBound()
-		timer := time.NewTimer(flushBound)
 		select {
 		case <-ctrl.pumpDone:
-			if !timer.Stop() {
-				<-timer.C
-			}
-		case <-timer.C:
+		case <-s.courtesyAfter(flushBound):
 			ctrl.close()
 			s.logger.Warn("sessionshim: selected-v3 controller stalled before terminal frame flush",
 				"session", s.id.String())
@@ -2236,8 +2242,7 @@ func (s *Shim) waitForDurableAck(sequence uint64, bound time.Duration) {
 	if sequence == 0 || bound <= 0 {
 		return
 	}
-	timer := time.NewTimer(bound)
-	defer timer.Stop()
+	expired := s.courtesyAfter(bound)
 	for {
 		s.recordMu.Lock()
 		if s.ackedSeq >= sequence {
@@ -2248,7 +2253,7 @@ func (s *Shim) waitForDurableAck(sequence uint64, bound time.Duration) {
 		s.recordMu.Unlock()
 		select {
 		case <-notify:
-		case <-timer.C:
+		case <-expired:
 			return
 		}
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestInteractiveArgs(t *testing.T) {
@@ -710,7 +711,7 @@ func TestSpawn_SeedEndingOptionParsingReachesPTYChild(t *testing.T) {
 	t.Cleanup(func() { _ = h.Stop(context.Background()) })
 
 	var terminal *agent.ResultEvent
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 drain:
 	for {
 		select {
@@ -803,7 +804,7 @@ func TestSpawn_ResumeSeedEndingOptionParsingReachesPTYChild(t *testing.T) {
 	t.Cleanup(func() { _ = h.Stop(context.Background()) })
 
 	var terminal *agent.ResultEvent
-	deadline := time.After(30 * time.Second)
+	deadline := time.After(testlimit.Hang)
 drain:
 	for {
 		select {
@@ -864,7 +865,7 @@ func TestSpawnInteractive_RunsFakeCLIUnderPTY(t *testing.T) {
 		t.Fatal("handle does not implement agent.InteractiveCapable")
 	}
 
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	gotResult := false
 	for !gotResult {
 		select {
@@ -1191,7 +1192,7 @@ sleep 0.1`)
 					t.Fatalf("prepared interactive Spawn: %v", err)
 				}
 				t.Cleanup(func() { _ = h.Stop(context.Background()) })
-				deadline := time.Now().Add(5 * time.Second)
+				deadline := time.Now().Add(testlimit.Hang)
 				var terminal *agent.ResultEvent
 				events := h.Events()
 				for {

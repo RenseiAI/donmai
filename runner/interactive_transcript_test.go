@@ -14,6 +14,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/pi"
 	"github.com/RenseiAI/donmai/runtime/state"
@@ -182,7 +183,7 @@ func TestInteractive_StepAdvancesRunningThenStopped(t *testing.T) {
 
 	// The PTY surface is live once the session-started marker lands;
 	// the step must already read "running" by then.
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		if got := readStep(); got == "running" {
 			break
@@ -200,7 +201,7 @@ func TestInteractive_StepAdvancesRunningThenStopped(t *testing.T) {
 		if got.err != nil || got.result.Status != "completed" {
 			t.Fatalf("dispatchInteractive = status %q err %v, want completed", got.result.Status, got.err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("dispatchInteractive did not return after the session exited")
 	}
 	if got := readStep(); got != "stopped" {

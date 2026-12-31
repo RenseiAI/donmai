@@ -5,19 +5,26 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 )
 
 // runSubject runs the suite and fails the test on a Subject-shape error,
-// which is never what these cases are about.
+// which is never what these cases are about. The fakes are all in memory, so the
+// suite's limits and the fakes' delays pass in simulated time, in their order and
+// on any machine.
 func runSubject(t *testing.T, s Subject) *Report {
 	t.Helper()
-	report, err := Run(context.Background(), s)
-	if err != nil {
-		t.Fatalf("Run() returned a subject error: %v", err)
-	}
+	var report *Report
+	synctest.Test(t, func(t *testing.T) {
+		var err error
+		if report, err = Run(context.Background(), s); err != nil {
+			t.Fatalf("Run() returned a subject error: %v", err)
+		}
+		time.Sleep(injectHangDelay) // Until the last fake has ended.
+	})
 	return report
 }
 

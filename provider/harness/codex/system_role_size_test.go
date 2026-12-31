@@ -4,9 +4,9 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // No declared role-byte cap on this adapter; each successful probe below is
@@ -38,14 +38,14 @@ func TestSpawn_LongRoleReachesThreadStart(t *testing.T) {
 			t.Fatalf("size %d: New: %v", size, err)
 		}
 		go fs.run(t, "thread-role")
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		h, err := p.Spawn(ctx, agent.Spec{Prompt: "work", Cwd: t.TempDir(), Autonomous: true, SystemPromptAppend: role})
 		if err != nil {
 			cancel()
 			fs.close()
 			t.Fatalf("size %d: Spawn: %v", size, err)
 		}
-		_ = drainEvents(t, h.Events(), 10*time.Second)
+		_ = drainEvents(t, h.Events(), testlimit.Hang)
 		_ = h.Stop(context.Background())
 		_ = p.Shutdown(context.Background())
 		fs.close()

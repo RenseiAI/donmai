@@ -7,9 +7,9 @@ import (
 	"reflect"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // directGoogleEndpoint is the control-plane binding for a session pinned to
@@ -298,7 +298,7 @@ func TestSpawn_CatalogMiss_FallsBackToInjectedProvider(t *testing.T) {
 		stdinOverride:    &syncBuffer{},
 		stdoutOverride:   pr,
 		handshakeToken:   testHandshakeToken,
-		HandshakeTimeout: 2 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
 		CatalogProbe: func(_ context.Context, _, _, _, _, _ string) (string, error) {
 			return "provider  model\n", nil // confirmed miss
 		},

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 )
 
@@ -47,7 +48,7 @@ func TestOnHeartbeatAckFiresWithExactTickOnSuccess(t *testing.T) {
 		if got := p.LastTick(); got != tick {
 			t.Fatalf("LastTick = %d; want the exact snapshot delivered to OnHeartbeatAck %d", got, tick)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("OnHeartbeatAck did not fire on a successful acknowledgement")
 	}
 

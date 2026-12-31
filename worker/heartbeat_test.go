@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // newHeartbeatTestClient returns a Client pointed at srv with WorkerID and
@@ -223,8 +225,7 @@ func TestHeartbeatLoop_FiresOnInterval(t *testing.T) {
 		done <- c.HeartbeatLoop(ctx, 10*time.Millisecond, counter)
 	}()
 
-	// Let 2-3 ticks fire then cancel.
-	time.Sleep(45 * time.Millisecond)
+	testlimit.Wait(t, "a second heartbeat", func() bool { return atomic.LoadInt32(&hbCount) >= 2 })
 	cancel()
 
 	select {
@@ -232,14 +233,11 @@ func TestHeartbeatLoop_FiresOnInterval(t *testing.T) {
 		if err != nil {
 			t.Fatalf("HeartbeatLoop returned err = %v, want nil", err)
 		}
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("HeartbeatLoop did not return after cancel")
 	}
 
 	hbs := atomic.LoadInt32(&hbCount)
-	if hbs < 2 {
-		t.Errorf("hbCount = %d, want >= 2", hbs)
-	}
 	calls := atomic.LoadInt32(&counterCalls)
 	if calls < hbs {
 		t.Errorf("counterCalls = %d, want >= hbCount = %d", calls, hbs)
@@ -254,13 +252,12 @@ func TestHeartbeatLoop_CtxCancelledReturnsNilWithinOneTick(t *testing.T) {
 
 	c := newHeartbeatTestClient(srv)
 
-	interval := 50 * time.Millisecond
+	// The next tick is an hour away: only the cancellation can end the loop.
 	ctx, cancel := context.WithCancel(context.Background())
 
 	done := make(chan error, 1)
-	start := time.Now()
 	go func() {
-		done <- c.HeartbeatLoop(ctx, interval, func() int { return 0 })
+		done <- c.HeartbeatLoop(ctx, time.Hour, func() int { return 0 })
 	}()
 
 	// Cancel immediately.
@@ -268,16 +265,11 @@ func TestHeartbeatLoop_CtxCancelledReturnsNilWithinOneTick(t *testing.T) {
 
 	select {
 	case err := <-done:
-		elapsed := time.Since(start)
 		if err != nil {
 			t.Errorf("HeartbeatLoop returned err = %v, want nil", err)
 		}
-		// Must return within roughly one tick (allow generous slack).
-		if elapsed > 2*interval {
-			t.Errorf("HeartbeatLoop took %v to return, want <= %v", elapsed, 2*interval)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatal("HeartbeatLoop did not return within 1s of cancel")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("HeartbeatLoop did not return after cancel")
 	}
 }
 
@@ -305,8 +297,8 @@ func TestHeartbeatLoop_401ReturnsRuntimeJWTExpired(t *testing.T) {
 		if !errors.Is(err, ErrRuntimeJWTExpired) {
 			t.Errorf("errors.Is(err, ErrRuntimeJWTExpired) = false (err = %v)", err)
 		}
-	case <-time.After(1 * time.Second):
-		t.Fatal("HeartbeatLoop did not exit on 401 within 1s")
+	case <-time.After(testlimit.Hang):
+		t.Fatal("HeartbeatLoop did not exit on 401")
 	}
 }
 
@@ -343,7 +335,7 @@ func TestHeartbeatLoop_TransientServerErrorsKeepGoing(t *testing.T) {
 		if err != nil {
 			t.Fatalf("HeartbeatLoop returned err = %v, want nil after transient 500s", err)
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("HeartbeatLoop did not return after cancel")
 	}
 

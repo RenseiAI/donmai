@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // blockingPreflightForRace blocks the first compilation inside
@@ -89,7 +91,7 @@ func TestAcceptConcurrentRuntimeRefreshHasNoDataRace(t *testing.T) {
 
 	select {
 	case <-provider.entered:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("accept did not reach preflight compilation")
 	}
 
@@ -130,7 +132,7 @@ func TestAcceptConcurrentRuntimeRefreshHasNoDataRace(t *testing.T) {
 	var res acceptResult
 	select {
 	case res = <-acceptDone:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("accept did not finish after release")
 	}
 	wg.Wait()

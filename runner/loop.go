@@ -448,6 +448,7 @@ func (r *Runner) runLoop(ctx context.Context, qw QueuedWork, startedAt int64, ad
 		// pre-provision state, not a misconfiguration.
 		Interval:       r.hbInterval,
 		ContactTimeout: r.contactTimeout,
+		Now:            r.heartbeatNow,
 		HTTPClient:     r.httpClient,
 		Logger:         r.logger,
 		OnInject:       onInject,

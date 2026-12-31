@@ -14,6 +14,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
 	"github.com/RenseiAI/donmai/internal/testisolation"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	providerantigravity "github.com/RenseiAI/donmai/provider/harness/antigravity"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/provider/harness/stub/stubagent"
@@ -103,7 +104,7 @@ func spawnStubSession(t *testing.T, scenario, prompt string, mutators ...func(*a
 		t.Fatalf("stub interactive Spawn: %v", err)
 	}
 	t.Cleanup(func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		stopCtx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = handle.Stop(stopCtx)
 	})
@@ -252,8 +253,8 @@ func TestStubAgentSessionOutcomes(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			handle, session := spawnStubSession(t, tc.scenario, tc.prompt)
-			out := newPTYReader(t, session).waitClosed(t, 30*time.Second)
-			result := awaitResult(t, handle, 10*time.Second)
+			out := newPTYReader(t, session).waitClosed(t, testlimit.Hang)
+			result := awaitResult(t, handle, testlimit.Hang)
 
 			if result.Success != tc.wantSuccess {
 				t.Errorf("ResultEvent.Success = %v, want %v (errors: %v)", result.Success, tc.wantSuccess, result.Errors)
@@ -276,7 +277,7 @@ func TestStubAgentSessionOutcomes(t *testing.T) {
 func TestStubAgentA2ALineParsesOffTheTerminal(t *testing.T) {
 	scenario := `{"version":1,"name":"wire","seed":4,"steps":[{"a2a":{"text":"work started","contextId":"ctx-7","taskId":"task-9"}}]}`
 	_, session := spawnStubSession(t, scenario, "")
-	out := newPTYReader(t, session).waitClosed(t, 30*time.Second)
+	out := newPTYReader(t, session).waitClosed(t, testlimit.Hang)
 
 	var found bool
 	for _, line := range strings.Split(out, "\n") {
@@ -318,16 +319,16 @@ func TestStubAgentCooperativeStop(t *testing.T) {
 			`"hangFor":"forever","stop":{"mode":"respond","exitCode":0}}`
 		handle, session := spawnStubSession(t, scenario, "")
 		reader := newPTYReader(t, session)
-		reader.waitFor(t, ready, 30*time.Second)
+		reader.waitFor(t, ready, testlimit.Hang)
 
 		go func() {
-			stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			stopCtx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			_ = handle.Stop(stopCtx)
 		}()
 
-		out := reader.waitClosed(t, 30*time.Second)
-		result := awaitResult(t, handle, 10*time.Second)
+		out := reader.waitClosed(t, testlimit.Hang)
+		result := awaitResult(t, handle, testlimit.Hang)
 
 		if !strings.Contains(out, "mode=respond") {
 			t.Errorf("transcript does not record the observed stop; got:\n%s", out)
@@ -342,23 +343,23 @@ func TestStubAgentCooperativeStop(t *testing.T) {
 			`"hangFor":"forever","stop":{"mode":"ignore"}}`
 		handle, session := spawnStubSession(t, scenario, "")
 		reader := newPTYReader(t, session)
-		reader.waitFor(t, ready, 30*time.Second)
+		reader.waitFor(t, ready, testlimit.Hang)
 
-		go func() {
-			// A short deadline forces the escalation quickly: ptyhost's Stop
-			// sends SIGTERM, then SIGKILL when the context ends. The test is
-			// about the child refusing the first signal, not about the length
-			// of anyone's grace window.
-			stopCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-			defer cancel()
-			_ = handle.Stop(stopCtx)
-		}()
+		// ptyhost's Stop sends SIGTERM, then SIGKILL when the context ends. The
+		// test is about the child refusing the first signal, so the grace window
+		// ends a second after the child has said so: a child that ends on the
+		// signal after all does it in that second, and with a status of its own.
+		stopCtx, escalate := context.WithCancel(context.Background())
+		defer escalate()
+		go func() { _ = handle.Stop(stopCtx) }()
 
 		// The refusal notice is the discriminating observation: it can only be
 		// written by a child that RECEIVED the stop and stayed alive.
-		reader.waitFor(t, "mode=ignore", 30*time.Second)
-		out := reader.waitClosed(t, 30*time.Second)
-		result := awaitResult(t, handle, 10*time.Second)
+		reader.waitFor(t, "mode=ignore", testlimit.Hang)
+		time.Sleep(time.Second)
+		escalate()
+		out := reader.waitClosed(t, testlimit.Hang)
+		result := awaitResult(t, handle, testlimit.Hang)
 
 		if result.Success {
 			t.Error("ResultEvent.Success = true; a child that had to be killed did not end cleanly")
@@ -391,12 +392,12 @@ func TestStubAgentDefaultsWithoutAScenario(t *testing.T) {
 		t.Fatalf("stub interactive Spawn: %v", err)
 	}
 	t.Cleanup(func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		stopCtx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = handle.Stop(stopCtx)
 	})
 
-	if result := awaitResult(t, handle, 30*time.Second); !result.Success {
+	if result := awaitResult(t, handle, testlimit.Hang); !result.Success {
 		t.Errorf("default scenario did not end cleanly: %v", result.Errors)
 	}
 }
@@ -417,7 +418,7 @@ func TestStubAgentRecordsTheReceivedToolPolicyInItsTranscript(t *testing.T) {
 		spec.DisallowedTools = []string{"Bash", "Write"}
 	})
 	reader := newPTYReader(t, session)
-	reader.waitFor(t, "scenario ran", 10*time.Second)
+	reader.waitFor(t, "scenario ran", testlimit.Hang)
 
 	transcript := reader.text()
 	notice := strings.Index(transcript, stubagent.ToolPolicyNoticePrefix)
@@ -442,7 +443,7 @@ func TestStubAgentPrintsNoToolPolicyLineWithoutAPolicy(t *testing.T) {
 	scenario := `{"version":1,"name":"no-policy","steps":[{"print":"scenario ran"}],"hangFor":"forever"}`
 	_, session := spawnStubSession(t, scenario, "")
 	reader := newPTYReader(t, session)
-	reader.waitFor(t, "scenario ran", 10*time.Second)
+	reader.waitFor(t, "scenario ran", testlimit.Hang)
 
 	if transcript := reader.text(); strings.Contains(transcript, stubagent.ToolPolicyNoticePrefix) {
 		t.Errorf("a session that received no policy still printed a policy record:\n%s", transcript)

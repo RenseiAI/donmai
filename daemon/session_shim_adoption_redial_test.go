@@ -11,9 +11,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/attachclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -540,7 +540,7 @@ func TestRepreparedAdoptionBindsOnlyAResignedCarrierEpoch(t *testing.T) {
 		t.Fatalf("NewRegistry: %v", err)
 	}
 	id := sessionshim.Identity{OrgID: orgID, SessionID: spec.SessionID}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	// Adopt exactly as the composing pass does, with a proof-bound carrier
 	// answer, so the controller under test holds a real Adopted echo of epoch 7.

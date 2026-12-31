@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 const readinessTeamID = "11111111-1111-4111-8111-111111111111"
@@ -221,7 +223,7 @@ func TestLinearBlockerReadinessCancellation(t *testing.T) {
 				case <-started:
 				case r := <-result:
 					t.Fatalf("command returned before selected read: err=%v output=%q", r.err, r.output)
-				case <-time.After(3 * time.Second):
+				case <-time.After(testlimit.Hang):
 					t.Fatal("selected readiness read did not start")
 				}
 				cancel()
@@ -230,7 +232,7 @@ func TestLinearBlockerReadinessCancellation(t *testing.T) {
 					if !errors.Is(r.err, context.Canceled) || r.output != "" {
 						t.Fatalf("canceled read returned success: err=%v output=%q", r.err, r.output)
 					}
-				case <-time.After(3 * time.Second):
+				case <-time.After(testlimit.Hang):
 					t.Fatal("readiness command ignored cancellation")
 				}
 			})

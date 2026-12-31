@@ -13,6 +13,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestInteractiveArgs(t *testing.T) {
@@ -433,7 +434,7 @@ func TestSpawn_SeedEndingOptionParsingReachesChildArgvLast(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = h.Stop(context.Background()) })
 
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-h.Events():
@@ -483,7 +484,7 @@ func TestSpawn_ReservedWordSeedReachesChildNeutralised(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = h.Stop(context.Background()) })
 
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-h.Events():
@@ -676,7 +677,7 @@ func TestSpawn_Interactive_ToolPolicyReachesChildArgv(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = h.Stop(context.Background()) })
 
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-h.Events():
@@ -725,7 +726,7 @@ func TestSpawn_Interactive_RoutesThroughPTYNotHeadlessJSONL(t *testing.T) {
 		t.Fatal("handle does not implement agent.InteractiveCapable")
 	}
 
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	gotInit, gotResult := false, false
 	for !gotResult {
 		select {
@@ -777,7 +778,7 @@ done
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case _, ok := <-h.Events():

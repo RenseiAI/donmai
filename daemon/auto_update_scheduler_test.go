@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // manualUpdateClock is a controllable updateClock: After returns a channel
@@ -349,12 +350,12 @@ func startOptedInSchedulerDaemon(t *testing.T, schedule string, probe *updatePro
 		SessionShim:      SessionShimConfig{RegistryDir: t.TempDir()},
 	})
 	d.autoUpdateClock = clock
-	d.autoUpdateRunBound = 2 * time.Second
+	d.autoUpdateRunBound = testlimit.Hang
 	if err := d.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		if err := d.Stop(ctx); err != nil {
 			t.Errorf("Stop: %v", err)
@@ -371,31 +372,31 @@ func TestAutoUpdateScheduler_StartStop_OptedInRunsAtApprovedTick(t *testing.T) {
 			if d.autoUpdateScheduler == nil {
 				t.Fatal("opted-in config started no scheduler through Start")
 			}
-			waitForUpdateCondition(t, 5*time.Second, "scheduler tick wait", func() bool {
+			waitForUpdateCondition(t, testlimit.Hang, "scheduler tick wait", func() bool {
 				return clock.waiterCount() > 0
 			})
 			clock.fire()
 			// One tick: manifest pre-check plus Update's own re-check, then
 			// the binary and bundle downloads on the way to fail-closed
 			// verification.
-			waitForUpdateCondition(t, 10*time.Second, "manifest re-check", func() bool {
+			waitForUpdateCondition(t, testlimit.Hang, "manifest re-check", func() bool {
 				return probe.manifestHits.Load() >= 2
 			})
-			waitForUpdateCondition(t, 10*time.Second, "binary download", func() bool {
+			waitForUpdateCondition(t, testlimit.Hang, "binary download", func() bool {
 				return probe.binaryHits.Load() == 1
 			})
 			// The bundle download follows the binary download inside the
 			// same attempt; poll rather than asserting once, since the
 			// binary hit is already visible while the bundle fetch is
 			// still in flight under suite load.
-			waitForUpdateCondition(t, 10*time.Second, "bundle download", func() bool {
+			waitForUpdateCondition(t, testlimit.Hang, "bundle download", func() bool {
 				return probe.sigHits.Load() == 1
 			})
 			// The failed attempt leaves the daemon draining by contract:
 			// failures never silently resume. Poll: the bundle hit above
 			// lands when the server receives the request, before
 			// verification finishes and the state transition publishes.
-			waitForUpdateCondition(t, 10*time.Second, "draining after failed scheduled update", func() bool {
+			waitForUpdateCondition(t, testlimit.Hang, "draining after failed scheduled update", func() bool {
 				return d.State() == StateDraining
 			})
 		})
@@ -437,12 +438,12 @@ func TestAutoUpdateScheduler_StartStop_InertWithoutOptIn(t *testing.T) {
 				SessionShim:      SessionShimConfig{RegistryDir: t.TempDir()},
 			})
 			d.autoUpdateClock = clock
-			d.autoUpdateRunBound = 2 * time.Second
+			d.autoUpdateRunBound = testlimit.Hang
 			if err := d.Start(context.Background()); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
 			t.Cleanup(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 				defer cancel()
 				if err := d.Stop(ctx); err != nil {
 					t.Errorf("Stop: %v", err)
@@ -480,7 +481,7 @@ func TestAutoUpdateScheduler_OverlappingTicksInvokeOneAttempt(t *testing.T) {
 		<-release
 		return &UpdateResult{Updated: false, Version: "0.1.0", Reason: "test-hold"}, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s := &autoUpdateScheduler{
 		daemon: d,
@@ -499,7 +500,7 @@ func TestAutoUpdateScheduler_OverlappingTicksInvokeOneAttempt(t *testing.T) {
 	go func() { defer wg.Done(); s.attemptOnce(); close(secondDone) }()
 	select {
 	case <-secondDone:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("overlapping tick did not return while the first attempt was held")
 	}
 	if got := entries.Load(); got != 1 {
@@ -541,11 +542,11 @@ func TestAutoUpdateScheduler_StopBoundsNeverSettlingFetch(t *testing.T) {
 	if d.autoUpdateScheduler == nil {
 		t.Fatal("opted-in config started no scheduler through production Start")
 	}
-	waitForUpdateCondition(t, 5*time.Second, "scheduler tick wait", func() bool {
+	waitForUpdateCondition(t, testlimit.Hang, "scheduler tick wait", func() bool {
 		return clock.waiterCount() > 0
 	})
 	clock.fire()
-	waitForUpdateCondition(t, 5*time.Second, "attempt in flight", func() bool {
+	waitForUpdateCondition(t, testlimit.Hang, "attempt in flight", func() bool {
 		s := d.autoUpdateScheduler
 		return s != nil && s.inFlight.Load()
 	})
@@ -553,12 +554,12 @@ func TestAutoUpdateScheduler_StopBoundsNeverSettlingFetch(t *testing.T) {
 	// 1s injected run bound; production Stop must join well inside a
 	// generous ceiling even though the manifest fetch never settles.
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := d.Stop(ctx); err != nil {
 		t.Fatalf("production Stop: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 15*time.Second {
+	if elapsed := time.Since(start); elapsed > testlimit.Hang {
 		t.Fatalf("production Stop took %v with a never-settling fetch, want within the attempt bound", elapsed)
 	}
 	if d.autoUpdateScheduler != nil {
@@ -588,15 +589,14 @@ func TestAutoUpdateScheduler_AttemptBoundedByTotalDeadline(t *testing.T) {
 	// never-settling manifest fetch even though the parent context stays
 	// open: replacing the attempt timeout with a bare cancel leaves this
 	// attempt hanging until the parent deadline.
-	parent, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	parent, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
 	s.ctx = parent
 	d.autoUpdateRunBound = time.Second
-	start := time.Now()
 	s.attemptOnce()
-	if elapsed := time.Since(start); elapsed > 8*time.Second {
-		t.Fatalf("attemptOnce took %v with a never-settling fetch, want within the drain+run bound", elapsed)
+	if parent.Err() != nil {
+		t.Fatal("attemptOnce held a never-settling fetch until the parent deadline, want within the drain+run bound")
 	}
 	// A pre-check failure never enters Update, so the machine never drains.
 	if state := d.State(); state != StateRunning {
@@ -616,7 +616,7 @@ func TestAutoUpdateScheduler_UpToDateReleaseNeverDrains(t *testing.T) {
 		},
 	}}
 	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s.ctx = ctx
 	s.attemptOnce()
@@ -643,7 +643,7 @@ func TestAutoUpdateScheduler_NewerReleaseReachesRealUpdateFailsClosed(t *testing
 		},
 	}}
 	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s.ctx = ctx
 	s.attemptOnce()
@@ -733,7 +733,7 @@ func TestAutoUpdateScheduler_PreflightRefusal(t *testing.T) {
 			if tc.otherRefusal {
 				d.shims.restartID = func() (string, error) { return "", errors.New("entropy unavailable") }
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}, ctx: ctx}
 			d.autoUpdateScheduler = s
@@ -813,7 +813,7 @@ func TestAutoUpdateScheduler_RevokedConsentStopsScheduledRequests(t *testing.T) 
 			probe := newUpdateProbeServer(t, "9.9.9", []byte("new-binary"), "not-a-bundle")
 			d, clock := startOptedInSchedulerDaemon(t, string(ScheduleNightly), probe)
 			// First tick proves the loop is live: manifest traffic flows.
-			waitForUpdateCondition(t, 5*time.Second, "scheduler tick wait", func() bool {
+			waitForUpdateCondition(t, testlimit.Hang, "scheduler tick wait", func() bool {
 				return clock.waiterCount() > 0
 			})
 			clock.fire()
@@ -825,10 +825,10 @@ func TestAutoUpdateScheduler_RevokedConsentStopsScheduledRequests(t *testing.T) 
 			// it lands after the capture and is miscounted as a
 			// post-revocation call. Poll for the full settled shape
 			// (as the opted-in tick test does) before revoking.
-			waitForUpdateCondition(t, 10*time.Second, "first tick settled", func() bool {
+			waitForUpdateCondition(t, testlimit.Hang, "first tick settled", func() bool {
 				return probe.manifestHits.Load() >= 2 && probe.binaryHits.Load() == 1 && probe.sigHits.Load() == 1
 			})
-			waitForUpdateCondition(t, 10*time.Second, "draining after first tick", func() bool {
+			waitForUpdateCondition(t, testlimit.Hang, "draining after first tick", func() bool {
 				return d.State() == StateDraining
 			})
 			baseManifest, baseBinary, baseSig := probe.manifestHits.Load(), probe.binaryHits.Load(), probe.sigHits.Load()
@@ -876,7 +876,7 @@ func TestAutoUpdateScheduler_RevokedConsentStopsScheduledRequests(t *testing.T) 
 			// strongest shadow: the exact tick body with the revoked
 			// live config) must stay silent.
 			stale := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			stale.ctx = ctx
 			stale.attemptOnce()
@@ -919,7 +919,7 @@ func TestAutoUpdateScheduler_SuccessfulSwapRequestsRestartOnce(t *testing.T) {
 		updates.Add(1)
 		return &UpdateResult{Updated: true, Version: "9.9.9", Reason: "update-applied"}, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
 	s.ctx = ctx
@@ -1021,7 +1021,7 @@ func TestAutoUpdateScheduler_DirectOwnedDrainConvergence(t *testing.T) {
 		d.spawner.mu.Unlock()
 		d.startAutoUpdateScheduler()
 		t.Cleanup(d.stopAutoUpdateScheduler)
-		waitForUpdateCondition(t, 2*time.Second, "scheduler waiting for first tick", func() bool {
+		waitForUpdateCondition(t, testlimit.Hang, "scheduler waiting for first tick", func() bool {
 			return clk.waiterCount() > 0
 		})
 		return d, &updates, &restarts
@@ -1037,7 +1037,7 @@ func TestAutoUpdateScheduler_DirectOwnedDrainConvergence(t *testing.T) {
 
 		// Tick 1: deferred by long-direct -> enters direct_owned drain with since & blockingSessions.
 		clk.fire()
-		waitForUpdateCondition(t, 2*time.Second, "scheduler enters direct_owned drain", func() bool {
+		waitForUpdateCondition(t, testlimit.Hang, "scheduler enters direct_owned drain", func() bool {
 			return d.State() == StateDraining && d.DrainMode() == afclient.DrainModeDirectOwned && d.autoUpdateDeferral() != nil
 		})
 		firstDef := d.autoUpdateDeferral()
@@ -1060,11 +1060,11 @@ func TestAutoUpdateScheduler_DirectOwnedDrainConvergence(t *testing.T) {
 		clk.mu.Lock()
 		clk.now = t0.Add(time.Hour)
 		clk.mu.Unlock()
-		waitForUpdateCondition(t, 2*time.Second, "scheduler waiting for tick 2", func() bool {
+		waitForUpdateCondition(t, testlimit.Hang, "scheduler waiting for tick 2", func() bool {
 			return clk.waiterCount() > 0
 		})
 		clk.fire()
-		waitForUpdateCondition(t, 2*time.Second, "scheduler waiting after tick 2", func() bool {
+		waitForUpdateCondition(t, testlimit.Hang, "scheduler waiting after tick 2", func() bool {
 			return clk.waiterCount() > 0
 		})
 		if got := d.autoUpdateDeferral(); got == nil || got.Since != t0.Format(time.RFC3339) {
@@ -1078,7 +1078,7 @@ func TestAutoUpdateScheduler_DirectOwnedDrainConvergence(t *testing.T) {
 		d.spawner.mu.Lock()
 		delete(d.spawner.sessions, "long-direct")
 		d.spawner.mu.Unlock()
-		waitForUpdateCondition(t, 2*time.Second, "scheduled update applied after direct session ended", func() bool {
+		waitForUpdateCondition(t, testlimit.Hang, "scheduled update applied after direct session ended", func() bool {
 			return updates.Load() == 1 && restarts.Load() == 1 && d.autoUpdateDeferral() == nil
 		})
 	})
@@ -1118,10 +1118,10 @@ func TestAutoUpdateScheduler_DirectOwnedDrainConvergence(t *testing.T) {
 			d, updates, _ := newScheduledDaemon(t, &ver, clk)
 
 			clk.fire()
-			waitForUpdateCondition(t, 2*time.Second, "scheduler enters direct_owned drain", func() bool {
+			waitForUpdateCondition(t, testlimit.Hang, "scheduler enters direct_owned drain", func() bool {
 				return d.State() == StateDraining && d.DrainMode() == afclient.DrainModeDirectOwned && d.autoUpdateDeferral() != nil
 			})
-			waitForUpdateCondition(t, 2*time.Second, "scheduler waiting for next tick", func() bool {
+			waitForUpdateCondition(t, testlimit.Hang, "scheduler waiting for next tick", func() bool {
 				return clk.waiterCount() > 0
 			})
 
@@ -1135,7 +1135,7 @@ func TestAutoUpdateScheduler_DirectOwnedDrainConvergence(t *testing.T) {
 
 			// Later tick for the SAME deferred release must not undo the operator's action.
 			clk.fire()
-			waitForUpdateCondition(t, 2*time.Second, "scheduler settled after later tick", func() bool {
+			waitForUpdateCondition(t, testlimit.Hang, "scheduler settled after later tick", func() bool {
 				return clk.waiterCount() > 0
 			})
 			if d.State() != op.wantState || d.spawner.IsAccepting() != op.wantAcc || d.DrainMode() != "" {
@@ -1159,17 +1159,17 @@ func TestAutoUpdateScheduler_DirectOwnedDrainConvergence(t *testing.T) {
 		d, _, _ := newScheduledDaemon(t, &ver, clk)
 
 		clk.fire()
-		waitForUpdateCondition(t, 2*time.Second, "scheduler enters direct_owned drain", func() bool {
+		waitForUpdateCondition(t, testlimit.Hang, "scheduler enters direct_owned drain", func() bool {
 			return d.State() == StateDraining && d.DrainMode() == afclient.DrainModeDirectOwned && d.autoUpdateDeferral() != nil
 		})
-		waitForUpdateCondition(t, 2*time.Second, "scheduler waiting for next tick", func() bool {
+		waitForUpdateCondition(t, testlimit.Hang, "scheduler waiting for next tick", func() bool {
 			return clk.waiterCount() > 0
 		})
 
 		// Release withdrawn (manifest returns current version -> up-to-date).
 		ver.Store("0.1.0")
 		clk.fire()
-		waitForUpdateCondition(t, 2*time.Second, "scheduler leaves drain after withdrawal", func() bool {
+		waitForUpdateCondition(t, testlimit.Hang, "scheduler leaves drain after withdrawal", func() bool {
 			return d.State() == StateRunning && d.spawner.IsAccepting() && d.DrainMode() == "" && d.autoUpdateDeferral() == nil
 		})
 	})

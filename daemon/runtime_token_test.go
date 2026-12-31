@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestRefreshRuntimeToken_RefreshPathHonoured asserts that when the
@@ -955,7 +957,7 @@ func TestHeartbeatService_RefreshOn401Probe(t *testing.T) {
 	defer hs.Stop()
 
 	// Wait for: first heartbeat (401) → refresh probe → second heartbeat OK.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		ok := hbHits >= 2 && refreshHits == 1

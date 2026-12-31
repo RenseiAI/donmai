@@ -9,6 +9,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
 )
 
@@ -40,7 +41,7 @@ func TestRun_ProviderErrorPushesWIPCheckpoint(t *testing.T) {
 		ResolvedProfile: ResolvedProfile{Provider: agent.ProviderStub},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, _ := r.Run(ctx, qw)
 	if res.Status != "failed" || res.FailureMode != FailureProviderError {
@@ -88,7 +89,7 @@ func TestRun_ProviderErrorCheckpointFailureDoesNotMaskOriginalFailure(t *testing
 		ResolvedProfile: ResolvedProfile{Provider: agent.ProviderStub},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, _ := r.Run(ctx, qw)
 	if res.Status != "failed" || res.FailureMode != FailureProviderError {
@@ -231,14 +232,14 @@ func TestCheckpointProviderError_BoundedWhenTheTransportHangs(t *testing.T) {
 	_, wt, res := checkpointCheckout(t)
 	// A transport child that outlives the killed git and holds its output.
 	gitRun(t, wt, "remote", "set-url", "origin", "ssh://checkpoint.invalid/repo.git")
-	gitRun(t, wt, "config", "core.sshCommand", "sleep 10; :")
+	gitRun(t, wt, "config", "core.sshCommand", "sleep 120; :")
 	gitRun(t, wt, "config", "ssh.variant", "ssh") // skip the variant probe, which runs with closed output
 	writeFile(t, wt, "notes.txt", "work\n")
 	qw := QueuedWork{QueuedWork: queuedWorkBase("WIP-HANG")}
 	start := time.Now()
 	(&Runner{logger: noopLogger()}).checkpointProviderError(qw, res)
-	if elapsed := time.Since(start); elapsed > checkpointPushTimeout+7*time.Second {
-		t.Fatalf("checkpoint took %s past its %s bound", elapsed, checkpointPushTimeout)
+	if elapsed := time.Since(start); elapsed >= 2*testlimit.Hang {
+		t.Fatalf("checkpoint took %s; want one that does not wait for the hung transport", elapsed)
 	}
 	if res.Resumable || len(res.PostSessionWarnings) != 1 {
 		t.Fatalf("Resumable=%v warnings=%v; want one checkpoint warning", res.Resumable, res.PostSessionWarnings)

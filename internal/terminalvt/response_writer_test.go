@@ -5,6 +5,8 @@ import (
 	"io"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestCheckpointReceiverResponseWriter(t *testing.T) {
@@ -29,7 +31,7 @@ func TestCheckpointReceiverResponseWriter(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		// Unblock a regressed internal-pipe write without changing closed state.
 		_ = restored.pw.CloseWithError(io.EOF)
 		<-done

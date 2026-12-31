@@ -9,6 +9,7 @@ import (
 
 	"github.com/RenseiAI/donmai/attachclient/attachtest"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func mustFrame(t *testing.T, m attachwire.ControlMessage) attachwire.Frame {
@@ -38,7 +39,7 @@ func TestKillHookInvokedOnce(t *testing.T) {
 	// Redelivery (at-least-once) must not invoke the hook again.
 	h.relay.SendToHost(mustFrame(t, attachwire.Kill{Reason: attachwire.KillStopped, Signal: &sig}))
 
-	if !waitFor(func() bool { return killed.Load() >= 1 }, 2*time.Second) {
+	if !waitFor(func() bool { return killed.Load() >= 1 }, testlimit.Hang) {
 		t.Fatal("Kill hook was never invoked")
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -68,7 +69,7 @@ func TestNonRetryableErrorControlStops(t *testing.T) {
 		if stop.Code != attachwire.CodeAuth {
 			t.Errorf("RelayStopError.Code = %s, want auth", stop.Code)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("RunHost did not stop on a non-retryable error control")
 	}
 }
@@ -86,7 +87,7 @@ func TestUnknownFrameTypeIsFramingErrorAndReconnects(t *testing.T) {
 	if !waitFor(func() bool {
 		h.sess.PushOutput([]byte("more"))
 		return h.relay.Head() >= 4
-	}, 4*time.Second) {
+	}, testlimit.Hang) {
 		t.Fatalf("client did not recover after a framing error (head=%d)", h.relay.Head())
 	}
 
@@ -146,7 +147,7 @@ func TestDegradedHostSSEEpochStaleTerminal(t *testing.T) {
 		if !errors.Is(err, ErrEpochStale) {
 			t.Fatalf("degraded host B returned %v, want ErrEpochStale", err)
 		}
-	case <-time.After(4 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("degraded host B did not terminate with epoch-stale")
 	}
 }

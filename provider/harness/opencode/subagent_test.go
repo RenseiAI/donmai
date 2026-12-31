@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 )
 
@@ -23,7 +24,7 @@ import (
 func runHandleOverLines(t *testing.T, lines []string) []agent.Event {
 	t.Helper()
 	reader, writer := io.Pipe()
-	cmd := exec.Command("sleep", "30")
+	cmd := exec.Command("sleep", "600")
 	configureProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start `sleep` child: %v", err)
@@ -50,7 +51,7 @@ func runHandleOverLines(t *testing.T, lines []string) []agent.Event {
 	}
 	_ = writer.Close()
 	var events []agent.Event
-	timeout := time.After(10 * time.Second)
+	timeout := time.After(testlimit.Hang)
 	for {
 		select {
 		case ev, ok := <-h.Events():

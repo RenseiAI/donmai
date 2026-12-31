@@ -16,6 +16,7 @@ import (
 
 	"github.com/RenseiAI/donmai/attachwire"
 	attachwirev2 "github.com/RenseiAI/donmai/attachwire/v2"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/coder/websocket"
 )
 
@@ -121,7 +122,7 @@ func TestV2CandidateActivationAndDurableAckOrdering(t *testing.T) {
 			return
 		}
 		defer conn.CloseNow() //nolint:errcheck
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		frame, _, err := readV2TestFrame(ctx, conn)
 		if err != nil {
@@ -207,7 +208,7 @@ func TestV2CandidateActivationAndDurableAckOrdering(t *testing.T) {
 	}))
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	candidate, err := DialV2HostCandidate(ctx, V2HostConfig{
 		AttachURL:        strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
@@ -272,16 +273,16 @@ func TestV2CandidateActivationAndDurableAckOrdering(t *testing.T) {
 	if err := candidate.SendRawFrameDurable(ctx, recoverySnapshot.Encode()); err != nil {
 		t.Fatalf("durable recovery Snapshot: %v", err)
 	}
-	shortCtx, shortCancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	if err := candidate.SendRawFrameDurable(shortCtx, retryOutput.Encode()); !errors.Is(err, context.DeadlineExceeded) {
-		shortCancel()
+	shortCtx := testlimit.DeadlineOnce(t, "the relay to receive the first unacknowledged frame", func() bool {
+		select {
+		case <-retryFirstSeen:
+			return true
+		default:
+			return false
+		}
+	})
+	if err := candidate.SendRawFrameDurable(shortCtx, retryOutput.Encode()); !errors.Is(err, context.DeadlineExceeded) || shortCtx.Err() == nil {
 		t.Fatalf("unacknowledged send = %v, want deadline", err)
-	}
-	shortCancel()
-	select {
-	case <-retryFirstSeen:
-	case <-ctx.Done():
-		t.Fatal("relay did not receive first unacknowledged frame")
 	}
 	if err := candidate.DeclareHostGap(ctx, 10, 11); err == nil {
 		t.Fatal("host gap overtook an unacknowledged exact frame")
@@ -323,7 +324,7 @@ func TestV2ActiveResumeAcceptsImmediateExactCarrierActiveWithoutSnapshot(t *test
 			return
 		}
 		defer conn.CloseNow() //nolint:errcheck
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		frame, _, err := readV2TestFrame(ctx, conn)
 		message, controlErr := v2ControlFromFrame(frame)
@@ -356,7 +357,7 @@ func TestV2ActiveResumeAcceptsImmediateExactCarrierActiveWithoutSnapshot(t *test
 	}))
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	candidate, err := DialV2HostCandidate(ctx, V2HostConfig{
 		AttachURL:   strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
@@ -583,7 +584,7 @@ func TestV2ReceiptStoredResumeActivatesExactPendingSnapshotWithoutResend(t *test
 			return
 		}
 		defer conn.CloseNow() //nolint:errcheck
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		frame, _, err := readV2TestFrame(ctx, conn)
 		message, controlErr := v2ControlFromFrame(frame)
@@ -618,7 +619,7 @@ func TestV2ReceiptStoredResumeActivatesExactPendingSnapshotWithoutResend(t *test
 	t.Cleanup(server.Close)
 	t.Cleanup(func() { close(releaseServer) })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	candidate, err := DialV2HostCandidate(ctx, V2HostConfig{
 		AttachURL: strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
@@ -679,7 +680,7 @@ func TestV2ReceiptStoredResumeRequiresExactCarrierActive(t *testing.T) {
 					return
 				}
 				defer conn.CloseNow() //nolint:errcheck
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 				defer cancel()
 				frame, _, err := readV2TestFrame(ctx, conn)
 				message, controlErr := v2ControlFromFrame(frame)
@@ -715,7 +716,7 @@ func TestV2ReceiptStoredResumeRequiresExactCarrierActive(t *testing.T) {
 			t.Cleanup(server.Close)
 			t.Cleanup(func() { close(releaseServer) })
 
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			candidate, err := DialV2HostCandidate(ctx, V2HostConfig{
 				AttachURL: strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
@@ -1082,7 +1083,7 @@ func TestV2ServerRetainedAdoptedRecoveryActivatesWithoutSnapshotBytes(t *testing
 			return
 		}
 		defer conn.CloseNow() //nolint:errcheck
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		if _, _, err := readV2TestFrame(ctx, conn); err != nil {
 			serverErr <- err
@@ -1118,7 +1119,7 @@ func TestV2ServerRetainedAdoptedRecoveryActivatesWithoutSnapshotBytes(t *testing
 	}))
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	resume := V2ResumeDisposition{
 		ProofSchemaVersion:   V2ProofSchemaV2,
@@ -1173,7 +1174,7 @@ func TestV2ServerRetainedActiveReloadWaitsForExplicitLocalRelease(t *testing.T) 
 			return
 		}
 		defer conn.CloseNow() //nolint:errcheck
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		if _, _, err := readV2TestFrame(ctx, conn); err != nil {
 			serverErr <- err
@@ -1212,7 +1213,7 @@ func TestV2ServerRetainedActiveReloadWaitsForExplicitLocalRelease(t *testing.T) 
 	}))
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	resume := V2ResumeDisposition{
 		ProofSchemaVersion:   V2ProofSchemaV2,
@@ -1248,7 +1249,7 @@ func TestV2ServerRetainedActiveReloadWaitsForExplicitLocalRelease(t *testing.T) 
 		t.Fatal("server-retained recovery requested a duplicate mandatory Snapshot")
 	}
 	<-remoteFramesSent
-	remoteDeadline := time.Now().Add(time.Second)
+	remoteDeadline := time.Now().Add(testlimit.Hang)
 	for {
 		candidate.mu.Lock()
 		remoteActive := candidate.remoteActive
@@ -1298,7 +1299,7 @@ func TestV2ServerRetainedAdoptedRecoveryRequiresExactRelayCandidate(t *testing.T
 			return
 		}
 		defer conn.CloseNow() //nolint:errcheck
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		if _, _, err := readV2TestFrame(ctx, conn); err != nil {
 			serverErr <- err
@@ -1315,7 +1316,7 @@ func TestV2ServerRetainedAdoptedRecoveryRequiresExactRelayCandidate(t *testing.T
 	}))
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	resume := V2ResumeDisposition{
 		ProofSchemaVersion:   V2ProofSchemaV2,
@@ -1452,7 +1453,7 @@ func TestV2ProofBoundControllerGapPrecedesExactResolvedSnapshot(t *testing.T) {
 			return
 		}
 		defer conn.CloseNow() //nolint:errcheck
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		if _, _, err := readV2TestFrame(ctx, conn); err != nil {
 			serverErr <- err
@@ -1482,7 +1483,7 @@ func TestV2ProofBoundControllerGapPrecedesExactResolvedSnapshot(t *testing.T) {
 	}))
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	candidate, err := DialV2HostCandidate(ctx, V2HostConfig{
 		AttachURL: strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",
@@ -1534,7 +1535,7 @@ func TestV2ClaimsBoundCandidateSnapshotAppliesExactProofDisposition(t *testing.T
 					return
 				}
 				defer conn.CloseNow() //nolint:errcheck
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 				defer cancel()
 				if _, _, err := readV2TestFrame(ctx, conn); err != nil {
 					serverErr <- err
@@ -1573,7 +1574,7 @@ func TestV2ClaimsBoundCandidateSnapshotAppliesExactProofDisposition(t *testing.T
 			}))
 			defer server.Close()
 
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			candidate, err := DialV2HostCandidate(ctx, V2HostConfig{
 				AttachURL: strings.Replace(server.URL, "http://", "ws://", 1) + "/v2/rooms/session-v2",

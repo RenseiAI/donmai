@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -461,7 +462,7 @@ func TestTheWindowRunsOnWhileASessionWaitsForItsTurn(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var ended atomic.Bool
+			var ended, returned atomic.Bool
 			f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{
 				policy:         SessionShimReadoptionPolicy{Mode: ReadoptionLineageLive, Window: window, Backoff: time.Millisecond},
 				lineageLive:    func(context.Context, sessionshim.Identity) bool { return true },
@@ -471,12 +472,13 @@ func TestTheWindowRunsOnWhileASessionWaitsForItsTurn(t *testing.T) {
 			turn := f.daemon.shims.turns.join(false)
 			defer turn.leave()
 			// The window counts from the loss, and the shim is asked before the session
-			// joins the queue. Whatever that takes, the window is over at the end.
+			// joins the queue. Whatever that takes, the window is over at the end. It may
+			// even take the whole window: the session then never joins.
 			var others sync.WaitGroup
 			defer others.Wait()
 			others.Go(func() {
 				turns := &f.daemon.shims.turns
-				for waiting := false; !waiting && t.Context().Err() == nil; time.Sleep(time.Millisecond) {
+				for waiting := false; !waiting && !returned.Load(); time.Sleep(time.Millisecond) {
 					turns.mu.Lock()
 					waiting = len(turns.reconnects) != 0
 					turns.mu.Unlock()
@@ -485,7 +487,9 @@ func TestTheWindowRunsOnWhileASessionWaitsForItsTurn(t *testing.T) {
 				ended.Store(true)
 				turn.leave()
 			})
-			if got := f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 0); got != tc.want {
+			got := f.daemon.readoptSessionShimAfterControllerLoss(f.id, lost, 0)
+			returned.Store(true)
+			if got != tc.want {
 				t.Fatalf("disposition = %d, want %d", got, tc.want)
 			}
 			adoptions, _ := f.snapshot()
@@ -527,7 +531,7 @@ func TestARebindWaitsForItsTurn(t *testing.T) {
 func TestAFixedAttemptGoesAheadWithoutItsTurn(t *testing.T) {
 	t.Parallel()
 	f := newReadoptFixtureWithOptions(t, readoptFixtureOptions{policy: SessionShimReadoptionPolicy{
-		Attempts: 2, Backoff: time.Millisecond, AttemptTimeout: 29 * time.Second,
+		Attempts: 2, Backoff: time.Millisecond, AttemptTimeout: 5*testlimit.Hang - time.Second,
 	}})
 	lost := f.lostEntry(t)
 	turn := f.daemon.shims.turns.join(false)

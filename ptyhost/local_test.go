@@ -3,7 +3,6 @@ package ptyhost
 import (
 	"bytes"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
 )
@@ -12,7 +11,7 @@ import (
 // concurrent second attach is read-only; closing the driver frees the pen for a
 // later attach (§11.1 standalone single-local-driver policy).
 func TestLocalSingleDriverPolicy(t *testing.T) {
-	s := mustSpawn(t, Spec{Command: []string{"sleep", "30"}})
+	s := mustSpawn(t, Spec{Command: []string{"sleep", "600"}})
 
 	d1, err := s.AttachLocal(LocalAttachOptions{})
 	if err != nil {
@@ -62,7 +61,7 @@ func TestLocalSingleDriverPolicy(t *testing.T) {
 // raw host subscription (the host→relay leg carries raw bytes, §3.1).
 func TestLocalSanitizerApplied(t *testing.T) {
 	// Prints: A, OSC-52 clipboard-set (hostile), B.
-	child := `printf 'A\033]52;c;SGVsbG8=\007B'; sleep 2`
+	child := `printf 'A\033]52;c;SGVsbG8=\007B'; sleep 600`
 	s := mustSpawn(t, Spec{Command: []string{"sh", "-c", child}})
 
 	raw, err := s.Subscribe(0)
@@ -77,8 +76,8 @@ func TestLocalSanitizerApplied(t *testing.T) {
 	}
 	defer func() { _ = local.Close() }()
 
-	rawOut := collectOutput(raw.Frames(), 1500*time.Millisecond)
-	localOut := collectOutput(local.Frames(), 1500*time.Millisecond)
+	rawOut := collectOutput(raw.Frames(), "B")
+	localOut := collectOutput(local.Frames(), "B")
 
 	osc52 := []byte("\x1b]52;")
 	if !bytes.Contains(rawOut, osc52) {

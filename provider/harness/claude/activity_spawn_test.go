@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestInteractiveHandle_RelayOnlyNoticeChannelIsNil pins B2: a session with
@@ -35,7 +36,7 @@ func TestInteractiveHandle_RelayOnlyNoticeChannelIsNil(t *testing.T) {
 // collecting harness-lifecycle moments. It fails on timeout.
 func drainActivitySpawnResult(t *testing.T, h *interactiveHandle) (moments []string, terminal *agent.ResultEvent) {
 	t.Helper()
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case ev, ok := <-h.Events():
@@ -63,7 +64,7 @@ func drainActivitySpawnResult(t *testing.T, h *interactiveHandle) (moments []str
 func readSettingsJSON(t *testing.T, workdir string) map[string]any {
 	t.Helper()
 	path := filepath.Join(workdir, "argv.txt")
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		raw, err := os.ReadFile(path) //nolint:gosec // test-owned fixture
 		if err == nil {
@@ -138,9 +139,10 @@ func hookCommand(t *testing.T, settings map[string]any, event string) string {
 // ActivityFlushed closing first.
 func TestSpawnInteractive_ActivityTelemetryReachesEvents(t *testing.T) {
 	workdir := t.TempDir()
-	// The fake records its argv then sleeps, so the test can fire a hook
-	// while the session is still running (before Done and the final flush).
-	p := newFakeInteractiveProvider(t, `printf '%s\n' "$@" > "$PWD/argv.txt"; sleep 2`)
+	// The fake records its argv and then runs until endFakeSession, so the test
+	// can fire a hook while the session is still running (before Done and the
+	// final flush).
+	p := newFakeInteractiveProvider(t, `printf '%s\n' "$@" > "$PWD/argv.txt"; read -r _`)
 	h, err := p.Spawn(context.Background(), agent.Spec{
 		Prompt:      "hello",
 		Cwd:         workdir,
@@ -205,6 +207,7 @@ func TestSpawnInteractive_ActivityTelemetryReachesEvents(t *testing.T) {
 	if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", cmd).CombinedOutput(); err != nil { //nolint:gosec // test executes the harness's own relay command
 		t.Fatalf("fire installed SessionStart hook: %s: %v", out, err)
 	}
+	endFakeSession(t, wrapper)
 	moments, terminal := drainActivitySpawnResult(t, wrapper)
 	found := false
 	for _, m := range moments {
@@ -239,7 +242,7 @@ func TestSpawnInteractive_RelayOnlyWithoutHookChannel(t *testing.T) {
 	}
 	t.Cleanup(func() { newStopHookChannelFn = old })
 	workdir := t.TempDir()
-	p := newFakeInteractiveProvider(t, `printf '%s\n' "$@" > "$PWD/argv.txt"; sleep 2`)
+	p := newFakeInteractiveProvider(t, `printf '%s\n' "$@" > "$PWD/argv.txt"; read -r _`)
 	h, err := p.Spawn(context.Background(), agent.Spec{
 		Prompt:      "hello",
 		Cwd:         workdir,
@@ -275,6 +278,7 @@ func TestSpawnInteractive_RelayOnlyWithoutHookChannel(t *testing.T) {
 	if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", cmd).CombinedOutput(); err != nil { //nolint:gosec // test executes the harness's own relay command
 		t.Fatalf("fire installed SessionStart hook (relay-only): %s: %v", out, err)
 	}
+	endFakeSession(t, wrapper)
 	moments, terminal := drainActivitySpawnResult(t, wrapper)
 	found := false
 	for _, m := range moments {
@@ -364,7 +368,7 @@ func TestSpawnInteractive_ActivityTelemetryDeliveredBeforeDone(t *testing.T) {
 	if out, err := exec.CommandContext(t.Context(), "/bin/sh", "-c", cmd).CombinedOutput(); err != nil { //nolint:gosec // test executes the harness's own relay command
 		t.Fatalf("fire installed SessionStart hook: %s: %v", out, err)
 	}
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	sawStart := false
 	for time.Now().Before(deadline) && !sawStart {
 		select {
@@ -449,4 +453,12 @@ func TestSpawnInteractive_ActivityStopFlushReachesTerminal(t *testing.T) {
 		}
 	}
 	t.Fatalf("stop moment missing before the terminal: moments = %v (final relay flush dropped it, K7)", moments)
+}
+
+// endFakeSession ends a fake CLI whose script reads one line at its end.
+func endFakeSession(t *testing.T, h agent.InteractiveCapable) {
+	t.Helper()
+	if _, err := h.InteractiveSession().WriteInput([]byte("\r")); err != nil {
+		t.Fatalf("end the fake session: %v", err)
+	}
 }

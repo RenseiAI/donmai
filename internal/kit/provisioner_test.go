@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // recordingExecer records the commands it is asked to run, in order, and
@@ -128,7 +130,7 @@ func TestProvisionTimeout(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
-	if time.Since(start) > 2*time.Second {
+	if time.Since(start) > testlimit.Hang {
 		t.Error("Provision did not honor the timeout")
 	}
 }

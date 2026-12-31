@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
@@ -115,7 +116,7 @@ func TestQuarantinedLiveHarnessKeepsHomeRolloutAndResumeKey(t *testing.T) {
 	want := sessionshim.ResumeKey{CodexHome: boundary.home, ThreadID: testThreadUUID}
 	assertLiveResumeKey(t, registry, id, want, "after the rollout flush")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	// A controller adopts and then goes away. Losing it arms the orphan clock,

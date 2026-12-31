@@ -6,9 +6,9 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestGatewayProviderBlock_HTTPHeaders pins the provider block byte for byte:
@@ -53,7 +53,7 @@ func TestGatewayHeadlessSpawn_HTTPHeaders(t *testing.T) {
 	fs, stdinW, stdoutR := newFakeServer()
 	p, err := New(Options{
 		skipProcess: true, stdinOverride: stdinW, stdoutOverride: stdoutR,
-		configTempDir: t.TempDir(), HandshakeTimeout: 200 * time.Millisecond,
+		configTempDir: t.TempDir(), HandshakeTimeout: testlimit.Hang,
 	})
 	if err != nil {
 		fs.close()

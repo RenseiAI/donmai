@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // assertZombieGroupUnproved pins the darwin half of the cross-platform reap
@@ -29,7 +31,7 @@ func assertZombieGroupUnproved(t *testing.T, eperm func(int, syscall.Signal) err
 	}
 	zombiePgid := zombie.Process.Pid
 	t.Cleanup(func() { _ = zombie.Wait() })
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		kp, err := unix.SysctlKinfoProc("kern.proc.pid", zombiePgid)
 		if err == nil && kp != nil && kp.Proc.P_stat == darwinZombie {

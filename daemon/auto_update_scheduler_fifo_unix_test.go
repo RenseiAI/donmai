@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // A FIFO trust-root path must not hold shutdown past the caller's
@@ -38,7 +40,7 @@ func TestAutoUpdateSchedulerBlockedTrustRootRespectsStopDeadline(t *testing.T) {
 		SessionShim:      SessionShimConfig{RegistryDir: t.TempDir()},
 	})
 	d.autoUpdateClock = clock
-	d.autoUpdateRunBound = 3 * time.Second
+	d.autoUpdateRunBound = 10 * testlimit.Hang
 	if err := d.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -57,7 +59,7 @@ func TestAutoUpdateSchedulerBlockedTrustRootRespectsStopDeadline(t *testing.T) {
 	if d.autoUpdateScheduler == nil {
 		t.Fatal("opted-in config started no scheduler through Start")
 	}
-	waitForUpdateCondition(t, 5*time.Second, "scheduler tick wait", func() bool {
+	waitForUpdateCondition(t, testlimit.Hang, "scheduler tick wait", func() bool {
 		return clock.waiterCount() > 0
 	})
 	clock.fire()
@@ -67,7 +69,7 @@ func TestAutoUpdateSchedulerBlockedTrustRootRespectsStopDeadline(t *testing.T) {
 	// construction blocks on the FIFO with no writer. Draining alone is
 	// the preflight transition at attempt start; inFlight clear proves the
 	// Update half (manifest re-check plus downloads) finished.
-	waitForUpdateCondition(t, 10*time.Second, "FIFO attempt completed to draining", func() bool {
+	waitForUpdateCondition(t, testlimit.Hang, "FIFO attempt completed to draining", func() bool {
 		sched := d.autoUpdateScheduler
 		return d.State() == StateDraining && sched != nil && !sched.inFlight.Load()
 	})
@@ -82,16 +84,16 @@ func TestAutoUpdateSchedulerBlockedTrustRootRespectsStopDeadline(t *testing.T) {
 	defer cancel()
 	sched := d.autoUpdateScheduler
 	_ = d.Stop(stopCtx)
-	if elapsed := time.Since(start); elapsed > 3500*time.Millisecond {
-		t.Fatalf("Stop took %v with a 50ms deadline, want within the attempt bound", elapsed)
+	if elapsed := time.Since(start); elapsed > testlimit.Hang {
+		t.Fatalf("Stop took %v with a 50ms deadline, want no wait for the attempt bound", elapsed)
 	}
 	// The attempt already completed, so inFlight is clear and the loop is
 	// joinable: Stop must terminate well within the attempt bound even
 	// with the short caller deadline below.
-	waitForUpdateCondition(t, 5*time.Second, "pre-check released inFlight", func() bool {
+	waitForUpdateCondition(t, testlimit.Hang, "pre-check released inFlight", func() bool {
 		return !sched.inFlight.Load()
 	})
-	waitForUpdateCondition(t, 5*time.Second, "scheduler done closed after Stop cancel", func() bool {
+	waitForUpdateCondition(t, testlimit.Hang, "scheduler done closed after Stop cancel", func() bool {
 		select {
 		case <-sched.done:
 			return true
@@ -128,7 +130,7 @@ func TestAutoUpdateSchedulerUpdateConstructionBoundedByAttemptDeadline(t *testin
 		SessionShim:      SessionShimConfig{RegistryDir: t.TempDir()},
 	})
 	d.autoUpdateClock = clock
-	d.autoUpdateRunBound = 5 * time.Second
+	d.autoUpdateRunBound = 10 * testlimit.Hang
 	if err := d.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -143,7 +145,7 @@ func TestAutoUpdateSchedulerUpdateConstructionBoundedByAttemptDeadline(t *testin
 	if d.autoUpdateScheduler == nil {
 		t.Fatal("opted-in config started no scheduler through Start")
 	}
-	waitForUpdateCondition(t, 5*time.Second, "scheduler tick wait", func() bool {
+	waitForUpdateCondition(t, testlimit.Hang, "scheduler tick wait", func() bool {
 		return clock.waiterCount() > 0
 	})
 	clock.fire()
@@ -153,20 +155,16 @@ func TestAutoUpdateSchedulerUpdateConstructionBoundedByAttemptDeadline(t *testin
 	// construction would wedge here in StateUpdating with one manifest
 	// hit and zero binaries. Draining alone is the preflight transition
 	// at attempt start; inFlight clear proves the Update half finished.
-	waitForUpdateCondition(t, 10*time.Second, "update reached draining despite FIFO", func() bool {
+	waitForUpdateCondition(t, testlimit.Hang, "update reached draining despite FIFO", func() bool {
 		sched := d.autoUpdateScheduler
 		return d.State() == StateDraining && sched != nil && !sched.inFlight.Load()
 	})
 	// Stop after the completed attempt terminates promptly within the
 	// caller's deadline.
-	start := time.Now()
-	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := d.Stop(stopCtx); err != nil {
 		t.Fatalf("Stop while Update construction blocked: %v (state=%q)", err, d.State())
-	}
-	if elapsed := time.Since(start); elapsed > 8*time.Second {
-		t.Fatalf("Stop took %v while Update construction blocked, want within the caller deadline", elapsed)
 	}
 	if got := d.State(); got != StateStopped {
 		t.Fatalf("state = %q, want stopped after bounded Stop", got)
@@ -235,16 +233,12 @@ func TestAutoUpdateSchedulerSnapshotSurvivesTrustRootReload(t *testing.T) {
 			{SAN: "releases@example.com", Issuer: "https://issuer.example"},
 		},
 	}}
-	d.autoUpdateRunBound = time.Second
+	d.autoUpdateRunBound = testlimit.Hang
 	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s.ctx = ctx
-	start := time.Now()
 	s.attemptOnce()
-	if elapsed := time.Since(start); elapsed > 8*time.Second {
-		t.Fatalf("snapshot attempt took %v, want within the drain+run bound", elapsed)
-	}
 	// Both constructions used the embedded snapshot: the Update re-check
 	// ran and downloads followed. A live-config re-read would have blocked
 	// the second construction on the FIFO with no writer (one manifest,

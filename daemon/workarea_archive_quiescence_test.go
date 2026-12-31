@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 )
 
@@ -214,7 +215,7 @@ func TestArchiveQuiescence_MutationDuringCaptureFailsClosedRetainingSource(t *te
 			<-releaseCopy
 		case "after-copy-archive-tree":
 			want := writes.Load() + 2
-			deadline := time.Now().Add(10 * time.Second)
+			deadline := time.Now().Add(testlimit.Hang)
 			for writes.Load() < want {
 				if time.Now().After(deadline) {
 					return fmt.Errorf("racing writer completed no new generation after the copy (have %d writes, want %d)", writes.Load(), want)
@@ -239,7 +240,7 @@ func TestArchiveQuiescence_MutationDuringCaptureFailsClosedRetainingSource(t *te
 	// loop until it is stopped (see above).
 	select {
 	case <-copyReached:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("capture did not reach the copy gate")
 	}
 	go func() {
@@ -279,7 +280,7 @@ func TestArchiveQuiescence_MutationDuringCaptureFailsClosedRetainingSource(t *te
 	// race is mid-flight before the copy walk starts.
 	flips := 0
 	previous, _ := os.ReadFile(filepath.Join(source, "a.txt"))
-	flipDeadline := time.Now().Add(15 * time.Second)
+	flipDeadline := time.Now().Add(testlimit.Hang)
 	for flips < 20 {
 		if time.Now().After(flipDeadline) {
 			t.Fatal("racing writer flipped nothing during the hold")
@@ -301,7 +302,7 @@ func TestArchiveQuiescence_MutationDuringCaptureFailsClosedRetainingSource(t *te
 		if !errors.Is(err, ErrArchiveUnstableSource) {
 			t.Fatalf("mutation during capture err = %v, want %v", err, ErrArchiveUnstableSource)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("capture did not return after source mutation")
 	}
 	// Nothing published: no final archive directory.
@@ -499,7 +500,7 @@ func TestArchiveQuiescence_EscapedDescendantMutationFailsClosed(t *testing.T) {
 	// cleanup with "directory not empty" and flaking the suite.
 	stopEscapedWriter := func() {
 		_ = os.WriteFile(filepath.Join(source, ".stop-escaped-writer"), []byte("stop"), 0o600)
-		stopDeadline := time.Now().Add(15 * time.Second)
+		stopDeadline := time.Now().Add(testlimit.Hang)
 		for {
 			if _, err := os.Stat(filepath.Join(source, ".escaped-alive")); os.IsNotExist(err) {
 				return
@@ -516,7 +517,7 @@ func TestArchiveQuiescence_EscapedDescendantMutationFailsClosed(t *testing.T) {
 	// double-forked grandchild is reparented and unwatched). The alive
 	// sentinel proves the grandchild (not just the exited middle
 	// child) is the one mutating.
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for {
 		body, err := os.ReadFile(filepath.Join(source, "escaped.txt"))
 		_, aliveErr := os.Stat(filepath.Join(source, ".escaped-alive"))
@@ -550,7 +551,7 @@ func TestArchiveQuiescence_EscapedDescendantMutationFailsClosed(t *testing.T) {
 	// the proof the escape was mid-flight.
 	select {
 	case <-copyGateHeld:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("capture did not park inside the copy gate")
 	}
 	// Latch the writer's progress BEFORE the hold starts and require
@@ -574,7 +575,7 @@ func TestArchiveQuiescence_EscapedDescendantMutationFailsClosed(t *testing.T) {
 		return info.Size()
 	}
 	base := heldSize()
-	deadline2 := time.Now().Add(15 * time.Second)
+	deadline2 := time.Now().Add(testlimit.Hang)
 	for {
 		if heldSize() >= base+int64(20*len("writer-generation\n")) {
 			break
@@ -596,7 +597,7 @@ func TestArchiveQuiescence_EscapedDescendantMutationFailsClosed(t *testing.T) {
 		if !errors.Is(err, ErrArchiveUnstableSource) {
 			t.Fatalf("escaped-writer capture err = %v, want %v", err, ErrArchiveUnstableSource)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("capture did not return while escaped writer mutated")
 	}
 	if _, err := os.Stat(filepath.Join(archiveRoot, "wa_escaped")); !os.IsNotExist(err) {
@@ -1154,7 +1155,7 @@ func TestArchiveQuiescence_CancelledContextAbortsPromptly(t *testing.T) {
 	}()
 	select {
 	case <-copyReached:
-	case <-time.After(15 * time.Second):
+	case <-time.After(testlimit.Hang):
 		cancel()
 		t.Fatal("capture did not reach the copy gate")
 	}
@@ -1164,7 +1165,7 @@ func TestArchiveQuiescence_CancelledContextAbortsPromptly(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled capture err = %v, want %v", err, context.Canceled)
 		}
-	case <-time.After(20 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("cancelled capture did not return promptly")
 	}
 	if _, statErr := os.Stat(filepath.Join(archiveRoot, "wa_cancelled")); !os.IsNotExist(statErr) {

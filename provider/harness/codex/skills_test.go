@@ -8,9 +8,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/stagewire"
 )
 
@@ -358,7 +358,7 @@ func TestProvider_SkillsWrittenBeforeStartAndConfirmedBeforeThread(t *testing.T)
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	_ = drainEvents(t, h.Events(), 5*time.Second)
+	_ = drainEvents(t, h.Events(), testlimit.Hang)
 
 	want := filepath.Join(p.config.home, "skills", "donmai-review", "SKILL.md")
 	if !slices.Equal(atInit, []string{want}) {
@@ -434,7 +434,7 @@ func TestProvider_UnconfirmedSkillFallsBackToPrompt(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Spawn: %v", err)
 			}
-			_ = drainEvents(t, h.Events(), 5*time.Second)
+			_ = drainEvents(t, h.Events(), testlimit.Hang)
 			got := developerInstructions(t, fs)
 			if !strings.HasPrefix(got, "base instructions\n\n") {
 				t.Fatalf("developerInstructions = %q, want the fallback after the base", got)
@@ -487,7 +487,7 @@ func TestProvider_ResumeRereadsSkillsAndFallsBackOnTamper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	_ = drainEvents(t, h.Events(), 5*time.Second)
+	_ = drainEvents(t, h.Events(), testlimit.Hang)
 	if got := developerInstructions(t, fs); got != "base instructions" {
 		t.Fatalf("developerInstructions = %q, want every skill native", got)
 	}
@@ -502,7 +502,7 @@ func TestProvider_ResumeRereadsSkillsAndFallsBackOnTamper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
-	_ = drainEvents(t, r.Events(), 5*time.Second)
+	_ = drainEvents(t, r.Events(), testlimit.Hang)
 
 	turns := recordedParams(fs, "turn/start")
 	if len(turns) != 2 {
@@ -540,7 +540,7 @@ func TestProvider_StartedAppServerUsesPromptFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	_ = drainEvents(t, h.Events(), 5*time.Second)
+	_ = drainEvents(t, h.Events(), testlimit.Hang)
 	if got := developerInstructions(t, fs); got != "base instructions\n\nreview fallback body" {
 		t.Fatalf("developerInstructions = %q, want the body after the base", got)
 	}

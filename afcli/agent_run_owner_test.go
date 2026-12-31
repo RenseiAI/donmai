@@ -1,6 +1,7 @@
 package afcli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	providerstub "github.com/RenseiAI/donmai/provider/harness/stub"
 	"github.com/RenseiAI/donmai/runner"
 	"github.com/RenseiAI/donmai/sessionshim"
@@ -30,14 +32,31 @@ const ownerProcessFixtureEnv = "DONMAI_TEST_AGENT_OWNER"
 type ownerDeadlineProvider struct{ agent.HarnessProvider }
 
 func (p ownerDeadlineProvider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, error) {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return nil, fmt.Errorf("fixture requires a real runner stage deadline")
+	if _, ok := ctx.Deadline(); !ok {
+		return nil, fmt.Errorf("fixture requires a runner stage deadline")
 	}
-	if err := json.NewEncoder(os.Stdout).Encode(map[string]int64{"fixtureDeadline": deadline.UnixNano()}); err != nil {
+	if err := ownerFixtureSays("spawning"); err != nil {
 		return nil, err
 	}
 	return p.HarnessProvider.Spawn(ctx, spec)
+}
+
+// ownerFixtureSays reports a step of the owner process to the test.
+func ownerFixtureSays(step string) error {
+	return json.NewEncoder(os.Stdout).Encode(map[string]string{"fixture": step})
+}
+
+// passOwnerDeadline makes the stage deadline of the owner process pass when the
+// test asks for it, and reports it. The time that the process needs to start, to
+// fetch its repository and to publish its shim then counts for nothing.
+func passOwnerDeadline(t *testing.T, pass func()) {
+	if line, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil || line != "pass-deadline\n" {
+		return // The test has ended.
+	}
+	pass()
+	if err := ownerFixtureSays("deadline passed"); err != nil {
+		t.Error(err)
+	}
 }
 
 // This re-executes the actual CLI RunE path with a real runner, native stub PTY,
@@ -65,8 +84,8 @@ func TestAgentRunOwnerSurvivesCompletedStageDeadline(t *testing.T) {
 		opts.jsonOut = true
 		// The interactive command deliberately ignores the legacy StageBudget cap.
 		// Supply the real embedding caller budget instead; Runner inherits it.
-		budgetCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		defer cancel()
+		budgetCtx, pass := testlimit.Deadline(context.Background())
+		go passOwnerDeadline(t, pass)
 		if err := runAgentRun(budgetCtx, cmd, opts); err != nil {
 			t.Fatal(err)
 		}
@@ -101,7 +120,7 @@ func runAgentOwnerProcessCase(t *testing.T, termination string) {
 				"title": "owned final screen", "body": "wait for terminal input",
 				"platformUrl": "http://" + r.Host, "workerId": "fixture-worker", "authToken": "fixture-token",
 				"resolvedProfile": map[string]string{"provider": "stub"},
-				"stageBudget":     map[string]int{"maxDurationSeconds": 6},
+				"stageBudget":     map[string]int{"maxDurationSeconds": 3600},
 			}
 			if err := json.NewEncoder(w).Encode(detail); err != nil {
 				t.Error(err)
@@ -125,6 +144,10 @@ func runAgentOwnerProcessCase(t *testing.T, termination string) {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -154,49 +177,53 @@ func runAgentOwnerProcessCase(t *testing.T, termination string) {
 			messages <- m
 		}
 	}()
-	var deadline time.Time
-	select {
-	case m := <-messages:
-		t.Logf("first worker message: %+v", m)
-		if value, ok := m["fixtureDeadline"].(float64); ok {
-			deadline = time.Unix(0, int64(value))
+	expect := func(field, want, failure string) {
+		t.Helper()
+		select {
+		case m := <-messages:
+			if m[field] != want {
+				t.Fatalf("%s: got %+v, want %s = %s", failure, m, field, want)
+			}
+		case <-time.After(testlimit.Hang):
+			t.Fatal(failure)
 		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("runner did not start")
 	}
-	if deadline.IsZero() {
-		t.Fatal("runner did not supply its actual deadline")
+	passDeadline := func() {
+		t.Helper()
+		if _, err := io.WriteString(stdin, "pass-deadline\n"); err != nil {
+			t.Fatal(err)
+		}
+		expect("fixture", "deadline passed", "the stage deadline did not pass in the owner")
 	}
+	expect("fixture", "spawning", "runner did not start")
 	reg, err := sessionshim.NewRegistry(registryDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Spawn announces its deadline before it publishes the shim. The registry
-	// poll is bounded discovery, not a delay used to mask terminal ordering.
+	// Spawn reports before it publishes the shim. The registry poll is bounded
+	// discovery, not a delay used to mask terminal ordering.
 	var adopted sessionshim.AdoptionResult
 	discovery := time.NewTicker(10 * time.Millisecond)
 	defer discovery.Stop()
-	discoveryBound := time.NewTimer(5 * time.Second)
+	discoveryBound := time.NewTimer(testlimit.Hang)
 	defer discoveryBound.Stop()
 	for len(adopted.Adopted) == 0 {
 		select {
 		case <-discovery.C:
-			adopted, err = sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: reg, ControllerID: "owner-test-controller", ProtocolMin: shimwire.V1, ProtocolMax: shimwire.V2})
+			adopted, err = sessionshim.Adopt(context.Background(), sessionshim.AdoptOptions{Registry: reg, ControllerID: "owner-test-controller", DialTimeout: testlimit.Hang, ProtocolMin: shimwire.V1, ProtocolMax: shimwire.V2})
 			if err != nil {
 				t.Fatal(err)
 			}
 		case <-discoveryBound.C:
-			t.Fatal("shim was not published before the stage deadline")
+			t.Fatal("shim was not published")
 		}
 	}
 	t.Cleanup(adopted.Close)
 	c := adopted.Adopted[0]
-	finishAt := time.NewTimer(time.Until(deadline.Add(-2 * time.Second)))
-	defer finishAt.Stop()
 	select {
-	case <-finishAt.C:
 	case err := <-done:
 		t.Fatalf("owner exited before harness completion: %v", err)
+	default:
 	}
 	if err := c.WriteInput([]byte("finish-owner\r")); err != nil {
 		t.Fatal(err)
@@ -204,25 +231,21 @@ func runAgentOwnerProcessCase(t *testing.T, termination string) {
 	if termination == "early-signal" {
 		select {
 		case <-terminalPost:
-		case <-time.After(5 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("terminal publication did not reach its barrier")
 		}
 		// Expire the business deadline while its already-completed terminal
 		// publication is held, then interrupt before owner draining begins.
-		expires := time.NewTimer(time.Until(deadline))
-		defer expires.Stop()
-		<-expires.C
+		passDeadline()
 		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 			t.Fatal(err)
 		}
 		releaseTerminal()
 	}
-	select {
-	case m := <-messages:
-		if m["status"] != "completed" {
-			t.Fatalf("business outcome before owner drain=%+v", m)
-		}
-	case <-time.After(5 * time.Second):
+	expect("status", "completed", "business outcome before owner drain")
+	// The final-screen service lasts as long as this controller stays, or until its
+	// window ends and closes the controller.
+	if termination != "early-signal" && c.Closed() {
 		t.Fatal("business result delayed by final-screen service")
 	}
 	if termination != "detach" {
@@ -236,20 +259,14 @@ func runAgentOwnerProcessCase(t *testing.T, termination string) {
 			if err != nil {
 				t.Fatalf("post-result shutdown changed successful outcome: %v", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("explicit command shutdown did not close retained owners")
 		}
 		return
 	}
-	// Cross the real stage deadline AFTER successful business completion; the
-	// retained owner must still answer the seq-zero final snapshot.
-	expires := time.NewTimer(time.Until(deadline))
-	defer expires.Stop()
-	select {
-	case <-expires.C:
-	case err := <-done:
-		t.Fatalf("owner exited during final-screen window: %v", err)
-	}
+	// Cross the stage deadline AFTER successful business completion; the retained
+	// owner must still answer the seq-zero final snapshot.
+	passDeadline()
 	final, err := c.EmitSnapshot(context.Background())
 	if err != nil {
 		t.Fatalf("snapshot after stage expiry/runner cleanup: %v", err)
@@ -266,7 +283,7 @@ func runAgentOwnerProcessCase(t *testing.T, termination string) {
 		if err != nil {
 			t.Fatalf("successful business outcome became process failure: %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("owner did not exit after controller detach")
 	}
 }

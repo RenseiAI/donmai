@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 type eofNotifyingReader struct {
@@ -85,18 +87,18 @@ func TestDaemonLogsFollowReadsAppendAfterEOFAndCancels(t *testing.T) {
 		if !joined {
 			select {
 			case <-done:
-			case <-time.After(2 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Error("follow helper did not join during cleanup")
 			}
 		}
 	}()
 
-	if !waitForLogText(output, "initial sentinel", 2*time.Second) {
+	if !waitForLogText(output, "initial sentinel", testlimit.Hang) {
 		t.Fatal("follow did not print the initial NDJSON line")
 	}
 	select {
 	case <-reader.eof:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("initial scan never observed EOF")
 	}
 	appendFile, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
@@ -111,8 +113,8 @@ func TestDaemonLogsFollowReadsAppendAfterEOFAndCancels(t *testing.T) {
 		t.Fatal(err)
 	}
 	ticks <- time.Now()
-	if !waitForLogText(output, "appended plain sentinel", 2*time.Second) ||
-		!waitForLogText(output, "appended JSON sentinel", 2*time.Second) {
+	if !waitForLogText(output, "appended plain sentinel", testlimit.Hang) ||
+		!waitForLogText(output, "appended JSON sentinel", testlimit.Hang) {
 		t.Fatal("follow did not read plain and NDJSON lines appended after EOF")
 	}
 	cancel()
@@ -122,7 +124,7 @@ func TestDaemonLogsFollowReadsAppendAfterEOFAndCancels(t *testing.T) {
 		if err != nil {
 			t.Fatalf("follow after cancellation: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("follow did not exit after context cancellation")
 	}
 }
@@ -147,12 +149,12 @@ func TestDaemonLogsFollowCommandCancels(t *testing.T) {
 		if !joined {
 			select {
 			case <-done:
-			case <-time.After(2 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Error("follow command did not join during cleanup")
 			}
 		}
 	}()
-	if !waitForLogText(output, "initial command line", 2*time.Second) {
+	if !waitForLogText(output, "initial command line", testlimit.Hang) {
 		t.Fatal("command did not print initial line")
 	}
 	cancel()
@@ -162,7 +164,7 @@ func TestDaemonLogsFollowCommandCancels(t *testing.T) {
 		if err != nil {
 			t.Fatalf("follow command after cancellation: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("follow command did not exit after cancellation")
 	}
 }

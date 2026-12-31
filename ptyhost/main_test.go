@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"golang.org/x/term"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestMain dispatches re-exec child roles before running the suite. The CPR
@@ -54,7 +56,7 @@ func cprChild() {
 
 	// CPR: expect ESC [ <row> ; <col> R with row,col >= 1.
 	_, _ = os.Stdout.WriteString("\x1b[6n")
-	reply, err := readUntil(os.Stdin, 'R', 3*time.Second)
+	reply, err := readUntil(os.Stdin, 'R', testlimit.Hang)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cpr read: %v\n", err)
 		os.Exit(4)
@@ -66,7 +68,7 @@ func cprChild() {
 
 	// DA: expect ESC [ ? … c.
 	_, _ = os.Stdout.WriteString("\x1b[c")
-	da, err := readUntil(os.Stdin, 'c', 3*time.Second)
+	da, err := readUntil(os.Stdin, 'c', testlimit.Hang)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "da read: %v\n", err)
 		os.Exit(6)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/afclient"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // captureStdout swaps os.Stdout with a pipe, returning the reader and a
@@ -31,24 +32,27 @@ func captureStdout(t *testing.T) (reader *os.File, writer *os.File) {
 	return r, w
 }
 
-// drainPipe reads from r into a buffer and signals done when r returns EOF.
-func drainPipe(r io.Reader) (<-chan *bytes.Buffer, <-chan error) {
+// drainPipe reads from r into a buffer until r returns EOF. The second channel
+// closes with the first bytes: RunWatch then handles signals already.
+func drainPipe(r io.Reader) (<-chan *bytes.Buffer, <-chan struct{}) {
 	bufCh := make(chan *bytes.Buffer, 1)
-	errCh := make(chan error, 1)
+	wrote := make(chan struct{})
 	go func() {
 		var buf bytes.Buffer
-		_, err := io.Copy(&buf, r)
+		if _, err := io.CopyN(&buf, r, 1); err == nil {
+			close(wrote)
+		}
+		_, _ = io.Copy(&buf, r)
 		bufCh <- &buf
-		errCh <- err
 	}()
-	return bufCh, errCh
+	return bufCh, wrote
 }
 
 func TestRunWatch(t *testing.T) {
 	// signal.Notify registers global handlers; subtests must run sequentially.
 	t.Run("default_mode_pipes_output", func(t *testing.T) {
 		r, w := captureStdout(t)
-		bufCh, _ := drainPipe(r)
+		bufCh, wrote := drainPipe(r)
 
 		ds := afclient.NewMockClient()
 		done := make(chan error, 1)
@@ -56,8 +60,7 @@ func TestRunWatch(t *testing.T) {
 			done <- RunWatch(ds, WatchConfig{Interval: 15 * time.Millisecond, JSON: false})
 		}()
 
-		// Let a few ticks happen before sending SIGINT.
-		time.Sleep(100 * time.Millisecond)
+		testlimit.Receive(t, "the first status line", wrote)
 		if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
 			t.Fatalf("send SIGINT: %v", err)
 		}
@@ -67,8 +70,8 @@ func TestRunWatch(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RunWatch returned error: %v", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("RunWatch did not return within 2s after SIGINT")
+		case <-time.After(testlimit.Hang):
+			t.Fatal("RunWatch did not return after SIGINT")
 		}
 
 		// Close writer so drainPipe sees EOF.
@@ -77,8 +80,8 @@ func TestRunWatch(t *testing.T) {
 		var buf *bytes.Buffer
 		select {
 		case buf = <-bufCh:
-		case <-time.After(2 * time.Second):
-			t.Fatal("drain did not complete within 2s")
+		case <-time.After(testlimit.Hang):
+			t.Fatal("drain did not complete")
 		}
 
 		out := buf.String()
@@ -89,7 +92,7 @@ func TestRunWatch(t *testing.T) {
 
 	t.Run("json_mode_emits_ndjson", func(t *testing.T) {
 		r, w := captureStdout(t)
-		bufCh, _ := drainPipe(r)
+		bufCh, wrote := drainPipe(r)
 
 		ds := afclient.NewMockClient()
 		done := make(chan error, 1)
@@ -97,7 +100,7 @@ func TestRunWatch(t *testing.T) {
 			done <- RunWatch(ds, WatchConfig{Interval: 15 * time.Millisecond, JSON: true})
 		}()
 
-		time.Sleep(100 * time.Millisecond)
+		testlimit.Receive(t, "the first status line", wrote)
 		if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
 			t.Fatalf("send SIGINT: %v", err)
 		}
@@ -107,8 +110,8 @@ func TestRunWatch(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RunWatch returned error: %v", err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("RunWatch did not return within 2s after SIGINT")
+		case <-time.After(testlimit.Hang):
+			t.Fatal("RunWatch did not return after SIGINT")
 		}
 
 		_ = w.Close()
@@ -116,8 +119,8 @@ func TestRunWatch(t *testing.T) {
 		var buf *bytes.Buffer
 		select {
 		case buf = <-bufCh:
-		case <-time.After(2 * time.Second):
-			t.Fatal("drain did not complete within 2s")
+		case <-time.After(testlimit.Hang):
+			t.Fatal("drain did not complete")
 		}
 
 		out := buf.String()

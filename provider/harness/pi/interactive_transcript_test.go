@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func writeTranscriptLine(t *testing.T, path string, v any) {
@@ -449,7 +450,7 @@ for i in $(seq 1 200); do tool_line "live-$i" LIVE_TOOL; done
 
 	select {
 	case <-wrapped.finished:
-	case <-time.After(20 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("handle helpers never returned with no reader: a transcript or coarse send is wedged on the full event channel (goroutine leak)")
 	}
 
@@ -502,7 +503,7 @@ printf '{"type":"message","id":"response-entry","message":{"role":"assistant","r
 	}
 
 	var events []agent.Event
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(testlimit.Hang)
 read:
 	for {
 		select {
@@ -575,7 +576,7 @@ func TestSpawn_Interactive_RealBinary_TranscriptToolCallReachesEvents(t *testing
 
 	var names []string
 	gotResult := false
-	deadline := time.After(40 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for !gotResult || !slices.Contains(names, "bash") {
 		select {
 		case ev, ok := <-h.Events():

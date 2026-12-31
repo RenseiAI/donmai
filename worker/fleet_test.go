@@ -8,11 +8,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // helperEnvVar is read by TestHelperProcess to decide whether it should
@@ -23,6 +26,27 @@ const helperEnvVar = "GO_WANT_WORKER_HELPER"
 //   - ""           : default, exit on SIGTERM
 //   - "ignoreterm" : ignore SIGTERM; only SIGKILL can stop the child
 const helperModeEnvVar = "WORKER_HELPER_MODE"
+
+// helperReadyEnvVar names a directory in which the helper writes a file
+// once it handles SIGTERM itself.
+const helperReadyEnvVar = "WORKER_HELPER_READY"
+
+// awaitHelpersReady waits until n helpers handle SIGTERM themselves. Before
+// that, the signal would kill them by the default handler.
+func awaitHelpersReady(t *testing.T, dir string, n int) {
+	t.Helper()
+	testlimit.Wait(t, "the children to handle SIGTERM", func() bool {
+		ready, err := os.ReadDir(dir)
+		return err == nil && len(ready) == n
+	})
+}
+
+// helperIsReady reports to awaitHelpersReady.
+func helperIsReady() {
+	if dir := os.Getenv(helperReadyEnvVar); dir != "" {
+		_ = os.WriteFile(filepath.Join(dir, strconv.Itoa(os.Getpid())), nil, 0o600) //nolint:gosec // G703: the test names the directory.
+	}
+}
 
 // newHelperFleet constructs a Fleet whose children re-execute the
 // current test binary as a helper process. TestMain detects the
@@ -160,24 +184,21 @@ func TestFleet_ScaleDown(t *testing.T) {
 func TestFleet_GracefulStop(t *testing.T) {
 	setFleetPIDTempFile(t)
 	f := newHelperFleet("")
-	ctx := context.Background()
+	ready := t.TempDir()
+	f.Env = append(f.Env, helperReadyEnvVar+"="+ready)
 
-	if err := f.Start(ctx, 2); err != nil {
+	if err := f.Start(context.Background(), 2); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	awaitHelpersReady(t, ready, 2)
 
-	// Give children a moment to install their SIGTERM handler before we
-	// signal them; otherwise SIGTERM arrives before signal.Notify and
-	// kills the child via the runtime default handler.
-	time.Sleep(200 * time.Millisecond)
-
+	const graceful = 2 * testlimit.Hang
 	start := time.Now()
-	if err := f.Stop(context.Background(), 2*time.Second); err != nil {
+	if err := f.Stop(context.Background(), graceful); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	elapsed := time.Since(start)
-	if elapsed > 2*time.Second {
-		t.Errorf("Stop took %v, expected to return well under graceful window", elapsed)
+	if elapsed := time.Since(start); elapsed >= graceful {
+		t.Errorf("Stop took %v, expected to return without the graceful window %v", elapsed, graceful)
 	}
 
 	if got := len(f.Status()); got != 0 {
@@ -188,14 +209,16 @@ func TestFleet_GracefulStop(t *testing.T) {
 func TestFleet_SigkillPath(t *testing.T) {
 	setFleetPIDTempFile(t)
 	f := newHelperFleet("ignoreterm")
+	ready := t.TempDir()
+	f.Env = append(f.Env, helperReadyEnvVar+"="+ready)
 	ctx := context.Background()
 
 	if err := f.Start(ctx, 1); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
-	// Give the child time to install signal.Ignore before we SIGTERM it.
-	time.Sleep(200 * time.Millisecond)
+	awaitHelpersReady(t, ready, 1)
+	pid := f.Status()[0].PID
 	graceful := 200 * time.Millisecond
 	start := time.Now()
 	if err := f.Stop(context.Background(), graceful); err != nil {
@@ -205,10 +228,9 @@ func TestFleet_SigkillPath(t *testing.T) {
 	if elapsed < graceful {
 		t.Errorf("Stop returned in %v, expected at least graceful window %v", elapsed, graceful)
 	}
-	// Upper bound: grace (200ms) + SIGKILL reap (<5s cap) + scheduler slack.
-	if elapsed > 5*time.Second {
-		t.Errorf("Stop took %v, expected under 5s", elapsed)
-	}
+	testlimit.Wait(t, "the end of the child that only SIGKILL ends", func() bool {
+		return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+	})
 
 	if got := len(f.Status()); got != 0 {
 		t.Errorf("Status len after Stop = %d, want 0", got)
@@ -306,7 +328,7 @@ func TestFleet_ConcurrentStatusAndScale(t *testing.T) {
 	wg.Wait()
 
 	// Final state should have 2 running workers (last Scale target).
-	snap := waitForState(t, f, 2*time.Second, func(s []WorkerProcess) bool {
+	snap := waitForState(t, f, testlimit.Hang, func(s []WorkerProcess) bool {
 		n := 0
 		for _, w := range s {
 			if w.State == WorkerStateRunning {
@@ -524,6 +546,7 @@ func runHelperChild() {
 		// runtime's default "die on SIGTERM" behaviour is suppressed.
 		// Only SIGKILL can end this process.
 		signal.Ignore(syscall.SIGTERM)
+		helperIsReady()
 		// A bare select{} would trigger Go's "all goroutines asleep"
 		// deadlock detector and kill the process. Loop on a timer so
 		// the runtime always has at least one runnable goroutine.
@@ -533,6 +556,7 @@ func runHelperChild() {
 	}
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
+	helperIsReady()
 	<-sigs
 	os.Exit(0)
 }

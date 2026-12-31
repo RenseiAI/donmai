@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestSameVersionAndCopiedSidecarCannotSelectProfile(t *testing.T) {
@@ -112,14 +112,14 @@ func TestProfiledArtifactDriftStopsChildImmediatelyAfterStart(t *testing.T) {
 	p, err := New(Options{
 		PiBin:            filepath.Join(root, "pi"),
 		VersionProbe:     func(context.Context, string) (string, error) { return "0.85.1", nil },
-		HandshakeTimeout: 20 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
 		afterChildStart:  func() { mutateCopiedArtifact(t, root) },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_, err = p.Spawn(ctx, agent.Spec{Prompt: "must not run", Cwd: t.TempDir(), Autonomous: true})
 	if err == nil || !strings.Contains(err.Error(), "artifact changed after spawn") {

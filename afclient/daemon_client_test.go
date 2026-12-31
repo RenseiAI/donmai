@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestDaemonClientPrepareRestartClosedPermissionAndRefusal(t *testing.T) {
@@ -133,7 +135,7 @@ func TestDaemonClientDrainContextAllowsLongerDrain(t *testing.T) {
 
 	client := NewDaemonClientFromURL(srv.URL)
 	client.httpClient.Timeout = 20 * time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	resp, err := client.DrainContext(ctx, 1)
@@ -167,7 +169,7 @@ func TestDaemonClientDrainContextCancelsPromptly(t *testing.T) {
 
 	select {
 	case <-started:
-	case <-time.After(250 * time.Millisecond):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("drain handler did not start")
 	}
 	cancel()
@@ -177,12 +179,12 @@ func TestDaemonClientDrainContextCancelsPromptly(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("DrainContext error = %v, want context.Canceled", err)
 		}
-	case <-time.After(250 * time.Millisecond):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("DrainContext did not return after cancellation")
 	}
 	select {
 	case <-handlerCanceled:
-	case <-time.After(250 * time.Millisecond):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("drain handler did not observe cancellation")
 	}
 }
@@ -215,7 +217,7 @@ func TestDaemonClientLifecycleContextDoors(t *testing.T) {
 
 	client := NewDaemonClientFromURL(srv.URL)
 	client.SetControlToken(token)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	if _, err := client.PauseContext(ctx); err != nil {

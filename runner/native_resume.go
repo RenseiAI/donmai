@@ -289,8 +289,9 @@ func (r *Runner) finishConversationCapture(sessionID string) {
 	w.attempt()
 }
 
-// conversationReportTimeout bounds all attempts to report a capture to the daemon.
-const conversationReportTimeout = 5 * time.Second
+// conversationReportTimeout bounds all attempts to report a capture to the
+// daemon. It is a var so that a test can keep it away from what it proves.
+var conversationReportTimeout = 5 * time.Second
 
 func reportSetting(logger *slog.Logger, key string, fallback, maximum int) int {
 	raw := os.Getenv(key)

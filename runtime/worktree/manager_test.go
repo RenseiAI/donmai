@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/harnessstate"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
@@ -444,7 +445,7 @@ func TestTerminalLeaseRetainsLeafUntilAcknowledgement(t *testing.T) {
 	if ackErr != nil || applied.Outcome != workarea.AcknowledgementApplied {
 		t.Fatalf("AcknowledgeTerminalResult: outcome=%+v err=%v", applied, ackErr)
 	}
-	if _, err := m.ReapExpiredTerminalLeases(context.Background(), 1, time.Second); err != nil {
+	if _, err := m.ReapExpiredTerminalLeases(context.Background(), 1, testlimit.Hang); err != nil {
 		t.Fatalf("release pending lease: %v", err)
 	}
 	duplicate, ackErr := m.AcknowledgeTerminalResult(context.Background(), ack)
@@ -499,7 +500,7 @@ func TestTerminalLeaseAcknowledgementRecoversAfterManagerRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("recovered acknowledgement: %v", err)
 	}
-	if _, err := recovered.ReapExpiredTerminalLeases(context.Background(), 1, time.Second); err != nil {
+	if _, err := recovered.ReapExpiredTerminalLeases(context.Background(), 1, testlimit.Hang); err != nil {
 		t.Fatalf("recovered release: %v", err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -594,11 +595,13 @@ func TestProvisionWorktreeRefreshesBaseAndRecordsReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	started := time.Now()
 	if _, err := m.Provision(context.Background(), worktree.ProvisionSpec{
 		SessionID: "receipt", Branch: "main", Strategy: worktree.StrategyWorktreeAdd, ParentRepoPath: parent,
 	}); err != nil {
 		t.Fatal(err)
 	}
+	total := time.Since(started)
 	if len(calls) != 3 || calls[0][2] != "fetch" || calls[1][2] != "worktree" || calls[2][2] != "rev-parse" {
 		t.Fatalf("git calls = %#v, want fetch, worktree, rev-parse", calls)
 	}
@@ -609,8 +612,8 @@ func TestProvisionWorktreeRefreshesBaseAndRecordsReceipt(t *testing.T) {
 	if result.BaseRef != "main" || result.BaseSHA != "abc123" || !result.BaseFetched {
 		t.Fatalf("base receipt = %#v", result)
 	}
-	if result.BaseFetchDuration <= 0 || result.BaseFetchDuration > time.Second {
-		t.Fatalf("base fetch duration = %s, want (0, 1s]", result.BaseFetchDuration)
+	if result.BaseFetchDuration <= 0 || result.BaseFetchDuration > total {
+		t.Fatalf("base fetch duration = %s, want (0, %s]", result.BaseFetchDuration, total)
 	}
 	if calls[2][1] != worktreePath {
 		t.Fatalf("receipt rev-parse target = %q, want worktree %q", calls[2][1], worktreePath)

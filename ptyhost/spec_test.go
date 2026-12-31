@@ -7,9 +7,10 @@ import (
 	"sort"
 	"strings"
 	"testing"
-	"time"
 
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestComposeEnv_InteractiveDefaultsAndExplicitOverrides(t *testing.T) {
@@ -176,7 +177,7 @@ func TestSpawn_ExactEnvInheritsNothingFromParent(t *testing.T) {
 			Env:      []string{"PTYHOST_TEST_ROLE=envfile", "PTYHOST_TEST_ENV_FILE=" + path, "KEEP=request"},
 			ExactEnv: exact,
 		})
-		waitDone(t, s, 15*time.Second)
+		waitDone(t, s, testlimit.Hang)
 		raw, err := os.ReadFile(path) //nolint:gosec // test-owned path
 		if err != nil {
 			t.Fatalf("read recorded child env (exact=%v): %v", exact, err)

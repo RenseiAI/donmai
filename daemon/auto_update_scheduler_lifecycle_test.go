@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // Queued watcher reloads must not recreate the scheduled loop after the
@@ -31,7 +33,7 @@ func TestAutoUpdateSchedulerQueuedReloadStaysStopped(t *testing.T) {
 		SessionShim:      SessionShimConfig{RegistryDir: t.TempDir()},
 	})
 	d.autoUpdateClock = clock
-	d.autoUpdateRunBound = time.Second
+	d.autoUpdateRunBound = testlimit.Hang
 	if err := d.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -56,7 +58,7 @@ func TestAutoUpdateSchedulerQueuedReloadStaysStopped(t *testing.T) {
 		d.onYamlChanged(cfg)
 	}()
 	time.Sleep(100 * time.Millisecond)
-	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if err := d.Stop(stopCtx); err != nil {
 		t.Fatalf("Stop: %v", err)
@@ -72,7 +74,7 @@ func TestAutoUpdateSchedulerQueuedReloadStaysStopped(t *testing.T) {
 	// A stale tick body left over from before Stop stays inert: no
 	// network after stopping began.
 	stale := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
-	tickCtx, tickCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	tickCtx, tickCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer tickCancel()
 	stale.ctx = tickCtx
 	base := probe.manifestHits.Load()
@@ -102,7 +104,7 @@ func TestAutoUpdateSchedulerAppliedSwapFencesResume(t *testing.T) {
 	d.runPreparedUpdate = func(context.Context, AutoUpdateConfig, string) (*UpdateResult, error) {
 		return &UpdateResult{Updated: true, Version: "9.9.9", Reason: "update-applied"}, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
 	s.ctx = ctx
@@ -147,13 +149,13 @@ func TestAutoUpdateSchedulerProductionSwapFencesResume(t *testing.T) {
 	}
 	d.autoUpdateVerifier = passVerifier{}
 	d.autoUpdateBinaryPath = current
-	d.autoUpdateRunBound = 5 * time.Second
+	d.autoUpdateRunBound = testlimit.Hang
 	var restarts atomic.Int32
 	d.autoUpdateRestartHook = func() { restarts.Add(1) }
 	if d.runPreparedUpdate != nil {
 		t.Fatal("runPreparedUpdate must stay nil to exercise the production updater branch")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
 	s.ctx = ctx
@@ -230,14 +232,14 @@ func TestManualHTTPUpdateSwapLeavesResumeAvailable(t *testing.T) {
 	}
 	// The handler runs the production swap asynchronously; poll for the
 	// on-disk replacement plus the Update re-check.
-	waitForUpdateCondition(t, 10*time.Second, "manual production swap applied", func() bool {
+	waitForUpdateCondition(t, testlimit.Hang, "manual production swap applied", func() bool {
 		data, err := os.ReadFile(current) //nolint:gosec
 		return err == nil && string(data) == "new-binary"
 	})
-	waitForUpdateCondition(t, 10*time.Second, "manual update reached downloads", func() bool {
+	waitForUpdateCondition(t, testlimit.Hang, "manual update reached downloads", func() bool {
 		return probe.manifestHits.Load() >= 1 && probe.binaryHits.Load() == 1
 	})
-	waitForUpdateCondition(t, 10*time.Second, "manual update settled to draining", func() bool {
+	waitForUpdateCondition(t, testlimit.Hang, "manual update settled to draining", func() bool {
 		return d.State() == StateDraining
 	})
 	if d.updateSwapApplied.Load() {
@@ -279,19 +281,19 @@ func TestAutoUpdateSchedulerReloadBetweenEnabledSchedulesRearmsTimer(t *testing.
 		SessionShim:      SessionShimConfig{RegistryDir: t.TempDir()},
 	})
 	d.autoUpdateClock = clock
-	d.autoUpdateRunBound = time.Second
+	d.autoUpdateRunBound = testlimit.Hang
 	if err := d.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = d.Stop(ctx)
 	})
 	if d.autoUpdateScheduler == nil {
 		t.Fatal("opted-in config started no scheduler through Start")
 	}
-	waitForUpdateCondition(t, 5*time.Second, "scheduler tick wait", func() bool {
+	waitForUpdateCondition(t, testlimit.Hang, "scheduler tick wait", func() bool {
 		return clock.waiterCount() > 0
 	})
 	first := d.autoUpdateScheduler

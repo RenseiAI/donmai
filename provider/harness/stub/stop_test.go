@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // Test_Stop_EmitsStoppedResultAndClosesChannel verifies that Stop on
@@ -18,7 +19,7 @@ func Test_Stop_EmitsStoppedResultAndClosesChannel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{
 		ProviderConfig: map[string]any{behaviorConfigKey: string(BehaviorHangThenTimeout)},
@@ -31,7 +32,7 @@ func Test_Stop_EmitsStoppedResultAndClosesChannel(t *testing.T) {
 	<-h.Events() // Init
 	<-h.Events() // System
 
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer stopCancel()
 	if err := h.Stop(stopCtx); err != nil {
 		t.Fatalf("Stop: %v", err)
@@ -53,7 +54,7 @@ func Test_Stop_EmitsStoppedResultAndClosesChannel(t *testing.T) {
 		if res.Success {
 			t.Fatalf("ResultEvent.Success = true; stopped result should be false")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("timed out waiting for stopped Result")
 	}
 
@@ -63,7 +64,7 @@ func Test_Stop_EmitsStoppedResultAndClosesChannel(t *testing.T) {
 		if ok {
 			t.Fatalf("events channel still open after stopped Result")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatalf("timed out waiting for events channel close")
 	}
 }
@@ -76,7 +77,7 @@ func Test_Stop_Idempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{
 		ProviderConfig: map[string]any{behaviorConfigKey: string(BehaviorHangThenTimeout)},
@@ -88,7 +89,7 @@ func Test_Stop_Idempotent(t *testing.T) {
 	<-h.Events()
 	<-h.Events()
 
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer stopCancel()
 	if err := h.Stop(stopCtx); err != nil {
 		t.Fatalf("first Stop: %v", err)
@@ -108,7 +109,7 @@ func Test_Stop_AfterChannelClosed_NoPanic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{
 		ProviderConfig: map[string]any{behaviorConfigKey: string(BehaviorSucceedWithPR)},
@@ -117,7 +118,7 @@ func Test_Stop_AfterChannelClosed_NoPanic(t *testing.T) {
 		t.Fatalf("Spawn: %v", err)
 	}
 	drainAll(h)
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer stopCancel()
 	if err := h.Stop(stopCtx); err != nil {
 		t.Fatalf("Stop after natural completion: %v", err)

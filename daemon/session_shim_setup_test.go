@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -177,7 +178,13 @@ type setupDaemon struct {
 	name   string
 	events *shimEventRecorder
 	stops  sync.Once
+	// ahead is how far now is ahead of the real clock, in nanoseconds.
+	ahead atomic.Int64
 }
+
+// now is the clock of a daemon for which a test lets time pass, while its shims
+// stay in real time.
+func (s *setupDaemon) now() time.Time { return time.Now().Add(time.Duration(s.ahead.Load())) }
 
 func (h *setupHost) successor(name string, mutate ...func(*Options)) *setupDaemon {
 	h.t.Helper()

@@ -5,10 +5,10 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/executioncell"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/harness/muse"
 )
 
@@ -94,7 +94,7 @@ func TestRunMuseHarnessAdmission(t *testing.T) {
 					t.Fatalf("PreflightExecution: %v", err)
 				}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			res, err := h.runner.Run(ctx, qw)
 			if fake.spawnCalls.Load() != 1 || err == nil || !strings.Contains(err.Error(), "selector fake must not spawn") {

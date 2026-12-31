@@ -9,9 +9,9 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // This file is the spike's parity harness: the control (owned engine via
@@ -34,7 +34,7 @@ func TestCandidateCheckout(t *testing.T) {
 	if *candidateCheckout == "" {
 		t.Skip("upstream checkout lane requires -vt-candidate-checkout; stand-in matrix is independent")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--verify", "HEAD^{commit}")
 	cmd.Dir = *candidateCheckout
@@ -61,7 +61,7 @@ func TestCandidateCheckoutRefuses(t *testing.T) {
 		{"git-error", t.TempDir(), "verify candidate checkout:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, executable, "-test.run=^TestCandidateCheckout$", "-vt-candidate-checkout=.")
 			cmd.Dir = tc.checkout

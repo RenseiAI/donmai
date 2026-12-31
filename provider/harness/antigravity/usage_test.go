@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // The headless stub: what the program does when started as `agy -p ...`.
@@ -617,7 +618,7 @@ func TestReadUsage_DeadlineKillsWhatTheProgramStarted(t *testing.T) {
 	}
 	child, _ := os.FindProcess(pid)
 	t.Cleanup(func() { _ = child.Kill() })
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for child.Signal(syscall.Signal(0)) == nil {
 		if time.Now().After(deadline) {
 			t.Fatalf("process %d the program started outlived the read's deadline", pid)

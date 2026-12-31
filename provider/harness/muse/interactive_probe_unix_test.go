@@ -6,10 +6,12 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestProbeHostSessionLogin_WedgedProbeReapsProcessGroup pins the F5
@@ -37,8 +39,17 @@ func TestProbeHostSessionLogin_WedgedProbeReapsProcessGroup(t *testing.T) {
 		t.Fatalf("chmod script: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// The probe is given up once its helper runs.
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
+	go func() {
+		for ctx.Err() == nil {
+			if raw, _ := os.ReadFile(pidFile); strings.HasSuffix(string(raw), "\n") { //nolint:gosec // test file
+				cancel()
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
 	if err := probeHostSessionLoginWithEnv(ctx, bin, []string{"PATH=" + os.Getenv("PATH"), "NO_COLOR=1"}); err == nil {
 		t.Fatal("expected refusal on a wedged probe, got nil")
 	}

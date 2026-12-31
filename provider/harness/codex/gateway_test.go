@@ -10,9 +10,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func gatewayTestSpec(baseURL, key string) agent.Spec {
@@ -170,7 +170,7 @@ func TestGatewayHeadlessSpawn_ProjectsCellKeyAndWritesProviderBlock(t *testing.T
 		stdinOverride:    stdinW,
 		stdoutOverride:   stdoutR,
 		configTempDir:    t.TempDir(),
-		HandshakeTimeout: 200 * time.Millisecond,
+		HandshakeTimeout: testlimit.Hang,
 	})
 	if err != nil {
 		fs.close()
@@ -229,7 +229,7 @@ func TestGatewayHeadlessSpawn_RefusesHostSessionAuthCombination(t *testing.T) {
 		stdinOverride:    stdinW,
 		stdoutOverride:   stdoutR,
 		configTempDir:    t.TempDir(),
-		HandshakeTimeout: 200 * time.Millisecond,
+		HandshakeTimeout: testlimit.Hang,
 	})
 	if err != nil {
 		fs.close()
@@ -347,7 +347,7 @@ func TestGatewayHeadlessResumeAfterSpawnWithEndpointKey(t *testing.T) {
 		stdinOverride:    stdinW,
 		stdoutOverride:   stdoutR,
 		configTempDir:    t.TempDir(),
-		HandshakeTimeout: 200 * time.Millisecond,
+		HandshakeTimeout: testlimit.Hang,
 	})
 	if err != nil {
 		fs.close()
@@ -410,7 +410,7 @@ func TestGatewayHeadlessResume_RefusesDifferentEndpointKey(t *testing.T) {
 		stdinOverride:    stdinW,
 		stdoutOverride:   stdoutR,
 		configTempDir:    t.TempDir(),
-		HandshakeTimeout: 200 * time.Millisecond,
+		HandshakeTimeout: testlimit.Hang,
 	})
 	if err != nil {
 		fs.close()
@@ -482,7 +482,7 @@ func TestGatewayHeadlessResume_RefusesDifferentBaseURL(t *testing.T) {
 		stdinOverride:    stdinW,
 		stdoutOverride:   stdoutR,
 		configTempDir:    t.TempDir(),
-		HandshakeTimeout: 200 * time.Millisecond,
+		HandshakeTimeout: testlimit.Hang,
 	})
 	if err != nil {
 		fs.close()
@@ -552,7 +552,7 @@ func TestGatewayHeadlessSpawn_SpecKeyFallback(t *testing.T) {
 		stdinOverride:    stdinW,
 		stdoutOverride:   stdoutR,
 		configTempDir:    t.TempDir(),
-		HandshakeTimeout: 200 * time.Millisecond,
+		HandshakeTimeout: testlimit.Hang,
 	})
 	if err != nil {
 		fs.close()

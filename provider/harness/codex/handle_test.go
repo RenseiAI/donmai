@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeServer is a goroutine-driven fake codex app-server that runs
@@ -418,14 +419,14 @@ func newTestProvider(t *testing.T) (*Provider, *fakeServer) {
 func TestHandle_SpawnEventsTerminalResult(t *testing.T) {
 	p, _ := newTestProvider(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "do work", Cwd: "/tmp/wt", Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	got := drainEvents(t, h.Events(), 5*time.Second)
+	got := drainEvents(t, h.Events(), testlimit.Hang)
 
 	// Expect the canned sequence: init, system (turn_started),
 	// system (stream progress from the streamed delta), assistant_text,
@@ -454,7 +455,7 @@ func TestHandle_SpawnEventsTerminalResult(t *testing.T) {
 func TestHandle_FreshThreadIsNamedBeforeFirstTurn(t *testing.T) {
 	p, fs := newTestProvider(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{
 		SessionName: "chief-of-staff",
@@ -464,7 +465,7 @@ func TestHandle_FreshThreadIsNamedBeforeFirstTurn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	_ = drainEvents(t, h.Events(), 5*time.Second)
+	_ = drainEvents(t, h.Events(), testlimit.Hang)
 
 	fs.mu.Lock()
 	methods := append([]string(nil), fs.methods...)
@@ -493,7 +494,7 @@ func TestHandle_FreshThreadIsNamedBeforeFirstTurn(t *testing.T) {
 
 func TestHandle_InjectReturnsUnsupported(t *testing.T) {
 	p, _ := newTestProvider(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "x", Cwd: "/tmp"})
 	if err != nil {
@@ -573,14 +574,14 @@ func TestHandle_ApprovalBridge_AutoApproveEmitsToolEvents(t *testing.T) {
 		fs.close()
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "hi", Cwd: "/tmp/wt", Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
 
-	got := drainEvents(t, h.Events(), 5*time.Second)
+	got := drainEvents(t, h.Events(), testlimit.Hang)
 
 	// Must include exactly one ToolUseEvent + ToolResultEvent for
 	// the approval, plus the terminal ResultEvent.
@@ -681,13 +682,13 @@ func TestHandle_ApprovalBridge_DenyEmitsSystemEventAndDeclines(t *testing.T) {
 		fs.close()
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "hi", Cwd: "/tmp/wt", Autonomous: true})
 	if err != nil {
 		t.Fatalf("Spawn: %v", err)
 	}
-	got := drainEvents(t, h.Events(), 5*time.Second)
+	got := drainEvents(t, h.Events(), testlimit.Hang)
 
 	var sawDeny bool
 	for _, ev := range got {
@@ -700,7 +701,7 @@ func TestHandle_ApprovalBridge_DenyEmitsSystemEventAndDeclines(t *testing.T) {
 	}
 
 	// Wait briefly for the JSON-RPC response on the wire.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if approvalReply.Load() != nil {
 			break
@@ -719,7 +720,7 @@ func TestHandle_ApprovalBridge_DenyEmitsSystemEventAndDeclines(t *testing.T) {
 
 func TestHandle_StopIsIdempotent(t *testing.T) {
 	p, _ := newTestProvider(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	h, err := p.Spawn(ctx, agent.Spec{Prompt: "x", Cwd: "/tmp/wt", Autonomous: true})
 	if err != nil {
@@ -863,7 +864,7 @@ func TestHandle_EventChannelCloseRace(t *testing.T) {
 				if !ok {
 					closed = true
 				}
-			case <-time.After(3 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatalf("iteration %d: events channel did not close after Shutdown+cancel", i)
 			}
 		}

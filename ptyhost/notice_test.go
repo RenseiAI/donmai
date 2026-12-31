@@ -11,6 +11,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // rawCatCommand echoes every byte written to the PTY master straight back out,
@@ -35,7 +36,7 @@ func spawnRawCat(t *testing.T) (*Session, agent.InteractiveSubscription) {
 	t.Helper()
 	s := mustSpawn(t, Spec{Command: rawCatCommand(), NoticeDelivery: agent.NoticeDeliveryPTYNotice})
 	sub := subscribeOutput(t, s)
-	waitForBytes(t, sub, ptyReadyMarker, 10*time.Second)
+	waitForBytes(t, sub, ptyReadyMarker, testlimit.Hang)
 	return s, sub
 }
 
@@ -136,14 +137,14 @@ func TestSession_TryWriteNoticeRespectsPendingCompose(t *testing.T) {
 			}
 
 			if tc.wantWrite {
-				waitForBytes(t, sub, notice, 10*time.Second)
+				waitForBytes(t, sub, notice, testlimit.Hang)
 				return
 			}
 
 			// Refused: the human's bytes must have reached the PTY and the
 			// notice must NOT have. Waiting for the human echo first makes
 			// the absence check meaningful rather than merely early.
-			seen := waitForBytes(t, sub, tc.humanInput, 10*time.Second)
+			seen := waitForBytes(t, sub, tc.humanInput, testlimit.Hang)
 			if strings.Contains(seen, notice) {
 				t.Fatalf("refused notice still reached the PTY: %q", seen)
 			}
@@ -175,7 +176,7 @@ func TestSession_TryWriteNoticeUnblocksAfterSubmit(t *testing.T) {
 	if !written {
 		t.Fatal("notice still refused after the human submitted the line")
 	}
-	waitForBytes(t, sub, notice, 10*time.Second)
+	waitForBytes(t, sub, notice, testlimit.Hang)
 }
 
 // TestSession_TryWriteNoticeRefusedOnAlternateScreen covers the one class of
@@ -196,7 +197,7 @@ func TestSession_TryWriteNoticeRefusedOnAlternateScreen(t *testing.T) {
 	if _, err := s.WriteInput([]byte("\x1b[?1049h")); err != nil {
 		t.Fatalf("WriteInput alt-screen enter: %v", err)
 	}
-	waitForBytes(t, sub, "\x1b[?1049h", 10*time.Second)
+	waitForBytes(t, sub, "\x1b[?1049h", testlimit.Hang)
 
 	written, err := s.TryWriteNotice([]byte(notice))
 	if err != nil {
@@ -209,7 +210,7 @@ func TestSession_TryWriteNoticeRefusedOnAlternateScreen(t *testing.T) {
 	if _, err := s.WriteInput([]byte("\x1b[?1049l")); err != nil {
 		t.Fatalf("WriteInput alt-screen leave: %v", err)
 	}
-	waitForBytes(t, sub, "\x1b[?1049l", 10*time.Second)
+	waitForBytes(t, sub, "\x1b[?1049l", testlimit.Hang)
 
 	written, err = s.TryWriteNotice([]byte(notice))
 	if err != nil {
@@ -218,7 +219,7 @@ func TestSession_TryWriteNoticeRefusedOnAlternateScreen(t *testing.T) {
 	if !written {
 		t.Fatal("notice still refused after the child returned to the primary screen")
 	}
-	waitForBytes(t, sub, notice, 10*time.Second)
+	waitForBytes(t, sub, notice, testlimit.Hang)
 }
 
 // TestSession_TryWriteNoticeConcurrentWithInput runs notices and human input
@@ -277,7 +278,7 @@ func TestSession_TryWriteNoticeConcurrentWithInput(t *testing.T) {
 	}
 
 	// Drain until every accepted notice has been echoed back whole.
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	var seen []byte
 	for {
 		if strings.Count(string(seen), notice) >= want {
@@ -310,7 +311,7 @@ func TestSession_TryWriteNoticeConcurrentWithInput(t *testing.T) {
 // has exited (§12.2: nothing reaches a dead PTY).
 func TestSession_TryWriteNoticeAfterExit(t *testing.T) {
 	s := mustSpawn(t, Spec{Command: []string{"/bin/sh", "-c", "exit 0"}, NoticeDelivery: agent.NoticeDeliveryPTYNotice})
-	waitDone(t, s, 10*time.Second)
+	waitDone(t, s, testlimit.Hang)
 
 	written, err := s.TryWriteNotice([]byte("too late\n"))
 	if written {
@@ -329,7 +330,7 @@ func TestSession_TryWriteNoticeEmptyIsNoop(t *testing.T) {
 	if written || err != nil {
 		t.Fatalf("TryWriteNotice(nil) = (%v, %v); want (false, nil)", written, err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_ = s.Stop(ctx)
 }
@@ -365,7 +366,7 @@ func TestSession_TryWriteNoticeRefusedUnlessTheHarnessDeclaredPTYNotice(t *testi
 		t.Run(tc.name, func(t *testing.T) {
 			s := mustSpawn(t, Spec{Command: rawCatCommand(), NoticeDelivery: tc.declared})
 			sub := subscribeOutput(t, s)
-			waitForBytes(t, sub, ptyReadyMarker, 10*time.Second)
+			waitForBytes(t, sub, ptyReadyMarker, testlimit.Hang)
 
 			written, err := s.TryWriteNotice([]byte("NOTICE-GATED\r"))
 			if written != tc.wantWrite {
@@ -385,7 +386,7 @@ func TestSession_TryWriteNoticeRefusedUnlessTheHarnessDeclaredPTYNotice(t *testi
 			if _, err := s.WriteInput([]byte("probe\r")); err != nil {
 				t.Fatalf("WriteInput: %v", err)
 			}
-			seen := waitForBytes(t, sub, "probe\r", 10*time.Second)
+			seen := waitForBytes(t, sub, "probe\r", testlimit.Hang)
 			if strings.Contains(seen, "NOTICE-GATED") {
 				t.Fatalf("a refused notice still reached the PTY: %q", seen)
 			}

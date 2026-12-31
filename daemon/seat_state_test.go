@@ -15,7 +15,7 @@ func TestSeatStates_SpawnerSeatsByMode(t *testing.T) {
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 4,
-		WorkerCommand:         []string{"sleep", "30"},
+		WorkerCommand:         []string{"sleep", "600"},
 	})
 	specs := []SessionSpec{
 		{SessionID: "headless", Repository: "github.com/a/b"},
@@ -120,7 +120,7 @@ func TestActiveSeats_CarriesAdmittedMode(t *testing.T) {
 	s := NewWorkerSpawner(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 2,
-		WorkerCommand:         []string{"sleep", "30"},
+		WorkerCommand:         []string{"sleep", "600"},
 	})
 	if _, err := s.AcceptWork(SessionSpec{SessionID: "plain", Repository: "github.com/a/b"}); err != nil {
 		t.Fatal(err)

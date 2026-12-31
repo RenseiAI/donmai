@@ -1007,9 +1007,12 @@ func (d *Daemon) extendSessionShimOrphanDeadline(
 }
 
 // shimKeepaliveAfter is the keepalive's own wait. It is deliberately the REAL
-// clock even when a fixture has injected one: the thing being paced against is
-// the shim's orphan timer, which is a real timer in another process.
+// clock even when a fixture has injected one for the window: the thing being paced
+// against is the shim's orphan timer, which is a real timer in another process.
 func (d *Daemon) shimKeepaliveAfter(wait time.Duration) <-chan time.Time {
+	if after := d.shims.keepaliveAfter; after != nil {
+		return after(wait) // The test's shim runs on the same clock.
+	}
 	return time.After(wait)
 }
 

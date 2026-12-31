@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -97,7 +98,7 @@ func TestCodexShutdownChild(_ *testing.T) {
 		if err := root.WriteFile("writer-stopping", nil, 0o600); err != nil {
 			os.Exit(11)
 		}
-		deadline := time.Now().Add(15 * time.Second)
+		deadline := time.Now().Add(testlimit.Hang)
 		for {
 			if _, err := root.Stat("release-writer"); err == nil {
 				break
@@ -136,6 +137,8 @@ func TestCodexShutdownChild(_ *testing.T) {
 }
 
 func TestProvider_ShutdownWaitsForFinalWrites(t *testing.T) {
+	defer func(grace time.Duration) { ownedProcessGrace = grace }(ownedProcessGrace)
+	ownedProcessGrace = 10 * testlimit.Hang
 	for _, path := range []string{"shutdown", "EOF", "launcher", "launcher-exit"} {
 		for _, rollout := range []bool{false, true} {
 			name := "ephemeral"
@@ -196,7 +199,7 @@ func TestProvider_ShutdownWaitsForFinalWrites(t *testing.T) {
 					if err := p.client.Notify("test/exitLauncher", nil); err != nil {
 						t.Fatal(err)
 					}
-					deadline := time.Now().Add(p.opts.HandshakeTimeout)
+					deadline := time.Now().Add(testlimit.Hang)
 					for {
 						if _, err := os.Stat(filepath.Join(root, "writer-stopping")); err == nil {
 							break
@@ -234,7 +237,7 @@ func TestProvider_ShutdownWaitsForFinalWrites(t *testing.T) {
 					}
 					select {
 					case <-closed:
-					case <-time.After(p.opts.HandshakeTimeout):
+					case <-time.After(testlimit.Hang):
 						t.Fatal("EOF cleanup did not finish")
 					}
 				}

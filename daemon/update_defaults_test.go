@@ -10,7 +10,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // Consumer under test (production path, no copies):
@@ -107,7 +108,7 @@ func driveHeartbeat(t *testing.T, d *Daemon, srv *httptest.Server) error {
 		GetStatus:        func() RegistrationStatus { return RegistrationIdle },
 		OnUpdateDefaults: d.applySystemUpdateDefaults,
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	return hs.sendOneResult(ctx)
 }

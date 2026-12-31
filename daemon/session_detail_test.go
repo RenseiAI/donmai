@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestSessionDetailStore_BasicOps exercises Set/Get/Delete/Len.
@@ -354,7 +356,7 @@ func TestDaemon_AcceptWorkWithDetail_ActiveRetryPreservesOwner(t *testing.T) {
 	d := newSessionDetailLifecycleDaemon(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 1,
-		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 30"},
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 		StdoutPrefixWriter:    discardPrefixWriter{},
 		StderrPrefixWriter:    discardPrefixWriter{},
 	})
@@ -390,7 +392,7 @@ func TestDaemon_AcceptWorkWithDetail_ConcurrentSameIDHasSingleOwner(t *testing.T
 	d := newSessionDetailLifecycleDaemon(SpawnerOptions{
 		Projects:              []ProjectConfig{{ID: "x", Repository: "github.com/a/b"}},
 		MaxConcurrentSessions: 8,
-		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 30"},
+		WorkerCommand:         []string{"/bin/sh", "-c", "sleep 600"},
 		StdoutPrefixWriter:    discardPrefixWriter{},
 		StderrPrefixWriter:    discardPrefixWriter{},
 		OnPreSpawn: func(_ SessionSpec, env []string) ([]string, error) {
@@ -425,7 +427,7 @@ func TestDaemon_AcceptWorkWithDetail_ConcurrentSameIDHasSingleOwner(t *testing.T
 
 	select {
 	case <-preSpawnEntered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("no same-id attempt reached pre-spawn")
 	}
 	for i := 0; i < attempts-1; i++ {
@@ -434,7 +436,7 @@ func TestDaemon_AcceptWorkWithDetail_ConcurrentSameIDHasSingleOwner(t *testing.T
 			if result.err == nil || !strings.Contains(result.err.Error(), "already has an active detail") {
 				t.Fatalf("attempt %d error = %v, want active-detail rejection", result.attempt, result.err)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatalf("received %d/%d rejected same-id attempts", i, attempts-1)
 		}
 	}
@@ -446,7 +448,7 @@ func TestDaemon_AcceptWorkWithDetail_ConcurrentSameIDHasSingleOwner(t *testing.T
 		if owner.err != nil {
 			t.Fatalf("owner attempt %d failed: %v", owner.attempt, owner.err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("owning same-id attempt did not finish")
 	}
 

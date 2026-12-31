@@ -12,9 +12,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 const (
@@ -145,8 +145,8 @@ func codexEnvProbe(t *testing.T) (*Provider, string) {
 			codexFakeAppServerEnv:     "1",
 			codexFakeAppServerDumpEnv: dump,
 		},
-		HandshakeTimeout: 20 * time.Second,
-		RPCTimeout:       20 * time.Second,
+		HandshakeTimeout: testlimit.Hang,
+		RPCTimeout:       testlimit.Hang,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

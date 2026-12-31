@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -74,7 +75,7 @@ func TestAutoUpdateSchedulerExpiredHandoffRecoversThroughProductionSwap(t *testi
 	d.autoUpdateVerifier = verifier
 	var restarts atomic.Int32
 	d.autoUpdateRestartHook = func() { restarts.Add(1) }
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
 	s.ctx = ctx
@@ -167,7 +168,7 @@ func TestAutoUpdateSchedulerExpiredHandoffLeavesExplicitRecovery(t *testing.T) {
 	d.autoUpdateVerifier = verifier
 	var restarts atomic.Int32
 	d.autoUpdateRestartHook = func() { restarts.Add(1) }
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	s := &autoUpdateScheduler{daemon: d, clock: systemUpdateClock{}}
 	s.ctx = ctx

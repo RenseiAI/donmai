@@ -70,7 +70,7 @@ func TestRingSingleOversizeFrameRetained(t *testing.T) {
 // small host frames (Markers) evicts the early seqs, so Subscribe(1) returns
 // agent.ErrRingMiss while Subscribe(0) is served from the oldest retained frame.
 func TestSubscribeRingMiss(t *testing.T) {
-	s := mustSpawn(t, Spec{Command: []string{"sleep", "30"}, RingBytes: 40})
+	s := mustSpawn(t, Spec{Command: []string{"sleep", "600"}, RingBytes: 40})
 	for i := 0; i < 100; i++ {
 		if err := s.EmitMarker("m"); err != nil {
 			t.Fatalf("EmitMarker: %v", err)

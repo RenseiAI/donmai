@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/shimwire"
 )
@@ -50,7 +51,7 @@ func startInProcessV4Fixture(t *testing.T, ringBytes int) *inProcessV4Fixture {
 	fixture := &inProcessV4Fixture{shim: shim, controller: result.Adopted[0], result: result}
 	t.Cleanup(func() {
 		result.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 		_ = shim.Close()
@@ -132,12 +133,12 @@ func TestSelectedV3CarriesEveryHostFrameExactlyOnce(t *testing.T) {
 	var directResult, controllerResult hostFrameCollection
 	select {
 	case directResult = <-directDone:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for direct host stream")
 	}
 	select {
 	case controllerResult = <-controllerDone:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for selected-v3 controller stream")
 	}
 	if directResult.err != nil || controllerResult.err != nil {
@@ -195,7 +196,7 @@ func TestSelectedV3LiveSnapshotIsOneRawEventPlusEmptyResult(t *testing.T) {
 	var event ControllerEvent
 	select {
 	case event = <-fixture.controller.Events():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for requested HostFrame")
 	}
 	if event.Kind != EventHostFrame || event.FrameType != attachwire.TypeSnapshot ||
@@ -235,7 +236,7 @@ func TestSelectedV3LiveSnapshotIsOneRawEventPlusEmptyResult(t *testing.T) {
 				}
 				return
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("timed out waiting for Exit HostFrame")
 		}
 	}
@@ -250,14 +251,14 @@ func TestSelectedV3RingMissOrdersGapThenOneRawRecoverySnapshot(t *testing.T) {
 	id := Identity{OrgID: "org-v3-gap", SessionID: "session-v3-gap"}
 	shim, err := Start(Options{
 		Identity: id, Registry: registry, ProcessEpoch: 1,
-		Spec:   ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 30"}, RingBytes: 48},
+		Spec:   ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 600"}, RingBytes: 48},
 		Orphan: OrphanPolicy{Deadline: 30 * time.Second, TerminationGrace: 250 * time.Millisecond},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 		_ = shim.Close()
@@ -280,7 +281,7 @@ func TestSelectedV3RingMissOrdersGapThenOneRawRecoverySnapshot(t *testing.T) {
 	var gap ControllerEvent
 	select {
 	case gap = <-controller.Events():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for Gap")
 	}
 	if gap.Kind != EventGap || gap.Gap.FromSeq != 2 {
@@ -289,7 +290,7 @@ func TestSelectedV3RingMissOrdersGapThenOneRawRecoverySnapshot(t *testing.T) {
 	var recovery ControllerEvent
 	select {
 	case recovery = <-controller.Events():
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("timed out waiting for raw recovery Snapshot")
 	}
 	if recovery.Kind != EventHostFrame || recovery.FrameType != attachwire.TypeSnapshot ||
@@ -318,14 +319,14 @@ func TestSelectedV3AheadOfStreamRefusesInsteadOfFabricatingGapSnapshotOrder(t *t
 	id := Identity{OrgID: "org-v3-ahead", SessionID: "session-v3-ahead"}
 	shim, err := Start(Options{
 		Identity: id, Registry: registry, ProcessEpoch: 1,
-		Spec:   ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 30"}},
+		Spec:   ptyhost.Spec{Command: []string{"/bin/sh", "-c", "sleep 600"}},
 		Orphan: OrphanPolicy{Deadline: 30 * time.Second, TerminationGrace: 250 * time.Millisecond},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 		_ = shim.Close()
@@ -355,8 +356,12 @@ func TestSelectedV3SlowControllerCannotBlockTerminalTombstone(t *testing.T) {
 	}
 	id := Identity{OrgID: "org-v3-stall", SessionID: "session-v3-stall"}
 	const grace = 75 * time.Millisecond
+	// The courtesy section starts once the tombstone is durable, and the
+	// stalled controller has to be waited for there, not before.
+	proved := make(chan struct{})
 	shim, err := Start(Options{
 		Identity: id, Registry: registry, ProcessEpoch: 1,
+		onTerminalCourtesy: func() { close(proved) },
 		// Keep the harness alive after filling the controller's receive path so
 		// the test can prove the pump is stalled before allowing terminalization.
 		Spec: ptyhost.Spec{Command: []string{
@@ -368,7 +373,7 @@ func TestSelectedV3SlowControllerCannotBlockTerminalTombstone(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 		_ = shim.Close()
@@ -388,7 +393,7 @@ func TestSelectedV3SlowControllerCannotBlockTerminalTombstone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for len(controller.events) < cap(controller.events) && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -399,25 +404,25 @@ func TestSelectedV3SlowControllerCannotBlockTerminalTombstone(t *testing.T) {
 	// then terminate the harness directly. Controller closure or backpressure may
 	// not prevent the immutable terminal proof.
 	time.Sleep(100 * time.Millisecond)
-	started := time.Now()
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer stopCancel()
 	if err := shim.Terminate(stopCtx); err != nil {
 		t.Fatal(err)
 	}
 
-	for time.Since(started) < 3*time.Second {
-		tombstone, tombErr := registry.GetTombstone(id)
-		if tombErr == nil {
-			if !tombstone.GroupReaped || tombstone.LastSeq <= uint64(cap(controller.events)) {
-				t.Fatalf("terminal proof = %+v", tombstone)
-			}
-			if elapsed := time.Since(started); elapsed > 2*time.Second {
-				t.Fatalf("stalled controller delayed tombstone for %s", elapsed)
-			}
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-proved:
+	case <-time.After(testlimit.Hang):
+		t.Fatal("stalled selected-v3 controller prevented terminal tombstone persistence")
 	}
-	t.Fatal("stalled selected-v3 controller prevented terminal tombstone persistence")
+	tombstone, err := registry.GetTombstone(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tombstone.GroupReaped || tombstone.LastSeq <= uint64(cap(controller.events)) {
+		t.Fatalf("terminal proof = %+v", tombstone)
+	}
+	if got, want := len(controller.events), cap(controller.events); got != want {
+		t.Fatalf("controller event queue = %d/%d; the controller did not stall until the proof", got, want)
+	}
 }

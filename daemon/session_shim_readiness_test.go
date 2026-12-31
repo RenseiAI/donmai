@@ -247,7 +247,7 @@ func TestSessionShimReadinessStalenessBoundIsConfigurable(t *testing.T) {
 	if DefaultSessionShimReadinessStaleAfter != 10*time.Minute {
 		t.Fatalf("default staleness bound = %s, want 10m", DefaultSessionShimReadinessStaleAfter)
 	}
-	const bound = 40 * time.Millisecond
+	const bound = time.Hour
 	var failing atomic.Bool
 	d, _ := readinessTestDaemon(t, SessionShimConfig{ReadinessStaleAfter: bound},
 		func() (SessionShimCarrierProofV2Readiness, error) {
@@ -273,7 +273,11 @@ func TestSessionShimReadinessStalenessBoundIsConfigurable(t *testing.T) {
 	if d.sessionShimReadinessWithdrawn.Load() {
 		t.Fatal("an unknown readiness withdrew before the staleness bound elapsed")
 	}
-	time.Sleep(bound + 20*time.Millisecond)
+	// The bound passes: everything the cache recorded so far was that long ago.
+	d.readinessMu.Lock()
+	d.readinessCache.unknownSince = d.readinessCache.unknownSince.Add(-bound)
+	d.readinessCache.resolvedAt = d.readinessCache.resolvedAt.Add(-bound)
+	d.readinessMu.Unlock()
 	sample = d.sessionShimReadinessWithin(sessionShimReadinessResolveNow)
 	if sample.state != SessionShimReadinessNotReady || sample.reason != SessionShimReadinessStaleReason {
 		t.Fatalf("past the bound = state %q reason %q, want not-ready/%q",

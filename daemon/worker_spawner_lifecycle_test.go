@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestSpawner_TerminalListenerOwnsIDUntilSynchronousDeliveryCompletes(t *testing.T) {
@@ -41,7 +43,7 @@ func TestSpawner_TerminalListenerOwnsIDUntilSynchronousDeliveryCompletes(t *test
 	}
 	select {
 	case <-listenerEntered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("terminal listener did not enter")
 	}
 	if _, err := s.AcceptWork(spec); err == nil {
@@ -54,7 +56,7 @@ func TestSpawner_TerminalListenerOwnsIDUntilSynchronousDeliveryCompletes(t *test
 	close(releaseListener)
 	select {
 	case <-listenerReturned:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("terminal listener did not return")
 	}
 	if got := ended.Load(); got != 1 {
@@ -62,7 +64,7 @@ func TestSpawner_TerminalListenerOwnsIDUntilSynchronousDeliveryCompletes(t *test
 	}
 	select {
 	case <-released:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("first generation was not released after terminal listener returned")
 	}
 	if _, err := s.AcceptWork(spec); err != nil {
@@ -99,7 +101,7 @@ func TestDaemonUpdateRefusesUnsettledDirectReservation(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("pre-spawn hook did not enter")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
@@ -137,7 +139,7 @@ func TestSpawner_TerminalListenerMakesGenerationUnsignalable(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("terminal listener did not enter")
 	}
 	if !s.StopSession("terminal") {
@@ -201,7 +203,7 @@ func TestDaemonDonePublishesStoppedState(t *testing.T) {
 		if got := d.State(); got != StateStopped {
 			t.Fatalf("state observed after Done = %q, want stopped", got)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Done did not close")
 	}
 }

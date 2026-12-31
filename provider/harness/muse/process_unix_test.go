@@ -15,6 +15,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeServeScript writes a stand-in host binary: it answers the version
@@ -41,15 +42,25 @@ func fakeServeScript(t *testing.T, leaderExits bool) (bin, pidFile string) {
 	return bin, pidFile
 }
 
+// helperPid returns the recorded pid of the helper, or 0 while there is none.
+func helperPid(pidFile string) int {
+	raw, err := os.ReadFile(pidFile) //nolint:gosec // test temp path
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return 0
+	}
+	return pid
+}
+
 func readHelperPid(t *testing.T, pidFile string) int {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
-		raw, err := os.ReadFile(pidFile) //nolint:gosec // test temp path
-		if err == nil {
-			if pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && pid > 0 {
-				return pid
-			}
+		if pid := helperPid(pidFile); pid > 0 {
+			return pid
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -60,7 +71,7 @@ func readHelperPid(t *testing.T, pidFile string) int {
 // waitGone polls until pid no longer exists (or is a reaped zombie).
 func waitGone(t *testing.T, pid int) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
 			return
@@ -87,7 +98,7 @@ func TestSpawn_FailedHandshakeKillsProcessGroup(t *testing.T) {
 			bin, pidFile := fakeServeScript(t, tc.leaderExits)
 			p, err := New(Options{
 				MuseBin:    bin,
-				RPCTimeout: 500 * time.Millisecond,
+				RPCTimeout: 10 * testlimit.Hang,
 				Env:        map[string]string{"MUSE_TEST_PIDFILE": pidFile},
 			})
 			if err != nil {
@@ -96,8 +107,10 @@ func TestSpawn_FailedHandshakeKillsProcessGroup(t *testing.T) {
 			t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
 
 			var spawnErr error
-			returnsWithin(t, 15*time.Second, "Spawn", func() {
-				_, spawnErr = p.Spawn(context.Background(), agent.Spec{Prompt: "x", Cwd: t.TempDir(), Autonomous: true})
+			// The handshake's time is over once the helper runs.
+			ctx := testlimit.DeadlineOnce(t, "the helper's pid", func() bool { return helperPid(pidFile) > 0 })
+			returnsWithin(t, testlimit.Hang, "Spawn", func() {
+				_, spawnErr = p.Spawn(ctx, agent.Spec{Prompt: "x", Cwd: t.TempDir(), Autonomous: true})
 			})
 			if spawnErr == nil {
 				t.Fatal("Spawn succeeded against a host that never handshakes")

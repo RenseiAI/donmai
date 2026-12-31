@@ -22,6 +22,7 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/matrix"
 	"github.com/RenseiAI/donmai/provider/acp"
 	"github.com/RenseiAI/donmai/provider/harness/antigravity"
@@ -385,7 +386,7 @@ func collectOutput(t *testing.T, sess agent.InteractiveSession) string {
 	defer func() { _ = sub.Close() }()
 
 	var buf strings.Builder
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case f, ok := <-sub.Frames():

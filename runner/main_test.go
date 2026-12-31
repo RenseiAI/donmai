@@ -6,6 +6,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"golang.org/x/term"
 )
 
@@ -32,6 +33,10 @@ func TestMain(m *testing.M) {
 	case "acp-agent":
 		acpAgentChild()
 	case "":
+		// Only a test of these limits may reach them: a busy machine is not
+		// a stalled transcript or a platform that does not answer.
+		routingSelectTimeout = 5 * testlimit.Hang
+		transcriptEvidenceIOTimeout, transcriptRedactionTimeout = 5*testlimit.Hang, 5*testlimit.Hang
 		os.Exit(m.Run())
 	default:
 		fmt.Fprintln(os.Stderr, "unknown "+testRoleEnv)

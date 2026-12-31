@@ -9,6 +9,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
@@ -39,7 +40,7 @@ func TestSpawnStaysDirectlyOwnedWithoutTheLaunchContract(t *testing.T) {
 		t.Fatalf("spawnSession: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = sess.Stop(ctx)
 	})
@@ -74,7 +75,7 @@ func TestSpawnBecomesShimOwnedUnderTheLaunchContract(t *testing.T) {
 	}
 
 	workarea := dir + "/workarea"
-	sess, shim, err := spawnSession(ptyhost.Spec{Command: []string{"sh", "-c", "sleep 30"}}, workarea)
+	sess, shim, err := spawnSession(ptyhost.Spec{Command: []string{"sh", "-c", "sleep 600"}}, workarea)
 	if err != nil {
 		t.Fatalf("spawnSession under the launch contract: %v", err)
 	}
@@ -82,7 +83,7 @@ func TestSpawnBecomesShimOwnedUnderTheLaunchContract(t *testing.T) {
 		t.Fatal("spawnSession did not take shim ownership despite the launch contract")
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 	})
@@ -133,7 +134,7 @@ func TestSpawnFailsClosedOnAnUnusableLaunchContract(t *testing.T) {
 
 	sess, shim, err := spawnSession(ptyhost.Spec{Command: []string{"sh", "-c", "exit 0"}}, "/tmp")
 	if err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		_ = sess.Stop(ctx)
 		cancel()
 		t.Fatal("spawnSession fell back to direct ownership after being told to be a shim")
@@ -200,7 +201,7 @@ func TestSpawnSessionOwned_SurvivesControllerReplacementWithSnapshotAndTail(t *t
 		t.Fatalf("spawnSessionOwned: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = shim.Terminate(ctx)
 	})
@@ -213,7 +214,7 @@ func TestSpawnSessionOwned_SurvivesControllerReplacementWithSnapshotAndTail(t *t
 
 	// Wait until prior-line has landed in the VT.
 	var seen strings.Builder
-	deadline := time.After(10 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for !strings.Contains(seen.String(), "prior-line") {
 		select {
 		case f, ok := <-sub.Frames():
@@ -232,7 +233,7 @@ func TestSpawnSessionOwned_SurvivesControllerReplacementWithSnapshotAndTail(t *t
 	if err != nil {
 		t.Fatalf("NewRegistry: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 
 	// Controller 1 adopts, then disconnects (simulated daemon replacement).

@@ -12,6 +12,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // fakeMultiCLI returns a /bin/sh script that emits one body for the
@@ -162,7 +163,7 @@ func TestHandle_Inject_BeforeInit_Errors(t *testing.T) {
 	// SessionID never gets captured before we call Inject.
 	dir := t.TempDir()
 	path := filepath.Join(dir, "slow-init-claude.sh")
-	script := "#!/bin/sh\nsleep 5\n"
+	script := "#!/bin/sh\nsleep 600\n"
 	if err := testexec.WriteFile(path, []byte(script), 0o600); err != nil { //nolint:gosec // test fixture script needs exec bit
 		t.Fatalf("write: %v", err)
 	}
@@ -187,16 +188,17 @@ func TestHandle_Inject_InFlightConflict_Errors(t *testing.T) {
 	traceFile := filepath.Join(t.TempDir(), "argv-trace.log")
 	parentBody := `{"type":"system","subtype":"init","session_id":"sess-inflight-1"}
 {"type":"result","subtype":"success","is_error":false,"num_turns":0,"usage":{}}`
-	// Resume body sleeps so the first Inject is still running when
-	// the second one fires. The script's case branch handles this:
-	// when --resume is present, sleep before emitting events.
+	// Resume body waits for the release file so the first Inject is still
+	// running when the second one fires. The script's case branch handles
+	// this: when --resume is present, wait before emitting events.
 	dir := t.TempDir()
+	release := filepath.Join(dir, "release")
 	path := filepath.Join(dir, "slow-resume-claude.sh")
 	script := "#!/bin/sh\n" +
 		"echo \"$@\" >> " + traceFile + "\n" +
 		"case \" $* \" in\n" +
 		"  *' --resume '*)\n" +
-		"    sleep 2\n" +
+		"    while [ -e \"$0\" ] && [ ! -e '" + release + "' ]; do sleep 0.05; done\n" +
 		"    echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-inflight-1\"}'\n" +
 		"    echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1,\"usage\":{}}'\n" +
 		"    ;;\n" +
@@ -221,15 +223,15 @@ func TestHandle_Inject_InFlightConflict_Errors(t *testing.T) {
 		t.Fatal("SessionID empty after parent drain")
 	}
 
-	// Fire first Inject in a goroutine; the slow-resume sleep keeps
-	// it in flight long enough for the second Inject to race.
+	// Fire first Inject in a goroutine; the slow resume keeps it in flight
+	// until the release.
 	firstDone := make(chan error, 1)
 	go func() {
 		firstDone <- h.Inject(t.Context(), "first")
 	}()
 
 	// Spin briefly to let the goroutine acquire injectInFlight.
-	deadline := time.Now().Add(500 * time.Millisecond)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) && !h.injectInFlight.Load() {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -247,6 +249,9 @@ func TestHandle_Inject_InFlightConflict_Errors(t *testing.T) {
 	}
 
 	// Drain resume events so the first Inject can complete.
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	go func() { _ = drainUntilResult(t, h) }()
 
 	// Wait for first Inject to complete.
@@ -255,7 +260,7 @@ func TestHandle_Inject_InFlightConflict_Errors(t *testing.T) {
 		if err != nil {
 			t.Errorf("first Inject: %v", err)
 		}
-	case <-time.After(8 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("first Inject did not complete")
 	}
 }
@@ -273,7 +278,7 @@ func TestHandle_Inject_CtxCancel_KillsSubprocess(t *testing.T) {
 		"echo \"$@\" >> " + traceFile + "\n" +
 		"case \" $* \" in\n" +
 		"  *' --resume '*)\n" +
-		"    sleep 30\n" +
+		"    sleep 600\n" +
 		"    ;;\n" +
 		"  *)\n" +
 		"    cat <<'PARENT_EOF'\n" +
@@ -300,7 +305,7 @@ func TestHandle_Inject_CtxCancel_KillsSubprocess(t *testing.T) {
 	go func() { injectDone <- h.Inject(injectCtx, "go") }()
 
 	// Wait for the inject to start, then cancel.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) && !h.injectInFlight.Load() {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -330,7 +335,7 @@ func TestHandle_Inject_CtxCancel_KillsSubprocess(t *testing.T) {
 func drainUntilResult(t *testing.T, h agent.Handle) []agent.Event {
 	t.Helper()
 	var got []agent.Event
-	deadline := time.NewTimer(8 * time.Second)
+	deadline := time.NewTimer(testlimit.Hang)
 	defer deadline.Stop()
 	for {
 		select {
@@ -359,17 +364,19 @@ while [ "$i" -le 70 ]; do
  i=$((i+1))
 done
 `
+	// A child that keeps the pipes open until the fixture's directory is gone.
+	const lingers = `while [ -e "$0" ]; do sleep 0.1; done`
 	const result = `echo '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"usage":{}}'`
 	for _, tc := range []struct {
 		name, parent, resume string
 		success              bool
 	}{
 		{"silent", "", "exit 0", false},
-		{"inherited", "", "sleep 6 &\n" + result, true},
-		{"previous", "sleep 6 &", result, true},
+		{"inherited", "", lingers + " &\n" + result, true},
+		{"previous", lingers + " &", result, true},
 		{"burst", "", burst + result, true},
 		{"burstFailure", "", burst + "exit 7", false},
-		{"stop", "", burst + "sleep 8", false},
+		{"stop", "", burst + lingers, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -391,7 +398,7 @@ esac
 			h := spawnFake(t, cli, agent.Spec{Prompt: "start"})
 			cleanupNaturalExitHandle(t, h)
 			drainUntilResult(t, h)
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 			defer cancel()
 			injected := make(chan error, 1)
 			go func() { injected <- h.Inject(ctx, "continue") }()

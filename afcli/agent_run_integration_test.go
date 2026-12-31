@@ -16,9 +16,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/RenseiAI/donmai/daemon"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestF28_DaemonSpawnsAgentRun exercises the wire path. It drives:
@@ -72,7 +72,7 @@ func TestF28_DaemonSpawnsAgentRun(t *testing.T) {
 		t.Fatalf("server Start: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 	})

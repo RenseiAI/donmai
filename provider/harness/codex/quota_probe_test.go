@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // quotaProbeFakeServer answers the initialize handshake and the
@@ -103,7 +104,7 @@ func startQuotaProbeFake(t *testing.T, read map[string]any, refuse bool) (*Provi
 		t.Fatalf("New: %v", err)
 	}
 	return p, &fs.reads, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = p.Shutdown(ctx)
 		_ = stdinReader.Close()
@@ -137,7 +138,7 @@ func TestProvider_ProbeQuota(t *testing.T) {
 	p, _, cleanup := startQuotaProbeFake(t, read, false)
 	defer cleanup()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	accountID, plan, probed := p.ProbeQuota(ctx)
 	if probed.Unavailable != nil {
@@ -164,7 +165,7 @@ func TestProvider_ProbeQuotaRefusalIsAnswered(t *testing.T) {
 	p, _, cleanup := startQuotaProbeFake(t, nil, true)
 	defer cleanup()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	accountID, plan, probed := p.ProbeQuota(ctx)
 	if probed.Unavailable == nil || probed.Unavailable.Reason != agent.UsageUnavailableProbeFailed {
@@ -277,14 +278,14 @@ func TestProvider_ProbeQuotaProjectsHostLogin(t *testing.T) {
 	}
 	isolatedHome.Store(p.config.home)
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = p.Shutdown(ctx)
 		_ = stdinReader.Close()
 		_ = stdoutWriter.Close()
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	_, plan, probed := p.ProbeQuota(ctx)
 	if probed.Unavailable != nil {
@@ -511,7 +512,7 @@ func TestProvider_UnhandledServerRequestStillAnswered(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = p.Shutdown(ctx)
 		_ = stdinReader.Close()
@@ -527,7 +528,7 @@ func TestProvider_UnhandledServerRequestStillAnswered(t *testing.T) {
 		if code, _ := rpcErr["code"].(float64); code != -32601 {
 			t.Errorf("answer = %+v, want a -32601 error", msg)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("unhandled server request never answered; codex would wait on it")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestQueryRepliesWedgeNonReadingChild is the T10 lane's documented reproducer
@@ -67,7 +68,7 @@ func TestQueryRepliesWedgeNonReadingChild(t *testing.T) {
 		t.Fatalf("Spawn: %v", err)
 	}
 	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		_ = s.Stop(ctx)
 	}()
@@ -80,7 +81,7 @@ func TestQueryRepliesWedgeNonReadingChild(t *testing.T) {
 
 	// A healthy session delivers the DONE marker and the Exit frame well
 	// within the deadline. The wedged session stops emitting mid-stream.
-	deadline := time.After(20 * time.Second)
+	deadline := time.After(testlimit.Hang)
 	for {
 		select {
 		case f, ok := <-sub.Frames():

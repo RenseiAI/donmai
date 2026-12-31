@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // newImmediateBeatRecorder is a control plane that acknowledges every beat by
@@ -124,8 +126,10 @@ func TestDynamicAdoptionRingsAnImmediatePostActivationHeartbeat(t *testing.T) {
 	// starts; mutating them afterwards would race the beat that reads them.
 	service := NewHeartbeatService(HeartbeatOptions{
 		WorkerID: "worker-immediate-beat", OrchestratorURL: server.URL,
-		RuntimeJWT:      "runtime-immediate-beat",
-		IntervalSeconds: int(HeartbeatDefaultInterval / time.Second),
+		RuntimeJWT: "runtime-immediate-beat",
+		// No regular beat comes while the test runs, so whatever clears the
+		// recovery below is an immediate one.
+		IntervalSeconds: int(time.Hour / time.Second),
 		GetActiveCount:  func() int { return 0 },
 		GetMaxCount:     d.heartbeatMaxConcurrentSessions,
 		GetStatus:       d.RegistrationStatus,
@@ -142,12 +146,11 @@ func TestDynamicAdoptionRingsAnImmediatePostActivationHeartbeat(t *testing.T) {
 	d.lifecycleMu.Unlock()
 	service.Start()
 	t.Cleanup(service.Stop)
-	waitFor(t, 5*time.Second, "the periodic lane's first beat", func() bool {
+	waitFor(t, testlimit.Hang, "the periodic lane's first beat", func() bool {
 		return recorder.count() >= 1
 	})
 	baselineBeats := recorder.count()
 
-	launchedAt := time.Now()
 	if _, err := d.spawner.AcceptWork(f.interactiveSpec("immediate-beat")); err != nil {
 		t.Fatalf("dynamic launch: %v", err)
 	}
@@ -157,12 +160,9 @@ func TestDynamicAdoptionRingsAnImmediatePostActivationHeartbeat(t *testing.T) {
 	}
 	wantRevision := "dynamic-revision-1"
 
-	waitFor(t, 2*time.Second, "the immediate post-activation heartbeat to clear recovery", func() bool {
+	waitFor(t, testlimit.Hang, "the immediate post-activation heartbeat to clear recovery", func() bool {
 		return !d.sessionShimReadinessWithdrawn.Load()
 	})
-	if elapsed := time.Since(launchedAt); elapsed >= HeartbeatDefaultInterval {
-		t.Fatalf("recovery cleared after %s, which is one whole heartbeat interval — the ticker, not an immediate beat", elapsed)
-	}
 	if got := recorder.count(); got != baselineBeats+1 {
 		t.Fatalf("beats after the dynamic launch = %d, want exactly one more than the %d already sent", got, baselineBeats)
 	}
@@ -212,7 +212,7 @@ func TestHeartbeatSendNowIsInertWhileTheLoopIsNotRunning(t *testing.T) {
 			setUp: func(t *testing.T, hs *HeartbeatService, hits func() int) {
 				t.Helper()
 				hs.Start()
-				waitFor(t, 5*time.Second, "the loop's immediate first beat", func() bool { return hits() >= 1 })
+				waitFor(t, testlimit.Hang, "the loop's immediate first beat", func() bool { return hits() >= 1 })
 				hs.Stop()
 			},
 		},
@@ -263,7 +263,7 @@ func TestHeartbeatSendNowAddsExactlyOneBeat(t *testing.T) {
 	})
 	hs.Start()
 	t.Cleanup(hs.Stop)
-	waitFor(t, 5*time.Second, "the loop's immediate first beat", func() bool { return recorder.count() >= 1 })
+	waitFor(t, testlimit.Hang, "the loop's immediate first beat", func() bool { return recorder.count() >= 1 })
 	before := recorder.count()
 
 	if err := hs.SendNow(context.Background()); err != nil {
@@ -415,7 +415,7 @@ func TestHeartbeatSendNowSerializesWithTheTicker(t *testing.T) {
 	})
 	hs.Start()
 	t.Cleanup(hs.Stop)
-	waitFor(t, 5*time.Second, "the loop's immediate first beat", func() bool { return beats.Load() >= 1 })
+	waitFor(t, testlimit.Hang, "the loop's immediate first beat", func() bool { return beats.Load() >= 1 })
 
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {

@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // legacyDriftForGuardedTest converts both identity documents into the
@@ -775,7 +777,7 @@ func TestGuardedRepairConcurrentWriterBlocked(t *testing.T) {
 		if err != nil {
 			t.Fatalf("repair after lock release: %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("repair did not return after the writer lock released")
 	}
 	diagnosis, err := DiagnoseAcquisitionStore(parent)
@@ -968,7 +970,7 @@ func TestGuardedRepairRefusesFIFORecord(t *testing.T) {
 		if err == nil {
 			t.Fatal("repair admitted a FIFO acquisition record")
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("repair blocked on FIFO acquisition record while holding exclusive store lock")
 	}
 	// Repair must not have replaced the FIFO or written backups.
@@ -1529,7 +1531,7 @@ func TestGuardedRepairDoesNotBlockOnRecordFIFORace(t *testing.T) {
 			_ = os.Remove(recordPath)
 			//nolint:gosec // test-only TempDir restore; path from Join(parent, constant).
 			_ = os.WriteFile(recordPath, body, 0o600)
-		case <-time.After(5 * time.Second):
+		case <-time.After(testlimit.Hang):
 			close(stop)
 			<-swapped
 			_ = os.Remove(recordPath)

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
 )
@@ -144,7 +145,7 @@ func TestTwoVerifierClaimsCannotDeleteSameLeaf(t *testing.T) {
 	if _, err := manager.AcknowledgeTerminalResult(context.Background(), managerAcknowledgement(lease, leaseTestInvocationID, leaseTestClaimID)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, time.Second); err != nil {
+	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -170,7 +171,7 @@ func TestExpiredTerminalLeaseRecoversAfterManagerRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	considered, err := recovered.ReapExpiredTerminalLeases(context.Background(), 1, time.Second)
+	considered, err := recovered.ReapExpiredTerminalLeases(context.Background(), 1, testlimit.Hang)
 	if err != nil || considered != 1 {
 		t.Fatalf("considered=%d err=%v", considered, err)
 	}
@@ -196,7 +197,7 @@ func TestReacquiringDestroyedPathGetsNewWorkareaIdentity(t *testing.T) {
 	if _, err := manager.AcknowledgeTerminalResult(context.Background(), managerAcknowledgement(first, leaseTestInvocationID, leaseTestClaimID)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, time.Second); err != nil {
+	if _, err := manager.ReapExpiredTerminalLeases(context.Background(), 1, testlimit.Hang); err != nil {
 		t.Fatal(err)
 	}
 	second, _ := acquireManagerLease(t, manager, leaseTestSessionIDB, leaseTestResultIDB)

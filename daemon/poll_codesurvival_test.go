@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/codesurvival"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/worker"
 )
 
@@ -158,7 +159,7 @@ func TestScanPollStopJoinsAndRemovesClone(t *testing.T) {
 [ "$1" = clone ] || exit 0
 printf %s "$3" > "$SCAN_MARKER.tmp"
 mv "$SCAN_MARKER.tmp" "$SCAN_MARKER"
-exec sleep 30
+exec sleep 600
 `
 	mustWrite(t, filepath.Join(dir, "git"), []byte(script), 0o700)
 	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"org_id":"o"}`))
@@ -170,7 +171,7 @@ exec sleep 30
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 	defer cancel()
 	if err := p.StopContext(ctx); err != nil {
 		t.Fatal(err)
@@ -272,10 +273,10 @@ func TestScanPollStopDuringHTTP(t *testing.T) {
 			t.Cleanup(p.Stop)
 			select {
 			case <-entered:
-			case <-time.After(5 * time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("request never started")
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
 			defer cancel()
 			if err := p.StopContext(ctx); err != nil {
 				t.Fatal(err)

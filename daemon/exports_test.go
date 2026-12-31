@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/daemon"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // TestAllowlistEntriesFromConfig_Exported proves AllowlistEntriesFromConfig is
@@ -265,7 +266,7 @@ func TestDaemon_PollClaimGate_Exported(t *testing.T) {
 		HTTPClient:     server.Client(),
 	})
 	poller.Start()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for !poller.ClaimsSuspended() && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}

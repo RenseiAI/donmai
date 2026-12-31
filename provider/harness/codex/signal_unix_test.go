@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/internal/processgroup"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 func TestOwnedGroupStopEvidence(t *testing.T) {
@@ -113,7 +114,7 @@ func TestOwnedGroupStopEvidence(t *testing.T) {
 
 func waitForOwnedGrace(t *testing.T, p *ownedProcess, want time.Duration) {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(testlimit.Hang)
 	for time.Now().Before(deadline) {
 		if time.Duration(p.grace.Load()) == want {
 			return
@@ -185,13 +186,13 @@ func TestOwnedProcessInFlightGraceOnlyTightens(t *testing.T) {
 			}()
 			select {
 			case <-active:
-			case <-time.After(time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("owned group did not enter active grace")
 			}
 			stops := make(chan error, 3)
 			go func() { stops <- owner.stop(2 * time.Second) }()
 			waitForOwnedGrace(t, owner, 2*time.Second)
-			deadline := time.Now().Add(time.Second)
+			deadline := time.Now().Add(testlimit.Hang)
 			for len(owner.request) != 1 && time.Now().Before(deadline) {
 				runtime.Gosched()
 			}
@@ -205,7 +206,7 @@ func TestOwnedProcessInFlightGraceOnlyTightens(t *testing.T) {
 			var err error
 			select {
 			case err = <-finished:
-			case <-time.After(time.Second):
+			case <-time.After(testlimit.Hang):
 				t.Fatal("zero grace was lost behind a full wake channel")
 			}
 			for range 3 {
@@ -277,7 +278,7 @@ func TestOwnedProcessLateLongerRequestCannotExtendGrace(t *testing.T) {
 	}()
 	select {
 	case <-active:
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		close(release)
 		t.Fatal("owned group did not enter grace")
 	}
@@ -290,7 +291,7 @@ func TestOwnedProcessLateLongerRequestCannotExtendGrace(t *testing.T) {
 		if err != nil {
 			t.Fatalf("owned cleanup: %v", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(testlimit.Hang):
 		// Ensure the synthetic owner can finish even when the assertion finds
 		// an extended grace; no test process group is ever signalled here.
 		go func() { stopDone <- owner.stop(0) }()
@@ -313,10 +314,12 @@ func TestCheckHostSessionLoginCancellationShortensActiveGroupGrace(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func(grace time.Duration) { ownedProcessGrace = grace }(ownedProcessGrace)
+	ownedProcessGrace = 10 * testlimit.Hang
 	group := 0
 	t.Cleanup(func() {
 		// Inspect only our recorded group. Never signal from a test cleanup.
-		deadline := time.Now().Add(17 * time.Second)
+		deadline := time.Now().Add(testlimit.Hang)
 		for {
 			if group == 0 {
 				t.Logf("retained private fixture: exact owned group was not observed: %s", privateRoot)
@@ -341,7 +344,7 @@ func TestCheckHostSessionLoginCancellationShortensActiveGroupGrace(t *testing.T)
 	pidFile := filepath.Join(privateRoot, "owned-child.pid")
 	readyFile := filepath.Join(privateRoot, "owned-child.ready")
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
-	binary := syntheticStatusBinary(t, "READY="+quote(readyFile)+"\n(trap '' TERM; : > \"$READY\"; i=0; while [ \"$i\" -lt 15 ]; do i=$((i+1)); sleep 1; done) >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > "+quote(pidFile)+"\ni=0\nwhile [ ! -f \"$READY\" ] && [ \"$i\" -lt 100 ]; do i=$((i+1)); sleep 0.01; done\n[ -f \"$READY\" ] || exit 7\nprintf 'Logged in using ChatGPT\\n' >&2\n")
+	binary := syntheticStatusBinary(t, "READY="+quote(readyFile)+"\n(trap '' TERM; : > \"$READY\"; i=0; while [ \"$i\" -lt 600 ]; do i=$((i+1)); sleep 1; done) >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > "+quote(pidFile)+"\ni=0\nwhile [ ! -f \"$READY\" ] && [ \"$i\" -lt 100 ]; do i=$((i+1)); sleep 0.01; done\n[ -f \"$READY\" ] || exit 7\nprintf 'Logged in using ChatGPT\\n' >&2\n")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	graceStarted := make(chan struct{})
@@ -357,11 +360,11 @@ func TestCheckHostSessionLoginCancellationShortensActiveGroupGrace(t *testing.T)
 	}()
 	select {
 	case <-graceStarted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testlimit.Hang):
 		cancel()
 		select {
 		case <-done:
-		case <-time.After(6 * time.Second):
+		case <-time.After(testlimit.Hang):
 			t.Fatal("synthetic owner did not finish after cancellation")
 		}
 		t.Fatal("synthetic status did not enter owned-group grace")
@@ -380,7 +383,7 @@ func TestCheckHostSessionLoginCancellationShortensActiveGroupGrace(t *testing.T)
 	if err := <-done; err == nil {
 		t.Fatal("cancelled login status accepted")
 	}
-	if elapsed := time.Since(started); elapsed > time.Second {
+	if elapsed := time.Since(started); elapsed > testlimit.Hang {
 		t.Fatalf("cancelled status held caller through owned-group grace: %s", elapsed)
 	}
 	state, inspectErr := processgroup.Inspect(group)

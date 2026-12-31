@@ -21,6 +21,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/executioncell"
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/pi"
 	"github.com/RenseiAI/donmai/provider/harness/stub"
@@ -63,7 +64,7 @@ func TestLoop_EventsMirroredToJSONL(t *testing.T) {
 	h := newRunnerHarness(t)
 	qw := h.queuedWork("REN-LOOP-1")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -110,7 +111,7 @@ func TestLoop_StateStoreUpdated(t *testing.T) {
 	h := newRunnerHarness(t)
 	qw := h.queuedWork("REN-LOOP-STATE")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -141,7 +142,7 @@ func TestLoop_ProviderError_ClassifiesFailure(t *testing.T) {
 		"stub.behavior": string(stub.BehaviorMidStreamError),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, _ := h.runner.Run(ctx, qw)
 	if res.FailureMode != FailureProviderError {
@@ -161,7 +162,7 @@ func TestLoop_SilentExit_Classifies(t *testing.T) {
 		"stub.behavior": string(stub.BehaviorSilentFail),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, _ := h.runner.Run(ctx, qw)
 	if res.FailureMode != FailureSilentExit {
@@ -178,8 +179,22 @@ func TestLoop_TimeoutCancelsStream(t *testing.T) {
 		"stub.behavior": string(stub.BehaviorHangThenTimeout),
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+	ctx, expire := testlimit.Deadline(t.Context())
+	started := make(chan struct{})
+	provider, err := stub.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.runner.registry = NewRegistry()
+	if err := h.runner.registry.Register(&spawnGatedStubProvider{
+		HarnessProvider: provider.(agent.HarnessProvider), spawned: started, once: &sync.Once{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		<-started
+		expire()
+	}()
 	res, _ := h.runner.Run(ctx, qw)
 	// Both timeout and silent-exit are valid — depends on whether the
 	// provider got the cancel before or after closing the channel.
@@ -275,17 +290,22 @@ func testLoopHeartbeatLostOwnership(t *testing.T, status int, wantStatus string)
 		t.Skip("git not on PATH")
 	}
 
-	var refreshes atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/lock-refresh") {
-			refreshes.Add(1)
-			http.Error(w, "lost", status)
-			return
-		}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	t.Cleanup(srv.Close)
+	// The answer comes without a connection, so no request ends before it.
+	var refreshes atomic.Int64
+	client := srv.Client()
+	network := client.Transport
+	client.Transport = refreshTransport(func(r *http.Request) (*http.Response, error) {
+		if !strings.Contains(r.URL.Path, "/lock-refresh") {
+			return network.RoundTrip(r)
+		}
+		refreshes.Add(1)
+		return &http.Response{StatusCode: status, Request: r, Body: io.NopCloser(strings.NewReader("lost"))}, nil
+	})
 
 	bareRepo := makeBareRepo(t)
 	wtParent := t.TempDir()
@@ -314,7 +334,7 @@ func testLoopHeartbeatLostOwnership(t *testing.T, status int, wantStatus string)
 		Registry:          reg,
 		WorktreeManager:   wtm,
 		Poster:            poster,
-		HTTPClient:        srv.Client(),
+		HTTPClient:        client,
 		ContactTimeout:    contactTimeout,
 		HeartbeatInterval: 50 * time.Millisecond,
 		SkipBackstop:      true,
@@ -323,6 +343,14 @@ func testLoopHeartbeatLostOwnership(t *testing.T, status int, wantStatus string)
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	start := time.Now()
+	r.heartbeatNow = func() time.Time {
+		if refreshes.Load() == 0 {
+			return start
+		}
+		return start.Add(contactTimeout) // The outage lasts since the first request.
 	}
 
 	qw := QueuedWork{
@@ -339,12 +367,12 @@ func testLoopHeartbeatLostOwnership(t *testing.T, status int, wantStatus string)
 	}
 	qw.Repository = bareRepo
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*testlimit.Hang)
 	defer cancel()
 	res, _ := r.Run(ctx, qw)
 
-	if status == http.StatusServiceUnavailable && refreshes.Load() > 2 {
-		t.Fatalf("deadline exceeded: %d requests", refreshes.Load())
+	if status == http.StatusServiceUnavailable && refreshes.Load() != 1 {
+		t.Fatalf("%d requests, want none after the deadline", refreshes.Load())
 	}
 	if wantStatus != "" {
 		// The 401 path is deterministic: every lock-refresh tick answers
@@ -365,6 +393,10 @@ func testLoopHeartbeatLostOwnership(t *testing.T, status int, wantStatus string)
 		t.Errorf("FailureMode = %q; want lost-ownership or timeout", res.FailureMode)
 	}
 }
+
+type refreshTransport func(*http.Request) (*http.Response, error)
+
+func (f refreshTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // TestRunLoop_HeartbeatBodyIncludesIssueID is the heartbeat-issue-id regression:
 // the runner must source heartbeat IssueID from prompt.QueuedWork.IssueID
@@ -466,7 +498,7 @@ func TestRunLoop_HeartbeatBodyIncludesIssueID(t *testing.T) {
 	}
 	qw.Repository = bareRepo
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if _, runErr := r.Run(ctx, qw); runErr != nil {
 		// Run may surface a non-nil err if the stub provider exits
@@ -1670,7 +1702,7 @@ func TestRunLoop_PostsActivityToPlatform(t *testing.T) {
 	}
 	qw.Repository = bareRepo
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	if _, runErr := r.Run(ctx, qw); runErr != nil {
 		t.Fatalf("Run: %v", runErr)
@@ -1815,7 +1847,7 @@ func TestConsumeEvents_IdleWatchdogFires(t *testing.T) {
 
 	// Parent ctx generously exceeds the idle window so the watchdog (not
 	// the ctx) is what trips.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	enforcer := NewBudgetEnforcer(nil, time.Now())
 
@@ -1857,7 +1889,7 @@ func TestConsumeEvents_IdleWatchdogResetsOnEvent(t *testing.T) {
 		err error
 	}
 	done := make(chan consumeResult, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	go func() {
 		enforcer := NewBudgetEnforcer(nil, time.Now())
@@ -1877,7 +1909,7 @@ func TestConsumeEvents_IdleWatchdogResetsOnEvent(t *testing.T) {
 	var res consumeResult
 	select {
 	case res = <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("consumeEvents did not return after the terminal event")
 	}
 	if res.err != nil {
@@ -1947,7 +1979,7 @@ func TestConsumeEvents_IdleWatchdogRearmsWhileToolCallInFlight(t *testing.T) {
 		err error
 	}
 	done := make(chan consumeResult, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	go func() {
 		enforcer := NewBudgetEnforcer(nil, time.Now())
@@ -1980,7 +2012,7 @@ func TestConsumeEvents_IdleWatchdogRearmsWhileToolCallInFlight(t *testing.T) {
 	var res consumeResult
 	select {
 	case res = <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("consumeEvents did not return after the tool result and terminal event")
 	}
 	if res.err != nil {
@@ -2014,7 +2046,7 @@ func TestConsumeEvents_IdleWatchdogFiresAfterToolResult(t *testing.T) {
 	events <- agent.ToolResultEvent{ToolName: "bash", ToolUseID: "call-2", Content: "done"}
 	// Then silence: no terminal event follows.
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	enforcer := NewBudgetEnforcer(nil, time.Now())
 
@@ -2133,7 +2165,7 @@ func TestLoop_SpawnsOnHarnessDeclaringNoMCPDelivery(t *testing.T) {
 		t.Fatal("fixture must be a platform-connected session; that is what triggers the injection")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil {
@@ -2158,9 +2190,10 @@ func TestRunLoop_HeartbeatTicksDuringProvisioning(t *testing.T) {
 	}
 
 	var refreshes atomic.Int64
+	ticked := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/lock-refresh") {
-			refreshes.Add(1)
+		if strings.Contains(r.URL.Path, "/lock-refresh") && refreshes.Add(1) == 5 {
+			close(ticked)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"refreshed":true,"ok":true}`))
@@ -2169,8 +2202,19 @@ func TestRunLoop_HeartbeatTicksDuringProvisioning(t *testing.T) {
 
 	bareRepo := makeBareRepo(t)
 	wtParent := t.TempDir()
-	// Hold provisioning open well past several 20ms heartbeat intervals.
-	wtm, err := worktree.NewManager(worktree.Options{ParentDir: wtParent, PreProvisionDelay: 500 * time.Millisecond})
+	// The first git call of the provisioning waits until several heartbeats
+	// have arrived.
+	wtm, err := worktree.NewManager(worktree.Options{
+		ParentDir: wtParent,
+		CommandRunner: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			select {
+			case <-ticked:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return exec.CommandContext(ctx, name, args...).CombinedOutput() //nolint:gosec // G204: the manager names the git command.
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2212,7 +2256,7 @@ func TestRunLoop_HeartbeatTicksDuringProvisioning(t *testing.T) {
 	}
 	qw.Repository = bareRepo
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := r.Run(ctx, qw)
 	if err != nil {
@@ -2222,12 +2266,11 @@ func TestRunLoop_HeartbeatTicksDuringProvisioning(t *testing.T) {
 		t.Fatalf("Status = %q; want completed (FailureMode=%q, Error=%q)",
 			res.Status, res.FailureMode, res.Error)
 	}
-	// The 500ms provision hold spans ~25 ticks at a 20ms cadence; the
-	// synchronous first tick alone proves the pulse starts before
-	// provisioning, but require several so a single stray tick cannot
-	// pass a build where the pulse starts after the hold.
+	// The synchronous first tick alone proves the pulse starts before
+	// provisioning, but the provisioning waited for several, so a single
+	// stray tick cannot pass a build where the pulse starts after it.
 	if got := refreshes.Load(); got < 5 {
-		t.Fatalf("lock-refresh posts during provisioning = %d; want >= 5 (pulse must start before provisioning)", got)
+		t.Fatalf("lock-refresh posts = %d; want >= 5 (pulse must start before provisioning)", got)
 	}
 }
 
@@ -2518,7 +2561,7 @@ func TestLoop_ExecutionSecurityReportWaitsForAcceptance(t *testing.T) {
 		h.runner.registry = reg
 		h.runner.executionSecurityReporterOverride = &refusingExecutionSecurityReporter{submissions: &submissions}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		res, err := h.runner.Run(ctx, stamped(h, "LOOP-REPORT-REFUSED"))
 		if agent.ExecutionSecurityErrorCode(err) != agent.ExecutionSecurityReceiptUnmet {
@@ -2558,7 +2601,7 @@ func TestLoop_ExecutionSecurityReportWaitsForAcceptance(t *testing.T) {
 		h.runner.registry = reg
 		h.runner.executionSecurityReporterOverride = &acceptingExecutionSecurityReporter{submissions: &submissions}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		res, err := h.runner.Run(ctx, stamped(h, "LOOP-REPORT-ACCEPTED"))
 		if err != nil || res.Status != "completed" {
@@ -2589,7 +2632,7 @@ func TestLoop_ExecutionSecurityReportWaitsForAcceptance(t *testing.T) {
 		h.runner.registry = reg
 		h.runner.executionSecurityReporterOverride = &acceptingExecutionSecurityReporter{submissions: &submissions}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		res, err := h.runner.Run(ctx, h.queuedWork("LOOP-REPORT-UNSTAMPED"))
 		if err != nil || res.Status != "completed" {
@@ -2624,7 +2667,7 @@ func TestLoop_ExecutionSecurityReportWaitsForAcceptance(t *testing.T) {
 		qw := h.queuedWork("LOOP-REPORT-NO-CAPABILITY")
 		qw.ExecutionSecurity = executionSecuritySection(nil)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		res, err := h.runner.Run(ctx, qw)
 		if err != nil || res.Status != "completed" {
@@ -2666,7 +2709,7 @@ func TestLoop_ExecutionSecurityReportWaitsForAcceptance(t *testing.T) {
 		// Local transport carries no controller runtime credentials.
 		qw.AuthToken = ""
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 		defer cancel()
 		res, err := h.runner.Run(ctx, qw)
 		if err != nil || res.Status != "completed" {
@@ -2767,7 +2810,7 @@ func TestRun_DependencyPreparationReadyAddsNoRecovery(t *testing.T) {
 
 	qw := h.queuedWork("DEPS-READY-RUN")
 	qw.ExecutionSecurity = executionSecuritySection(nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil || res.Status != "completed" {
@@ -2814,7 +2857,7 @@ func TestRun_DependencyPreparationFailureHandsRecovery(t *testing.T) {
 
 			qw := h.queuedWork("DEPS-FAIL-" + tc.name)
 			qw.ExecutionSecurity = executionSecuritySection(nil)
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			res, err := h.runner.Run(ctx, qw)
 			if err != nil || res.Status != "completed" {
@@ -2864,7 +2907,7 @@ func TestRun_DependencyPreparationTimeoutHandsRecovery(t *testing.T) {
 
 	qw := h.queuedWork("DEPS-TIMEOUT-RUN")
 	qw.ExecutionSecurity = executionSecuritySection(nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil || res.Status != "completed" {
@@ -2913,7 +2956,7 @@ func TestRun_DependencyPreparationSkipsAddNoBypass(t *testing.T) {
 	qw := h.queuedWork("DEPS-SKIP-RUN")
 	qw.ExecutionSecurity = executionSecuritySection(nil)
 	qw.ExecutionSecurity.Levels.Network = agent.NetworkLogged
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil || res.Status != "completed" {
@@ -2954,7 +2997,7 @@ func TestRun_ShellGetsEvidenceOnly(t *testing.T) {
 	qw := h.queuedWork("DEPS-SHELL-RUN")
 	qw.ExecutionSecurity = executionSecuritySection(nil)
 	qw.ResolvedProfile.Provider = agent.ProviderShell
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil || res.Status != "completed" {
@@ -3001,7 +3044,7 @@ func TestRun_DependencyPreparationReadOnlySkipsAddsNoBypass(t *testing.T) {
 		},
 		Select: &workarea.RepositoryFilter{Kind: workarea.RepositoryFilterNamed, Name: "context"},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil || res.Status != "completed" {
@@ -3139,7 +3182,7 @@ func TestRun_PreparedDependencyRecoveryHandsRecovery(t *testing.T) {
 			}
 			seedManifestsInBareRepo(t, h.bareRepo)
 			qw := preparedDepsWork(t, h, provider, "DEPS-PREPARED-"+tc.name)
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 			defer cancel()
 			res, err := h.runner.Run(ctx, qw)
 			if err != nil || res.Status != "completed" {
@@ -3193,7 +3236,7 @@ func TestRun_NoManifestOmitsPreparation(t *testing.T) {
 	// No seedManifestsInBareRepo: the bare repo has no manifests.
 	qw := h.queuedWork("DEPS-NOMANIFEST-RUN")
 	qw.ExecutionSecurity = executionSecuritySection(nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testlimit.Hang)
 	defer cancel()
 	res, err := h.runner.Run(ctx, qw)
 	if err != nil || res.Status != "completed" {

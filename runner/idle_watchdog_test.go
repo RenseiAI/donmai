@@ -1,9 +1,12 @@
 package runner
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
 // idleManualClock is a fake interviewClock driving the consumeEvents
@@ -39,11 +42,11 @@ func (c *idleManualClock) NewTimer(d time.Duration) interviewTimer {
 		c.handedOut = true
 		t := c.idleTimer
 		t.mu.Lock()
-		t.armed = d > 0
+		t.armed, t.window = d > 0, d
 		t.mu.Unlock()
 		return t
 	}
-	t := &idleManualTimer{ch: make(chan time.Time, 1)}
+	t := &idleManualTimer{ch: make(chan time.Time, 1), window: d}
 	t.mu.Lock()
 	t.armed = d > 0
 	t.mu.Unlock()
@@ -76,6 +79,50 @@ func (c *idleManualClock) fire() {
 	}
 }
 
+// pass ends the windows of length d that run now and returns once the consumer
+// has taken the end of each, or ctx has ended: a consumer that is gone takes
+// nothing. It reports whether there was one.
+func (c *idleManualClock) pass(ctx context.Context, d time.Duration) bool {
+	ended := false
+	for _, t := range c.running(d) {
+		t.expire()
+		ended = true
+		for ctx.Err() == nil && len(t.ch) > 0 && !t.isStopped() {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return ended
+}
+
+// silence lets the window of length d pass while quiet holds, until the consumer
+// that waits for it gives up.
+func (c *idleManualClock) silence(d time.Duration, quiet func() bool) {
+	for end := time.Now().Add(testlimit.Hang); len(c.running(d)) == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			return // No consumer: the session ended without one.
+		}
+	}
+	for idle := c.running(d); len(idle) > 0 && !idle[0].isStopped(); {
+		if quiet() {
+			c.pass(context.Background(), d)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// running returns the timers of the windows of length d that run now.
+func (c *idleManualClock) running(d time.Duration) []*idleManualTimer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []*idleManualTimer
+	for _, t := range append([]*idleManualTimer{c.idleTimer}, c.stalled...) {
+		if t.window == d && t.isArmed() {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 // resets reports how many times the consumer re-armed the IDLE watchdog
 // via Reset. Event observation and in-flight re-arms both count; a fired
 // window the consumer re-arms therefore shows up as exactly one more
@@ -96,16 +143,42 @@ func (c *idleManualClock) resets() int {
 // there is no sleep-versus-timeout ratio left to lose.
 func (c *idleManualClock) waitForIdleResets(t *testing.T, want int) {
 	t.Helper()
-	waitFor(t, 10*time.Second, "idle watchdog re-arm was never observed", func() bool {
+	waitFor(t, testlimit.Hang, "idle watchdog re-arm was never observed", func() bool {
 		return c.resets() == want
 	})
 }
 
 type idleManualTimer struct {
-	mu     sync.Mutex
-	ch     chan time.Time
-	armed  bool
-	resets int
+	mu      sync.Mutex
+	ch      chan time.Time
+	armed   bool
+	stopped bool
+	window  time.Duration
+	resets  int
+}
+
+// expire ends the window. A timer that has fired does not run any more until
+// the consumer re-arms it.
+func (t *idleManualTimer) expire() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.armed = false
+	select {
+	case t.ch <- time.Now():
+	default:
+	}
+}
+
+func (t *idleManualTimer) isStopped() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.stopped
+}
+
+func (t *idleManualTimer) isArmed() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.armed
 }
 
 func (t *idleManualTimer) Chan() <-chan time.Time { return t.ch }
@@ -113,7 +186,7 @@ func (t *idleManualTimer) Chan() <-chan time.Time { return t.ch }
 func (t *idleManualTimer) Reset(d time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.armed = d > 0
+	t.armed, t.stopped = d > 0, false
 	if d > 0 {
 		t.resets++
 	}
@@ -127,7 +200,7 @@ func (t *idleManualTimer) Reset(d time.Duration) {
 
 func (t *idleManualTimer) Stop() {
 	t.mu.Lock()
-	t.armed = false
+	t.armed, t.stopped = false, true
 	t.mu.Unlock()
 }
 

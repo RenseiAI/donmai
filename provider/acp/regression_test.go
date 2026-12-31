@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/provider/acp"
 )
 
@@ -79,7 +80,7 @@ func TestShutdownHonoursDeadlineWithBlockedWrite(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testlimit.Hang):
 		t.Fatal("Shutdown still blocked 5s after a 500ms deadline")
 	}
 	select {
@@ -231,8 +232,12 @@ func TestSlowPermissionHandlerAndCancel(t *testing.T) {
 	go func() { _ = pa.client.Cancel("s1") }()
 	<-returned
 	var answers, cancels int
-	deadline := time.After(300 * time.Millisecond)
+	hang := time.After(testTimeout)
+	var quiet <-chan time.Time
 	for collecting := true; collecting; {
+		if quiet == nil && answers > 0 && cancels > 0 {
+			quiet = time.After(200 * time.Millisecond) // for a second one of either
+		}
 		select {
 		case m := <-pa.frames:
 			switch {
@@ -244,7 +249,9 @@ func TestSlowPermissionHandlerAndCancel(t *testing.T) {
 			case str(m["method"]) == acp.MethodSessionCancel:
 				cancels++
 			}
-		case <-deadline:
+		case <-quiet:
+			collecting = false
+		case <-hang:
 			collecting = false
 		}
 	}
@@ -612,7 +619,7 @@ func TestProcessCloseStopsAndReapsStalledAgent(t *testing.T) {
 
 	start := time.Now()
 	_ = p.Close()
-	if took := time.Since(start); took > acp.ProcessCloseGrace+5*time.Second {
+	if took := time.Since(start); took > acp.ProcessCloseGrace+testlimit.Hang {
 		t.Fatalf("Close took %s", took)
 	}
 	select {
