@@ -22,6 +22,16 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
   - A follow-up that ends before its agent starts gives the conversation back at once, and the next one can name either session
   - A conversation counts as continued also when the daemon stopped before the follow-up started. When the same session is delivered again, a native follow-up is refused with `predecessor_already_resumed`, and an automatic one starts from the briefing
   - An interactive Claude Code session on the login of the host no longer inherits a key or a provider switch from the environment of the daemon
+- Complete a follow-up to an ended background session when it only asks a question. The answer was followed by demands for a pull request, and the session ended as failed. This holds as long as the session leaves every checkout unchanged; once there is work, it has to be delivered as before. `checkoutInspectionTimeoutSeconds` in the stage budget limits the check of the checkouts (default ten seconds)
+- Keep the conversation of a background session that the daemon started, so that a follow-up can continue it. The session's temporary folder, which can hold the agent's own files, was removed before the conversation was copied, and the copy was empty. An empty copy is now logged as a warning
+- Fetch the branch of a continued pull request with the login that the clone used, also when the checkout was cloned with a single branch or through a mirror. A login is sent only to the host it belongs to. When the fetch fails, the error shows Git's own text without credentials
+- Keep the limits of the host when `daemon.yaml` is saved:
+  - A rerun of the setup wizard keeps the configured scan limit
+  - `host set` changes only the limit it names and leaves the project sections as they are, including settings that the client does not know
+  - A save that would also change another value, for example through a shared YAML anchor, is refused with the path of that value, and the file stays as it is. So is a save of a file with repeated anchors or keys
+  - `donmai host status` shows scan counts as `unavailable` when the daemon does not report them. In the Go API, `RunningScans` and `WaitingScans` of `DaemonStatusResponse` are now pointers
+- Try a code-survival scan again after a failure of the host, its login or the network. Every result closed the check for good. Now only a missing repository or a missing commit does. Scans run Git without a prompt and without the host's credential helpers and login headers; proxy and certificate settings still apply. A host without Git no longer offers scans
+- End a session at once when another host takes it over while the runner reads its pull request. It could take one more turn before
 
 ### Chores
 
