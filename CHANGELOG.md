@@ -8,7 +8,9 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
-No unreleased changes.
+### Fixes
+
+- A resumed background session now recognizes a follow-up that starts with spaces or a tab, so a reply alone can complete the session without a pull request.
 
 ## v0.73.43 — 2026-12-31
 

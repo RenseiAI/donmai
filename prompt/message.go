@@ -7,5 +7,10 @@ import "strings"
 // elsewhere, or inside a longer line, are not the message.
 func EndsWithMessage(text, message string) bool {
 	text, message = strings.TrimSpace(text), strings.TrimSpace(message)
-	return message != "" && (text == message || strings.HasSuffix(text, "\n"+message))
+	prefix, ok := strings.CutSuffix(text, message)
+	if !ok || message == "" {
+		return false
+	}
+	prefix = strings.TrimRight(prefix, " \t")
+	return prefix == "" || strings.HasSuffix(prefix, "\n")
 }
