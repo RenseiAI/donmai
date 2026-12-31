@@ -90,9 +90,10 @@ func TestASessionThatEndsWhileTheDaemonStarts(t *testing.T) {
 		_, held := d.SessionDetail(id.SessionID)
 		return !held
 	})
-	if _, err := os.Lstat(scratch); !os.IsNotExist(err) {
-		t.Errorf("the ended session's scratch directory is still there: %v", err)
-	}
+	waitFor(t, readoptionGuard, "the ended session's scratch to go", func() bool {
+		_, err := os.Lstat(scratch)
+		return os.IsNotExist(err)
+	})
 	if left := d.SessionShimOccupancy(); left != 0 {
 		t.Errorf("%d session(s) still count as running", left)
 	}

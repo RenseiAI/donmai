@@ -1,6 +1,7 @@
 package sessionshim
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -243,7 +244,7 @@ func (r *Registry) Remove(id Identity) error {
 // correlation matches the expected incarnation. It is the terminal path's safe
 // alternative to legacy identity-only Remove when duplicate records coexist.
 func (r *Registry) RemoveIncarnation(id Identity, shimID string, processEpoch uint64) error {
-	entries, err := r.scan(r.readBase)
+	entries, err := r.scan(context.Background(), r.readBase)
 	if err != nil {
 		return err
 	}
@@ -455,10 +456,15 @@ type ScanEntry struct {
 // Scan reads every discovery record in the registry, sorted by filename for
 // deterministic classification order.
 func (r *Registry) Scan() ([]ScanEntry, error) {
-	return r.scan(r.readLive)
+	return r.ScanContext(context.Background())
 }
 
-func (r *Registry) scan(read func(string) (Record, error)) ([]ScanEntry, error) {
+// ScanContext stops between entries and never returns a partial inventory.
+func (r *Registry) ScanContext(ctx context.Context) ([]ScanEntry, error) {
+	return r.scan(ctx, r.readLive)
+}
+
+func (r *Registry) scan(ctx context.Context, read func(string) (Record, error)) ([]ScanEntry, error) {
 	if err := r.checkDirMode(); err != nil {
 		return nil, err
 	}
@@ -468,6 +474,9 @@ func (r *Registry) scan(read func(string) (Record, error)) ([]ScanEntry, error) 
 	}
 	out := make([]ScanEntry, 0, len(names))
 	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		e := ScanEntry{Name: name}
 		e.Record, e.Err = read(name)
 		out = append(out, e)

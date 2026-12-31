@@ -520,3 +520,19 @@ func TestSessionTmpOwnerMarker(t *testing.T) {
 		t.Fatal("second removal of the same claim reports success")
 	}
 }
+
+func TestScratchRecoveryOverlapsNewClaim(t *testing.T) {
+	dir := restartScratch(t)
+	s, recordDir, _ := seatTmpSpawner(t)
+	const id = "continued"
+	requireScratchOK(t, saveSessionTmpRecord(recordDir, sessionTmpRecord{Version: 1, Entries: map[string]sessionTmpRecordEntry{id: {Path: dir}}}))
+	s.sweepSessionTmpDirs(t.Context(), nil, func(string) bool {
+		if _, err := s.prepareSessionTmpDir(id, dir); err != nil {
+			t.Fatal(err)
+		}
+		return false
+	})
+	if claim, ok := s.sessionTmpClaimFor(id); !ok || !sessionTmpOwnerMatches(dir, claim) {
+		t.Fatal("recovery removed the new launch's scratch")
+	}
+}
