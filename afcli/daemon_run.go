@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -125,23 +126,30 @@ func terminalReceiverAuthorization(source terminalRuntimeCredentialSource) worka
 // standalone loop drains leaseless ones, through one sender that resolves
 // each record's own receiver key per attempt. Extracted so the wiring test
 // pins that both loops run (a dropped loop strands every terminal of its
-// kind with no error anywhere).
-func startTerminalReplayLoops(ctx context.Context, leaseManager *worktree.Manager, auth workarea.ReceiverAuthorizationResolver) {
+// kind with no error anywhere). The caller can register the remaining
+// daemon workers on the returned group and join them all after cancellation.
+func startTerminalReplayLoops(ctx context.Context, leaseManager *worktree.Manager, auth workarea.ReceiverAuthorizationResolver) *sync.WaitGroup {
+	wg := new(sync.WaitGroup)
 	leaseSender := leaseManager.TerminalStatusHTTPSender(
 		&http.Client{Timeout: workarea.DefaultTerminalResultReplayTimeout},
 		auth,
 	)
-	go leaseManager.RunTerminalResultReplayer(ctx, workarea.TerminalResultReplayOptions{
-		OnError: func(err error) { slog.Warn("terminal status replay failed", "err", err) },
-	}, leaseSender)
+	wg.Go(func() {
+		leaseManager.RunTerminalResultReplayer(ctx, workarea.TerminalResultReplayOptions{
+			OnError: func(err error) { slog.Warn("terminal status replay failed", "err", err) },
+		}, leaseSender)
+	})
 	// The standalone loop drains the records that have no terminal
 	// workarea lease: every terminal status a shim-owned seat
 	// persisted before its first send, plus the
 	// worker_exited_without_result fallback. Same sender — each
 	// record resolves its own receiver key per attempt.
-	go leaseManager.RunStandaloneOutboxReplayer(ctx, workarea.TerminalResultReplayOptions{
-		OnError: func(err error) { slog.Warn("standalone terminal status replay failed", "err", err) },
-	}, leaseSender)
+	wg.Go(func() {
+		leaseManager.RunStandaloneOutboxReplayer(ctx, workarea.TerminalResultReplayOptions{
+			OnError: func(err error) { slog.Warn("standalone terminal status replay failed", "err", err) },
+		}, leaseSender)
+	})
+	return wg
 }
 
 // forwardArchiveRootToRegistry adapts the manager's provider-neutral
@@ -477,8 +485,6 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 			}
 			applyDaemonControlAuth(&daemonOpts, controlTokenPath(), errOut)
 			d = daemon.New(daemonOpts)
-			ctx, cancel := context.WithCancel(cmd.Context())
-			defer cancel()
 
 			// Reconcile terminal authorities before the daemon admits work. Receiver
 			// endpoints are resolved from the separate registry on every replay;
@@ -504,11 +510,18 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("terminal lease recovery authority: %w", err)
 			}
-			startTerminalReplayLoops(ctx, leaseManager, terminalReceiverAuthorization(d))
-			go leaseManager.RunTerminalLeaseReaper(ctx, workarea.ReaperOptions{
-				OnError: func(err error) { slog.Warn("terminal lease reaping failed", "err", err) },
+			ctx, cancel := context.WithCancel(cmd.Context())
+			bgWG := startTerminalReplayLoops(ctx, leaseManager, terminalReceiverAuthorization(d))
+			// Cancel first, then join even if binding or daemon startup fails.
+			defer bgWG.Wait()
+			defer cancel()
+
+			bgWG.Go(func() {
+				leaseManager.RunTerminalLeaseReaper(ctx, workarea.ReaperOptions{
+					OnError: func(err error) { slog.Warn("terminal lease reaping failed", "err", err) },
+				})
 			})
-			go func() {
+			bgWG.Go(func() {
 				cleanup := func() {
 					if _, err := leaseManager.CleanupTerminalQuarantines(ctx, workarea.SchedulerOptions{
 						BatchSize: workarea.DefaultReaperBatchSize, Concurrency: workarea.DefaultReaperConcurrency,
@@ -528,11 +541,11 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 						cleanup()
 					}
 				}
-			}()
+			})
 
 			// Periodic rotation re-check for long-lived daemon processes —
 			// the boot-time rotation above only helps across restarts.
-			go func() {
+			bgWG.Go(func() {
 				tick := time.NewTicker(logRotateCheckInterval)
 				defer tick.Stop()
 				for {
@@ -543,7 +556,7 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 						rotateDaemonLogs(cmd.ErrOrStderr())
 					}
 				}
-			}()
+			})
 
 			out := cmd.OutOrStdout()
 
@@ -566,6 +579,18 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 			_, _ = fmt.Fprintf(out, "[daemon] http listening on %s (starting)\n", srv.Addr())
 
 			if err := d.Start(ctx); err != nil {
+				shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer shutdownCancel()
+				if shutdownErr := srv.Shutdown(shutdownCtx); shutdownErr != nil {
+					slog.Warn("daemon HTTP server shutdown failed", "err", shutdownErr)
+				}
+				// Shutdown can race Serve before it registers the bound listener.
+				// Wait for Serve to close it within the same shutdown budget.
+				select {
+				case <-errCh:
+				case <-shutdownCtx.Done():
+					slog.Warn("timed out waiting for daemon HTTP server to exit")
+				}
 				return fmt.Errorf("daemon start: %w", err)
 			}
 			srv.DaemonStarted()
@@ -583,6 +608,7 @@ func newDaemonRunCmd(cfg Config) *cobra.Command {
 			// Wait for signal or HTTP error.
 			sigCh := make(chan os.Signal, 1)
 			signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+			defer signal.Stop(sigCh)
 
 			select {
 			case sig := <-sigCh:

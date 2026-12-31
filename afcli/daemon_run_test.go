@@ -874,3 +874,58 @@ func TestForwardArchiveRootToRegistryCarriesQuiescence(t *testing.T) {
 		t.Fatal("unquiesced forward manifest recorded quiescence it never proved")
 	}
 }
+
+func TestHostRunStartupErrorReleasesResources(t *testing.T) {
+	priorHome := statehome.BaseHome()
+	t.Cleanup(func() { statehome.SetBaseHome(priorHome) })
+	t.Setenv("DONMAI_ORCHESTRATOR_URL", "")
+	t.Setenv("DONMAI_DAEMON_FORCE_STUB", "")
+	t.Setenv("DONMAI_DAEMON_REAL_REGISTRATION", "")
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	defer func() { _ = listener.Close() }()
+
+	// Hold the port for the first attempt, then exercise repeated setup refusals.
+	var homes []string
+	for attempt := range 6 {
+		home := t.TempDir()
+		homes = append(homes, home)
+		statehome.SetBaseHome(home)
+		t.Setenv("HOME", home)
+		cmd := newDaemonRunCmd(Config{HostBinaryVersion: "test"})
+		cmd.SetArgs([]string{"--config", filepath.Join(home, "daemon.yaml"), "--port", port, "--skip-wizard", "--standalone-creds=off"})
+		var output bytes.Buffer
+		cmd.SetOut(&output)
+		cmd.SetErr(&output)
+		err := cmd.ExecuteContext(t.Context())
+		if attempt == 0 {
+			if err == nil || !strings.Contains(err.Error(), "daemon HTTP server start") {
+				t.Fatalf("expected bind failure, got %v", err)
+			}
+		} else if !errors.Is(err, afclient.ErrNeedsSetup) || !strings.Contains(output.String(), "http listening on "+addr) {
+			t.Fatalf("expected setup refusal after bind, got %v (%s)", err, output.String())
+		}
+		if err := os.RemoveAll(home); err != nil {
+			t.Fatal(err)
+		}
+		if attempt > 0 {
+			listener, err = net.Listen("tcp", addr)
+			if err != nil {
+				t.Fatalf("rebind after setup refusal: %v", err)
+			}
+		}
+		if err := listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, home := range homes {
+		if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("removed home should stay absent, stat returned %v", err)
+		}
+	}
+}
