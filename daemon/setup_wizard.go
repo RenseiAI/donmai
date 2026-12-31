@@ -508,6 +508,7 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 		}
 	}
 	if opts.Existing != nil {
+		cfg.Capacity.MaxConcurrentScans = opts.Existing.Capacity.MaxConcurrentScans
 		// Preserve per-session caps from existing config when present.
 		if opts.Existing.Capacity.MaxVCpuPerSession > 0 {
 			cfg.Capacity.MaxVCpuPerSession = opts.Existing.Capacity.MaxVCpuPerSession

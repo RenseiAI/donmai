@@ -53,6 +53,7 @@ func defaultLocalRerunAnswers() string {
 func TestRunSetupWizard_DefaultRerunPreservesLocalQueueAndAllSources(t *testing.T) {
 	tru := true
 	existing := DefaultConfig()
+	existing.Capacity.MaxConcurrentScans = 4
 	existing.APIVersion = LocalRuntimeConfigAPIVersion
 	existing.Orchestrator.URL = "file:///tmp/synthetic-nondefault-queue"
 	policy := InitialLocalExecutionSecurity()
@@ -78,6 +79,9 @@ func TestRunSetupWizard_DefaultRerunPreservesLocalQueueAndAllSources(t *testing.
 	if err != nil || loaded.LocalRuntime == nil || len(loaded.LocalRuntime.Repositories) != 2 || loaded.Orchestrator.URL != existing.Orchestrator.URL {
 		t.Fatalf("written rerun lost local schema, queue, or source set: %v", err)
 	}
+	if loaded.Capacity.MaxConcurrentScans != 4 {
+		t.Fatalf("local scan limit = %d, want 4", loaded.Capacity.MaxConcurrentScans)
+	}
 	if strings.Contains(out.String(), "Accept any project routed") {
 		t.Fatal("local rerun displayed remote admission")
 	}
@@ -85,6 +89,28 @@ func TestRunSetupWizard_DefaultRerunPreservesLocalQueueAndAllSources(t *testing.
 	resolver.repositories["acme/other"] = LocalGitHubRepository{RepositoryID: 9999, OwnerRepo: "acme/other", Ref: "main"}
 	if _, err := RunSetupWizard(WizardOptions{Existing: existing, Stdin: strings.NewReader(defaultLocalRerunAnswers()), Stdout: &bytes.Buffer{}, IsTTY: &tru, LocalRuntimeResolver: resolver}); err == nil {
 		t.Fatal("changed second repository identity accepted")
+	}
+}
+
+func TestRunSetupWizard_DefaultRerunPreservesRemoteScanLimit(t *testing.T) {
+	existing := DefaultConfig()
+	existing.Orchestrator.URL = "https://example.test"
+	existing.Capacity.MaxConcurrentScans = 4
+	path := filepath.Join(t.TempDir(), "daemon.yaml")
+	_, err := RunSetupWizard(WizardOptions{
+		Existing: existing, ConfigPath: path, IsTTY: new(true),
+		Stdin: strings.NewReader(strings.Repeat("\n", 20)), Stdout: &bytes.Buffer{},
+		DetectGitRemote: func() string { return "" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Orchestrator.URL != existing.Orchestrator.URL || loaded.Capacity.MaxConcurrentScans != 4 {
+		t.Fatalf("remote rerun changed URL or scan limit (got %d, want 4)", loaded.Capacity.MaxConcurrentScans)
 	}
 }
 

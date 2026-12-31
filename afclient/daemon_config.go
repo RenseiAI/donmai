@@ -7,12 +7,16 @@
 package afclient
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -467,8 +471,16 @@ func mergeDaemonYAML(path string, cfg *DaemonYAML, intent *capacityWriteIntent) 
 	}
 
 	var root yaml.Node
-	if err := yaml.Unmarshal(existing, &root); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(existing))
+	if err := dec.Decode(&root); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parse existing config: %w", err)
+	}
+
+	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, fmt.Errorf("parse trailing YAML: %w", err)
+		}
+		return nil, errors.New("cannot safely edit multiple YAML documents")
 	}
 
 	// A document node wraps the top-level mapping; descend to the mapping.
@@ -479,6 +491,12 @@ func mergeDaemonYAML(path string, cfg *DaemonYAML, intent *capacityWriteIntent) 
 	if doc.Kind != yaml.MappingNode {
 		// File is empty / not a mapping — fall back to fresh emission.
 		return marshalDaemonYAML(cfg, intent)
+	}
+
+	// Before anything is replaced: a splice can remove one of two definitions,
+	// and an alias would then take the other one.
+	if err := checkDaemonKeys(doc, map[string]bool{}); err != nil {
+		return nil, fmt.Errorf("%w. Edit the file by hand", err)
 	}
 
 	// Encode the cfg-side keys we own as nodes for splicing.
@@ -494,23 +512,21 @@ func mergeDaemonYAML(path string, cfg *DaemonYAML, intent *capacityWriteIntent) 
 	if err != nil {
 		return nil, fmt.Errorf("encode enabled project ids: %w", err)
 	}
-	capacityNode, err := encodeYAMLNode(cfg.Capacity)
-	if err != nil {
-		return nil, fmt.Errorf("encode capacity: %w", err)
-	}
 	repoKeeperNode, err := encodeYAMLNode(cfg.RepoKeeper)
 	if err != nil {
 		return nil, fmt.Errorf("encode repoKeeper: %w", err)
 	}
 
-	if cfg.ProjectAdmissionVersion != 0 {
+	// An explicit capacity write owns one value. Re-encoding the project
+	// sections would normalize or drop fields the person did not touch.
+	if intent == nil && cfg.ProjectAdmissionVersion != 0 {
 		projectAdmissionVersionNode, versionErr := encodeYAMLNode(cfg.ProjectAdmissionVersion)
 		if versionErr != nil {
 			return nil, fmt.Errorf("encode project admission version: %w", versionErr)
 		}
 		upsertMappingKey(doc, "projectAdmissionVersion", projectAdmissionVersionNode)
 	}
-	if cfg.ProjectAdmissionVersion == ProjectAdmissionVersionV2 {
+	if intent == nil && cfg.ProjectAdmissionVersion == ProjectAdmissionVersionV2 {
 		upsertMappingKey(doc, "enabledProjectIds", enabledProjectIDsNode)
 		upsertMappingKey(doc, "repositories", repositoriesNode)
 		// Only write the mode key when it is the non-default choice, so a file
@@ -525,40 +541,191 @@ func mergeDaemonYAML(path string, cfg *DaemonYAML, intent *capacityWriteIntent) 
 			deleteMappingKey(doc, "projectAdmissionMode")
 		}
 	}
-	upsertMappingKey(doc, "projects", projectsNode)
+	if intent == nil || !hasMappingKey(doc, "projects") && cfg.ProjectAdmissionVersion == 0 && len(cfg.Projects) == 0 {
+		upsertMappingKey(doc, "projects", projectsNode)
+	}
 	// The retired clone override must not survive a write: a file that
 	// still carries it loses the key on the next write, entry by entry.
 	// The merge splices cfg-owned keys wholesale, so only unowned leftovers
 	// can still hold the key — drop it wherever it remains.
 	stripRetiredCloneStrategyKey(doc)
-	// Capacity and repoKeeper are preserved as partial overlays — only the
-	// cfg-modelled fields are merged into the existing mappings. If a block
-	// key does not exist yet a new one is added.
 	if intent != nil && intent.block == "repoKeeper" {
 		upsertMappingKey(repoKeeperNode, intent.key, capacityIntentNode(intent))
 	}
-	if intent != nil && intent.block == "capacity" {
-		upsertMappingKey(capacityNode, intent.key, capacityIntentNode(intent))
-		// Preserve alias inheritance without mutating the shared anchor. The
-		// new local mapping overrides only the explicitly authored capacity.
-		for i := 0; i+1 < len(doc.Content); i += 2 {
-			if doc.Content[i].Value == "capacity" && doc.Content[i+1].Kind == yaml.AliasNode {
-				doc.Content[i+1] = &yaml.Node{
-					Kind: yaml.MappingNode, Tag: "!!map",
-					Content: []*yaml.Node{{Kind: yaml.ScalarNode, Tag: "!!merge", Value: "<<"}, doc.Content[i+1]},
-				}
-				break
-			}
-		}
+	if err := mergeCapacity(doc, cfg.Capacity, intent); err != nil {
+		return nil, fmt.Errorf("merge capacity: %w", err)
 	}
-	mergeMappingKey(doc, "capacity", capacityNode)
 	mergeMappingKey(doc, "repoKeeper", repoKeeperNode)
 
+	// Merging a shared section can also copy a definition.
+	if err := checkDaemonKeys(doc, map[string]bool{}); err != nil {
+		return nil, fmt.Errorf("%w. Edit the file by hand", err)
+	}
 	out, err := yaml.Marshal(&root)
 	if err != nil {
 		return nil, fmt.Errorf("marshal merged config: %w", err)
 	}
+	// Replacing a section can remove an anchor still used elsewhere.
+	if err := yaml.Unmarshal(out, new(DaemonYAML)); err != nil {
+		return nil, fmt.Errorf("cannot safely reload merged config: %w", err)
+	}
+	if err := checkDaemonValues(existing, out, cfg, intent); err != nil {
+		return nil, fmt.Errorf("cannot safely save config: %w. Edit the file by hand", err)
+	}
 	return out, nil
+}
+
+// Decode independently so aliases and merges reflect the definitions in
+// each serialized document, even when a splice removed a shadowing anchor.
+func checkDaemonValues(existing, out []byte, cfg *DaemonYAML, intent *capacityWriteIntent) error {
+	var want, got map[string]any
+	if err := yaml.Unmarshal(existing, &want); err != nil {
+		return err
+	}
+	if err := yaml.Unmarshal(out, &got); err != nil {
+		return err
+	}
+	// The retired clone override is discarded by both writers.
+	for _, key := range []string{"projects", "repositories"} {
+		entries, _ := want[key].([]any)
+		for _, entry := range entries {
+			row, _ := entry.(map[string]any)
+			delete(row, "cloneStrategy")
+		}
+	}
+	if intent != nil {
+		// Plain files historically acquire an empty project list on first save.
+		if want["projects"] == nil && got["projects"] != nil {
+			want["projects"] = []any{}
+		}
+		block, _ := want[intent.block].(map[string]any)
+		if block == nil {
+			block = map[string]any{}
+			want[intent.block] = block
+		}
+		var value any
+		if err := capacityIntentNode(intent).Decode(&value); err != nil {
+			return err
+		}
+		block[intent.key] = value
+	} else {
+		// General saves replace project sections wholesale but splice only
+		// non-omitted fields into capacity and repoKeeper.
+		delete(want, "projects")
+		delete(got, "projects")
+		if cfg.ProjectAdmissionVersion != 0 {
+			delete(want, "projectAdmissionVersion")
+			delete(got, "projectAdmissionVersion")
+		}
+		if cfg.ProjectAdmissionVersion == ProjectAdmissionVersionV2 {
+			for _, key := range []string{"enabledProjectIds", "repositories", "projectAdmissionMode"} {
+				delete(want, key)
+				delete(got, key)
+			}
+		}
+		for key, fields := range map[string]any{"capacity": cfg.Capacity, "repoKeeper": cfg.RepoKeeper} {
+			node, err := encodeYAMLNode(fields)
+			if err != nil {
+				return err
+			}
+			if len(node.Content) > 0 {
+				block, _ := want[key].(map[string]any)
+				if err := node.Decode(&block); err != nil {
+					return err
+				}
+				want[key] = block
+			}
+		}
+	}
+	return compareDaemonValues("", want, got)
+}
+
+func compareDaemonValues(prefix string, want, got map[string]any) error {
+	keys := maps.Clone(want)
+	maps.Copy(keys, got)
+	for _, key := range slices.Sorted(maps.Keys(keys)) {
+		a, exists := want[key]
+		b, present := got[key]
+		if exists == present && reflect.DeepEqual(a, b) {
+			continue
+		}
+		path := prefix + key
+		left, lok := a.(map[string]any)
+		right, rok := b.(map[string]any)
+		if lok && rok {
+			return compareDaemonValues(path+".", left, right)
+		}
+		return fmt.Errorf("%s would change", path)
+	}
+	return nil
+}
+
+// Reject ambiguous keys and repeated definitions even when their values agree.
+func checkDaemonKeys(node *yaml.Node, anchors map[string]bool) error {
+	if node.Anchor != "" {
+		if anchors[node.Anchor] {
+			return fmt.Errorf("cannot safely edit repeated anchor at line %d", node.Line)
+		}
+		anchors[node.Anchor] = true
+	}
+	for i, child := range node.Content {
+		if node.Kind == yaml.MappingNode && i%2 == 0 && child.Kind == yaml.AliasNode {
+			return fmt.Errorf("cannot safely edit aliased key at line %d", child.Line)
+		}
+		if err := checkDaemonKeys(child, anchors); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func mergeCapacity(doc *yaml.Node, changes CapacityConfig, intent *capacityWriteIntent) error {
+	// Let the reader resolve top-level merges, including merge sequences.
+	var source struct {
+		Capacity yaml.Node
+	}
+	if err := doc.Decode(&source); err != nil {
+		return err
+	}
+	base := &source.Capacity
+	var current CapacityConfig
+	if err := base.Decode(&current); err != nil {
+		return err
+	}
+	// Omit unchanged fields so a read/save never materializes inherited
+	// values or replaces authored scalars. Explicit writes can still set zero.
+	if changes.MaxConcurrentSessions == current.MaxConcurrentSessions {
+		changes.MaxConcurrentSessions = 0
+	}
+	if changes.PoolMaxDiskGb == current.PoolMaxDiskGb {
+		changes.PoolMaxDiskGb = 0
+	}
+	overlay, err := encodeYAMLNode(changes)
+	if err != nil {
+		return err
+	}
+	if intent != nil && intent.block == "capacity" {
+		upsertMappingKey(overlay, intent.key, capacityIntentNode(intent))
+	}
+	if len(overlay.Content) == 0 {
+		return nil
+	}
+	for i := 0; i < len(doc.Content); i += 2 {
+		if doc.Content[i].Value == "capacity" && doc.Content[i+1].Kind != yaml.AliasNode {
+			mergeMappingKey(doc, "capacity", overlay)
+			return nil
+		}
+	}
+	// A local mapping shadows the entire inherited block. Merge the original
+	// into it so even fields outside the client schema remain effective.
+	if base.Anchor != "" {
+		base = &yaml.Node{Kind: yaml.AliasNode, Value: base.Anchor}
+	}
+	if base.Kind == yaml.MappingNode || base.Kind == yaml.AliasNode {
+		overlay.Content = append([]*yaml.Node{{Kind: yaml.ScalarNode, Tag: "!!merge", Value: "<<"}, base}, overlay.Content...)
+	}
+	upsertMappingKey(doc, "capacity", overlay)
+	return nil
 }
 
 // stripRetiredCloneStrategyKey removes the retired per-repository clone
@@ -1055,4 +1222,13 @@ func DeriveProjectID(repoURL string) string {
 		return "project"
 	}
 	return s
+}
+
+func hasMappingKey(mapping *yaml.Node, key string) bool {
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key {
+			return true
+		}
+	}
+	return false
 }

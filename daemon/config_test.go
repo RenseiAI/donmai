@@ -1784,3 +1784,106 @@ func TestScanLimitConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveHostCapacity(t *testing.T) {
+	const header = "machine: {id: fixture}\norchestrator: {url: stub}\n"
+	const limits = "{maxConcurrentSessions: 0, poolMaxDiskGb: 7, maxConcurrentScans: 3, maxVCpuPerSession: 6}"
+	const shared = "limits: &c " + limits + "\nobserver: *c\n"
+	for _, tc := range []struct {
+		name, seed, refuse string
+	}{
+		{"direct", "capacity: " + limits + "\n", ""},
+		{"innerMerge", shared + "capacity: {<<: *c}\n", ""},
+		{"alias", shared + "capacity: *c\n", ""},
+		{"rootMerge", "base: &b {capacity: &c " + limits + "}\n<<: *b\nobserver: *c\n", ""},
+		{"nonzero", "base: &b {capacity: {maxConcurrentSessions: 5, poolMaxDiskGb: 7, maxConcurrentScans: 4}}\n<<: *b\n", ""},
+		{"rootInline", "base: &b {capacity: " + limits + "}\n<<: *b\n", ""},
+		{"rootSequence", shared + "base: &b {capacity: *c}\n<<: [*b, {capacity: {maxConcurrentSessions: 2}}]\n", ""},
+		{"shadowed", "defaults: &n 1\nprojects: [{id: &n 4, repository: stub}]\nlimits: &limits {maxConcurrentScans: *n}\ncapacity: *limits\n", "repeated anchor"},
+		{"recursive", "extra: &loop [*loop]\n", "by hand"},
+		{"coupled", "capacity: {poolMaxDiskGb: &disk 0, maxConcurrentSessions: *disk}\n", "capacity.maxConcurrentSessions"},
+		{"nestedAnchor", "base: &b {capacity: {poolMaxDiskGb: &disk 7}}\n<<: *b\n", "repeated anchor"},
+		{"repeatedAnchor", shared + "capacity: *c\nother: &c {}\n", "repeated anchor"},
+		{"invalidTail", "capacity: " + limits + "\n---\n[", "trailing YAML"},
+		{"rootKey", "key: &k capacity\n*k : " + limits + "\n", "aliased key"},
+		{"leafKey", "key: &k poolMaxDiskGb\ncapacity:\n  *k : 7\n", "aliased key"},
+		{"secondDocument", "capacity: " + limits + "\n---\nextra: true\n", "multiple YAML documents"},
+		{"removedAnchor", "projects: &p []\nobserver: *p\n", "anchor"},
+	} {
+		for _, action := range []string{"save", "set", "edit"} {
+			t.Run(tc.name+"/"+action, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "daemon.yaml")
+				original := header + tc.seed
+				mustWrite(t, path, []byte(original), 0o600)
+				cfg, err := afclient.ReadDaemonYAML(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				initial, err := LoadConfig(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantClient, wantDaemon := cfg.Capacity, initial.Capacity
+				if action != "save" {
+					wantClient.PoolMaxDiskGb, wantDaemon.PoolMaxDiskGb = 9, 9
+				}
+				switch action {
+				case "save":
+					err = afclient.WriteDaemonYAML(path, cfg)
+				case "set":
+					err = afclient.WriteDaemonYAMLWithCapacity(path, cfg, "capacity.poolMaxDiskGb", wantClient.PoolMaxDiskGb)
+				case "edit":
+					cfg.Capacity.PoolMaxDiskGb = wantClient.PoolMaxDiskGb
+					err = afclient.WriteDaemonYAML(path, cfg)
+				}
+				data, readErr := os.ReadFile(path)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				readOnly := action == "save" && (tc.name == "coupled" || tc.name == "nestedAnchor")
+				refuse := tc.refuse
+				if action == "set" && tc.name == "removedAnchor" {
+					refuse = "" // setting one limit keeps the project sections
+				}
+				if refuse != "" && !readOnly {
+					if err == nil || !strings.Contains(err.Error(), refuse) || string(data) != original {
+						t.Errorf("want refusal containing %q and unchanged file, got %v, unchanged=%t", refuse, err, string(data) == original)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				client, err := afclient.ReadDaemonYAML(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				loaded, err := LoadConfig(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if client.Capacity != wantClient || loaded.Capacity != wantDaemon {
+					t.Errorf("client capacity = %+v, want %+v; daemon capacity = %+v, want %+v", client.Capacity, wantClient, loaded.Capacity, wantDaemon)
+				}
+				if strings.Contains(tc.seed, "observer: *c") {
+					var check struct{ Observer CapacityConfig }
+					if err := yaml.Unmarshal(data, &check); err != nil || check.Observer.PoolMaxDiskGb != 7 {
+						t.Fatalf("shared limits changed: %s (%v)", data, err)
+					}
+				}
+				if tc.name == "alias" && action == "save" && !bytes.Contains(data, []byte("capacity: *c")) {
+					t.Fatalf("unchanged alias replaced: %s", data)
+				}
+				if tc.name == "direct" {
+					want := original + "projects: []\n"
+					if action != "save" {
+						want = strings.Replace(want, "poolMaxDiskGb: 7", "poolMaxDiskGb: 9", 1)
+					}
+					if string(data) != want {
+						t.Fatalf("unexpected plain file: %q", data)
+					}
+				}
+			})
+		}
+	}
+}
