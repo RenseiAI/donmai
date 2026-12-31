@@ -397,3 +397,61 @@ func TestScanLimitTwo(t *testing.T) {
 		}
 	})
 }
+
+type panicPollResponses chan scanPollBody
+
+func (r panicPollResponses) RoundTrip(req *http.Request) (*http.Response, error) {
+	return (<-r).RoundTrip(req)
+}
+
+func TestPollHandlerPanic(t *testing.T) {
+	for _, lane := range []string{"batchWork", "kgExtractWork"} {
+		t.Run(lane, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				responses := make(panicPollResponses, 3)
+				responses <- scanPollBody(`{"` + lane + `":[{"batchJobId":"first"}]}`)
+				responses <- scanPollBody(`{"` + lane + `":[{"batchJobId":"next"}]}`)
+				responses <- `{"work":[{"sessionId":"session"}]}`
+				opts := scanPollOptions("")
+				opts.HTTPClient.Transport = responses
+				opts.IntervalSeconds = 1
+				session := make(chan struct{})
+				next := make(chan struct{})
+				finished := make(chan struct{})
+				opts.OnWork = func(PollWorkItem) error {
+					close(session)
+					<-next
+					close(finished)
+					return nil
+				}
+				var logs []string
+				opts.LogWarn = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+				handler := func(ctx context.Context, item worker.BatchWorkItem) error {
+					<-session
+					if item.BatchJobID == "first" {
+						panic("fictional-private-text")
+					}
+					close(next)
+					<-ctx.Done()
+					return nil
+				}
+				opts.OnCodeSurvival, opts.OnKgExtractWork = handler, handler
+				p := NewPollService(opts)
+				p.kgSem = make(chan struct{}, 1)
+				p.Start()
+				synctest.Wait()
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				select {
+				case <-finished:
+				default:
+					t.Fatal("session did not continue")
+				}
+				p.Stop()
+				if len(logs) != 1 || !strings.Contains(logs[0], "first") || !strings.Contains(logs[0], "runtime/debug.Stack") || strings.Contains(logs[0], "fictional-private-text") {
+					t.Errorf("unexpected warnings: %v", logs)
+				}
+			})
+		})
+	}
+}

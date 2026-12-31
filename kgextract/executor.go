@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/paniclog"
 )
 
 // resultPostTimeout bounds the result POST. Mirrors the detached-timeout pattern
@@ -197,13 +199,21 @@ func (e *Executor) postRejection(ctx context.Context, log *slog.Logger, item KgE
 //   - every observation produced a (possibly empty) graph        → "ok"
 //   - at least one succeeded AND at least one failed              → "partial"
 //   - every observation failed (or no emitter could be built)     → "error"
-func (e *Executor) extract(ctx context.Context, log *slog.Logger, item KgExtractWorkItem) KGExtractionResult {
-	res := KGExtractionResult{
+func (e *Executor) extract(ctx context.Context, log *slog.Logger, item KgExtractWorkItem) (res KGExtractionResult) {
+	res = KGExtractionResult{
 		BatchJobID:      item.BatchJobID,
 		ContractVersion: KGExtractionContractVersion,
 		Results:         []KGExtractionResultEntry{}, // never nil → serializes as []
 		Status:          StatusError,                 // overwritten below
 	}
+
+	defer func() {
+		if v := recover(); v != nil {
+			log.Error("kg-extraction: extraction failed", "err", paniclog.Error(v))
+			res.Status, res.Error = StatusError, "extraction failed"
+			res.Results = []KGExtractionResultEntry{}
+		}
+	}()
 
 	// No observations: nothing to extract. Report ok with an empty results slice
 	// (the platform treats an empty batch as a no-op).
@@ -229,7 +239,11 @@ func (e *Executor) extract(ctx context.Context, log *slog.Logger, item KgExtract
 		if oerr != nil {
 			failed++
 			if firstErr == "" {
-				firstErr = fmt.Sprintf("observation %s: %v", obs.ID, oerr)
+				if _, ok := oerr.(*observationPanic); ok {
+					firstErr = "observation extraction failed"
+				} else {
+					firstErr = fmt.Sprintf("observation %s: %v", obs.ID, oerr)
+				}
 			}
 			log.Warn("kg-extraction: observation emit/parse failed",
 				"observationId", obs.ID, "err", oerr)
@@ -262,6 +276,8 @@ func (e *Executor) extract(ctx context.Context, log *slog.Logger, item KgExtract
 	return res
 }
 
+type observationPanic struct{ error }
+
 // extractOne runs ONE observation: a constrained provider emit, then parse +
 // validate into a graph. A malformed emit gets exactly ONE bounded repair retry
 // — the same system prompt, with a user turn that quotes the failure and the
@@ -278,7 +294,12 @@ func (e *Executor) extract(ctx context.Context, log *slog.Logger, item KgExtract
 //
 // Each emit attempt is bounded by its own emitTimeout so a hung provider cannot
 // wedge the loop; a retry therefore costs at most one additional emitTimeout.
-func (e *Executor) extractOne(parentCtx context.Context, emitter Emitter, item KgExtractWorkItem, obs Observation) (ExtractedGraph, error) {
+func (e *Executor) extractOne(parentCtx context.Context, emitter Emitter, item KgExtractWorkItem, obs Observation) (result ExtractedGraph, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = &observationPanic{paniclog.Error(v)}
+		}
+	}()
 	raw, err := e.emitOnce(parentCtx, emitter, item.ExtractionSystemPrompt, obs.Content)
 	if err != nil {
 		return ExtractedGraph{}, err
