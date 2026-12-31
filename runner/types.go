@@ -572,6 +572,12 @@ type Result struct {
 	// that exists nowhere else (see preserveUnpublishedWork).
 	rescueTargets []rescueTarget
 
+	// Output evidence survives summary replacement across follow-up turns.
+	answered bool
+	// An inconclusive commit check must retain the checkout even if a
+	// subsequent Git read during teardown would succeed.
+	commitUnknown bool
+
 	// terminalTranscripts retains immutable, session-owned transcript
 	// descriptors captured from the final live handle after its writers
 	// stopped (see runLoop's deferred teardown). Defensive copy; never

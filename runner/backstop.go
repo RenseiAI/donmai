@@ -1296,11 +1296,11 @@ func gitCommand(ctx context.Context, cwd string, id gitIdentity, args ...string)
 // for SHA-1 repos, 64 for SHA-256) so a git error message or an
 // unborn-HEAD diagnostic is never stamped onto the wire field.
 func captureHeadSHA(ctx context.Context, worktreePath string) (string, error) {
-	out, err := runGit(ctx, worktreePath, gitIdentity{}, "rev-parse", "HEAD")
+	out, err := gitStdout(ctx, worktreePath, nil, "rev-parse", "HEAD")
 	if err != nil {
-		return "", fmt.Errorf("git rev-parse HEAD: %w (output: %s)", err, out)
+		return "", err
 	}
-	sha := strings.TrimSpace(out)
+	sha := strings.TrimSuffix(out, "\n")
 	if !headSHARE.MatchString(sha) {
 		return "", fmt.Errorf("git rev-parse HEAD: unexpected output %q", sha)
 	}

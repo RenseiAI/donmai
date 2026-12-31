@@ -405,6 +405,8 @@ type scriptedSession struct {
 	// it for inspection); rescueDir is where unpublished work is archived.
 	teardown  bool
 	rescueDir string
+
+	commitInspectionTimeout time.Duration
 	// continuationLimit is Options.TurnContinuationLimit (0 = default).
 	continuationLimit int
 	// continuationCeiling is Options.TurnContinuationCeiling (0 = default).
@@ -510,6 +512,7 @@ func runScriptedSession(t *testing.T, cfg scriptedSession) (*Result, *verdictScr
 		} else {
 			o.NarrationNudgeLimit = cfg.narrationLimit
 		}
+		o.CommitInspectionTimeout = cfg.commitInspectionTimeout
 		o.IdleTimeout = cfg.idleTimeout
 		o.MaxToolOutputBytes = cfg.toolOutputLimit
 		o.ProviderStallTimeout = cfg.providerStallTimeout
