@@ -344,7 +344,12 @@ func TestWriteDaemonYAMLWithCapacity_ExplicitZero(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := WriteDaemonYAMLWithCapacity(path, cfg, key, 0); err != nil {
+				err = WriteDaemonYAMLWithCapacity(path, cfg, key, 0)
+				if tc.name == "merge" || tc.name == "alias" {
+					requireRefusal(t, path, tc.seed, "capacity", err)
+					return
+				}
+				if err != nil {
 					t.Fatal(err)
 				}
 				data, err := os.ReadFile(path)
@@ -436,14 +441,12 @@ func TestWriteDaemonYAML_GenericCapacityOmissionPreserved(t *testing.T) {
 
 func TestWriteDaemonYAMLWithCapacity_Anchors(t *testing.T) {
 	cases := []struct {
-		name, seed      string
-		borrowed        bool
-		observerMapping bool
+		name, seed string
 	}{
 		{name: "owned_scalar", seed: "capacity: {maxConcurrentSessions: &limit 3, maxVCpuPerSession: 6}\nobserver: {limit: *limit}\n"},
-		{name: "borrowed_scalar", seed: "defaults: {limit: &limit 3}\ncapacity: {maxConcurrentSessions: *limit, maxVCpuPerSession: 6}\nobserver: {limit: *limit}\n", borrowed: true},
-		{name: "owned_capacity_mapping", seed: "capacity: &limits {maxConcurrentSessions: 3, maxVCpuPerSession: 6}\nobserver: *limits\n", observerMapping: true},
-		{name: "borrowed_capacity_mapping", seed: "defaults: &limits {maxConcurrentSessions: 3, maxVCpuPerSession: 6}\ncapacity: *limits\nobserver: *limits\n", borrowed: true, observerMapping: true},
+		{name: "borrowed_scalar", seed: "defaults: {limit: &limit 3}\ncapacity: {maxConcurrentSessions: *limit, maxVCpuPerSession: 6}\nobserver: {limit: *limit}\n"},
+		{name: "owned_capacity_mapping", seed: "capacity: &limits {maxConcurrentSessions: 3, maxVCpuPerSession: 6}\nobserver: *limits\n"},
+		{name: "borrowed_capacity_mapping", seed: "defaults: &limits {maxConcurrentSessions: 3, maxVCpuPerSession: 6}\ncapacity: *limits\nobserver: *limits\n"},
 		{name: "owned_scalar_in_owned_mapping", seed: "capacity: &limits {maxConcurrentSessions: &limit 3, maxVCpuPerSession: 6}\nobserver: {limit: *limit}\nother: *limits\n"},
 	}
 	for _, key := range []string{"capacity.maxConcurrentSessions", "capacity.poolMaxDiskGb"} {
@@ -461,54 +464,7 @@ func TestWriteDaemonYAMLWithCapacity_Anchors(t *testing.T) {
 						t.Fatal(err)
 					}
 					err = WriteDaemonYAMLWithCapacity(path, cfg, key, value)
-					if !tc.borrowed {
-						data, readErr := os.ReadFile(path)
-						if err == nil || !strings.Contains(err.Error(), "observer.") || readErr != nil || string(data) != seed {
-							t.Fatalf("expected unchanged observer and file, got %v, unchanged=%t", err, string(data) == seed)
-						}
-						return
-					}
-					if err != nil {
-						t.Fatal(err)
-					}
-					readback, err := ReadDaemonYAML(path)
-					if err != nil {
-						t.Fatalf("public readback after write: %v", err)
-					}
-					actual := readback.Capacity.MaxConcurrentSessions
-					if field == "poolMaxDiskGb" {
-						actual = readback.Capacity.PoolMaxDiskGb
-					}
-					if actual != value {
-						t.Fatalf("public readback = %d, want %d", actual, value)
-					}
-					data, err := os.ReadFile(path)
-					if err != nil {
-						t.Fatal(err)
-					}
-					var decoded map[string]any
-					if err := yaml.Unmarshal(data, &decoded); err != nil {
-						t.Fatal(err)
-					}
-					capacity := decoded["capacity"].(map[string]any)
-					if capacity["maxVCpuPerSession"] != 6 || decoded["unknown"] != "retained" {
-						t.Fatalf("unrelated fields lost: %s", data)
-					}
-					observer := decoded["observer"].(map[string]any)
-					observedKey := "limit"
-					if tc.observerMapping {
-						observedKey = field
-					}
-					const wantObserver = 3
-					if observer[observedKey] != wantObserver {
-						t.Fatalf("observer = %v, want %d: %s", observer[observedKey], wantObserver, data)
-					}
-					if tc.name == "borrowed_scalar" && decoded["defaults"].(map[string]any)["limit"] != 3 {
-						t.Fatalf("external scalar target changed: %s", data)
-					}
-					if tc.name == "borrowed_capacity_mapping" && decoded["defaults"].(map[string]any)[field] != 3 {
-						t.Fatalf("external mapping target changed: %s", data)
-					}
+					requireRefusal(t, path, seed, "capacity", err)
 				})
 			}
 		}
@@ -569,15 +525,25 @@ func TestWriteDaemonYAML_RefusesRepeatedAnchorInProjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, save := range map[string]func() error{
-		"save": func() error { return WriteDaemonYAML(path, cfg) },
-		"set":  func() error { return WriteDaemonYAMLWithCapacity(path, cfg, "capacity.poolMaxDiskGb", 9) },
-	} {
-		err := save()
-		after, readErr := os.ReadFile(path)
-		if err == nil || !strings.Contains(err.Error(), "repeated anchor") || readErr != nil || string(after) != before {
-			t.Errorf("%s: err=%v, file = %s", name, err, after)
-		}
+	if err = WriteDaemonYAML(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != before {
+		t.Fatalf("save: %v %s", err, data)
+	}
+	if err = WriteDaemonYAMLWithCapacity(path, cfg, "capacity.poolMaxDiskGb", 9); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != strings.Replace(before, "Gb: 7", "Gb: 9", 1) {
+		t.Fatalf("set: %v %s", err, data)
+	}
+}
+
+func requireRefusal(t *testing.T, path, seed, section string, err error) {
+	t.Helper()
+	data, readErr := os.ReadFile(path)
+	if err == nil || !strings.Contains(err.Error(), section) || !strings.Contains(err.Error(), "please write this entry out") || readErr != nil || string(data) != seed {
+		t.Fatalf("expected unchanged refusal for %s: %v, %s", section, err, data)
 	}
 }
 
@@ -593,26 +559,22 @@ func TestWriteDaemonYAML_AnchoredCapacityOmission(t *testing.T) {
 	}
 	cfg.Capacity.MaxConcurrentSessions = 0
 	cfg.Capacity.PoolMaxDiskGb = 9
-	if err := WriteDaemonYAML(path, cfg); err != nil {
+	requireRefusal(t, path, seed, "capacity", WriteDaemonYAML(path, cfg))
+}
+
+func TestPartialHostSave(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon.yaml")
+	seed := "capacity: {maxConcurrentSessions: 3, poolMaxDiskGb: 4}\nrepoKeeper: {enabled: yes, maxDiskGb: 50.0, fetchIntervalSeconds: 20}\n"
+	if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	readback, err := ReadDaemonYAML(path)
-	if err != nil {
+	cfg := DaemonYAML{Capacity: CapacityConfig{PoolMaxDiskGb: 9}, RepoKeeper: RepoKeeperYAML{FetchIntervalSeconds: 30}}
+	if err := WriteDaemonYAML(path, &cfg); err != nil {
 		t.Fatal(err)
-	}
-	if readback.Capacity.MaxConcurrentSessions != 3 || readback.Capacity.PoolMaxDiskGb != 9 {
-		t.Fatalf("generic omission changed values: %+v", readback.Capacity)
 	}
 	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var decoded map[string]any
-	if err := yaml.Unmarshal(data, &decoded); err != nil {
-		t.Fatal(err)
-	}
-	if decoded["observer"].(map[string]any)["limit"] != 3 {
-		t.Fatalf("omitted scalar alias changed: %s", data)
+	if err != nil || string(data) != strings.NewReplacer("Gb: 4", "Gb: 9", "Seconds: 20", "Seconds: 30").Replace(seed) {
+		t.Fatalf("%v %s", err, data)
 	}
 }
 
@@ -646,8 +608,7 @@ func captureSlogWarnings(t *testing.T) *slogWarningCapture {
 // TestReadDaemonYAML_RetiredCloneStrategyKeyLoadsWithOneWarning is the
 // retirement test for the dead per-repository clone override: a file that
 // still carries the key on many entries loads successfully, the value is
-// ignored (the typed schema no longer models it), the writer never emits
-// it, and exactly one deprecation warning is logged per process no matter how
+// ignored (the typed schema no longer models it), and exactly one deprecation warning is logged per process no matter how
 // many entries carry the key or how often the file is read.
 func TestReadDaemonYAML_RetiredCloneStrategyKeyLoadsWithOneWarning(t *testing.T) {
 	dir := t.TempDir()
@@ -686,7 +647,7 @@ repositories:
 	if !strings.Contains(warnings.text(), "cloneStrategy") {
 		t.Errorf("warning should name the retired key, got:\n%s", warnings.text())
 	}
-	// A read-then-write cycle drops the retired key: writers never emit it.
+	// An unchanged section keeps even retired keys.
 	if err := WriteDaemonYAML(path, cfg); err != nil {
 		t.Fatalf("WriteDaemonYAML: %v", err)
 	}
@@ -694,16 +655,24 @@ repositories:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "cloneStrategy") {
-		t.Errorf("writer emitted retired key:\n%s", raw)
+	if !bytes.Equal(raw, body) {
+		t.Errorf("unchanged sections rewritten:\n%s", raw)
 	}
-	// A clean file loads with no warning.
-	quiet := captureSlogWarnings(t)
+	// Editing projects retires the key only in that section.
+	cfg.Projects[0].CredentialHelper = &CredentialHelper{Kind: CredentialHelperGH}
+	if err := WriteDaemonYAML(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err = os.ReadFile(path); err != nil || bytes.Count(raw, []byte("cloneStrategy")) != 1 {
+		t.Fatalf("%v %s", err, raw)
+	}
+	// The untouched repository still triggers the warning.
+	remaining := captureSlogWarnings(t)
 	if _, err := ReadDaemonYAML(path); err != nil {
 		t.Fatalf("ReadDaemonYAML after rewrite: %v", err)
 	}
-	if got := quiet.count(); got != 0 {
-		t.Errorf("warnings on clean file = %d, want 0", got)
+	if got := remaining.count(); got != 1 {
+		t.Errorf("warnings on remaining key = %d, want 1", got)
 	}
 }
 
@@ -786,5 +755,281 @@ repositories:
 	}
 	if got := warnings.count(); got != 1 {
 		t.Errorf("deprecation warnings after second file = %d, want still 1", got)
+	}
+}
+
+func TestSaveAmbiguousRows(t *testing.T) {
+	for _, seed := range []string{
+		"projects: [{id: p, repository: a}, {id: p, repository: A.git}]",
+		"repositories: [{id: r, projectId: p, source: a}, {id: r, projectId: p, source: b}]",
+		"repositories: [{id: r, projectId: p, source: a}, {id: s, projectId: p, source: A.git}]",
+	} {
+		path := filepath.Join(t.TempDir(), "daemon.yaml")
+		if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := ReadDaemonYAML(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.EnableProject("p")
+		err = WriteDaemonYAML(path, cfg)
+		data, readErr := os.ReadFile(path)
+		if err == nil || !strings.Contains(err.Error(), "ambiguous") || readErr != nil || string(data) != seed {
+			t.Errorf("expected ambiguity and unchanged file, got %v, %q", err, data)
+		}
+	}
+}
+
+func TestSaveProjectRowFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields string
+	}{
+		{"local", "credentialHelper: {kind: gh}"},
+		{"merged", "<<: {credentialHelper: {kind: gh}}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "daemon.yaml")
+			seed := "projectAdmissionVersion: 2\nrepositories:\n  - id: stable\n    projectId: p\n    source: old\n    primary: yes # keep\n    extra: kept\n    " + tc.fields + "\n"
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := ReadDaemonYAML(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Repositories[0].Source = "new"
+			cfg.Repositories[0].CredentialHelper = nil
+			err = WriteDaemonYAML(path, cfg)
+			data, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if tc.name == "merged" {
+				requireRefusal(t, path, seed, "repositories", err)
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(data, []byte("primary: yes # keep")) || !bytes.Contains(data, []byte("extra: kept")) || !bytes.Contains(data, []byte("source: new")) || bytes.Contains(data, []byte("credentialHelper")) {
+				t.Errorf("unexpected edit: %s", data)
+			}
+		})
+	}
+}
+
+func TestSaveKeeperFields(t *testing.T) {
+	for _, action := range []string{"ordinary", "explicit", "alias", "coupled"} {
+		t.Run(action, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "daemon.yaml")
+			seed := "repoKeeper:\n  enabled: yes # switch\n  maxDiskGb: 50.0 # limit\n  authorizationWindowSeconds: 60 # window\n  fetchIntervalSeconds: 20\n"
+			switch action {
+			case "alias":
+				seed = "base: &base {enabled: on, extra: kept, fetchIntervalSeconds: 20}\nrepoKeeper: *base\n"
+			case "coupled":
+				seed = "repoKeeper: {fetchIntervalSeconds: &seconds 20}\nprojects: [{id: p, repository: a, extra: *seconds, <<: {cloneStrategy: full}}]\n"
+			}
+			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := ReadDaemonYAML(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if action == "ordinary" {
+				cfg.RepoKeeper.FetchIntervalSeconds = 30
+				err = WriteDaemonYAML(path, cfg)
+			} else {
+				if action == "explicit" {
+					cfg.Capacity.PoolMaxDiskGb = 42
+					cfg.RepoKeeper.MaxDiskGb = 9
+				}
+				err = WriteDaemonYAMLWithCapacity(path, cfg, "repoKeeper.fetchIntervalSeconds", 30)
+			}
+			data, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if action == "coupled" || action == "alias" {
+				requireRefusal(t, path, seed, "repoKeeper", err)
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := ReadDaemonYAML(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.RepoKeeper.FetchIntervalSeconds != 30 || !got.RepoKeeper.Enabled || got.Capacity.PoolMaxDiskGb != 0 {
+				t.Errorf("wrong edit: %s", data)
+			}
+			for _, line := range []string{"enabled: yes # switch", "maxDiskGb: 50.0 # limit", "authorizationWindowSeconds: 60 # window"} {
+				if !bytes.Contains(data, []byte(line)) {
+					t.Errorf("missing %s", line)
+				}
+			}
+		})
+	}
+}
+
+func TestLegacyProjectWarning(t *testing.T) {
+	warnings := captureSlogWarnings(t)
+	var entry ProjectEntry
+	if err := yaml.Unmarshal([]byte("repoUrl: a"), &entry); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(warnings.text(), "use 'repository' instead") || strings.Contains(warnings.text(), "next write") {
+		t.Errorf("unexpected advice: %s", warnings.text())
+	}
+}
+
+func TestSaveAuthoredOrder(t *testing.T) {
+	const seed = `projectAdmissionVersion: 2
+repoKeeper: {enabled: off}
+enabledProjectIds: &ids [' z ', p] # order
+observer: *ids
+repositories:
+  - {id: last, projectId: z, source: z, git: &settings {sshKey: shared}}
+  - {id: first, projectId: p, source: p, git: *settings}
+`
+	path := filepath.Join(t.TempDir(), "daemon.yaml")
+	if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ReadDaemonYAML(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = WriteDaemonYAMLWithCapacity(path, cfg, "repoKeeper.enabled", 0); err != nil {
+		t.Fatal(err)
+	}
+	cfg.SetProjectAdmissionMode("all-routed")
+	if err = WriteDaemonYAML(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fragment := range []string{"enabled: off", "&ids [' z ', p] # order", "observer: *ids", "git: &settings", "git: *settings", "projectAdmissionMode: all-routed"} {
+		if !bytes.Contains(data, []byte(fragment)) {
+			t.Errorf("missing %q in %s", fragment, data)
+		}
+	}
+}
+
+func TestSaveSectionBoundaries(t *testing.T) {
+	for _, seed := range []string{"{extra: retained}\n", "extra: retained\n...\n", "&key capacity: {}\n", "capacity: {extra: {x: &v 1}}\n", "capacity: {extra: {<<: {x: 1}}}\n"} {
+		path := filepath.Join(t.TempDir(), "daemon.yaml")
+		if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := WriteDaemonYAMLWithCapacity(path, &DaemonYAML{}, "capacity.maxConcurrentSessions", 0)
+		data, readErr := os.ReadFile(path)
+		if err == nil || readErr != nil || string(data) != seed {
+			t.Errorf("expected refusal for %q, got %v %s", seed, err, data)
+		}
+	}
+}
+
+func TestSaveProjectMove(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon.yaml")
+	const seed = "projects: [{repoUrl: p, git: {sshKey: 001}, extra: 002, credentialHelper: {kind: gh, opaque: 003}}]\n"
+	if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ReadDaemonYAML(path)
+	if err != nil || cfg.Projects[0].ID != "" {
+		t.Fatalf("reader changed ID: %v %+v", err, cfg)
+	}
+	cfg.DisableProject("p")
+	if err = WriteDaemonYAML(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || bytes.Contains(data, []byte("repoUrl")) || !bytes.Contains(data, []byte("source: p")) {
+		t.Fatalf("%v %s", err, data)
+	}
+	cfg.EnableProject("p")
+	if err = WriteDaemonYAML(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"sshKey: 001", "extra: 002", "opaque: 003"} {
+		if bytes.Count(data, []byte(field)) != 2 {
+			t.Errorf("lost %s in %s", field, data)
+		}
+	}
+}
+
+func TestSaveLegacySettings(t *testing.T) {
+	const seed = "projectAdmissionVersion: 2\nenabledProjectIds: [a]\nrepositories: [{id: 001, projectId: a, source: a}]\nprojectAdmissionMode: all-routed\n"
+	path := filepath.Join(t.TempDir(), "daemon.yaml")
+	if err := os.WriteFile(path, []byte(seed+"projects: [{id: p, repository: p}]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DaemonYAML{Projects: []ProjectEntry{{RepoURL: "q"}}}
+	if err := WriteDaemonYAML(path, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !bytes.HasPrefix(data, []byte(seed)) || !bytes.Contains(data, []byte("id: q")) {
+		t.Fatalf("%v %s", err, data)
+	}
+}
+
+func TestRejectWrongHostResult(t *testing.T) {
+	const seed = "projectAdmissionVersion: 2\nenabledProjectIds: [a]\nprojectAdmissionMode: all-routed\ncapacity: {maxConcurrentSessions: 0, extra: 001}\nnote: kept\nrepositories: [{id: 001, projectId: a, source: x/a, primary: true, git: {sshKey: ga}, credentialHelper: {kind: gh}, extra: 001}]\n"
+	for _, tc := range []struct{ name, section, from, to string }{
+		{"missing", "repositories", strings.Split(seed, "repositories: ")[1], "[]\n"},
+		{"git", "repositories", "sshKey: ga", "sshKey: gb"},
+		{"id", "repositories", "id: 001", "id: 1"},
+		{"enabled", "enabledProjectIds", "[a]", "[a,b]"},
+		{"consent", "projectAdmissionMode", "all-routed", "all-routed"},
+		{"unknown", "repositories", ", extra: 001}]", "}]"},
+		{"spelling", "capacity", "extra: 001", "extra: 1"},
+		{"primary", "repositories", "primary: true", "primary: false"},
+		{"pause", "capacity", "maxConcurrentSessions: 0, ", ""},
+		{"helper", "repositories", "kind: gh", "kind: ssh"},
+		{"untouched", "note", "kept", "lost"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg DaemonYAML
+			if err := yaml.Unmarshal([]byte(seed), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			edits := sectionEdits{"repositories": nil, "capacity": nil, "enabledProjectIds": nil, "projectAdmissionMode": nil}
+			if tc.name == "consent" {
+				cfg.SetProjectAdmissionMode("enumerated")
+			}
+			err := edits.verify([]byte(seed), []byte(strings.Replace(seed, tc.from, tc.to, 1)), &cfg, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.section) || !strings.Contains(err.Error(), "please write this entry out") {
+				t.Fatalf("wrong result accepted or misdiagnosed: %v", err)
+			}
+		})
+	}
+}
+
+func TestRejectWrongHostResultWithDecodeError(t *testing.T) {
+	for _, tc := range []struct{ section, seed string }{
+		{"repositories", "repositories: [{id: ra, projectId: a, source: x/a, git: nonsense}, {id: rb, projectId: b, source: x/b, git: {sshKey: kept}}]\n"},
+		{"capacity", "capacity: {maxConcurrentScans: many, extra: kept}\n"},
+	} {
+		t.Run(tc.section, func(t *testing.T) {
+			var cfg DaemonYAML
+			if err := yaml.Unmarshal([]byte(tc.seed), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			out := strings.Replace(tc.seed, "kept", "lost", 1)
+			err := sectionEdits{tc.section: nil}.verify([]byte(tc.seed), []byte(out), &cfg, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.section) {
+				t.Fatalf("wrong result accepted or misdiagnosed: %v", err)
+			}
+		})
 	}
 }

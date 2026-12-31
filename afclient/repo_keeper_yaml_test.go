@@ -41,12 +41,7 @@ func TestRepoKeeperYAML_RoundTrip(t *testing.T) {
 	}
 }
 
-// TestWriteDaemonYAMLWithCapacity_KeepsRetiredKeyStripped proves the rebase
-// resolution keeps both halves: a legacy file carrying the retired
-// per-repository clone override loses that key on write while the keeper
-// overlay still lands. Guards the merge of the keeper overlay with the
-// retired-key scrub in mergeDaemonYAML.
-func TestWriteDaemonYAMLWithCapacity_KeepsRetiredKeyStripped(t *testing.T) {
+func TestWriteDaemonYAMLWithCapacity_KeepsUntouchedProjects(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -66,8 +61,8 @@ func TestWriteDaemonYAMLWithCapacity_KeepsRetiredKeyStripped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reread: %v", err)
 	}
-	if strings.Contains(string(data), "cloneStrategy") {
-		t.Errorf("retired clone override survived the write:\n%s", data)
+	if !strings.HasPrefix(string(data), legacy) {
+		t.Errorf("unrelated sections changed:\n%s", data)
 	}
 	reloaded, err := ReadDaemonYAML(path)
 	if err != nil {
