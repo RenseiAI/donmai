@@ -9,6 +9,8 @@ func TestEndsWithMessage(t *testing.T) {
 	}{
 		{"go", "go", true},
 		{"Prior work.\n\nAnswer this one:\n\ngo\n", " go ", true},
+		{"Prior work.\n\n  go \n", "  go \n", true},
+		{"Prior work.\n\n\tgo", "\tgo", true},
 		{"Prior work.\r\ngo", "go", true},
 		{"Prior work.\nfirst line\nsecond line", "first line\nsecond line", true},
 		{"Implement the login goal and open a pull request.", "go", false},
