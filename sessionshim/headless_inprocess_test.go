@@ -15,6 +15,32 @@ import (
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
+func TestInProcessMoveDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	r := NewInProcessRunner(nil)
+	r.SetMoveHooks(InProcessMoveHooks{Prepare: func(_ context.Context, bound time.Duration) (HeadlessMovePrepareResult, error) {
+		if bound <= 0 || bound > 500*time.Millisecond {
+			t.Errorf("prepare bound %s exceeds move deadline", bound)
+		}
+		return HeadlessMovePrepareResult{}, nil
+	}})
+	r.selfPgrp = func() int { return 1 }
+	r.RegisterHarnessPGID(10)
+	killed := false
+	r.kill = func(_ int, sig syscall.Signal) error {
+		if sig == syscall.SIGKILL {
+			killed = true
+			r.Finish(RunnerExit{})
+		}
+		return nil
+	}
+	r.gone = func(int) (bool, error) { return killed, nil }
+	if err := r.StopWithReason(ctx, shimwire.StopReasonSessionMove); err != nil || !killed {
+		t.Fatalf("signal grace consumed move deadline: %v", err)
+	}
+}
+
 func TestInProcessRunnerIdentityAndCompletion(t *testing.T) {
 	t.Parallel()
 

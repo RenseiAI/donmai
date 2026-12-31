@@ -457,9 +457,16 @@ func ownershipLost(p *heartbeat.Pulser) bool {
 // deliverSessionMessages starts the next waiting turn. It returns
 // the handle to keep draining and whether the turn runs. A failed handover
 // settles only the messages taken for that turn.
-func (r *Runner) deliverSessionMessages(ctx context.Context, provider agent.Provider, handle agent.Handle, spec agent.Spec, qw QueuedWork, res *Result, messages *sessionMessages, pulser *heartbeat.Pulser) (agent.Handle, bool) {
+func (r *Runner) deliverSessionMessages(ctx context.Context, moveCtrl *HeadlessMoveController, provider agent.Provider, handle agent.Handle, spec agent.Spec, qw QueuedWork, res *Result, messages *sessionMessages, pulser *heartbeat.Pulser) (agent.Handle, bool) {
+	// Leave injected memory in the queue until a turn can start.
+	if messages.inject && moveCtrl.beginTurn(ctx) != nil {
+		return handle, false
+	}
 	batch := messages.take()
 	if len(batch) == 0 {
+		if messages.inject {
+			moveCtrl.finishTurnStart(handle)
+		}
 		return handle, false
 	}
 	started := func() {
@@ -472,6 +479,7 @@ func (r *Runner) deliverSessionMessages(ctx context.Context, provider agent.Prov
 		msg := batch[0]
 		messages.sending(batch)
 		next, err := r.injectOrWake(ctx, qw, handle, msg.Text, r.newIdleWaker(provider, &handle, spec, qw))
+		moveCtrl.finishTurnStart(next)
 		if err != nil {
 			// A successor may receive the same offer. Leave the ledger at
 			// sending so it can retry without claiming certainty about this wake.
@@ -514,8 +522,15 @@ func (r *Runner) deliverSessionMessages(ctx context.Context, provider agent.Prov
 		}
 		turn := spec
 		turn.UserTurn = &agent.UserTurn{Kind: agent.UserTurnSessionMessage, Text: sessionMessageText(batch)}
+		if moveCtrl.beginTurn(ctx) != nil {
+			if !takenOver(pulser) {
+				messages.failed(ctx, batch, messageSessionEnded, attempt > 1)
+			}
+			return handle, false
+		}
 		messages.sending(batch)
 		next, resumed, err := r.resumeSession(ctx, provider, handle, turn, qw, nil)
+		moveCtrl.finishTurnStart(next)
 		if err == nil && resumed {
 			res.MessageTurns++
 			started()

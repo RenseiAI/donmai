@@ -10,12 +10,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/daemon"
 	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/prompt"
@@ -58,6 +60,30 @@ func setupAgentRunHeadlessFixture(t *testing.T, mode string) (detailURL, worktre
 	}))
 	t.Cleanup(detailSrv.Close)
 	return detailSrv.URL, t.TempDir(), detail
+}
+
+// Exercise the hooks while the real agent run loop is consuming events.
+type moveProbeProvider struct {
+	agent.Provider
+	probe func()
+}
+
+func (p moveProbeProvider) Spawn(ctx context.Context, spec agent.Spec) (agent.Handle, error) {
+	h, err := p.Provider.Spawn(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	return &moveProbeHandle{Handle: h, probe: sync.OnceFunc(p.probe)}, nil
+}
+
+type moveProbeHandle struct {
+	agent.Handle
+	probe func()
+}
+
+func (h *moveProbeHandle) Events() <-chan agent.Event {
+	h.probe()
+	return h.Handle.Events()
 }
 
 func TestRunAgentRunHeadlessShimContractMatrix(t *testing.T) {
@@ -166,7 +192,7 @@ func TestRunAgentRunHeadlessShimContractMatrix(t *testing.T) {
 			ProcessEpoch: 3,
 		}
 		var captured sessionshim.HeadlessOptions
-		var startCalls atomic.Int32
+		var startCalls, prepares atomic.Int32
 		launchFromEnvForAgentRun = func() (sessionshim.Launch, error) {
 			return launch, nil
 		}
@@ -178,7 +204,22 @@ func TestRunAgentRunHeadlessShimContractMatrix(t *testing.T) {
 		buildRegistryForAgentRun = func(_ *slog.Logger, _ agentRunCtorHints, _ string) *runner.Registry {
 			reg := runner.NewRegistry()
 			p, _ := providerstub.New()
-			_ = reg.Register(p)
+			_ = reg.Register(moveProbeProvider{Provider: p, probe: func() {
+				r, ok := captured.Runner.(*sessionshim.InProcessRunner)
+				if !ok {
+					t.Error("missing in-process runner")
+					return
+				}
+				// A second Prepare succeeds only if Abort reopened the turn gate.
+				for range 2 {
+					if _, err := r.PrepareMoveStop(t.Context(), time.Second); err != nil {
+						t.Errorf("prepare move: %v", err)
+						return
+					}
+					prepares.Add(1)
+					r.AbortMoveStop()
+				}
+			}})
 			return reg
 		}
 
@@ -192,6 +233,9 @@ func TestRunAgentRunHeadlessShimContractMatrix(t *testing.T) {
 			jsonOut:   true,
 		}); err != nil {
 			t.Fatalf("runAgentRun with valid headless launch contract: %v", err)
+		}
+		if prepares.Load() != 2 {
+			t.Error("move hooks did not prepare twice")
 		}
 		if got := startCalls.Load(); got != 1 {
 			t.Fatalf("StartHeadless called %d times, want 1", got)

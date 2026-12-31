@@ -15,7 +15,9 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 )
 
 // stopGrace is the deadline between SIGTERM and SIGKILL on Stop / kill
@@ -26,6 +28,10 @@ const stopGrace = 5 * time.Second
 // errExited is returned by mutating methods after the session has exited
 // (§12.2: no host frames follow Exit).
 var errExited = errors.New("ptyhost: session has exited")
+
+// ErrInputFrozen is returned by viewer/notice input writes while viewer input
+// is frozen during a cooperative session-move stop.
+var ErrInputFrozen = errors.New("ptyhost: input frozen for session move")
 
 // Session is the live interactive surface of one PTY-hosted process. It
 // satisfies agent.InteractiveSession (see conformance.go) and is safe for
@@ -85,6 +91,18 @@ type Session struct {
 	// Written only from onOutput, immediately after the VT is fed.
 	altActive atomic.Bool
 
+	// inputFrozen blocks viewer and notice writes during a cooperative
+	// session-move stop. FreezeInput holds writeMu so the freeze
+	// forms a clean barrier with any in-flight WriteInput call.
+	inputFrozen atomic.Bool
+
+	// lastOutputNano tracks the Unix-nanosecond timestamp of the most recent
+	// PTY output bytes (initialized to spawnAt) for terminal-quiet safe-point
+	// detection during a cooperative session-move stop.
+	lastOutputNano atomic.Int64
+	outputNotifyMu sync.Mutex
+	outputNotifyCh chan struct{}
+
 	// sequenceBarrier is the selected-v3 adoption output barrier. Every path
 	// that allocates a positive host sequence takes the read side. A replacement
 	// controller takes the write side before sampling Hello.LastSeq and either
@@ -106,12 +124,39 @@ type Session struct {
 	exitSeq     attachwire.HostSeq
 	localDriver bool // a live local attach currently holds the single-driver pen
 
+	barrierActive bool
+	afterRefusal  func()
+
 	closedFlag    atomic.Bool
 	ptmxCloseOnce sync.Once
 	finalizeOnce  sync.Once
 	stopOnce      sync.Once
 	shutdown      chan struct{}
 	done          chan struct{}
+}
+
+// PTY setup may leave the master in blocking mode. Hand a nonblocking
+// descriptor to os.NewFile so Go polls both directions and a deadline or
+// Close can interrupt a full input queue. No session I/O has started yet.
+func pollableMaster(master *os.File) (*os.File, error) {
+	defer func() { _ = master.Close() }()
+	fd, err := unix.FcntlInt(master.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	if fd < 0 {
+		return nil, errFDOutOfRange
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), master.Name())
+	if err := file.SetWriteDeadline(time.Time{}); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
 }
 
 // Spawn runs spec.Command under a pseudo-terminal and returns the live Session.
@@ -149,6 +194,12 @@ func Spawn(spec Spec) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	ptmx, err = pollableMaster(ptmx)
+	if err != nil {
+		signalProcessGroup(cmd, syscall.SIGKILL)
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("ptyhost: enable terminal deadlines: %w", err)
+	}
 	spawnAt := time.Now()
 
 	rec, err := newRecorder(spec.RecordPath, int(cols), int(rows), termEnv(cmd.Env), shellName())
@@ -166,22 +217,24 @@ func Spawn(spec Spec) (*Session, error) {
 	replyW := newReplyWriter(ptmx, spec.logger())
 
 	s := &Session{
-		cmd:      cmd,
-		ptmx:     ptmx,
-		replyW:   replyW,
-		spawnAt:  spawnAt,
-		epoch:    spec.Epoch,
-		notice:   spec.NoticeDelivery,
-		logger:   spec.logger(),
-		vt:       newVTHost(int(cols), int(rows), spec.scrollback(), replyW, spec.logger()),
-		rec:      rec,
-		nextSeq:  attachwire.HostSeqStart,
-		flow:     newOutputGate(spec.OutputFlowControl, spec.logger()),
-		ring:     newRing(spec.ringBytes()),
-		subs:     make(map[*subscription]struct{}),
-		shutdown: make(chan struct{}),
-		done:     make(chan struct{}),
+		cmd:            cmd,
+		ptmx:           ptmx,
+		replyW:         replyW,
+		spawnAt:        spawnAt,
+		epoch:          spec.Epoch,
+		notice:         spec.NoticeDelivery,
+		logger:         spec.logger(),
+		vt:             newVTHost(int(cols), int(rows), spec.scrollback(), replyW, spec.logger()),
+		rec:            rec,
+		nextSeq:        attachwire.HostSeqStart,
+		flow:           newOutputGate(spec.OutputFlowControl, spec.logger()),
+		ring:           newRing(spec.ringBytes()),
+		subs:           make(map[*subscription]struct{}),
+		outputNotifyCh: make(chan struct{}),
+		shutdown:       make(chan struct{}),
+		done:           make(chan struct{}),
 	}
+	s.lastOutputNano.Store(spawnAt.UnixNano())
 	go s.run()
 	return s, nil
 }
@@ -222,6 +275,7 @@ func (s *Session) run() {
 // onOutput feeds one read chunk to the VT (which may synthesize query answers to
 // the master) then publishes it as Output frame(s), split to maxOutputFrame.
 func (s *Session) onOutput(data []byte) {
+	s.notifyOutput()
 	s.sequenceBarrier.RLock()
 	defer s.sequenceBarrier.RUnlock()
 	s.mu.Lock()
@@ -292,9 +346,15 @@ func (s *Session) finalize() {
 // master to EOF and drives the normal flush→Exit flow (§12.2). Kill-by-request
 // (the relay `kill` control message) maps to this same path. Idempotent.
 func (s *Session) Stop(ctx context.Context) error {
+	moving := movebudget.IsSignalPhase(ctx)
 	s.stopOnce.Do(func() {
 		signalProcessGroup(s.cmd, syscall.SIGTERM)
-		grace := time.NewTimer(stopGrace)
+		graceTime := stopGrace
+		if moving {
+			// Reserve half of the signal phase for SIGKILL and terminal proof.
+			graceTime = movebudget.Remaining(ctx) / 2
+		}
+		grace := time.NewTimer(graceTime)
 		defer grace.Stop()
 		select {
 		case <-s.done:
@@ -305,6 +365,14 @@ func (s *Session) Stop(ctx context.Context) error {
 			signalProcessGroup(s.cmd, syscall.SIGKILL)
 		}
 		// Backstop: if a wedged read keeps the child from EOF-ing, unblock it.
+		if moving {
+			select {
+			case <-s.done:
+			case <-ctx.Done():
+				s.triggerShutdown()
+			}
+			return
+		}
 		select {
 		case <-s.done:
 		case <-time.After(2 * time.Second):
@@ -312,6 +380,13 @@ func (s *Session) Stop(ctx context.Context) error {
 			<-s.done
 		}
 	})
+	if moving {
+		select {
+		case <-s.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	return nil
 }
 
@@ -326,6 +401,15 @@ func (s *Session) triggerShutdown() {
 func (s *Session) closePTY() {
 	s.ptmxCloseOnce.Do(func() {
 		s.closedFlag.Store(true)
+		// Exit itself queues behind the adoption barrier. Drop a pending
+		// refusal here so its owner need not wait for Exit or a snapshot.
+		s.mu.Lock()
+		done := s.afterRefusal
+		s.afterRefusal = nil
+		s.mu.Unlock()
+		if done != nil {
+			done()
+		}
 		if s.replyW != nil {
 			_ = s.replyW.Close()
 		}
@@ -391,6 +475,9 @@ func (s *Session) WriteInput(p []byte) (int, error) {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.inputFrozen.Load() {
+		return 0, ErrInputFrozen
+	}
 	return s.writeInputLocked(p)
 }
 
@@ -419,6 +506,9 @@ func (s *Session) WriteAttributedInput(userID, p []byte) (int, error) {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.inputFrozen.Load() {
+		return 0, ErrInputFrozen
+	}
 	if !isSystemAttributedInput(userID) {
 		return s.writeInputLocked(p)
 	}
@@ -531,6 +621,9 @@ func (s *Session) TryWriteNotice(p []byte) (bool, error) {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.inputFrozen.Load() {
+		return false, ErrInputFrozen
+	}
 	if s.compose.pending() {
 		return false, nil
 	}
@@ -720,6 +813,10 @@ func (s *Session) EmitMarker(label string) error {
 	defer s.sequenceBarrier.RUnlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.emitMarkerLocked(label)
+}
+
+func (s *Session) emitMarkerLocked(label string) error {
 	if s.exited {
 		return fmt.Errorf("ptyhost: EmitMarker: %w", errExited)
 	}
@@ -744,6 +841,7 @@ type OutputBarrier struct {
 func (s *Session) BeginOutputBarrier() (*OutputBarrier, attachwire.HostSeq) {
 	s.sequenceBarrier.Lock()
 	s.mu.Lock()
+	s.barrierActive = true
 	last := s.lastSeqLocked()
 	s.mu.Unlock()
 	return &OutputBarrier{session: s}, last
@@ -754,7 +852,22 @@ func (b *OutputBarrier) Release() {
 	if b == nil || b.session == nil {
 		return
 	}
-	b.once.Do(func() { b.session.sequenceBarrier.Unlock() })
+	b.once.Do(b.release)
+}
+
+func (b *OutputBarrier) release() {
+	s := b.session
+	s.mu.Lock()
+	done := s.afterRefusal
+	s.barrierActive, s.afterRefusal = false, nil
+	if done != nil && !s.closedFlag.Load() {
+		_ = s.emitMarkerLocked(agent.MarkerMoveRefused)
+	}
+	s.mu.Unlock()
+	s.sequenceBarrier.Unlock()
+	if done != nil {
+		done()
+	}
 }
 
 // EmitSnapshot allocates the mandatory recovery Snapshot as the exact first
@@ -775,7 +888,7 @@ func (b *OutputBarrier) EmitSnapshot() (attachwire.Frame, bool, error) {
 		b.session.mu.Lock()
 		frame, inStream, err = b.session.emitSnapshotLocked()
 		b.session.mu.Unlock()
-		b.session.sequenceBarrier.Unlock()
+		b.release()
 	})
 	if !emitted {
 		return attachwire.Frame{}, false, errors.New("ptyhost: output barrier is already released")

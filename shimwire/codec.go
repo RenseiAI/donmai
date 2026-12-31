@@ -2,11 +2,13 @@ package shimwire
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"sync"
+	"net"
+	"time"
 )
 
 // MaxMessageBytes bounds one wire message (type + body).
@@ -32,13 +34,13 @@ type Message struct {
 // shim's output pump and its heartbeat both write to the same connection, and a
 // torn message would desynchronise the length framing permanently.
 type Writer struct {
-	mu  sync.Mutex
+	mu  chan struct{}
 	w   io.Writer
 	hdr [lengthPrefixLen + 1]byte
 }
 
 // NewWriter wraps w.
-func NewWriter(w io.Writer) *Writer { return &Writer{w: w} }
+func NewWriter(w io.Writer) *Writer { return &Writer{w: w, mu: make(chan struct{}, 1)} }
 
 // Write emits one length-delimited message. A body above MaxMessageBytes is
 // refused locally rather than emitted for the peer to reject, so an oversized
@@ -55,24 +57,84 @@ func (x *Writer) writeAssigned(t MessageType, body []byte) error {
 	if total > MaxMessageBytes {
 		return fmt.Errorf("shimwire: write %s: %w: %d bytes", t, ErrMessageTooLarge, total)
 	}
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	return x.writeAssignedLocked(t, body, total)
+	x.mu <- struct{}{}
+	defer func() { <-x.mu }()
+	_, err := x.writeAssignedLocked(t, body, total)
+	return err
 }
 
-func (x *Writer) writeAssignedLocked(t MessageType, body []byte, total int) error {
+func (x *Writer) writeAssignedLocked(t MessageType, body []byte, total int) (int, error) {
 	//nolint:gosec // G115: total is bounded by MaxMessageBytes (1 MiB) three lines above
 	binary.BigEndian.PutUint32(x.hdr[0:lengthPrefixLen], uint32(total))
 	x.hdr[lengthPrefixLen] = byte(t)
-	if _, err := x.w.Write(x.hdr[:]); err != nil {
-		return fmt.Errorf("shimwire: write %s header: %w", t, err)
+	n, err := x.w.Write(x.hdr[:])
+	if err != nil {
+		return n, fmt.Errorf("shimwire: write %s header: %w", t, err)
 	}
 	if len(body) > 0 {
-		if _, err := x.w.Write(body); err != nil {
-			return fmt.Errorf("shimwire: write %s body: %w", t, err)
+		m, err := x.w.Write(body)
+		n += m
+		if err != nil {
+			return n, fmt.Errorf("shimwire: write %s body: %w", t, err)
 		}
 	}
-	return nil
+	return n, nil
+}
+
+// WriteVersionContext builds a time-sensitive message once the connection
+// writer is available. A partial frame poisons the stream. A complete frame
+// counts as sent even if cancellation coincides with its final byte.
+func (x *Writer) WriteVersionContext(ctx context.Context, version uint32, t MessageType, build func() ([]byte, error)) error {
+	conn, ok := x.w.(net.Conn)
+	if !ok || !t.AllowedIn(version) {
+		return fmt.Errorf("shimwire: invalid connection or type for context write: %w", ErrMalformed)
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case x.mu <- struct{}{}:
+	}
+	defer func() { <-x.mu }()
+	body, err := build()
+	if err != nil {
+		return err
+	}
+	if len(body) >= MaxMessageBytes {
+		return ErrMessageTooLarge
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Interrupt only this write. Join the callback before clearing the
+	// deadline so it can never affect the next caller.
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		if err := conn.SetWriteDeadline(time.Now()); err != nil {
+			_ = conn.Close()
+		}
+		close(interrupted)
+	})
+	n, err := x.writeAssignedLocked(t, body, 1+len(body))
+	if !stop() {
+		<-interrupted
+		if clearErr := conn.SetWriteDeadline(time.Time{}); clearErr != nil {
+			_ = conn.Close()
+		}
+	}
+	if n == len(x.hdr)+len(body) {
+		return nil
+	}
+	if n > 0 {
+		_ = conn.Close()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err == nil {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 // WriteMessage is the Message-shaped form of Write.
@@ -100,10 +162,10 @@ func (x *Writer) WriteVersionBatch(version uint32, messages ...Message) error {
 			return fmt.Errorf("shimwire: write %s: %w: %d bytes", message.Type, ErrMessageTooLarge, totals[i])
 		}
 	}
-	x.mu.Lock()
-	defer x.mu.Unlock()
+	x.mu <- struct{}{}
+	defer func() { <-x.mu }()
 	for i, message := range messages {
-		if err := x.writeAssignedLocked(message.Type, message.Body, totals[i]); err != nil {
+		if _, err := x.writeAssignedLocked(message.Type, message.Body, totals[i]); err != nil {
 			return err
 		}
 	}

@@ -58,6 +58,13 @@ type RunnerProcess interface {
 	HarnessGroupsReaped() (bool, error)
 }
 
+// HeadlessMoveStopper is an optional extension implemented by a HeadlessRunner
+// that distinguishes cooperative stop reasons (such as
+// shimwire.StopReasonSessionMove) from ordinary termination.
+type HeadlessMoveStopper interface {
+	StopWithReason(ctx context.Context, reason shimwire.StopReason) error
+}
+
 // RunnerExit is a runner's terminal exit: the process exit code and, when the
 // process died on a signal, that signal's name.
 type RunnerExit struct {
@@ -267,19 +274,41 @@ func (s *Shim) terminateHeadlessOrphan(ctx context.Context) error {
 // exit would: the outbox record the tombstone names carries the runner's
 // terminal state, so the cause stays completed rather than recording which
 // side asked first.
-func (s *Shim) terminateHeadlessStop(ctx context.Context) error {
-	if err := s.terminateRunner(ctx); err != nil {
+func (s *Shim) terminateHeadlessStop(ctx context.Context, reason shimwire.StopReason) error {
+	if err := s.terminateRunnerWithReason(ctx, reason); err != nil {
 		return err
 	}
-	<-s.runner.Done()
-	return s.finalizeHeadlessTerminal(HeadlessExitCompleted)
+	select {
+	case <-s.runner.Done():
+		return s.finalizeHeadlessTerminal(HeadlessExitCompleted)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // terminateRunner runs the bounded teardown of the owned runner process group.
 func (s *Shim) terminateRunner(ctx context.Context) error {
-	stopCtx, cancel := context.WithTimeout(ctx, s.orphan.TerminationGrace+2*time.Second)
-	defer cancel()
-	_ = s.runner.Stop(stopCtx)
+	return s.terminateRunnerWithReason(ctx, "")
+}
+
+func (s *Shim) terminateRunnerWithReason(ctx context.Context, reason shimwire.StopReason) error {
+	stopCtx := ctx
+	if _, bounded := ctx.Deadline(); reason != shimwire.StopReasonSessionMove || !bounded {
+		var cancel context.CancelFunc
+		stopCtx, cancel = context.WithTimeout(ctx, s.orphan.TerminationGrace+2*time.Second)
+		defer cancel()
+	}
+	if reason != "" {
+		if stopper, ok := s.runner.(HeadlessMoveStopper); ok {
+			if err := stopper.StopWithReason(stopCtx, reason); err != nil {
+				return err
+			}
+		} else {
+			_ = s.runner.Stop(stopCtx)
+		}
+	} else {
+		_ = s.runner.Stop(stopCtx)
+	}
 	select {
 	case <-s.runner.Done():
 	case <-stopCtx.Done():
@@ -302,9 +331,16 @@ func (s *Shim) finalizeHeadlessTerminal(cause HeadlessExitCause) error {
 	groupsReaped, reapErr := s.runner.HarnessGroupsReaped()
 	reaped := reapErr == nil && groupsReaped
 
+	// Commit and watchRunner may race here. A second caller must see the
+	// result of the durable write before it can acknowledge a successful stop.
+	s.recordMu.Lock()
 	s.mu.Lock()
 	if s.tombstoned {
 		s.mu.Unlock()
+		defer s.recordMu.Unlock()
+		if !s.terminalPublished {
+			return errors.New("sessionshim: headless tombstone was not published")
+		}
 		return nil
 	}
 	s.tombstoned = true
@@ -312,9 +348,7 @@ func (s *Shim) finalizeHeadlessTerminal(cause HeadlessExitCause) error {
 	ctrl := s.ctrl
 	s.mu.Unlock()
 
-	s.recordMu.Lock()
 	outbox := s.headlessOutbox
-	s.recordMu.Unlock()
 	// No normalization: an empty outbox state names no outbox record, which
 	// is the ordinary case until the persist-before-send half lands. The
 	// tombstone still carries the runner's exit, cause, and reap proof.
@@ -342,7 +376,6 @@ func (s *Shim) finalizeHeadlessTerminal(cause HeadlessExitCause) error {
 	// landing between its two halves would undo it. s.tombstoned is already set
 	// above, so any republish that queues behind this lock is refused rather
 	// than reordered.
-	s.recordMu.Lock()
 	t.ResumeKey = s.resumeKey
 	err := s.registry.PutTombstone(t)
 	if err == nil {
@@ -459,7 +492,7 @@ func (s *Shim) dispatchHeadless(ctrl *controllerConn, msg shimwire.Message) (end
 			// tombstone names carries the runner's terminal state.
 			ctx, cancel := context.WithTimeout(context.Background(), s.orphan.TerminationGrace+5*time.Second)
 			defer cancel()
-			if err := s.terminateHeadlessStop(ctx); err != nil {
+			if err := s.terminateHeadlessStop(ctx, st.Reason); err != nil {
 				s.logger.Error("sessionshim: headless stop", "session", s.id.String(), "error", err)
 			}
 		}()
@@ -468,6 +501,9 @@ func (s *Shim) dispatchHeadless(ctrl *controllerConn, msg shimwire.Message) (end
 		heartbeat, err := shimwire.DecodeHeartbeat(msg.Body)
 		if err != nil {
 			return sendError(ctrl.w, shimwire.CodeMalformed, "heartbeat did not decode") != nil
+		}
+		if heartbeat.MoveControl != nil {
+			return s.dispatchMoveControl(ctrl, heartbeat, s.handleHeadlessMoveControl) != nil
 		}
 		return s.persistHeadlessHeartbeatAck(ctrl, heartbeat) != nil
 	case shimwire.TypeCredentialUpdate:

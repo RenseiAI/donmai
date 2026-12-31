@@ -104,6 +104,7 @@ func (*Provider) Capabilities() agent.Capabilities {
 		EmitsSubagentEvents:                 true,
 		SupportsReasoningEffort:             true,
 		SupportsServiceSpeed:                true, // "fastMode": true on --settings (speed.go)
+		SupportsTranscriptRead:              true, // interactiveHandle.ReadTranscript normalizes session JSONL at stop
 		ToolPermissionFormat:                "claude",
 		// Tool-use surface (002 v2): both wired through the CLI.
 		// Spec.AllowedTools → --allowedTools; Spec.MCPServers →

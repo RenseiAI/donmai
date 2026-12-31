@@ -26,7 +26,7 @@ func drainTestMessages(ctx context.Context, t *testing.T, r *Runner, provider ag
 	}
 	var turn streamObservation
 	for m.any() && ctx.Err() == nil {
-		next, running := r.deliverSessionMessages(ctx, provider, *handle, agent.Spec{Prompt: "first"}, qw, res, m, nil)
+		next, running := r.deliverSessionMessages(ctx, nil, provider, *handle, agent.Spec{Prompt: "first"}, qw, res, m, nil)
 		*handle = next
 		if running {
 			turn, _ = r.consumeEventsWithoutStallDetector(ctx, next, t.TempDir(), qw, res, enforcer, sink, nil, nil)
@@ -70,7 +70,41 @@ func TestDrainMemoryInjects_DeliversBufferedBlock(t *testing.T) {
 	rec := &recordingSink{}
 	qw := QueuedWork{QueuedWork: queuedWorkBase("REN-MEM-1")}
 
-	drainTestMessages(ctx, t, r, p, &handle, qw, rec, payload)
+	ctrl := NewHeadlessMoveController(handle, agent.Capabilities{})
+	r.messageLedgerDir = t.TempDir()
+	m := r.newSessionMessages(qw.SessionID, true)
+	m.inject = true
+	m.showOn(rec)
+	defer m.close(false)
+	m.offer(payload)
+	if _, err := ctrl.Prepare(ctx, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+
+		res := &Result{SessionID: qw.SessionID}
+		next, running := r.deliverSessionMessages(ctx, ctrl, p, handle, agent.Spec{Prompt: "first"}, qw, res, m, nil)
+		if running {
+			_, _ = r.consumeEventsWithoutStallDetector(ctx, next, t.TempDir(), qw, res, NewBudgetEnforcer(nil, time.Now()), rec, nil, nil)
+			m.finished()
+		}
+	}()
+	select {
+	case <-done:
+		t.Error("drain returned before abort")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if !m.any() {
+		t.Error("prepared move consumed buffered memory")
+	}
+	ctrl.Abort()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("drain stuck after abort")
+	}
 
 	// The resume turn must have produced an AssistantTextEvent echoing the
 	// injected block (the stub prefixes it with "injected: ").
