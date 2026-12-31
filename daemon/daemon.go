@@ -1728,6 +1728,10 @@ func (d *Daemon) ActiveSessions() []SessionHandle {
 	return out
 }
 
+func (d *Daemon) configureSessionCleanup(spawner *WorkerSpawner) {
+	spawner.beforeSessionCleanup = d.onSessionEndedConversation
+}
+
 // Spawner returns the daemon's WorkerSpawner so callers can subscribe to
 // session lifecycle events via WorkerSpawner.On without needing the spawner
 // to be re-exposed through a higher-level hook. Returns nil before Start is
@@ -2300,6 +2304,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	}
 	d.wireShimAdmission(&spawnerOpts)
 	spawner := NewWorkerSpawner(spawnerOpts)
+	d.configureSessionCleanup(spawner)
 	// Constructor zero retains its default semantics; loaded zero is an exact
 	// admission limit and must take effect before the spawner is published.
 	if err := spawner.SetMaxConcurrentSessions(d.config.Capacity.MaxConcurrentSessions); err != nil {
@@ -2313,19 +2318,6 @@ func (d *Daemon) Start(ctx context.Context) error {
 		// first exact heartbeat response accepts the published recovery state.
 		spawner.Pause()
 	}
-	// Cleanup the executor-owned per-session scratch directory when
-	// sessions end. The spawner's own reaper covers direct-child sessions;
-	// this covers shim-owned sessions the spawner keeps no process
-	// bookkeeping for (their Ended arrives via finishAdoptedShim). Both
-	// cleanups are idempotent.
-	spawner.On(func(ev SessionEvent) {
-		if ev.Kind == SessionEventEnded {
-			spawner.CleanupSessionTmpDir(ev.Spec.SessionID)
-		}
-	})
-	// Retain the session's harness conversation and delete its declared
-	// credentials when it ends (conversation.go).
-	spawner.On(d.onSessionEndedConversation)
 	// Cleanup the per-session detail store when sessions end so
 	// stale auth tokens do not linger.
 	spawner.On(func(ev SessionEvent) {

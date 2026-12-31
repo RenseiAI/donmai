@@ -1021,7 +1021,7 @@ func TestBackgroundConversationMissingAtExit(t *testing.T) {
 			logs, restore := captureSlog(t)
 			defer restore()
 			d.onSessionEndedConversation(SessionEvent{Kind: SessionEventEnded, Spec: spec})
-			if s := string(logs.snapshot()); !strings.Contains(s, "WARN") || !strings.Contains(s, "no conversation capture received") {
+			if s := string(logs.snapshot()); !strings.Contains(s, "WARN") || !strings.Contains(s, "no conversation capture received") || !strings.Contains(s, `"session_id":"background"`) {
 				t.Fatal("missing warning for session ending without a capture")
 			}
 		})

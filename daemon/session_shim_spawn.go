@@ -3530,19 +3530,12 @@ func (d *Daemon) finishAdoptedShim(id sessionshim.Identity, exit shimwire.ExitMs
 		default:
 			handle.State = SessionCompleted
 		}
-		spawner.emit(SessionEvent{
+		spawner.finishSession(SessionEvent{
 			Kind:    SessionEventEnded,
 			Handle:  handle,
 			Spec:    entry.spec,
 			ExitErr: exitErr,
-		})
-		// The spawner keeps no process bookkeeping for shim-owned sessions,
-		// so the reaper never sees them: terminal cleanup of the
-		// executor-owned scratch directory runs here, proven against the
-		// exact generation this entry launched with. (The daemon's
-		// session-end listener also attempts a live-claim cleanup; both
-		// are idempotent.)
-		spawner.cleanupSessionTmpClaim(entry.spec.SessionID, entry.sessionTmp)
+		}, entry.sessionTmp)
 	}
 
 	// Retain the exact generation through synchronous listener delivery. A

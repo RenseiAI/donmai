@@ -186,7 +186,7 @@ func (d *Daemon) effectiveConversationSource(store *conversation.Store, sessionI
 func (d *Daemon) finalizeConversation(id, status, reason string) (missing bool) {
 	store := d.conversationStore()
 	if store == nil || id == "" {
-		slog.Warn("daemon: cannot verify conversation record at session end", "reason", "conversation store or session unavailable")
+		slog.Warn("daemon: cannot verify conversation record at session end", "session_id", id, "reason", "conversation store or session unavailable")
 		return false
 	}
 	unlock := d.lockPredecessor(id)
@@ -230,11 +230,18 @@ func (d *Daemon) finalizeConversation(id, status, reason string) (missing bool) 
 		}
 	}
 	if found && err == nil {
-		slog.Info( //nolint:gosec // G706: structured slog handler escapes values; the id is a daemon-validated session id
-			"daemon: conversation retained", "session_id", id, "files", rec.RetainedFiles,
-			"credentials_deleted", len(rec.CredentialsDeleted), "retain_until", rec.RetainUntil)
+		logConversationRetention(rec)
 	}
 	return !found && err == nil
+}
+
+func logConversationRetention(rec conversation.Record) {
+	if rec.RetainedFiles == 0 {
+		slog.Warn("daemon: no conversation files retained", "session_id", rec.SessionID)
+		return
+	}
+	slog.Info("daemon: conversation retained", "session_id", rec.SessionID, "files", rec.RetainedFiles,
+		"credentials_deleted", len(rec.CredentialsDeleted), "retain_until", rec.RetainUntil)
 }
 
 // onSessionEndedConversation is the spawner hook that closes a session's
@@ -250,7 +257,7 @@ func (d *Daemon) onSessionEndedConversation(ev SessionEvent) {
 	missing := d.finalizeConversation(ev.Spec.SessionID, status, reason)
 	harness := conversation.NormalizeHarness(ev.Spec.Harness)
 	if missing && (harness == conversation.HarnessCodex || harness == conversation.HarnessClaude) {
-		slog.Warn("daemon: session ended without a conversation record", "reason", "no conversation capture received")
+		slog.Warn("daemon: session ended without a conversation record", "session_id", ev.Spec.SessionID, "reason", "no conversation capture received")
 	}
 }
 
@@ -430,9 +437,7 @@ func (d *Daemon) finalizeConversationAt(id, status, reason string, endedAt time.
 			"daemon: conversation retention incomplete", "session_id", id, "err", err)
 	}
 	if found && err == nil {
-		slog.Info( //nolint:gosec // G706: structured slog handler escapes values; the id is a daemon-validated session id
-			"daemon: conversation retained", "session_id", id, "files", rec.RetainedFiles,
-			"credentials_deleted", len(rec.CredentialsDeleted), "retain_until", rec.RetainUntil)
+		logConversationRetention(rec)
 	}
 }
 
