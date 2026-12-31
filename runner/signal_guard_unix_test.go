@@ -80,20 +80,10 @@ func writeTestExecFile(t *testing.T, path string, data []byte) {
 }
 
 // startGuardSleeper starts `sleep 300` with argv[0] set to name and cwd
-// dir, and waits for the child's readiness signal on a pipe: the shell
-// writes one word to the inherited fd before execing sleep, so when the
-// parent reads it the sleeper exists and the exec follows immediately.
-// The parent then closes the pipe and probes the pid before returning,
-// by which time the exec has normally completed and the guard's own
-// pgrep form can match the final distinctive command line. exec -a gives
-// the process a distinctive command line on every platform; the process
-// NAME used for name matching is calibrated per platform with
-// guardSleeperComm. On Linux the comm stays the executed basename
-// ("sleep") regardless of argv[0], so every parallel test's sleepers
-// would share one killall name and match each other's processes: there
-// the sleep binary is copied to a uniquely named file so the comm is
-// unique per sleeper. trapIgnoreTERM makes the sleeper ignore SIGTERM,
-// so a test can tell TERM apart from KILL by survival.
+// dir. It waits for the shell to arm any requested SIGTERM trap and then
+// for ps to see the completed exec, so both argument and name matching
+// work as soon as it returns. Linux takes comm from the executable basename
+// regardless of argv[0], so each name gets its own copy of sleep.
 func startGuardSleeper(t *testing.T, dir, name string, trapIgnoreTERM bool) *exec.Cmd {
 	t.Helper()
 	return startGuardSleeperWithAttr(t, dir, name, trapIgnoreTERM, nil)
@@ -163,10 +153,50 @@ func startGuardSleeperWithAttr(t *testing.T, dir, name string, trapIgnoreTERM bo
 		_ = cmd.Process.Kill()
 		t.Fatalf("sleeper %q never signaled readiness", name)
 	}
-	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
-		t.Fatalf("sleeper %q died before the guard could see it: %v", name, err)
+	// The pipe signals readiness before exec. A live PID may still be bash.
+	expectedLinuxComm := filepath.Base(sleepBin)
+	if len(expectedLinuxComm) > 15 {
+		expectedLinuxComm = expectedLinuxComm[:15] // TASK_COMM_LEN includes the terminating NUL.
 	}
-	return cmd
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
+	defer cancel()
+	pid := cmd.Process.Pid
+	for {
+		assertGuardAlive(t, cmd, name)
+		stat := guardSleeperField(ctx, t, cmd, "stat")
+		if stat == "" || strings.HasPrefix(stat, "Z") {
+			t.Fatalf("sleeper %q (pid %d) died before exec completed (stat %q)", name, pid, stat)
+		}
+		args := guardSleeperField(ctx, t, cmd, "args")
+		comm := guardSleeperField(ctx, t, cmd, "comm")
+		if args == name+" 300" && comm != "" && filepath.Base(comm) != "bash" &&
+			(runtime.GOOS != "linux" || comm == expectedLinuxComm) {
+			return cmd
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("sleeper %q (pid %d) timed out waiting for exec (args %q, comm %q)", name, pid, args, comm)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func TestSignalGuardSleeperReadyAfterExec(t *testing.T) {
+	const name = "gExecReady"
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
+	defer cancel()
+	var firstComm string
+	for _, ignoreTERM := range []bool{false, true} {
+		cmd := startGuardSleeper(t, t.TempDir(), name, ignoreTERM)
+		if args := guardSleeperField(ctx, t, cmd, "args"); args != name+" 300" {
+			t.Fatalf("pid %d args = %q, want %q", cmd.Process.Pid, args, name+" 300")
+		}
+		comm := guardSleeperComm(t, cmd)
+		if firstComm != "" && comm != firstComm {
+			t.Fatalf("paired sleepers have different comm values: %q and %q", firstComm, comm)
+		}
+		firstComm = comm
+	}
 }
 
 // guardSleeperComm reads the process NAME the platform reports for cmd:
@@ -175,15 +205,22 @@ func startGuardSleeperWithAttr(t *testing.T, dir, name string, trapIgnoreTERM bo
 // tests calibrate to it instead of assuming either spelling.
 func guardSleeperComm(t *testing.T, cmd *exec.Cmd) string {
 	t.Helper()
-	out, err := exec.Command("ps", "-p", strconv.Itoa(cmd.Process.Pid), "-o", "comm=").CombinedOutput() //nolint:gosec // G204: test fixture, pid comes from our own started process.
-	if err != nil {
-		t.Fatalf("ps comm of pid %d: %v (%s)", cmd.Process.Pid, err, out)
-	}
-	comm := strings.TrimSpace(string(out))
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
+	defer cancel()
+	comm := guardSleeperField(ctx, t, cmd, "comm")
 	if comm == "" {
 		t.Fatalf("empty comm for pid %d", cmd.Process.Pid)
 	}
 	return comm
+}
+
+func guardSleeperField(ctx context.Context, t *testing.T, cmd *exec.Cmd, field string) string {
+	t.Helper()
+	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(cmd.Process.Pid), "-o", field+"=").CombinedOutput() //nolint:gosec // G204: test fixture, fixed fields and our own child PID.
+	if err != nil {
+		t.Fatalf("ps %s of pid %d: %v (%s)", field, cmd.Process.Pid, err, out)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // waitGuardGone waits until pid leaves the process table (a TERM-killed
