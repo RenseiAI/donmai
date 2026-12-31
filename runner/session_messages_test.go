@@ -1761,3 +1761,99 @@ func TestMixedOfferSettlement(t *testing.T) {
 	assertMessages(t, p, "listed single")
 	assertOutcomes(t, server, "listed:turn_unfinished", "single:delivered")
 }
+
+func TestMessageAfterResumeAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		prompt, work, continued bool
+	}{
+		{"work", true, true, false},
+		{"another question", true, false, false},
+		{"ordinary work", false, true, false},
+		{"continued pull request", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, p := newMessageLaunch(t, newMessageServer(t, message("m1")))
+			l.work.WorkType, l.work.ResumeHasPrompt = "development", tc.prompt
+			l.h.runner.skipSteering = false
+			var bare string
+			if tc.continued {
+				l.work.Repository = followUpRepository
+				bare = githubRepositoryFixture(t, followUpRepository)
+				gitRun(t, bare, "branch", "continued", "main")
+				setPullRef(t, bare, 7, pullAtSessionCommit)
+				l.work.ContinuePullRequest = &prompt.ContinuePullRequest{Number: 7, HeadRef: "continued", HeadSha: gitRun(t, bare, "rev-parse", "main")}
+				l.work.Env = continuedMirrorEnv(bare, followUpRepository)
+				l.h.runner.skipBackstop = false
+				stubGhOnPath(t, 0, "PRIVATE")
+			}
+			p.firstTurn, p.nextCost = "The retry limit is three.", &agent.CostData{}
+			p.onResume = func() bool {
+				if tc.work && len(p.resumed) == 1 {
+					writeFile(t, p.resumed[0].Cwd, "work.txt", "change")
+					if tc.continued {
+						p.firstTurn = "Updated the file.\nWORK_RESULT:passed"
+					}
+				}
+				return false
+			}
+			res, err := l.run(t)
+			if tc.continued {
+				if res.Status != "completed" || res.PullRequestURL != followUpPR || gitRun(t, bare, "show", "continued:work.txt") != "change" {
+					t.Fatalf("status=%s PR=%q error=%s err=%v", res.Status, res.PullRequestURL, res.Error, err)
+				}
+			} else if len(p.resumed) == 0 || (len(p.resumed) > 1) != tc.work || (res.Status == "completed") == tc.work {
+				t.Fatalf("resumes=%d status=%s err=%v, want delivery prompt=%v", len(p.resumed), res.Status, err, tc.work)
+			}
+		})
+	}
+}
+
+func TestMessageAfterResumeAnswerIncomplete(t *testing.T) {
+	for _, mode := range []string{"empty", "cancelled", "staged"} {
+		t.Run(mode, func(t *testing.T) {
+			l, p := newMessageLaunch(t, newMessageServer(t, message("m1")))
+			l.work.WorkType, l.work.ResumeHasPrompt = "development", true
+			l.h.runner.skipSteering = false
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			p.firstTurn, p.nextCost = "First answer", &agent.CostData{}
+			if mode == "empty" {
+				p.nextEnds = [][]agent.Event{{agent.ResultEvent{Success: true}}}
+			}
+			p.onResume = func() bool {
+				if len(p.resumed) == 1 && mode != "empty" {
+					dir := p.resumed[0].Cwd
+					if mode == "cancelled" {
+						writeFile(t, dir, "work.txt", "change")
+						cancel()
+						return true
+					}
+					writeFile(t, dir, "dist/index.js", "change")
+					gitRun(t, dir, "add", "-f", "dist/index.js")
+				}
+				return false
+			}
+			res, err := l.h.runner.Run(ctx, l.work)
+			if mode == "cancelled" {
+				if res.Status != "failed" || res.WIPRef == nil || res.answerOnly {
+					t.Fatalf("status=%s checkpoint=%v answer=%v err=%v", res.Status, res.WIPRef != nil, res.answerOnly, err)
+				}
+			} else if len(p.resumed) < 2 {
+				t.Fatalf("resumes=%d status=%s err=%v", len(p.resumed), res.Status, err)
+			}
+		})
+	}
+}
+
+func TestMessageAfterResumeAnswerRecovers(t *testing.T) {
+	l, p := newMessageLaunch(t, newMessageServer(t, message("m1"), message("m2")))
+	l.work.WorkType, l.work.ResumeHasPrompt = "development", true
+	l.h.runner.skipSteering = false
+	p.firstTurn = "First answer"
+	p.nextEnds = [][]agent.Event{{agent.ResultEvent{Success: false}}, {agent.ResultEvent{Success: true, Message: "Recovered answer"}}}
+	res, err := l.run(t)
+	if res.Status != "completed" || !res.answerOnly || res.Summary != "Recovered answer" || len(p.resumed) != 2 {
+		t.Fatalf("status=%s answer=%v resumes=%d err=%v", res.Status, res.answerOnly, len(p.resumed), err)
+	}
+}

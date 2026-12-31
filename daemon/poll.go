@@ -405,9 +405,10 @@ type PollInterviewBudget struct {
 // runner). The runner re-types this into prompt.StageBudget when it
 // constructs the QueuedWork.
 type PollStageBudget struct {
-	MaxDurationSeconds int   `json:"maxDurationSeconds,omitempty"`
-	MaxSubAgents       *int  `json:"maxSubAgents,omitempty"`
-	MaxTokens          int64 `json:"maxTokens,omitempty"`
+	CheckoutInspectionTimeoutSeconds uint32 `json:"checkoutInspectionTimeoutSeconds,omitempty"`
+	MaxDurationSeconds               int    `json:"maxDurationSeconds,omitempty"`
+	MaxSubAgents                     *int   `json:"maxSubAgents,omitempty"`
+	MaxTokens                        int64  `json:"maxTokens,omitempty"`
 	// CacheReadWeight and CacheWriteWeight are optional token-meter weights
 	// for cache reads and writes; absent means the runner defaults.
 	CacheReadWeight  *float64 `json:"cacheReadWeight,omitempty"`

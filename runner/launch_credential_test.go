@@ -90,7 +90,7 @@ func TestLaunchCredentialBriefing(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := Runner{loginLookup: noHostLogin}
-	if _, err := r.spawnWithRetry(t.Context(), p, agent.Spec{Env: map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "second"}}, qw); err == nil || p.spawns.Load() != 0 {
+	if _, err := r.spawnWithRetry(t.Context(), p, agent.Spec{Env: map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "second"}}, &qw); err == nil || p.spawns.Load() != 0 {
 		t.Fatal("changed token reached spawn")
 	}
 }
@@ -110,7 +110,7 @@ func TestLaunchCredentialPolicy(t *testing.T) {
 			expected := conversation.CredentialFor(string(tc.harness), map[string]string{tc.key: "first"}, nil, "")
 			qw := QueuedWork{Resume: &conversation.ResumeOutcome{Mode: conversation.ModeLossy, RequiredCredential: &expected}}
 			spec := agent.Spec{Env: map[string]string{tc.key: "first"}}
-			handle, err := r.spawnWithRetry(t.Context(), p, spec, qw)
+			handle, err := r.spawnWithRetry(t.Context(), p, spec, &qw)
 			if err != nil || handle == nil {
 				t.Fatal("matching late credential refused")
 			}
@@ -118,7 +118,7 @@ func TestLaunchCredentialPolicy(t *testing.T) {
 			for _, value := range []string{"second", ""} {
 				spec.Env[tc.key] = value
 				qw.NativeResume = &agent.NativeResume{Harness: string(tc.harness), ConversationID: "thread", ExpectedCredentialKind: expected.Kind, ExpectedCredentialFingerprint: expected.Fingerprint}
-				if _, err := r.spawnWithRetry(t.Context(), p, spec, qw); err == nil || p.resumed != "" || p.spawns.Load() != 1 {
+				if _, err := r.spawnWithRetry(t.Context(), p, spec, &qw); err == nil || p.resumed != "" || p.spawns.Load() != 1 {
 					t.Fatal("auto fallback bypassed required credential")
 				}
 			}

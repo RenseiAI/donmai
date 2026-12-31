@@ -61,6 +61,7 @@ func restorableSessionDetail(d *SessionDetail) *SessionDetail {
 		RepositoryID:      d.RepositoryID,
 		OrganizationID:    d.OrganizationID,
 		Repository:        redactRepositoryURL(d.Repository),
+		ResumeHasPrompt:   d.ResumeHasPrompt,
 		WorkType:          d.WorkType,
 		WorkTypeRole:      d.WorkTypeRole,
 		Branch:            d.Branch,

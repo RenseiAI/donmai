@@ -85,7 +85,7 @@ func TestBackgroundConversation(t *testing.T) {
 				loginLookup:          codexLoginAt(home),
 				conversationReporter: NewDaemonConversationReporter(srv.Client(), srv.URL, "", nil),
 			}
-			h, err := r.spawnWithRetry(t.Context(), provider, spec, qw)
+			h, err := r.spawnWithRetry(t.Context(), provider, spec, &qw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -231,7 +231,7 @@ func TestShadowClaudeCapture(t *testing.T) {
 			qw := QueuedWork{}
 			qw.SessionID = "original"
 			spawn := func() error {
-				h, err := r.spawnWithRetry(t.Context(), provider, spec, qw)
+				h, err := r.spawnWithRetry(t.Context(), provider, spec, &qw)
 				if err != nil {
 					return err
 				}

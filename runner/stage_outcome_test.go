@@ -436,7 +436,7 @@ func TestStageRetryPolicyRetriesSpawn(t *testing.T) {
 			provider := &flakySpawnProvider{Provider: inner, failures: tc.failures, err: tc.err}
 			r := &Runner{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 			qw := QueuedWork{QueuedWork: prompt.QueuedWork{Fields: stagewire.Fields{Retry: tc.policy}}}
-			handle, err := r.spawnWithRetry(context.Background(), provider, agent.Spec{}, qw)
+			handle, err := r.spawnWithRetry(context.Background(), provider, agent.Spec{}, &qw)
 			if (err != nil) != tc.wantErr || provider.spawns.Load() != tc.wantSpawns {
 				t.Fatalf("err %v after %d spawns; want error %v after %d", err, provider.spawns.Load(), tc.wantErr, tc.wantSpawns)
 			}

@@ -3,12 +3,13 @@ package daemon
 import (
 	"encoding/json"
 	"errors"
+	"strconv"
 	"testing"
 
 	"github.com/RenseiAI/donmai/runtime/conversation"
 )
 
-const testBriefing = "Carry-over: you were fixing the flaky retry test; the nonce is 7f3a."
+const testBriefing = "Carry-over: you were fixing the flaky retry test; the nonce is 7f3a.\ncontinue from where you stopped"
 
 // TestClaimFallbackCarriesTheBriefing pins the directive's briefing: a
 // successor this host runs lossy carries it to the runner, apart from the
@@ -28,10 +29,13 @@ func TestClaimFallbackCarriesTheBriefing(t *testing.T) {
 		wantInitial     string
 		wantBriefing    string
 		wantNativeBrief bool
+		withoutPrompt   bool
 	}{
 		{name: "auto degraded interactive starts from the briefing", recorded: hostCodexCredential(), mode: "auto", interactive: true, wantMode: conversation.ModeLossy, wantBriefing: testBriefing},
 		{name: "auto degraded headless starts from the briefing", recorded: hostCodexCredential(), mode: "auto", wantMode: conversation.ModeLossy, wantBriefing: testBriefing},
 		{name: "lossy on request starts from the briefing", recorded: claimKeyCredential(), mode: "lossy", interactive: true, wantMode: conversation.ModeLossy, wantBriefing: testBriefing},
+		{name: "headless resume without a message", recorded: claimKeyCredential(), mode: "lossy", withoutPrompt: true, wantMode: conversation.ModeLossy, wantBriefing: testBriefing},
+		{name: "headless native message", recorded: claimKeyCredential(), mode: "native", wantMode: conversation.ModeNative, wantNativeBrief: true},
 		{name: "a claim prompt is kept", recorded: hostCodexCredential(), mode: "auto", interactive: true, claimPrompt: "operator prompt", wantMode: conversation.ModeLossy, wantInitial: "operator prompt"},
 		{name: "native never prompts with the briefing", recorded: claimKeyCredential(), mode: "auto", interactive: true, wantMode: conversation.ModeNative, wantNativeBrief: true},
 	}
@@ -41,6 +45,9 @@ func TestClaimFallbackCarriesTheBriefing(t *testing.T) {
 			d, seen, ended := claimResumeDaemon(t, tc.recorded)
 			spec, detail := resumeClaim("succ", tc.mode)
 			spec.Resume.Briefing = testBriefing
+			if tc.withoutPrompt {
+				spec.Resume.Prompt = ""
+			}
 			if tc.interactive {
 				detail.Mode = "interactive"
 			}
@@ -52,6 +59,9 @@ func TestClaimFallbackCarriesTheBriefing(t *testing.T) {
 			got := seen("succ")
 			if got == nil || got.Resume == nil || got.Resume.Mode != tc.wantMode {
 				t.Fatalf("successor detail = %+v, want mode %s", got, tc.wantMode)
+			}
+			if got.ResumeHasPrompt != (!tc.withoutPrompt && tc.claimPrompt == "") {
+				t.Errorf("resumeHasPrompt = %v", got.ResumeHasPrompt)
 			}
 			if got.InitialPrompt != tc.wantInitial || got.ResumeBriefing != tc.wantBriefing || got.StagePrompt != "" {
 				t.Errorf("initialPrompt=%q resumeBriefing=%q stagePrompt=%q; want %q, %q and none",
@@ -69,7 +79,7 @@ func TestClaimFallbackCarriesTheBriefing(t *testing.T) {
 func TestPollItemCarriesTheBriefingAndAccountRule(t *testing.T) {
 	t.Parallel()
 	var item PollWorkItem
-	raw := `{"sessionId":"s","resume":{"predecessorSessionId":"pred","mode":"auto","briefing":"` + testBriefing + `","requireSameAccount":true}}`
+	raw := `{"sessionId":"s","resume":{"predecessorSessionId":"pred","mode":"auto","briefing":` + strconv.Quote(testBriefing) + `,"requireSameAccount":true}}`
 	if err := json.Unmarshal([]byte(raw), &item); err != nil {
 		t.Fatal(err)
 	}
@@ -141,3 +151,26 @@ func TestRequireSameAccountRefusesLossy(t *testing.T) {
 }
 
 func ptrCredential(c conversation.Credential) *conversation.Credential { return &c }
+
+func TestResumeAnswerWithoutConversationStore(t *testing.T) {
+	d := &Daemon{}
+	d.conversationsOnce.Do(func() {}) // Leave the store unavailable.
+	spec, detail := resumeClaim("successor", "auto")
+	spec.Resume.Briefing = "Context without the question"
+	if _, err := d.admitResume(spec, detail); err != nil || detail.ResumeHasPrompt {
+		t.Fatalf("unrelated briefing: marked=%v err=%v", detail.ResumeHasPrompt, err)
+	}
+	spec.Resume.Prompt, spec.Resume.Briefing = "go", "Implement the login goal"
+	if _, err := d.admitResume(spec, detail); err != nil || detail.ResumeHasPrompt {
+		t.Fatalf("message inside a word: marked=%v err=%v", detail.ResumeHasPrompt, err)
+	}
+	spec.Resume.Prompt, spec.Resume.Briefing = "continue from where you stopped", testBriefing
+	rollback, err := d.admitResume(spec, detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rollback(true)
+	if !detail.ResumeHasPrompt || detail.ResumeBriefing != testBriefing || detail.NativeResume != nil {
+		t.Fatal("briefing fallback lost the new message flag or retained a native conversation")
+	}
+}

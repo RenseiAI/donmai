@@ -363,21 +363,22 @@ func TestPreparedResumeStillRefusesOtherChanges(t *testing.T) {
 func TestPreflightTakesTheResumeFromTheHostOnly(t *testing.T) {
 	t.Parallel()
 	binding := executioncell.RuntimeBinding{ContractVersion: executioncell.RuntimeBindingContractVersion, RequestID: "s", WorkerID: "w", PlacementID: "p"}
-	payload := map[string]any{"sessionId": "s", "resumeBriefing": "from the payload", "nativeResume": map[string]any{"prompt": "from the payload"}}
+	payload := map[string]any{"sessionId": "s", "resumeHasPrompt": true, "resumeBriefing": "from the payload", "nativeResume": map[string]any{"prompt": "from the payload"}}
 	input := map[string]any{"sessionId": "s", "workerId": "w", "executionRuntimeBinding": binding, "operationalPayload": payload}
 	qw, _, err := decodeProviderViewPreflightWork(rawJSONForRunner(t, input))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if qw.NativeResume != nil || qw.ResumeBriefing != "" {
+	if qw.ResumeHasPrompt || qw.NativeResume != nil || qw.ResumeBriefing != "" {
 		t.Fatalf("the payload set the resume: %+v, %q", qw.NativeResume, qw.ResumeBriefing)
 	}
+	input["resumeHasPrompt"] = true
 	input["resumeBriefing"], input["nativeResume"] = "from the host", map[string]any{"prompt": "go on"}
 	qw, _, err = decodeProviderViewPreflightWork(rawJSONForRunner(t, input))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if qw.NativeResume == nil || qw.NativeResume.Prompt != "go on" || qw.ResumeBriefing != "from the host" {
+	if !qw.ResumeHasPrompt || qw.NativeResume == nil || qw.NativeResume.Prompt != "go on" || qw.ResumeBriefing != "from the host" {
 		t.Fatalf("the host's resume = %+v, %q", qw.NativeResume, qw.ResumeBriefing)
 	}
 }

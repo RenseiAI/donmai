@@ -510,6 +510,9 @@ func TestResumedRunCarriesRecordedArchiveReference(t *testing.T) {
 			Name:   "primary", Role: workarea.RepositoryRolePrimary, Authority: workarea.RepositoryReadOnly,
 		}},
 	}
+	// Preparation time is part of the lease identity. Keep it independent
+	// of how long either checkout takes on this host.
+	now := time.Now()
 	newResumedRunner := func() *Runner {
 		poster, err := result.NewPoster(result.Options{PlatformURL: srv.URL, WorkerID: "worker", HTTPClient: srv.Client(), BaseDelay: 0})
 		if err != nil {
@@ -521,6 +524,7 @@ func TestResumedRunCarriesRecordedArchiveReference(t *testing.T) {
 			t.Fatal(err)
 		}
 		runner, err := New(Options{
+			Now:      func() time.Time { return now },
 			Registry: registry, WorktreeManager: manager, Poster: poster, PreserveWorktreeAlways: true,
 			SkipBackstop: true, SkipSteering: true, SkipPostSession: true,
 		})

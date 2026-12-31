@@ -152,7 +152,7 @@ func TestInteractiveFallbackDeliversALargeBriefingByFile(t *testing.T) {
 	cwd := t.TempDir()
 	qw.Mode = prompt.InteractiveRunMode
 	spec := withLaunchPrompts(agent.Spec{Cwd: cwd, Interactive: &agent.InteractiveSpec{}}, qw, provider)
-	handle, err := r.spawnWithRetry(context.Background(), provider, spec, qw)
+	handle, err := r.spawnWithRetry(context.Background(), provider, spec, &qw)
 	if err != nil {
 		t.Fatal(err)
 	}

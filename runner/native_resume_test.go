@@ -134,7 +134,7 @@ func TestSpawnWithRetryNativeResume(t *testing.T) {
 				Strict: tc.strict, ExpectedCredentialKind: keyA.Kind, ExpectedCredentialFingerprint: tc.fingerprint,
 			}}
 			qw.SessionID = "succ"
-			handle, err := r.spawnWithRetry(context.Background(), provider, agent.Spec{Env: keyed}, qw)
+			handle, err := r.spawnWithRetry(context.Background(), provider, agent.Spec{Env: keyed}, &qw)
 			if handle != nil {
 				defer func() { _ = handle.Stop(context.Background()) }()
 			}
@@ -205,7 +205,7 @@ func TestSpawnWithRetryReportsFreshConversation(t *testing.T) {
 	qw := QueuedWork{}
 	qw.SessionID = "fresh"
 	qw.Branch = "feature/y"
-	handle, err := r.spawnWithRetry(context.Background(), provider, agent.Spec{}, qw)
+	handle, err := r.spawnWithRetry(context.Background(), provider, agent.Spec{}, &qw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +379,7 @@ func TestNativeResumePromptIsTheFirstNewTurn(t *testing.T) {
 			r := &Runner{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 			qw := QueuedWork{NativeResume: &agent.NativeResume{PredecessorSessionID: "pred", Harness: "codex", ConversationID: "thread-1", StagedPath: "/staged", Prompt: tc.prompt}}
 			qw.SessionID = "succ"
-			handle, err := r.spawnWithRetry(context.Background(), provider, withLaunchPrompts(agent.Spec{Prompt: "the ordinary briefing"}, qw, provider), qw)
+			handle, err := r.spawnWithRetry(context.Background(), provider, withLaunchPrompts(agent.Spec{Prompt: "the ordinary briefing"}, qw, provider), &qw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -408,7 +408,7 @@ func TestAutoFallbackDowngradesTheStatusOutcome(t *testing.T) {
 	qw.SessionID = "succ-downgrade"
 	conversation.SetStatusOutcome(qw.SessionID, &conversation.StatusOutcome{Mode: conversation.ModeNative, Reasons: []conversation.Reason{}, ConversationID: "thread-1"})
 	t.Cleanup(func() { conversation.SetStatusOutcome(qw.SessionID, nil) })
-	handle, err := r.spawnWithRetry(context.Background(), provider, agent.Spec{}, qw)
+	handle, err := r.spawnWithRetry(context.Background(), provider, agent.Spec{}, &qw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -623,7 +623,7 @@ func TestAutoFallbackStartsFromTheBriefing(t *testing.T) {
 			}}
 			qw.SessionID = fmt.Sprintf("succ-brief-%v", resumeFails)
 			spec := agent.Spec{Prompt: "ordinary", PromptPlan: &agent.PromptPlan{UserPrompt: agent.PromptContent{ID: "runner-user-task", Text: "ordinary"}}}
-			handle, err := r.spawnWithRetry(context.Background(), provider, withLaunchPrompts(spec, qw, provider), qw)
+			handle, err := r.spawnWithRetry(context.Background(), provider, withLaunchPrompts(spec, qw, provider), &qw)
 			if err != nil {
 				t.Fatal(err)
 			}

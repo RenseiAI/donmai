@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/codex"
 	"github.com/RenseiAI/donmai/runner"
 	"github.com/RenseiAI/donmai/runtime/conversation"
@@ -1040,7 +1041,7 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(owns
 			return refuse(why)
 		}
 		if detail != nil {
-			briefLossySuccessor(detail, dir.Briefing)
+			briefLossySuccessor(detail, dir)
 		}
 		return noop, nil
 	}
@@ -1182,6 +1183,7 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(owns
 	}
 	if detail != nil {
 		if staged != "" {
+			detail.ResumeHasPrompt = strings.TrimSpace(dir.Prompt) != ""
 			detail.NativeResume = &agent.NativeResume{
 				PredecessorSessionID:          claimTarget,
 				Harness:                       ev.rec.Harness,
@@ -1196,7 +1198,7 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(owns
 		}
 		applyResumeWorkspaceToDetail(detail, ev, workspacePolicy)
 		if ev.mode == conversation.ModeLossy {
-			briefLossySuccessor(detail, dir.Briefing)
+			briefLossySuccessor(detail, dir)
 		}
 		out := outcome
 		detail.Resume = &out
@@ -1223,14 +1225,17 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(owns
 // compiles the session's plan from the same field, so it must not be folded
 // into the claim's own prompts: an admitted payload replaces those. A prompt
 // the claim already carries is kept.
-func briefLossySuccessor(detail *SessionDetail, briefing string) {
+func briefLossySuccessor(detail *SessionDetail, dir *ResumeDirective) {
 	own := detail.StagePrompt
 	if detail.Mode == "interactive" {
 		own = detail.InitialPrompt
 	}
-	if own == "" && strings.TrimSpace(briefing) != "" {
-		detail.ResumeBriefing = briefing
+	first := own
+	if own == "" && strings.TrimSpace(dir.Briefing) != "" {
+		detail.ResumeBriefing = dir.Briefing
+		first = dir.Briefing
 	}
+	detail.ResumeHasPrompt = prompt.EndsWithMessage(first, dir.Prompt)
 }
 
 // shimResumeKeyAdoptionWithMeta returns the exact org-scoped shim resume

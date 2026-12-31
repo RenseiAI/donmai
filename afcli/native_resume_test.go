@@ -68,11 +68,11 @@ func TestDetailToQueuedWorkCarriesNativeResume(t *testing.T) {
 // runner's QueuedWork.
 func TestDetailToQueuedWorkCarriesTheResumeBriefing(t *testing.T) {
 	t.Parallel()
-	queued, err := detailToQueuedWork(&daemon.SessionDetail{SessionID: "succ", Mode: "interactive", ResumeBriefing: "carry-over"})
+	queued, err := detailToQueuedWork(&daemon.SessionDetail{SessionID: "succ", Mode: "interactive", ResumeHasPrompt: true, ResumeBriefing: "carry-over"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if queued.ResumeBriefing != "carry-over" {
+	if !queued.ResumeHasPrompt || queued.ResumeBriefing != "carry-over" {
 		t.Fatalf("resume briefing = %q, want carry-over", queued.ResumeBriefing)
 	}
 }
@@ -82,7 +82,7 @@ func TestDetailToQueuedWorkCarriesTheResumeBriefing(t *testing.T) {
 // both come from the host's detail, and never from the payload.
 func TestDetailToQueuedWorkResumesAdmittedWork(t *testing.T) {
 	t.Parallel()
-	payload := []byte(`{"sessionId":"succ","mode":"interactive","resumeBriefing":"from the payload","nativeResume":{"prompt":"from the payload"}}`)
+	payload := []byte(`{"sessionId":"succ","mode":"interactive","resumeHasPrompt":true,"resumeBriefing":"from the payload","nativeResume":{"prompt":"from the payload"}}`)
 	for _, tc := range []struct {
 		name     string
 		briefing string
@@ -93,10 +93,13 @@ func TestDetailToQueuedWorkResumesAdmittedWork(t *testing.T) {
 		{name: "ordinary session"},
 	} {
 		queued, err := detailToQueuedWork(&daemon.SessionDetail{
-			SessionID: "succ", Mode: "interactive", OperationalPayload: payload, ResumeBriefing: tc.briefing, NativeResume: tc.native,
+			SessionID: "succ", Mode: "interactive", OperationalPayload: payload, ResumeHasPrompt: tc.native != nil || tc.briefing != "", ResumeBriefing: tc.briefing, NativeResume: tc.native,
 		})
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if queued.ResumeHasPrompt != (tc.native != nil || tc.briefing != "") {
+			t.Errorf("%s: wrong resume prompt flag", tc.name)
 		}
 		if queued.ResumeBriefing != tc.briefing {
 			t.Errorf("%s: resume briefing = %q, want %q", tc.name, queued.ResumeBriefing, tc.briefing)

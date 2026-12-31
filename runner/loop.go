@@ -1538,7 +1538,7 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 		_ = r.prepObserver.Complete()
 	}
 	*handedOff = true
-	handle, err := r.spawnWhileOwned(ctx, provider, spec, qw, pulser)
+	handle, err := r.spawnWhileOwned(ctx, provider, spec, &qw, pulser)
 	liveBearer := harnessKeptLiveMCPGatewayBearer(provider, effectiveMCPBearerFile.Path)
 	if err == nil && staticBearerAdvisory && !liveBearer {
 		logMCPGatewayBearerExpiry(r.logger, qw, mcpDefaults, time.Now())
@@ -1920,22 +1920,38 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 	// rework must have moved past.
 	verifyCtx := context.WithoutCancel(ctx)
 	var prVerifier *sessionPullRequestVerifier
-	if qw.requiresPR() {
-		prVerifier = r.newSessionPullRequestVerifier(verifyCtx, qw, repositoryDeclaration, wpath, branch, reworkStartHead(qw, res, wpath), repositoryFree)
-	}
-	r.acceptSessionPullRequest(verifyCtx, prVerifier, qw, res, &streamRes, streamRes)
+	// An interrupted turn can still answer on recovery. Once a successful
+	// turn leaves work, later answers cannot waive its delivery.
+	canAnswer := qw.ResumeHasPrompt
+	verifyTurn := func(turn streamObservation) {
+		if canAnswer {
+			qw.answerOnly = qw.isResumeAnswer(verifyCtx, res, turn)
+			res.answerOnly = qw.answerOnly
+			canAnswer = qw.answerOnly || !turn.endedWell()
+		}
+		if qw.answerOnly {
+			res.PullRequestURL, streamRes.pullRequestURL = "", ""
+			return
+		}
+		if !qw.requiresPR() {
+			return
+		}
+		starting := prVerifier == nil
+		if starting {
+			prVerifier = r.newSessionPullRequestVerifier(verifyCtx, qw, repositoryDeclaration, wpath, branch, reworkStartHead(qw, res, wpath), repositoryFree)
+		}
+		r.acceptSessionPullRequest(verifyCtx, prVerifier, qw, res, &streamRes, turn)
 
-	// Continue-mode delivery: the run's pull request is the continued
-	// one. Seed it on the envelope BEFORE the first tail-recovery pass
-	// so the no-new-commit and draft continuation rules treat the
-	// continued pull request exactly like the rework pull requests they
-	// already pin: a noop continue run keeps turning instead of ending
-	// completed against an unchanged head.
-	if qw.ContinuePullRequest != nil && !repositoryFree && res.PullRequestURL == "" && qw.requiresPR() {
-		if continuedURL := continuePullRequestURL(verifyCtx, qw, repositoryDeclaration, wpath); continuedURL != "" {
-			r.seedContinuedPullRequest(prVerifier, continuedURL, res, &streamRes)
+		// Seed the continued PR when delivery first becomes due, even if
+		// that happens on a later message. Tail recovery checks its head
+		// and draft status before accepting the run as delivered.
+		if starting && qw.ContinuePullRequest != nil && !repositoryFree && res.PullRequestURL == "" {
+			if continuedURL := continuePullRequestURL(verifyCtx, qw, repositoryDeclaration, wpath); continuedURL != "" {
+				r.seedContinuedPullRequest(prVerifier, continuedURL, res, &streamRes)
+			}
 		}
 	}
+	verifyTurn(streamRes)
 
 	// 10a. Structural blocked-agent classification. When the agent
 	// announced a deliberate decline (scanBlocked picked up a
@@ -1967,7 +1983,7 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 	applyFollowUp := func(tail streamObservation) {
 		r.reapplyTurnManifest(runnerStatePath, qw, res, &streamRes, tail, manifestBeforeFollowUp)
 		manifestBeforeFollowUp = stampManifest(runnerStatePath)
-		r.acceptSessionPullRequest(verifyCtx, prVerifier, qw, res, &streamRes, tail)
+		verifyTurn(tail)
 		followUpRan = true
 	}
 	// lastTurn is the latest turn's own observation; tail recovery reads how
@@ -2065,7 +2081,7 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 	// point, the next follow-up prompt asks the agent to wrap up (unless the
 	// request already reached it mid-turn), and once a cap ends the session
 	// no follow-up turn starts.
-	publicationComplete := !qw.requiresPR() && res.WorkResult == "passed"
+	publicationComplete := func() bool { return !qw.requiresPR() && res.WorkResult == "passed" }
 	followUps := r.newTurnFollowUps()
 	followUps.applyRetryPolicy(qw.Retry)
 	if stallFollowUps.retried > 0 || stallFollowUps.exhausted {
@@ -2076,9 +2092,7 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 		followUps.retried = stallFollowUps.retried
 		followUps.last = tailRetry
 	}
-	reviewWork := qw.requiresReviewVerdict()
-	continuable := (qw.requiresPR() || reviewWork) && (caps.SupportsMessageInjection || caps.SupportsSessionResume)
-	tailRecoverable := selectedRepositoryMutable || reviewWork
+	tailRecoverable := selectedRepositoryMutable || qw.requiresReviewVerdict()
 	narration := r.newNarrationNudgeState()
 tailRecovery:
 	for tailRecoverable && !r.skipSteering && !streamRes.blocked && budgetStop == nil {
@@ -2089,6 +2103,8 @@ tailRecovery:
 		if streamRes.blocked || budgetStop != nil {
 			break
 		}
+		reviewWork := qw.requiresReviewVerdict()
+		continuable := (qw.requiresPR() || reviewWork) && (caps.SupportsMessageInjection || caps.SupportsSessionResume)
 		steerView := streamRes
 		steerView.terminalSuccess = lastTurn.terminalSuccess
 		reportedPR := prVerifier.reportsOwnRepository(lastTurn)
@@ -2115,7 +2131,7 @@ tailRecovery:
 				ending = turnStoppedEarly
 			}
 		}
-		step := followUps.next(ending, lastTurn.toolCalls > 0, continuable, !publicationComplete && shouldSteerFor(steerView, caps, qw.requiresPR()))
+		step := followUps.next(ending, lastTurn.toolCalls > 0, continuable, !publicationComplete() && shouldSteerFor(steerView, caps, qw.requiresPR()))
 		// The deadline can pass between two turns. Another turn is due, so the
 		// budget ends the session here. A run that owes nothing more keeps
 		// the result of its last turn.
@@ -2372,7 +2388,7 @@ tailRecovery:
 		backstopEligible = !repositoryFree && shouldBackstopFor(&probe, qw.requiresPR())
 	}
 	backstopStopped := false
-	if !r.skipBackstop && !publicationComplete && backstopEligible && budgetStop == nil {
+	if !r.skipBackstop && !publicationComplete() && backstopEligible && budgetStop == nil {
 		beacons.Report(ctx, StatusBeaconBackstop)
 		bsCtx, bsCancel := backstopContext(ctx, lostOwnership)
 		if pulser != nil {
@@ -2758,7 +2774,7 @@ tailRecovery:
 	// Linear-side row), and for a work item that carries stage
 	// transitions: Run applies those instead (stage_outcome.go), and the
 	// name-keyed status tables are never consulted for it.
-	if qw.Transitions == nil && !r.skipPostSession && qw.IssueID != "" {
+	if !qw.answerOnly && qw.Transitions == nil && !r.skipPostSession && qw.IssueID != "" {
 		r.runPostSession(ctx, qw, res)
 	}
 

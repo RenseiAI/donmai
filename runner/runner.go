@@ -1065,6 +1065,11 @@ func (r *Runner) run(ctx context.Context, qw QueuedWork, admission *HarnessAdmis
 	// outcome's target after it (stage_outcome.go).
 	stageStart := r.applyStageStart(runCtx, qw)
 	res, runErr := r.runLoop(runCtx, qw, startedAt, admission)
+	if res != nil {
+		// A stopped follow-up may have left work before its turn was classified.
+		res.answerOnly = res.answerOnly && res.Status == "completed"
+		qw.answerOnly = res.answerOnly
+	}
 	r.checkpointProviderError(qw, res)
 	r.checkpointFailedSession(qw, res)
 	r.finishStageTransition(runCtx, qw, res, stageStart)
