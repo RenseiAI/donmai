@@ -273,10 +273,13 @@ func TestV2CandidateActivationAndDurableAckOrdering(t *testing.T) {
 	if err := candidate.SendRawFrameDurable(ctx, recoverySnapshot.Encode()); err != nil {
 		t.Fatalf("durable recovery Snapshot: %v", err)
 	}
-	shortCtx := testlimit.DeadlineOnce(t, "the relay to receive the first unacknowledged frame", func() bool {
+	// Relay receipt can precede Write returning. Expire only during the ack wait.
+	shortCtx := testlimit.DeadlineOnce(t, "the relay to receive the frame and the sender to record it as pending", func() bool {
 		select {
 		case <-retryFirstSeen:
-			return true
+			candidate.mu.Lock()
+			defer candidate.mu.Unlock()
+			return candidate.pendingSeq == retryOutput.Seq
 		default:
 			return false
 		}

@@ -729,16 +729,26 @@ func TestExhaustedWindowNeverStrandsTheLineage(t *testing.T) {
 	// The shim is no longer being extended, so it reaps on its own deadline and
 	// the tombstone reconciler — which only ever looks at the quarantined set —
 	// gives the capacity back. A retained lineage could never reach this.
-	clock.Advance(orphanDeadline)
-	deadline := time.Now().Add(time.Minute)
-	for time.Now().Before(deadline) {
-		if f.daemon.SessionShimOccupancy() == 0 {
-			return
+	f.waitForOrphanArmed(t, testlimit.Hang)
+	// The stopped keepalive can leave its shorter clock.After wait queued.
+	if clock.Pending() > 1 {
+		next, ok := clock.NextDue()
+		if !ok {
+			t.Fatal("no keepalive wait on the clock")
 		}
-		time.Sleep(10 * time.Millisecond)
+		clock.Advance(next.Sub(clock.Now()))
 	}
-	t.Fatalf("occupancy is still %d after the shim reaped; the lineage's terminal proof was never consumed",
-		f.daemon.SessionShimOccupancy())
+	testlimit.Wait(t, "the shim's orphan deadline to wait on the clock", func() bool {
+		return clock.Running() == 0 && clock.Pending() == 1
+	})
+	due, ok := clock.NextDue()
+	if !ok {
+		t.Fatal("no orphan deadline on the clock")
+	}
+	clock.Advance(due.Sub(clock.Now()))
+	testlimit.Wait(t, "the reconciler to release the reaped shim's capacity", func() bool {
+		return f.daemon.SessionShimOccupancy() == 0
+	})
 }
 
 // TestLineageMayNotReenterAWindowBeforeThePreviousDeadline pins the re-entry
