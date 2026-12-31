@@ -197,10 +197,37 @@ func basicAuthHeader(user, password string) (header, encoded string) {
 	return "Authorization: Basic " + encoded, encoded
 }
 
+// configEnv returns the environment whose numbered Git pairs carry the
+// session's login. A launcher passes the declared pairs on to the worker and
+// adds the login after them, so the worker's pairs are the complete ones; the
+// clone and the agent use them too. Declared pairs that the worker does not
+// begin with were not passed on and stand alone.
+func (opts continueFetchOptions) configEnv() map[string]string {
+	worker := hostEnv()
+	raw := opts.sessionEnv["GIT_CONFIG_COUNT"]
+	if raw == "" {
+		return worker
+	}
+	declared, err := strconv.Atoi(raw)
+	total, workerErr := strconv.Atoi(worker["GIT_CONFIG_COUNT"])
+	if err != nil || workerErr != nil || declared < 0 || declared > total {
+		return opts.sessionEnv
+	}
+	for i := range declared {
+		for _, name := range []string{fmt.Sprintf("GIT_CONFIG_KEY_%d", i), fmt.Sprintf("GIT_CONFIG_VALUE_%d", i)} {
+			want, ok := opts.sessionEnv[name]
+			if got, passed := worker[name]; !ok || !passed || got != want {
+				return opts.sessionEnv
+			}
+		}
+	}
+	return worker
+}
+
 // Pass the session's numbered pairs through in order. Git owns URL matching,
 // rewrites and resets. Only synthesize credentials absent from a clean origin.
 func (opts continueFetchOptions) gitConfig(origin string) ([]string, []string, error) {
-	env := opts.sessionEnv
+	env := opts.configEnv()
 	raw := env["GIT_CONFIG_COUNT"]
 	n, err := strconv.Atoi(raw)
 	if raw != "" && (err != nil || n < 0 || n > len(env)/2) {
@@ -208,11 +235,20 @@ func (opts continueFetchOptions) gitConfig(origin string) ([]string, []string, e
 	}
 	var config, headers []string
 	target, _ := url.Parse(origin)
-	hasAuth := false
+	hasAuth, unscopedAuth := false, false
 	add := func(i int, key, value string) {
 		config = append(config, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, key), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, value))
 	}
 	secrets := gitexec.FailureSecrets(origin, opts.repoURL)
+	// A credential helper can read these; a remote can repeat them.
+	for _, source := range []map[string]string{hostEnv(), opts.sessionEnv} {
+		for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN"} {
+			if token := strings.TrimSpace(source[name]); token != "" {
+				header, _ := basicAuthHeader("x-access-token", token)
+				headers = append(headers, header)
+			}
+		}
+	}
 	for i := range n {
 		key, ok := env[fmt.Sprintf("GIT_CONFIG_KEY_%d", i)]
 		value, present := env[fmt.Sprintf("GIT_CONFIG_VALUE_%d", i)]
@@ -222,11 +258,17 @@ func (opts continueFetchOptions) gitConfig(origin string) ([]string, []string, e
 		add(i, key, value)
 		lower := strings.ToLower(key)
 		field, _, _ := strings.Cut(value, ":")
-		if strings.HasPrefix(lower, "http.") && strings.HasSuffix(lower, ".extraheader") && strings.EqualFold(strings.TrimSpace(field), "Authorization") {
-			// Redact every header, even when it belongs to another host.
+		isHeader := strings.HasPrefix(lower, "http.") && strings.HasSuffix(lower, ".extraheader")
+		if isHeader {
+			// Redact every header, whatever its name or host.
 			headers = append(headers, value)
+		}
+		if lower == "http.extraheader" && value == "" {
+			unscopedAuth = false // Git drops the unscoped headers before an empty one.
+		}
+		if isHeader && strings.EqualFold(strings.TrimSpace(field), "Authorization") {
 			if lower == "http.extraheader" {
-				hasAuth = true
+				unscopedAuth = true
 			} else if target != nil && target.Host != "" {
 				scope, err := url.Parse(lower[len("http.") : len(lower)-len(".extraheader")])
 				if err == nil && strings.EqualFold(scope.Hostname(), target.Hostname()) {
@@ -238,7 +280,7 @@ func (opts continueFetchOptions) gitConfig(origin string) ([]string, []string, e
 			secrets = append(secrets, gitexec.FailureSecrets(key[4:len(key)-len(".insteadof")], value)...)
 		}
 	}
-	if auth := opts.fallbackAuth(origin, hasAuth); auth.Header != "" {
+	if auth := opts.fallbackAuth(origin, hasAuth || unscopedAuth); auth.Header != "" {
 		if key, ok := gitexec.ExtraHeaderConfigKey(auth.RemoteURL); ok {
 			add(n, key, auth.Header)
 			n++
@@ -286,10 +328,7 @@ func fetchContinueBranch(ctx context.Context, dir, branch string, opts continueF
 	//nolint:gosec // fixed git fetch arguments and validated branch.
 	cmd := exec.CommandContext(ctx, "git", "fetch", "--no-tags", "origin", continueBranchFetchRefspec(branch))
 	cmd.Dir = dir
-	cmd.Env = slices.DeleteFunc(runtimeenv.FilterRunnerOnly(os.Environ()), func(entry string) bool {
-		return strings.HasPrefix(entry, "GH_TOKEN=") || strings.HasPrefix(entry, "GITHUB_TOKEN=")
-	})
-	cmd.Env = append(cmd.Env, "GIT_CONFIG_PARAMETERS=", "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
+	cmd.Env = append(runtimeenv.FilterRunnerOnly(os.Environ()), "GIT_CONFIG_PARAMETERS=", "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
 	cmd.Env = append(cmd.Env, config...)
 	out, err := cmd.CombinedOutput()
 	return string(out), secrets, err

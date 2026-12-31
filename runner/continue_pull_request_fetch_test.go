@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -128,11 +129,11 @@ func TestCheckoutContinuePullRequest_SingleBranchCloneMissingPRBranch(t *testing
 		{name: "different path case", setupAuth: sessionHeader(1, "different"), wantDenied: true},
 		{name: "two", setupAuth: sessionHeader(2, "")},
 		{name: "many", setupAuth: sessionHeader(129, "")},
-		{name: "ambient scoped", wantDenied: true, setupAuth: func(t *testing.T, repoURL string) continueFetchOptions {
+		{name: "worker scoped", setupAuth: func(t *testing.T, repoURL string) continueFetchOptions {
 			sessionHeader(1, "repo")(t, repoURL)
 			return continueFetchOptions{}
 		}},
-		{name: "ambient header", wantDenied: true, setupAuth: func(t *testing.T, repoURL string) continueFetchOptions {
+		{name: "worker header", setupAuth: func(t *testing.T, repoURL string) continueFetchOptions {
 			sessionHeader(1, "")(t, repoURL)
 			return continueFetchOptions{}
 		}},
@@ -729,6 +730,126 @@ func TestContinueSessionHeaderWins(t *testing.T) {
 	}
 	if err := r.checkoutContinuePullRequest(t.Context(), dir, qw); err != nil {
 		t.Error("checkout with session header and URL login failed")
+	}
+}
+
+// A launcher puts a session's login in the worker's environment, not in the
+// work item. The clone uses it there; so must the fetch of the continued
+// branch and the check whether that branch moved.
+func TestContinueWorkerLogin(t *testing.T) {
+	const helper = `!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f`
+	header, encoded := basicAuthHeader("x-access-token", "fixture-session")
+	for _, shape := range []string{"repository header", "host header", "unscoped header", "added to declared pairs", "helper", "user's own helper", "address after a reset"} {
+		t.Run(shape, func(t *testing.T) {
+			bare, _ := backstopRemoteFixture(t)
+			backend, err := url.Parse(startAuthedGitHTTPServer(t, bare, "Basic "+encoded))
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend.Path = ""
+			proxy := httputil.NewSingleHostReverseProxy(backend)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") == "" {
+					// Git asks a credential helper only after a 401.
+					w.Header().Set("WWW-Authenticate", "Basic")
+					http.Error(w, "login required", http.StatusUnauthorized)
+					return
+				}
+				proxy.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			remote := srv.URL + "/org/repo.git"
+
+			global := filepath.Join(t.TempDir(), "gitconfig")
+			t.Setenv("GIT_CONFIG_GLOBAL", global)
+			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+			t.Setenv("GIT_TERMINAL_PROMPT", "0")
+			t.Setenv("GH_TOKEN", "")
+			qw := QueuedWork{}
+			pairs := [][2]string{{"http.extraHeader", ""}}
+			switch shape {
+			case "repository header":
+				pairs = append(pairs, [2]string{"http." + remote + ".extraHeader", header})
+			case "host header":
+				pairs = append(pairs, [2]string{"http." + srv.URL + "/.extraHeader", header})
+			case "unscoped header":
+				pairs = append(pairs, [2]string{"http.extraHeader", header})
+			case "added to declared pairs":
+				qw.Env = map[string]string{"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader", "GIT_CONFIG_VALUE_0": ""}
+				pairs = append(pairs, [2]string{"http." + remote + ".extraHeader", header})
+			case "helper":
+				t.Setenv("GH_TOKEN", "fixture-session")
+				pairs = append(pairs, [2]string{"credential.helper", ""}, [2]string{"credential." + srv.URL + ".helper", helper})
+			case "user's own helper":
+				t.Setenv("GH_TOKEN", "fixture-session")
+				gitRun(t, bare, "config", "--file", global, "credential.helper", helper)
+			case "address after a reset":
+				pairs = [][2]string{{"http.extraHeader", "Authorization: Bearer stale"}, {"http.extraHeader", ""}}
+				remote = strings.Replace(remote, "://", "://x-access-token:fixture-session@", 1)
+			}
+			for i, pair := range pairs {
+				t.Setenv(fmt.Sprintf("GIT_CONFIG_KEY_%d", i), pair[0])
+				t.Setenv(fmt.Sprintf("GIT_CONFIG_VALUE_%d", i), pair[1])
+			}
+			t.Setenv("GIT_CONFIG_COUNT", fmt.Sprint(len(pairs)))
+
+			manager, err := worktree.NewManager(worktree.Options{ParentDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir, err := manager.Provision(t.Context(), worktree.ProvisionSpec{SessionID: "worker-login", RepoURL: remote, Strategy: worktree.StrategyClone})
+			if err != nil {
+				t.Fatalf("clone with the worker's login: %v", err)
+			}
+			qw.Repository = remote
+			qw.ContinuePullRequest = &prompt.ContinuePullRequest{Number: 7, HeadRef: "develop", HeadSha: gitRun(t, bare, "rev-parse", "refs/heads/develop")}
+			r := &Runner{wt: manager}
+			if !continueHeadDiverged(t.Context(), dir, "develop", r.continueFetchOptions(qw)) {
+				t.Error("the check for a moved branch did not use the worker's login")
+			}
+			if err := r.checkoutContinuePullRequest(t.Context(), dir, qw); err != nil {
+				t.Errorf("the fetch did not use the worker's login: %v", err)
+			}
+		})
+	}
+}
+
+func TestContinueWorkerHeaderEcho(t *testing.T) {
+	_, encoded := basicAuthHeader("x-access-token", "fixture-secret")
+	for name, env := range map[string]map[string]string{
+		"header": {"GIT_CONFIG_KEY_0": "http.extraHeader", "GIT_CONFIG_VALUE_0": "Private-Token: fixture-secret"},
+		"helper": {
+			"GIT_CONFIG_KEY_0": "credential.helper", "GH_TOKEN": "fixture-secret",
+			"GIT_CONFIG_VALUE_0": `!f() { test "$1" = get && echo username=x-access-token && echo "password=$GH_TOKEN"; }; f`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, password, ok := r.BasicAuth()
+				if name == "helper" && !ok {
+					w.Header().Set("WWW-Authenticate", "Basic")
+					http.Error(w, "login required", http.StatusUnauthorized)
+					return
+				}
+				http.Error(w, "denied "+r.Header.Get("Private-Token")+password+" "+r.Header.Get("Authorization"), http.StatusForbidden)
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			gitRun(t, dir, "init")
+			gitRun(t, dir, "remote", "add", "origin", srv.URL)
+			t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+			t.Setenv("GIT_CONFIG_COUNT", "1")
+			for key, value := range env {
+				t.Setenv(key, value)
+			}
+			qw := QueuedWork{}
+			qw.ContinuePullRequest = &prompt.ContinuePullRequest{HeadRef: "topic", HeadSha: continueFixtureSHA()}
+			err := (&Runner{}).checkoutContinuePullRequest(t.Context(), dir, qw)
+			if err == nil || !strings.Contains(err.Error(), "denied [REDACTED]") || strings.Contains(err.Error(), "fixture-secret") || strings.Contains(err.Error(), encoded) {
+				t.Fatal("expected the remote's text without the login")
+			}
+		})
 	}
 }
 
