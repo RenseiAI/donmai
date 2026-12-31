@@ -8,6 +8,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
+No unreleased changes.
+
+## v0.73.43 — 2026-12-31
+
 ### Features
 
 - Code-survival scans now share one slot across all organizations by default. Edit `capacity.maxConcurrentScans` in `daemon.yaml` to change the limit without restarting. `donmai host status` shows the limit and the running and waiting counts.
