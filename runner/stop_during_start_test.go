@@ -201,7 +201,7 @@ func TestAStartedHarnessKeepsItsContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.runner.spawnWhileOwned(ctx, provider, agent.Spec{}, QueuedWork{}, pulser); err != nil {
+	if _, err := h.runner.spawnWhileOwned(ctx, provider, agent.Spec{}, &QueuedWork{}, pulser); err != nil {
 		t.Fatal(err)
 	}
 	if err := provider.atStart.Err(); err != nil {

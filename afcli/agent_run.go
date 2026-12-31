@@ -2072,6 +2072,7 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 		RunPublishedAt:          d.RunPublishedAt,
 		NativeResume:            cloneNativeResume(d.NativeResume),
 		ResumeBriefing:          d.ResumeBriefing,
+		ResumeHasPrompt:         d.ResumeHasPrompt,
 		Resume:                  cloneResumeOutcome(d.Resume),
 		QueuedWork: prompt.QueuedWork{
 			SessionID:            d.SessionID,
@@ -2181,6 +2182,7 @@ func detailToQueuedWork(d *daemon.SessionDetail) (runner.QueuedWork, error) {
 		qw.RunPublishedAt = d.RunPublishedAt
 		qw.NativeResume = cloneNativeResume(d.NativeResume)
 		qw.ResumeBriefing = d.ResumeBriefing
+		qw.ResumeHasPrompt = d.ResumeHasPrompt
 		qw.Resume = cloneResumeOutcome(d.Resume)
 		qw.AdmissionReceipt = bytes.Clone(d.AdmissionReceipt)
 		qw.ClaimReceipt = bytes.Clone(d.ClaimReceipt)

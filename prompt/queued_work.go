@@ -581,6 +581,10 @@ const UnlimitedStageDurationSeconds = -1
 // omitted on the wire) stays "not enforced" while an explicit 0
 // means "no sub-agents allowed".
 type StageBudget struct {
+	// CheckoutInspectionTimeoutSeconds bounds all mutable checkouts together
+	// when deciding whether a follow-up only answered. Zero uses ten seconds.
+	CheckoutInspectionTimeoutSeconds uint32 `json:"checkoutInspectionTimeoutSeconds,omitempty"`
+
 	// MaxDurationSeconds is the wall-clock cap on the stage instance.
 	// 0 (or absent) keeps the existing outer default; a positive value
 	// selects that bounded finite cap; exactly

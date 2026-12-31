@@ -62,6 +62,9 @@ type SessionDetail struct {
 	// file when it is too large for the harness's launch arguments) or the
 	// user prompt of a headless one.
 	ResumeBriefing string `json:"resumeBriefing,omitempty"`
+
+	// ResumeHasPrompt records whether the first turn carries the new resume message.
+	ResumeHasPrompt bool `json:"resumeHasPrompt,omitempty"`
 	// Resume is the outcome of the session's resume directive: the mode
 	// asked for, the mode used, and why they differ. Nil for a session
 	// that carried no directive.

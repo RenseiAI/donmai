@@ -146,6 +146,8 @@ func classifyStageOutcome(qw QueuedWork, res *Result) stageDecision {
 		return stageDecision{outcome: stagewire.OutcomeFailure, reason: reason}
 	case res.WorkResult == "failed", res.ReviewVerdict == "REQUEST_CHANGES":
 		return stageDecision{outcome: stagewire.OutcomeFailure, reason: "failed"}
+	case qw.answerOnly:
+		return stageDecision{reason: "answer-only"}
 	}
 	contract := qw.completionContract()
 	switch {

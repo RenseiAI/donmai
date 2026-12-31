@@ -208,3 +208,15 @@ func TestPollItemToSessionDetail_NoDurationLeavesBudgetAbsent(t *testing.T) {
 		t.Errorf("StageBudget = %+v, want nil when neither top-level nor nested duration is stamped", detail.StageBudget)
 	}
 }
+
+func TestCheckoutInspectionBudget(t *testing.T) {
+	var item PollWorkItem
+	if err := json.Unmarshal([]byte(`{"stageBudget":{"checkoutInspectionTimeoutSeconds":25}}`), &item); err != nil {
+		t.Fatal(err)
+	}
+	detail := PollItemToSessionDetail(item, nil, "https://platform.example", "token", "worker-1")
+	data, err := json.Marshal(detail.StageBudget)
+	if err != nil || string(data) != `{"checkoutInspectionTimeoutSeconds":25}` {
+		t.Fatalf("budget=%s err=%v", data, err)
+	}
+}

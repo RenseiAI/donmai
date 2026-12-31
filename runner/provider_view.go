@@ -341,8 +341,9 @@ type providerViewPreflightWire struct {
 	StageBudget             json.RawMessage `json:"stageBudget"`
 	// The host's own launch input for a session that continues another one.
 	// It decides the first message, so the plan is compiled with it.
-	NativeResume   *agent.NativeResume `json:"nativeResume"`
-	ResumeBriefing string              `json:"resumeBriefing"`
+	NativeResume    *agent.NativeResume `json:"nativeResume"`
+	ResumeHasPrompt bool                `json:"resumeHasPrompt,omitempty"`
+	ResumeBriefing  string              `json:"resumeBriefing"`
 }
 
 func decodeProviderViewPreflightWork(detailJSON json.RawMessage) (QueuedWork, executioncell.RuntimeBinding, error) {
@@ -361,6 +362,7 @@ func decodeProviderViewPreflightWork(detailJSON json.RawMessage) (QueuedWork, ex
 	qw.PlatformURL, qw.McpAuthToken = wire.PlatformURL, wire.MCPAuthToken
 	// Never from the admitted payload, exactly as on the launch side.
 	qw.NativeResume, qw.ResumeBriefing = wire.NativeResume, wire.ResumeBriefing
+	qw.ResumeHasPrompt = wire.ResumeHasPrompt
 	qw.AdmissionReceipt, qw.ClaimReceipt, qw.EffectiveCell = wire.AdmissionReceipt, wire.ClaimReceipt, wire.EffectiveCell
 	qw.ExecutionRuntimeBinding, qw.OperationalPayload = wire.ExecutionRuntimeBinding, wire.OperationalPayload
 	var err error

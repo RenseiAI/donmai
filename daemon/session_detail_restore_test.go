@@ -154,6 +154,8 @@ func TestAdoptedSessionKeepsFreshCredentialsAcrossDaemonRestart(t *testing.T) {
 				WorkerID:       oldWorker,
 				AuthToken:      oldToken,
 				McpAuthToken:   mcpSecret,
+
+				ResumeHasPrompt: true,
 			}) {
 				t.Fatal("Publish refused the reserved detail")
 			}
@@ -240,6 +242,9 @@ func TestAdoptedSessionKeepsFreshCredentialsAcrossDaemonRestart(t *testing.T) {
 			if detail.WorkerID != newWorker || detail.AuthToken != newToken {
 				t.Fatalf("adopted session credentials = (%q, %q), want the re-registered (%q, %q)",
 					detail.WorkerID, detail.AuthToken, newWorker, newToken)
+			}
+			if !detail.ResumeHasPrompt {
+				t.Error("lost resume prompt flag on restart")
 			}
 			if detail.ProjectName != "p1" || detail.IssueID != "issue-restart" || detail.PlatformURL != upstream.srv.URL {
 				t.Errorf("restored identity = %+v, want the launch-time project, issue and platform", detail)

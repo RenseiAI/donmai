@@ -34,6 +34,7 @@ func TestReconcileStageBudgetPreservesOperationalAuthority(t *testing.T) {
 		wantErr            bool
 		wantSiblingAdopted bool
 	}{
+		{name: "checkout timeout mismatch", hasOperational: true, admitted: &prompt.StageBudget{}, siblingRaw: `{"checkoutInspectionTimeoutSeconds":1}`, wantErr: true},
 		{name: "legacy adopts sibling", sibling: &budget, siblingPresent: true, wantSiblingAdopted: true},
 		{name: "matching receipt mirror preserves admitted value", hasOperational: true, admitted: &budget, sibling: &budget, siblingPresent: true},
 		{name: "receipt budget missing from sibling", hasOperational: true, admitted: &budget, wantErr: true},

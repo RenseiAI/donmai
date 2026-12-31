@@ -54,6 +54,9 @@ func stageBudgetsEqual(left, right *prompt.StageBudget) bool {
 	if left == nil || right == nil {
 		return left == right
 	}
+	if left.CheckoutInspectionTimeoutSeconds != right.CheckoutInspectionTimeoutSeconds {
+		return false
+	}
 	if left.MaxDurationSeconds != right.MaxDurationSeconds || left.MaxTokens != right.MaxTokens {
 		return false
 	}

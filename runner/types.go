@@ -40,6 +40,9 @@ type QueuedWork struct {
 	// briefing never fails the spawn.
 	ResumeBriefing string `json:"resumeBriefing,omitempty"`
 
+	// ResumeHasPrompt records whether the first turn carries the new resume message.
+	ResumeHasPrompt bool `json:"resumeHasPrompt,omitempty"`
+
 	// Resume carries the daemon's resume admission outcome (including the
 	// resolved workspace policy/outcome) for both native and lossy successors.
 	// Nil on ordinary non-resumed sessions.
@@ -48,6 +51,9 @@ type QueuedWork struct {
 	// toolLifecycleProfileID is trusted process selection. It is absent from
 	// every session and operational-payload wire representation.
 	toolLifecycleProfileID string
+
+	// answerOnly is resolved locally after the turn, never from the wire.
+	answerOnly bool
 
 	// runtimeTransport is derived solely from trusted registry configuration.
 	runtimeTransport RuntimeTransportMode
@@ -553,6 +559,9 @@ type Result struct {
 	// runner-internal resolution state, never on the wire (encoding/json
 	// ignores it, and the poster carries only the embedded agent.Result).
 	manifestPrinted bool
+
+	// Carry the resolved contract back to Run for stage transitions.
+	answerOnly bool
 
 	// rescueTargets are the session's git checkouts, each with the commit it
 	// was provisioned at. Run reads them before teardown to preserve any work

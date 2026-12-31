@@ -459,6 +459,19 @@ type rescueMetadata struct {
 	Apply           string   `json:"apply"`
 }
 
+func (t rescueTarget) porcelainStatus(ctx context.Context) (string, error) {
+	status, _, err := t.porcelainStatusWarn(ctx)
+	return status, err
+}
+
+// porcelainStatusWarn also returns git's warnings. Git skips a directory it
+// cannot read with a warning only, so the status is then incomplete.
+func (t rescueTarget) porcelainStatusWarn(ctx context.Context) (status, warning string, err error) {
+	var stdout bytes.Buffer
+	warning, err = gitExecWarn(ctx, t.path, nil, &stdout, "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	return stdout.String(), warning, err
+}
+
 // rescueCheckout archives one checkout's unpublished work, if it has any,
 // into the directory dirFor returns.
 func (r *Runner) rescueCheckout(sessionID string, dirFor func() (string, error), target rescueTarget) (rescueArchive, error) {
@@ -476,8 +489,7 @@ func (r *Runner) rescueCheckout(sessionID string, dirFor func() (string, error),
 	}
 	head = strings.TrimSpace(head)
 
-	status, err := gitStdout(ctx, target.path, nil,
-		"-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	status, err := target.porcelainStatus(ctx)
 	if err != nil {
 		return rescueArchive{}, fmt.Errorf("git status: %w", err)
 	}
@@ -725,6 +737,12 @@ func gitStdoutTo(ctx context.Context, dir string, w io.Writer, args ...string) e
 }
 
 func gitExec(ctx context.Context, dir string, extraEnv []string, stdout io.Writer, args ...string) error {
+	_, err := gitExecWarn(ctx, dir, extraEnv, stdout, args...)
+	return err
+}
+
+// gitExecWarn also returns what a successful command wrote to stderr.
+func gitExecWarn(ctx context.Context, dir string, extraEnv []string, stdout io.Writer, args ...string) (string, error) {
 	//nolint:gosec // G204: args come from runner-controlled call sites.
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
@@ -733,7 +751,7 @@ func gitExec(ctx context.Context, dir string, extraEnv []string, stdout io.Write
 	cmd.Stdout = stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("git %s: %w: %s", strings.Join(args[:min(len(args), 2)], " "), err, firstLine(stderr.String()))
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args[:min(len(args), 2)], " "), err, firstLine(stderr.String()))
 	}
-	return nil
+	return strings.TrimSpace(stderr.String()), nil
 }

@@ -1,6 +1,10 @@
 package runner
 
 import (
+	"context"
+	"strings"
+	"time"
+
 	"github.com/RenseiAI/donmai/stagewire"
 )
 
@@ -35,6 +39,45 @@ type sessionContract struct {
 	workResult bool
 }
 
+// A successful answer to a new message owes no inherited delivery unless
+// the agent left work in a mutable checkout. Unknown state keeps the contract.
+func (q QueuedWork) isResumeAnswer(ctx context.Context, res *Result, turn streamObservation) bool {
+	if !q.ResumeHasPrompt || q.isInteractive() || !turn.terminalSuccess || turn.errorEvent != nil || turn.providerError != "" || res.FailureMode != "" {
+		return false
+	}
+	answer := turn.lastAssistantText
+	if turn.terminalEvent != nil && turn.terminalEvent.Message != "" {
+		answer = turn.terminalEvent.Message
+	}
+	if strings.TrimSpace(answer) == "" {
+		return false
+	}
+	timeout := 10 * time.Second
+	if b := q.StageBudget; b != nil && b.CheckoutInspectionTimeoutSeconds > 0 {
+		timeout = time.Duration(b.CheckoutInspectionTimeoutSeconds) * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for _, target := range res.rescueTargets {
+		head, err := captureHeadSHA(ctx, target.path)
+		if err != nil || head != target.base {
+			return false
+		}
+		status, warning, err := target.porcelainStatusWarn(ctx)
+		if err != nil || warning != "" {
+			return false
+		}
+		// Only untracked runtime files can be ignored. A staged or tracked
+		// change (including a rename) is work regardless of its path.
+		for entry := range strings.SplitSeq(status, "\x00") {
+			if entry != "" && (!strings.HasPrefix(entry, "?? ") || !target.excludesFromBackstop(entry[3:])) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // completionContract resolves the session's completion contract. Order:
 //
 //  1. the card's contract (card.contract);
@@ -46,6 +89,9 @@ type sessionContract struct {
 //     the 1.0 wire: the per-name table for built-in names, the legacy
 //     workTypeRole for any other name.
 func (q QueuedWork) completionContract() sessionContract {
+	if q.answerOnly {
+		return sessionContract{source: contractFromNone}
+	}
 	if q.Card != nil && q.Card.Contract != nil {
 		return contractOf(contractFromCard, *q.Card.Contract)
 	}

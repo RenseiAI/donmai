@@ -157,6 +157,7 @@ func TestOperationalPayloadProjectionClassifiesEveryQueuedWorkField(t *testing.T
 		"StartPermissionMode": "projected",
 		"AdmissionReceipt":    "execution-sidecar", "ClaimReceipt": "execution-sidecar", "EffectiveCell": "execution-sidecar",
 		"ExecutionRuntimeBinding": "execution-sidecar", "OperationalPayload": "execution-sidecar", "HostAdaptationReceipt": "execution-sidecar",
+		"answerOnly":             "execution-sidecar",
 		"toolLifecycleProfileID": "execution-sidecar",
 		// The provider policy block only narrows what the session may do and
 		// is applied as a second line behind the sender; it rides beside the
@@ -192,9 +193,10 @@ func TestOperationalPayloadProjectionClassifiesEveryQueuedWorkField(t *testing.T
 		// daemon's resume route), never part of the admitted intent;
 		// ResumeBriefing is the daemon's lossy-continuation seed from the
 		// same route.
-		"NativeResume":   "daemon-runtime",
-		"ResumeBriefing": "daemon-runtime",
-		"Resume":         "daemon-runtime",
+		"NativeResume":    "daemon-runtime",
+		"ResumeBriefing":  "daemon-runtime",
+		"ResumeHasPrompt": "daemon-runtime",
+		"Resume":          "daemon-runtime",
 	}
 	typeOfQueuedWork := reflect.TypeOf(QueuedWork{})
 	for index := 0; index < typeOfQueuedWork.NumField(); index++ {

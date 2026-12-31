@@ -9,6 +9,7 @@ import (
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/prompt"
 )
 
 // Mechanical retries under a dispatched stage retry policy (the 1.0 wire's
@@ -31,7 +32,7 @@ import (
 //
 // A session lost at the very end of its start can still get its harness. The run
 // then ends like any other that loses its session.
-func (r *Runner) spawnWhileOwned(ctx context.Context, provider agent.Provider, spec agent.Spec, qw QueuedWork, pulser *heartbeat.Pulser) (agent.Handle, error) {
+func (r *Runner) spawnWhileOwned(ctx context.Context, provider agent.Provider, spec agent.Spec, qw *QueuedWork, pulser *heartbeat.Pulser) (agent.Handle, error) {
 	if pulser == nil {
 		return r.spawnWithRetry(ctx, provider, spec, qw)
 	}
@@ -70,14 +71,14 @@ func (r *Runner) spawnWhileOwned(ctx context.Context, provider agent.Provider, s
 // the session needs, so another attempt would refuse the same way. A
 // failed Spawn returns no handle, so the last attempt's answer is returned
 // as it came.
-func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, spec agent.Spec, qw QueuedWork) (agent.Handle, error) {
+func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, spec agent.Spec, qw *QueuedWork) (agent.Handle, error) {
 	var harnessPID atomic.Int64
 	spec = withHarnessPIDCapture(spec, &harnessPID)
 	var resumeErr error
 	if qw.NativeResume != nil {
-		handle, err := r.resumeNatively(ctx, provider, spec, qw)
+		handle, err := r.resumeNatively(ctx, provider, spec, *qw)
 		if err == nil {
-			r.reportConversation(ctx, provider, spec, qw, handle, int(harnessPID.Load()), nil)
+			r.reportConversation(ctx, provider, spec, *qw, handle, int(harnessPID.Load()), nil)
 			return handle, nil
 		}
 		if ctx.Err() != nil {
@@ -100,6 +101,8 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 		// the plan's own check puts it in place; changing the prompt here
 		// would be refused.
 		if spec.ResumeFallbackPrompt != "" {
+			// Only a fallback that actually repeats the message can answer it.
+			qw.ResumeHasPrompt = qw.ResumeHasPrompt && prompt.EndsWithMessage(spec.ResumeFallbackPrompt, qw.NativeResume.Prompt)
 			if spec.Interactive != nil {
 				r.deliverBriefing(qw.SessionID, spec.Cwd, qw.NativeResume.Briefing, provider)
 			}
@@ -120,7 +123,7 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 		return provider.Spawn(ctx, spec)
 	}
 	handle, err := spawn()
-	for attempt := 1; spawnRetryAllowed(qw, attempt, err); attempt++ {
+	for attempt := 1; spawnRetryAllowed(*qw, attempt, err); attempt++ {
 		r.logger.Warn("provider spawn failed; retrying under the stage retry policy",
 			"sessionId", qw.SessionID,
 			"attempt", attempt,
@@ -134,7 +137,7 @@ func (r *Runner) spawnWithRetry(ctx context.Context, provider agent.Provider, sp
 		handle, err = spawn()
 	}
 	if err == nil {
-		r.reportConversation(ctx, provider, spec, qw, handle, int(harnessPID.Load()), resumeErr)
+		r.reportConversation(ctx, provider, spec, *qw, handle, int(harnessPID.Load()), resumeErr)
 	}
 	return handle, err
 }

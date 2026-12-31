@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/runtime/state"
 )
 
@@ -74,8 +75,13 @@ func launchPromptsFor(qw QueuedWork, rendered string, provider agent.Provider) l
 // the work already carries is kept. An interactive session's briefing is its
 // first message instead (launchPromptsFor).
 func withBriefedStagePrompt(qw QueuedWork) QueuedWork {
-	if !qw.isInteractive() && qw.NativeResume == nil && strings.TrimSpace(qw.StagePrompt) == "" && strings.TrimSpace(qw.ResumeBriefing) != "" {
-		qw.StagePrompt = qw.ResumeBriefing
+	if !qw.isInteractive() && qw.NativeResume == nil && strings.TrimSpace(qw.ResumeBriefing) != "" {
+		if strings.TrimSpace(qw.StagePrompt) == "" {
+			qw.StagePrompt = qw.ResumeBriefing
+		} else if !prompt.EndsWithMessage(qw.StagePrompt, qw.ResumeBriefing) {
+			// Another admitted stage replaces the briefing and its question.
+			qw.ResumeHasPrompt = false
+		}
 	}
 	return qw
 }
