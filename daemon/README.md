@@ -20,7 +20,14 @@ The daemon is a single-machine, multi-project supervisor that:
 
 ## Code-survival scans
 
-The daemon runs one scan at a time. Each claim expires locally 50 minutes
+Each daemon process shares `capacity.maxConcurrentScans` across all poll
+services. The default and minimum are 1. Waiting services take turns.
+Edit `maxConcurrentScans: 1` under `capacity` in `daemon.yaml` to change the limit.
+Changes apply without a restart. Lowering the limit lets running scans finish
+before admitting more. `host status --json` reports `maxConcurrentScans`,
+`runningScans` and `waitingScans`.
+
+Each claim expires locally 50 minutes
 after receipt, including queue time. Set `DONMAI_CODE_SURVIVAL_RUN_TIMEOUT`
 in the daemon environment to limit execution after a scan gets the slot.
 The default of `15m` leaves room for three serial scans. A longer timeout

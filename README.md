@@ -353,6 +353,17 @@ donmai host set capacity.maxConcurrentSessions <sessions>
 donmai host set capacity.poolMaxDiskGb <gb>
 ```
 
+Code-survival scans share one host limit across all organizations. Edit the
+`capacity` section of `daemon.yaml` to change it. The default and minimum are 1.
+
+```yaml
+capacity:
+  maxConcurrentScans: 1
+```
+
+The daemon reloads changes automatically. `donmai host status` shows the
+running count, limit and waiting count.
+
 Use `donmai host setup` to configure the work source, daemon settings, and
 resource limits before installing the service.
 

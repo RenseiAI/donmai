@@ -1857,6 +1857,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 
 	d.mu.Lock()
 	d.config = cfg
+	processScans.resize(cfg.Capacity.MaxConcurrentScans)
 	d.startedAt = time.Now().UTC()
 	d.mu.Unlock()
 	d.applyConfigSessionShim(cfg)
@@ -2787,6 +2788,10 @@ func (d *Daemon) onYamlChanged(cfg *Config) {
 		afterRepositories = cfg.LocalRuntime.Repositories
 	}
 	repositoriesChanged := !reflect.DeepEqual(beforeRepositories, afterRepositories)
+	if limit := cfg.Capacity.MaxConcurrentScans; limit > 0 && limit != d.config.Capacity.MaxConcurrentScans {
+		d.config.Capacity.MaxConcurrentScans = limit
+		processScans.resize(limit)
+	}
 	capacityChanged := d.config.Capacity.MaxConcurrentSessions != cfg.Capacity.MaxConcurrentSessions
 	usagePingChanged := d.config.UsagePing != cfg.UsagePing
 	seatBudgetChanged := d.config.Capacity.SeatBudget != cfg.Capacity.SeatBudget

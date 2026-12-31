@@ -397,7 +397,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	statusName := daemonStatus(s.daemon)
 	enabledProjectIDs := safeEnabledProjectIDs(cfg)
 	appliedIDs := appliedProjectIDs(s.daemon, cfg)
+	limit, running, waiting := processScans.status()
 	resp := afclient.DaemonStatusResponse{
+		MaxConcurrentScans:      limit,
+		RunningScans:            running,
+		WaitingScans:            waiting,
 		ProjectAdmissionVersion: ProjectAdmissionVersionV2,
 		Status:                  statusName,
 		Version:                 s.daemon.EffectiveVersion(),

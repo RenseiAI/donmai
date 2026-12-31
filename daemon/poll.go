@@ -666,7 +666,8 @@ type PollService struct {
 
 	scanRunTimeout time.Duration
 	scanWG         sync.WaitGroup
-	scanSem        chan struct{}
+	scans          *scanLimiter
+	scanQueue      *scanQueue
 }
 
 // NewPollService constructs a PollService from opts. OnWork must be non-nil.
@@ -709,7 +710,8 @@ func NewPollService(opts PollOptions) *PollService {
 	}
 	return &PollService{
 		scanRunTimeout: runTimeout,
-		scanSem:        make(chan struct{}, 1),
+		scans:          processScans,
+		scanQueue:      &scanQueue{},
 		opts:           opts,
 		workerID:       opts.WorkerID,
 		jwt:            opts.RuntimeJWT,
@@ -1060,14 +1062,15 @@ func daemonScanLane(version string) codesurvival.Lane {
 
 func (p *PollService) dispatchCodeSurvival(parent context.Context, item worker.BatchWorkItem, deadline time.Time) {
 	ctx, cancel := context.WithDeadline(parent, deadline)
+	// Each service receives slots in receipt order. With multiple slots,
+	// the scheduler may start the callbacks in a different order.
+	ready := p.scans.enqueue(p.scanQueue)
 	p.scanWG.Go(func() {
 		defer cancel()
-		select {
-		case p.scanSem <- struct{}{}:
-			defer func() { <-p.scanSem }()
-		case <-ctx.Done():
+		if p.scans.acquire(ctx, p.scanQueue, ready) {
+			defer p.scans.release()
 		}
-		// Both cases may be ready when the previous scan releases its slot.
+		// A grant can race cancellation or a delayed deadline timer.
 		err := ctx.Err()
 		if err == nil && !time.Now().Before(deadline) {
 			err = context.DeadlineExceeded
