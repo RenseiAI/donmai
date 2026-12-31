@@ -16,18 +16,14 @@
 // status:partial + hotWeighted=null with survival preserved intact. See
 // reachability.go / reachability_go.go / reachability_ts.go.
 //
-// Wire contract:
-//   - input  (BatchWorkItem):  runs/2026-06-01-code-survival-runtime-research/03-SEAM-DESIGN.md
-//   - output (CodeSurvivalScanResult): platform/src/lib/factory/code-survival-scan-contract.ts
-//
+// The worker receives a BatchWorkItem and returns a CodeSurvivalScanResult.
 // Both sides keep CodeSurvivalContractVersion in lockstep. Any change to the
 // payload bumps this constant and the platform CODE_SURVIVAL_CONTRACT_VERSION.
 package codesurvival
 
-// CodeSurvivalContractVersion mirrors CODE_SURVIVAL_CONTRACT_VERSION in
-// platform/src/lib/factory/code-survival-scan-contract.ts. The executor echoes
-// the version it was built against; the platform ingestion rejects unknown
-// majors so a stale worker image cannot silently write malformed rows.
+// CodeSurvivalContractVersion identifies the wire format the executor echoes.
+// The ingestion endpoint rejects unknown majors so a stale worker cannot
+// silently write malformed rows.
 const CodeSurvivalContractVersion = 1
 
 // WorkTypeCodeSurvivalScan is the batchWork[].workType this package handles.
@@ -54,7 +50,7 @@ const (
 type ScanSkipReason string
 
 const (
-	// SkipRepoGone — clone failed: repo deleted / access revoked.
+	// SkipRepoGone — missing clone URL or repository reported not found.
 	SkipRepoGone ScanSkipReason = "repo_gone"
 	// SkipShallowHistory — history cannot reach mergeSha (force-push / rewrite /
 	// too-shallow clone).

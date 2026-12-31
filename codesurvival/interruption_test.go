@@ -67,7 +67,7 @@ func TestScanOutcomeLog(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	defer srv.Close()
 	for _, tc := range []struct{ name, want string }{
-		{"success", "scan complete"}, {"clone", "repo_gone"}, {"commit", "shallow_history"}, {"failed", "scan failed"}, {"delivery", "POST failed"},
+		{"success", "scan complete"}, {"clone", "repo_gone"}, {"commit", "shallow_history"}, {"failed", "workarea_failed"}, {"delivery", "POST failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs strings.Builder

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -334,5 +336,24 @@ func TestWorkerStartCapabilityComesFromScanLane(t *testing.T) {
 	_, tags := request.ResolveCapabilities()
 	if got := strings.Join(tags, ","); got != "scan-test,kg-extraction" {
 		t.Errorf("registration ignored scan lane, got %q", got)
+	}
+}
+
+func TestWorkerScanGitRegistration(t *testing.T) {
+	path := os.Getenv("PATH")
+	scan := codesurvival.WorkTypeCodeSurvivalScan
+	base := []string{"other", scan, " " + scan + " "}
+	for _, available := range []bool{false, true} {
+		if available {
+			t.Setenv("PATH", path)
+		} else {
+			t.Setenv("PATH", t.TempDir())
+		}
+		lane := codesurvival.NewLane(codesurvival.Options{})
+		req := workerStartRegisterRequest(&workerStartFlags{capabilities: base}, "", 1, "test", lane.Capability, kgextract.WorkTypeKGExtraction)
+		_, tags := req.ResolveCapabilities()
+		if (lane.Capability == scan) != available || slices.Contains(tags, scan) != available || slices.Contains(tags, "") || !slices.Contains(tags, "other") || (!available && slices.Contains(tags, " "+scan+" ")) {
+			t.Errorf("git available=%v, tags=%v", available, tags)
+		}
 	}
 }
