@@ -26,8 +26,11 @@ type V2HostConfig struct {
 	HTTPClient  *http.Client
 	Logger      *slog.Logger
 	DialTimeout time.Duration
-	ReadLimit   int64
-	Now         func() time.Time
+	// WriteTimeout bounds each post-subscription frame flush on this leg.
+	// Zero selects 30 seconds. Negative durations are invalid.
+	WriteTimeout time.Duration
+	ReadLimit    int64
+	Now          func() time.Time
 
 	// DurableHighWater is the caller's LOCAL durable acknowledgement floor,
 	// loaded before this leg is admitted. On a fresh candidate it is a floor for
@@ -149,6 +152,12 @@ func (c *V2HostConfig) withDefaults() error {
 	}
 	if c.DialTimeout <= 0 {
 		c.DialTimeout = defaultDialTimeout
+	}
+	if c.WriteTimeout < 0 {
+		return errors.New("attachclient: negative v2 write timeout")
+	}
+	if c.WriteTimeout == 0 {
+		c.WriteTimeout = 30 * time.Second
 	}
 	if c.ReadLimit <= 0 {
 		c.ReadLimit = defaultReadLimitBytes
@@ -283,11 +292,12 @@ type V2HostCandidate struct {
 	claims v2HostClaims
 	conn   *websocket.Conn
 
-	writeMu   sync.Mutex
-	durableMu sync.Mutex
-	mu        sync.Mutex
-	closed    bool
-	err       error
+	legCtx      context.Context
+	durableDone chan struct{}
+	writeDone   chan struct{}
+	mu          sync.Mutex
+	closed      bool
+	err         error
 	// remoteActive is the exact carrier_active evidence. active is the separate
 	// composing-daemon local-publication release and gates authority callbacks.
 	remoteActive bool
@@ -304,8 +314,11 @@ type V2HostCandidate struct {
 	localActiveOnce     sync.Once
 	ackSeq              uint64
 	ackVersion          uint64
-	// highestSent is the highest sequence-bearing raw frame written on this leg.
+	// highestSent is the highest sequence-bearing raw frame flushed on this leg.
 	highestSent         uint64
+	writingSeq          uint64
+	heldAck             uint64
+	writeCtx            context.Context
 	gapTo               uint64
 	gapReason           attachwirev2.GapReason
 	gapPending          bool
@@ -382,7 +395,7 @@ func DialV2HostCandidate(ctx context.Context, cfg V2HostConfig) (*V2HostCandidat
 		seed = claims.CarrierBoundary
 	}
 	candidate := &V2HostCandidate{
-		cfg: cfg, claims: claims, conn: conn, notify: make(chan struct{}),
+		cfg: cfg, claims: claims, conn: conn, legCtx: legCtx, notify: make(chan struct{}),
 		closedCh: make(chan struct{}), ackSeq: seed, highestSent: seed,
 		snapshotRequests: make(chan attachwire.SnapshotRequest, 1), localActiveCh: make(chan struct{}), cancel: cancel,
 	}
@@ -415,7 +428,7 @@ func DialV2HostCandidate(ctx context.Context, cfg V2HostConfig) (*V2HostCandidat
 		_ = candidate.Close()
 		return nil, err
 	}
-	if err := candidate.writeRaw(ctx, subscribe.Encode()); err != nil {
+	if err := conn.Write(ctx, websocket.MessageBinary, subscribe.Encode()); err != nil {
 		_ = candidate.Close()
 		return nil, fmt.Errorf("attachclient: v2 subscribe: %w", err)
 	}
@@ -511,8 +524,10 @@ func (c *V2HostCandidate) WaitMandatorySnapshotRequest(ctx context.Context) (att
 // the strict stored receipt drives adoption publication and carrier_active later
 // resolves this pending cursor.
 func (c *V2HostCandidate) SendCandidateSnapshot(ctx context.Context, raw []byte) error {
-	c.durableMu.Lock()
-	defer c.durableMu.Unlock()
+	if err := c.beginDurable(ctx); err != nil {
+		return err
+	}
+	defer c.endDurable()
 	return c.sendCandidateSnapshotLocked(ctx, raw)
 }
 
@@ -523,8 +538,10 @@ func (c *V2HostCandidate) SendCandidateSnapshot(ctx context.Context, raw []byte)
 // K equals N it emits no gap. Composing callers therefore never parse the
 // bearer or trust a duplicated boundary supplied outside this client.
 func (c *V2HostCandidate) SendClaimsBoundCandidateSnapshot(ctx context.Context, raw []byte) error {
-	c.durableMu.Lock()
-	defer c.durableMu.Unlock()
+	if err := c.beginDurable(ctx); err != nil {
+		return err
+	}
+	defer c.endDurable()
 
 	if c.claims.ResolvedBoundary > c.claims.CarrierBoundary {
 		c.mu.Lock()
@@ -578,18 +595,18 @@ func (c *V2HostCandidate) sendCandidateSnapshotLocked(ctx context.Context, raw [
 		c.mu.Unlock()
 		return errors.New("attachclient: v2 candidate Snapshot is not contiguous with the durable cursor")
 	}
-	if err := c.writeRaw(ctx, raw); err != nil {
+	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
-		return fmt.Errorf("attachclient: write v2 candidate Snapshot: %w", err)
+		return err
 	}
-	c.highestSent = frame.Seq
 	c.candidateSent = true
 	c.gapPending = false
 	c.gapReason = ""
 	c.pendingSeq = frame.Seq
 	c.pendingRaw = append([]byte(nil), raw...)
+	done := c.startWriteLocked("write v2 candidate Snapshot", frame.Seq, c.pendingRaw)
 	c.mu.Unlock()
-	return nil
+	return waitV2Write(ctx, done)
 }
 
 // DeclareHostGap sends the exact replay-gap disposition. The following durable
@@ -606,8 +623,10 @@ func (c *V2HostCandidate) DeclareHostGapWithReason(
 	fromSeq, toSeq uint64,
 	reason attachwirev2.GapReason,
 ) error {
-	c.durableMu.Lock()
-	defer c.durableMu.Unlock()
+	if err := c.beginDurable(ctx); err != nil {
+		return err
+	}
+	defer c.endDurable()
 	return c.declareHostGapWithReasonLocked(ctx, fromSeq, toSeq, reason)
 }
 
@@ -644,15 +663,16 @@ func (c *V2HostCandidate) declareHostGapWithReasonLocked(
 		c.mu.Unlock()
 		return err
 	}
-	if err := c.writeRaw(ctx, control.Encode()); err != nil {
+	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
 		return err
 	}
 	c.gapPending = true
 	c.gapTo = toSeq
 	c.gapReason = reason
+	done := c.startWriteLocked("write v2 host gap", 0, control.Encode())
 	c.mu.Unlock()
-	return nil
+	return waitV2Write(ctx, done)
 }
 
 // ActivateRemote sends carrier_activate and collects the exact carrier_active
@@ -663,6 +683,10 @@ func (c *V2HostCandidate) declareHostGapWithReasonLocked(
 // those receipts and persists each resolved cursor independently.
 func (c *V2HostCandidate) ActivateRemote(ctx context.Context) (uint64, error) {
 	c.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return 0, err
+	}
 	resumeActive := c.resumeDisposition != nil && c.resumeDisposition.State == V2ResumeActive
 	if c.active {
 		ack := c.ackSeq
@@ -673,32 +697,25 @@ func (c *V2HostCandidate) ActivateRemote(ctx context.Context) (uint64, error) {
 		c.mu.Unlock()
 		return 0, errors.New("attachclient: carrier_activate requires the mandatory candidate Snapshot")
 	}
-	first := !c.activationStarted
-	if first {
+	if !c.activationStarted {
 		c.activationStarted = true
 		c.activationDone = make(chan struct{})
 		if c.remoteActive {
 			c.completeRemoteActivationLocked(nil)
+		} else if !resumeActive {
+			control, err := attachwirev2.BuildControlFrame(attachwirev2.CarrierActivate{
+				PTYEpoch:     attachwirev2.DecimalUint64(c.claims.Epoch),
+				CarrierEpoch: attachwirev2.DecimalUint64(c.claims.CarrierEpoch),
+			})
+			if err != nil {
+				c.completeRemoteActivationLocked(err)
+			} else {
+				c.startWriteLocked("carrier_activate", 0, control.Encode())
+			}
 		}
 	}
 	done := c.activationDone
-	remoteAlreadyActive := c.remoteActive
 	c.mu.Unlock()
-	if first && !resumeActive && !remoteAlreadyActive {
-		control, err := attachwirev2.BuildControlFrame(attachwirev2.CarrierActivate{
-			PTYEpoch:     attachwirev2.DecimalUint64(c.claims.Epoch),
-			CarrierEpoch: attachwirev2.DecimalUint64(c.claims.CarrierEpoch),
-		})
-		if err != nil {
-			c.completeRemoteActivation(err)
-			return 0, err
-		}
-		if err := c.writeRaw(ctx, control.Encode()); err != nil {
-			activationErr := fmt.Errorf("attachclient: carrier_activate: %w", err)
-			c.completeRemoteActivation(activationErr)
-			return 0, activationErr
-		}
-	}
 	select {
 	case <-done:
 		c.mu.Lock()
@@ -735,12 +752,6 @@ func (c *V2HostCandidate) Activate(ctx context.Context) (uint64, error) {
 	return ack, nil
 }
 
-func (c *V2HostCandidate) completeRemoteActivation(err error) {
-	c.mu.Lock()
-	c.completeRemoteActivationLocked(err)
-	c.mu.Unlock()
-}
-
 func (c *V2HostCandidate) completeRemoteActivationLocked(err error) {
 	if !c.activationStarted || c.activationCompleted {
 		return
@@ -763,8 +774,10 @@ func (c *V2HostCandidate) completeRemoteActivationLocked(err error) {
 // current exact leg reports a contiguous host_ack covering the sequence. It is
 // the generic client method a composing OnSessionEventDurable callback targets.
 func (c *V2HostCandidate) SendRawFrameDurable(ctx context.Context, raw []byte) error {
-	c.durableMu.Lock()
-	defer c.durableMu.Unlock()
+	if err := c.beginDurable(ctx); err != nil {
+		return err
+	}
+	defer c.endDurable()
 	frame, err := attachwire.DecodeFrame(raw)
 	if err != nil || frame.Seq == 0 || frame.Type == attachwire.TypeInput || frame.Type == attachwire.TypeControl {
 		return errors.New("attachclient: v2 durable send requires a sequence-bearing host frame")
@@ -795,20 +808,21 @@ func (c *V2HostCandidate) SendRawFrameDurable(ctx context.Context, raw []byte) e
 		return errors.New("attachclient: v2 host frame is not contiguous with the sent stream")
 	}
 	ackVersion := c.ackVersion
-	if err := c.writeRaw(ctx, raw); err != nil {
+	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
-		return fmt.Errorf("attachclient: write v2 durable host frame: %w", err)
+		return err
 	}
 	if !retryPending {
-		if frame.Seq > c.highestSent {
-			c.highestSent = frame.Seq
-		}
 		c.pendingSeq = frame.Seq
 		c.pendingRaw = append([]byte(nil), raw...)
 		c.gapPending = false
 		c.gapReason = ""
 	}
+	done := c.startWriteLocked("write v2 durable host frame", frame.Seq, c.pendingRaw)
 	c.mu.Unlock()
+	if err := waitV2Write(ctx, done); err != nil {
+		return err
+	}
 	return c.waitForAck(ctx, frame.Seq, ackVersion)
 }
 
@@ -824,8 +838,12 @@ const (
 // confirmed even on error; an unacknowledged suffix must be replayed byte-exactly
 // before any new frame or control barrier. Other frame types use the single API.
 func (c *V2HostCandidate) SendRawFramesDurable(ctx context.Context, raws [][]byte) (uint64, error) {
-	c.durableMu.Lock()
-	defer c.durableMu.Unlock()
+	if err := c.beginDurable(ctx); err != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.ackSeq, err
+	}
+	defer c.endDurable()
 	c.mu.Lock()
 	floor := c.ackSeq
 	if c.closed || !c.active || c.gapPending || c.pendingSeq != 0 {
@@ -848,6 +866,10 @@ func (c *V2HostCandidate) SendRawFramesDurable(ctx context.Context, raws [][]byt
 		}
 		last = frame.Seq
 	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return floor, err
+	}
 	if len(c.pendingBatch) != 0 {
 		if len(raws) != len(c.pendingBatch) {
 			c.mu.Unlock()
@@ -866,20 +888,13 @@ func (c *V2HostCandidate) SendRawFramesDurable(ctx context.Context, raws [][]byt
 		}
 	}
 	ackVersion := c.ackVersion
-	for i, raw := range c.pendingBatch {
-		if err := c.writeRaw(ctx, raw); err != nil {
-			c.mu.Unlock()
-			// A failed write is ambiguous. Close this leg so it cannot admit a
-			// guessed suffix; re-adoption resolves the carrier-owned cursor.
-			c.fail(err)
-			return floor, fmt.Errorf("attachclient: write v2 durable output batch: %w", err)
-		}
-		if seq := floor + uint64(i) + 1; seq > c.highestSent {
-			c.highestSent = seq
-		}
-	}
+	// Acknowledgements clear pendingBatch entries while the writer drains.
+	done := c.startWriteLocked("write v2 durable output batch", floor+1, append([][]byte(nil), c.pendingBatch...)...)
 	c.mu.Unlock()
-	err := c.waitForAck(ctx, last, ackVersion)
+	err := waitV2Write(ctx, done)
+	if err == nil {
+		err = c.waitForAck(ctx, last, ackVersion)
+	}
 	c.mu.Lock()
 	acked := c.ackSeq
 	c.mu.Unlock()
@@ -1057,6 +1072,11 @@ func (c *V2HostCandidate) acceptCarrierActive(message attachwirev2.CarrierActive
 	ack := uint64(message.AckSeq)
 	expectedAck := c.highestSent
 	canActivate := c.candidateSent
+	if !c.remoteActive {
+		// Admission reserves the snapshot cursor before its write completes.
+		expectedAck = c.pendingSeq
+		canActivate = canActivate && c.highestSent >= expectedAck
+	}
 	allowBeforeLocalRequest := false
 	if c.resumeDisposition != nil {
 		switch c.resumeDisposition.State {
@@ -1094,9 +1114,20 @@ func (c *V2HostCandidate) acceptHostAck(message attachwirev2.HostAck) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ack := uint64(message.AckSeq)
-	if !c.active || ack < c.ackSeq || ack > c.highestSent {
+	if !c.active || ack < max(c.ackSeq, c.heldAck) || ack > max(c.highestSent, c.writingSeq) {
 		return errors.New("attachclient: host_ack is stale, early, or beyond the exact sent stream")
 	}
+	// The peer may see bytes before Write returns. Only the current flush
+	// can justify an advance beyond the confirmed write cursor.
+	if ack > c.highestSent {
+		c.heldAck = ack
+		return nil
+	}
+	c.applyHostAckLocked(ack)
+	return nil
+}
+
+func (c *V2HostCandidate) applyHostAckLocked(ack uint64) {
 	for floor := c.ackSeq; len(c.pendingBatch) != 0 && floor < ack; floor++ {
 		c.pendingBatch[0] = nil
 		c.pendingBatch = c.pendingBatch[1:]
@@ -1108,7 +1139,6 @@ func (c *V2HostCandidate) acceptHostAck(message attachwirev2.HostAck) error {
 		c.pendingRaw = nil
 	}
 	c.signalLocked()
-	return nil
 }
 
 func (c *V2HostCandidate) waitForLocalAuthority(ctx context.Context) error {
@@ -1136,10 +1166,118 @@ func (c *V2HostCandidate) waitForLocalAuthority(ctx context.Context) error {
 	}
 }
 
-func (c *V2HostCandidate) writeRaw(ctx context.Context, raw []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	return c.conn.Write(ctx, websocket.MessageBinary, raw)
+// Serialize durable calls through their ack wait. If a caller leaves early,
+// the next call must also wait for its outstanding write before admission.
+func (c *V2HostCandidate) beginDurable(ctx context.Context) error {
+	for {
+		c.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return err
+		}
+		if c.closed {
+			c.mu.Unlock()
+			return terminalV2Error(c.err)
+		}
+		wait := c.durableDone
+		if wait == nil {
+			wait = c.writeDone
+		}
+		if wait == nil {
+			c.durableDone = make(chan struct{})
+			c.mu.Unlock()
+			return nil
+		}
+		c.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.closedCh:
+			return c.terminalError()
+		}
+	}
+}
+
+func (c *V2HostCandidate) endDurable() {
+	c.mu.Lock()
+	close(c.durableDone)
+	c.durableDone = nil
+	c.mu.Unlock()
+}
+
+// startWriteLocked publishes the write alongside its pending state. Frames
+// belong to the leg. Only the single activation can queue behind a snapshot.
+func (c *V2HostCandidate) startWriteLocked(op string, firstSeq uint64, frames ...[]byte) <-chan error {
+	previous := c.writeDone
+	done := make(chan struct{})
+	c.writeDone = done
+	result := make(chan error, 1)
+	go func() {
+		if previous != nil {
+			<-previous
+		}
+		var err error
+		for i, raw := range frames {
+			c.mu.Lock()
+			if c.closed {
+				err = terminalV2Error(c.err)
+				c.mu.Unlock()
+				break
+			}
+			ctx, cancel := context.WithTimeout(c.legCtx, c.cfg.WriteTimeout)
+			c.writeCtx = ctx
+			if firstSeq != 0 {
+				c.writingSeq = firstSeq + uint64(i)
+			}
+			c.mu.Unlock()
+
+			err = c.conn.Write(ctx, websocket.MessageBinary, raw)
+			// A peer can acknowledge and close before we reacquire mu. Leg
+			// cancellation cannot undo a flush that beat its own deadline.
+			deadline, _ := ctx.Deadline()
+			expired := !time.Now().Before(deadline)
+			cancel()
+			if err == nil && (expired || ctx.Err() == context.DeadlineExceeded) {
+				err = context.DeadlineExceeded
+			}
+			if err != nil {
+				c.fail(fmt.Errorf("attachclient: %s: %w", op, err))
+			}
+			c.mu.Lock()
+			c.writeCtx = nil
+			if err != nil {
+				err = terminalV2Error(c.err)
+			} else {
+				c.highestSent = max(c.highestSent, c.writingSeq)
+				if c.heldAck != 0 {
+					c.applyHostAckLocked(c.heldAck)
+				}
+			}
+			c.writingSeq, c.heldAck = 0, 0
+			c.mu.Unlock()
+			if err != nil {
+				break
+			}
+		}
+		c.mu.Lock()
+		if c.writeDone == done {
+			c.writeDone = nil
+		}
+		close(done)
+		c.mu.Unlock()
+		result <- err
+	}()
+	return result
+}
+
+func waitV2Write(ctx context.Context, done <-chan error) error {
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *V2HostCandidate) signalLocked() {
@@ -1150,6 +1288,10 @@ func (c *V2HostCandidate) signalLocked() {
 func (c *V2HostCandidate) fail(err error) {
 	c.mu.Lock()
 	if !c.closed {
+		// The socket reader can observe the deadline closing the transport first.
+		if c.writeCtx != nil && c.writeCtx.Err() == context.DeadlineExceeded {
+			err = fmt.Errorf("attachclient: v2 write timeout after %s: %w", c.cfg.WriteTimeout, context.DeadlineExceeded)
+		}
 		c.closed = true
 		c.err = err
 		c.completeRemoteActivationLocked(terminalV2Error(err))
@@ -1202,5 +1344,11 @@ func (c *V2HostCandidate) Close() error {
 		return nil
 	}
 	c.fail(errors.New("attachclient: v2 carrier closed"))
+	c.mu.Lock()
+	done := c.writeDone
+	c.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 	return c.conn.Close(websocket.StatusNormalClosure, "host carrier closed")
 }
