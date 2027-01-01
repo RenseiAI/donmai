@@ -320,6 +320,12 @@ func (r *CredentialRefresher) Registration() (token, orchestratorURL string) {
 // identity to every credential lane. It is serialized with both ordinary
 // refresh and session-shim declaration operations.
 func (r *CredentialRefresher) Reregister(ctx context.Context) (*RefreshTokenResult, error) {
+	return r.reregister(ctx, "project-reload", nil)
+}
+
+// reregister is one full registration. A failure leaves the identity and every
+// lane as they were.
+func (r *CredentialRefresher) reregister(ctx context.Context, reason string, report *deadReport) (*RefreshTokenResult, error) {
 	if err := r.claimOperation(ctx); err != nil {
 		return nil, err
 	}
@@ -330,9 +336,15 @@ func (r *CredentialRefresher) Reregister(ctx context.Context) (*RefreshTokenResu
 	current := r.workerID
 	r.mu.Unlock()
 	registration.ForceReregister = true
+	registration.report = report
 	response, err := Register(ctx, registration)
 	if err != nil {
 		return nil, err
+	}
+	if report != nil {
+		// The result remembered for waiting lanes names the identity that this
+		// registration may have replaced.
+		refresherFor(registration).forget()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -346,7 +358,7 @@ func (r *CredentialRefresher) Reregister(ctx context.Context) (*RefreshTokenResu
 		PollInterval:             response.PollInterval,
 		SessionShim:              cloneSessionShimCredentialReceipt(response.SessionShim),
 		RegistrationTokenSwapped: response.WorkerID != current,
-		Reason:                   "project-reload",
+		Reason:                   reason,
 	}
 	return r.adopt(result, registration)
 }

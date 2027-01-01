@@ -12,6 +12,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"os"
 	"sync"
@@ -383,6 +384,36 @@ func TestOlderRepublishCannotResolveNewerTerminalActivationFailure(t *testing.T)
 	}
 }
 
+// TestPublicationNeverWaitsForAReport pins the lock order. An accept publishes
+// while it holds the spawner's lock, and a report needs the daemon's lock, whose
+// holder can wait for the spawner's. So a publication must return at once and
+// follow after the report.
+func TestPublicationNeverWaitsForAReport(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h, f := newReconciliationFixture(ctx, t)
+	d := h.daemon
+	before := len(f.committedBatches())
+	d.identityUse.Lock()
+	returned := make(chan error, 1)
+	go func() { returned <- d.republishSessionShimProjection(ctx, h.orgID) }()
+	select {
+	case err := <-returned:
+		if err == nil {
+			t.Error("a publication that did not happen was reported as done")
+		}
+	case <-time.After(testlimit.Hang):
+		t.Error("publication waits for the report")
+	}
+	if n := len(f.committedBatches()); n != before {
+		t.Errorf("%d batches during the report, want none", n-before)
+	}
+	d.identityUse.Unlock()
+	waitForCondition(t, testlimit.Hang, "the publication after the report", func() bool {
+		return len(f.committedBatches()) > before
+	})
+}
+
 // TestBeatRevisionStaleTriggersReconciliation covers the trigger's other side:
 // a daemon that lands revision-behind with NO ambiguity flag (the divergence
 // observed only from the heartbeat refusal) reconciles off the 409 instead of
@@ -560,6 +591,15 @@ func TestScheduleSessionShimReconciliationArmsOnePassPerScope(t *testing.T) {
 		h.setHeartbeatRequireRevision("revision-2")
 		return confirmedReceipt(batch, "revision-2"), nil
 	})
+
+	// The pass asks with the identity and then publishes with it.
+	r := d.credentials
+	r.mu.Lock()
+	r.opts.Registration.HTTPClient = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+		needsIdentity(t, d)
+		return http.DefaultTransport.RoundTrip(req)
+	})}
+	r.mu.Unlock()
 
 	d.ScheduleSessionShimReconciliation(h.orgID, "")
 	d.ScheduleSessionShimReconciliation(h.orgID, "satellite-heartbeat-revision-stale")

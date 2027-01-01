@@ -332,6 +332,7 @@ func TestInstalledCompositionEndsWithTheAttestationDeclared(t *testing.T) {
 
 	if err := h.daemon.InstallSessionShimComposition(ctx, h.composedConfig(
 		func(context.Context, SessionShimAdoptionBatch) (SessionShimAdoptionBatchReceipt, error) {
+			needsIdentity(t, h.daemon)
 			return SessionShimAdoptionBatchReceipt{
 				DurableCorrelation: []byte("composition"), AdoptionRevision: "revision-batch",
 			}, nil

@@ -4572,6 +4572,13 @@ func (d *Daemon) republishSessionShimProjection(ctx context.Context, orgID strin
 	if d.shims == nil || d.sessionShimConfig().OnAdoptionBatch == nil || orgID == "" {
 		return nil
 	}
+	// A caller can hold the spawner's lock, and a report needs the daemon's lock
+	// before it lets go, so this must not wait. Reconciliation publishes instead.
+	if !d.identityUse.TryRLock() {
+		d.scheduleSessionShimReconciliation(orgID, sessionShimReconcileCauseIdentityReport)
+		return errors.New("session shim: the worker identity is being replaced, publication follows")
+	}
+	defer d.identityUse.RUnlock()
 	hostID, err := d.sessionShimHostID(ctx, orgID)
 	if err != nil {
 		slog.Warn("session shim: quarantine projection not published after host identity resolution failed",

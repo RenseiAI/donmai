@@ -374,8 +374,11 @@ func TestControllerLossReadoptionCanBeDisabled(t *testing.T) {
 func TestReadoptionWhoseBatchIsRefusedKeepsTheCommittedAdoption(t *testing.T) {
 	t.Parallel()
 	f := newReadoptFixture(t, SessionShimReadoptionPolicy{Attempts: 1, Backoff: time.Millisecond}, func(int) error { return nil })
-	f.refuseBatches(func(SessionShimAdoptionBatch) error { return errors.New("injected durable-batch refusal") })
 	d := f.daemon
+	f.refuseBatches(func(SessionShimAdoptionBatch) error {
+		needsIdentity(t, d)
+		return errors.New("injected durable-batch refusal")
+	})
 	lost := f.lostEntry(t)
 	lostGeneration := lost.adoption.ControllerGeneration
 

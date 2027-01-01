@@ -232,6 +232,8 @@ func (d *Daemon) InstallSessionShimComposition(ctx context.Context, cfg SessionS
 	if !admitted {
 		return errors.New("session shim: a composition install is already in flight")
 	}
+	d.identityUse.RLock()
+	defer d.identityUse.RUnlock()
 	succeeded, attempted := false, false
 	defer func() {
 		d.sessionShimSetupMu.Lock()

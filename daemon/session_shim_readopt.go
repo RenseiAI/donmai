@@ -1090,6 +1090,8 @@ func (d *Daemon) readoptSessionShimOnce(
 		automatic: readoptedAtUnixNano != lost.readoptedAtUnixNano, done: make(chan struct{}),
 	}
 	defer run.finish()
+	d.identityUse.RLock()
+	defer d.identityUse.RUnlock()
 	attemptCtx := ctx
 	attemptEnds := time.Now().Add(cfg.readoptionAttemptTimeout() - asking)
 	reserve := cfg.abandonedPreparationReserve()
