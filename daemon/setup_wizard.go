@@ -68,7 +68,7 @@ type LocalRuntimeSetupBranchVerifier interface {
 type WizardOptions struct {
 	Context              context.Context
 	LocalRuntimeResolver LocalRuntimeSetupResolver
-	// Existing is an existing config (if any) used as defaults.
+	// Existing supplies starting values or a previously loaded configuration.
 	Existing *Config
 	// BinaryName is the invoking command name used in completion guidance.
 	// Empty defaults to the standalone OSS binary name, donmai.
@@ -162,6 +162,10 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 			return nil, err
 		}
 	}
+	// Loading a config fills MaxVCpuPerSession even when the caller loads it.
+	newHost := opts.Existing == nil || (data == nil && opts.Existing.Machine.ID == "" &&
+		opts.Existing.Capacity.MaxVCpuPerSession == 0)
+
 	binaryName := strings.TrimSpace(opts.BinaryName)
 	if binaryName == "" {
 		binaryName = "donmai"
@@ -203,7 +207,9 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 		if opts.Existing.Machine.ID != "" {
 			defaultID = opts.Existing.Machine.ID
 		}
-		defaultRegion = opts.Existing.Machine.Region
+		if !newHost || opts.Existing.Machine.Region != "" {
+			defaultRegion = opts.Existing.Machine.Region
+		}
 	}
 	machineID, machineIDTyped, err := promptDefault(r, out, "Machine ID (auto-generated)", defaultID)
 	if err != nil {
@@ -230,7 +236,9 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 		if opts.Existing.Capacity.ReservedForSystem.MemoryMb > 0 {
 			defaultReservedMem = opts.Existing.Capacity.ReservedForSystem.MemoryMb
 		}
-		defaultMaxSess = opts.Existing.Capacity.MaxConcurrentSessions
+		if !newHost || opts.Existing.Capacity.MaxConcurrentSessions > 0 {
+			defaultMaxSess = opts.Existing.Capacity.MaxConcurrentSessions
+		}
 	}
 	reservedCores, reservedCoresTyped, err := promptInt(r, out, "Reserve cores for system", defaultReservedCores)
 	if err != nil {
@@ -389,7 +397,7 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 			return nil
 		}
 		if detected {
-			add, _, err := confirmAnswer(r, out, fmt.Sprintf("  Detected: %s  [add?]", repo), opts.Existing == nil)
+			add, _, err := confirmAnswer(r, out, fmt.Sprintf("  Detected: %s  [add?]", repo), newHost)
 			if err != nil || !add {
 				return err
 			}
