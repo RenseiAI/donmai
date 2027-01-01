@@ -22,7 +22,7 @@
 # -race on a busy machine.
 #
 # The image is built once per Go version from the official golang image plus
-# the fixture tools the script tests need (jq, ssh-keygen, ruby) and reused.
+# the fixture tools the script tests need (jq, node, ssh-keygen, ruby) and reused.
 
 set -euo pipefail
 
@@ -46,7 +46,7 @@ if [[ -z "${go_version}" ]]; then
 fi
 [[ "${go_version}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "cannot read the Go version from go.mod (got '${go_version}')"
 
-image="localhost/donmai-go-test:go${go_version}"
+image="localhost/donmai-go-test:go${go_version}-node"
 cache_volume="donmai-go-test-cache"
 
 if ! podman image exists "${image}"; then
@@ -59,6 +59,7 @@ FROM docker.io/library/golang:${go_version}-bookworm
 RUN apt-get update \\
  && apt-get install -y --no-install-recommends jq openssh-client python3 ruby \\
  && rm -rf /var/lib/apt/lists/*
+COPY --from=docker.io/library/node:24-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 CONTAINERFILE
   rm -rf -- "${context}"
   [[ "${build_status}" -eq 0 ]] || die "podman build of ${image} failed (exit ${build_status})"

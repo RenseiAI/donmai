@@ -58,8 +58,11 @@ type reachabilityResult struct {
 	// partial is true when the pass degraded (timeout / file cap / parse error
 	// on part of the tree). The executor maps any partial pass to status:partial
 	// + hotWeighted=null even though spans may be present.
-	partial    bool
-	diagnostic string // host log only
+	partial        bool
+	reason         ScanSkipReason
+	sourceRejected bool   // Go parse/type errors without list or module errors
+	loadedGo       bool   // the Go that go.mod selects is on this host
+	diagnostic     string // host log only
 	// language identifies the pass ("go" | "ts") for logging.
 	language string
 }

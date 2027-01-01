@@ -6,12 +6,15 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"go/version"
 	"log/slog"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 	"golang.org/x/tools/go/callgraph/cha"
@@ -72,7 +75,14 @@ func analyzeWithRTA(ctx context.Context, log *slog.Logger, repoPath string, surv
 		return res // nothing Go to classify
 	}
 
+	if _, err := exec.LookPath("go"); err != nil {
+		res.partial = true
+		res.reason = SkipPoolIncapableGo
+		return res
+	}
+
 	cfg := &packages.Config{
+		Env: runtimeenv.FilterRunnerOnly(os.Environ()),
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax |
 			packages.NeedTypes | packages.NeedTypesInfo | packages.NeedDeps |
 			packages.NeedImports | packages.NeedModule,
@@ -87,11 +97,13 @@ func analyzeWithRTA(ctx context.Context, log *slog.Logger, repoPath string, surv
 	case len(pkgs) == 0:
 		res.diagnostic = "no packages loaded"
 	default:
-		res.diagnostic = failedPackages(pkgs)
+		res.diagnostic, res.sourceRejected = failedPackages(pkgs)
 	}
+	res.loadedGo = res.diagnostic == "" || res.sourceRejected
 	if res.diagnostic != "" {
 		// Even a sound library may be called only by a broken main.
 		res.partial = true
+		res.reason = SkipReachabilityError
 		return res
 	}
 
@@ -99,12 +111,14 @@ func analyzeWithRTA(ctx context.Context, log *slog.Logger, repoPath string, surv
 	prog, ssaPkgs := ssautil.AllPackages(pkgs, scanBuilderMode)
 	prog.Build()
 
-	reachable, diagnostic := goReachableSet(prog, ssaPkgs, analyze)
+	reachable, diagnostic, reason := goReachableSet(prog, ssaPkgs, analyze)
 	res.diagnostic = diagnostic
+	res.reason = reason
 	if reachable == nil {
 		// No entrypoints found at all → cannot prove anything hot. Degrade.
 		log.Warn("code-survival: go reachability found no entrypoints; degrading")
 		res.partial = true
+		res.reason = SkipReachabilityError
 		return res
 	}
 	// Instantiated methods have distinct objects but share a declaration.
@@ -136,10 +150,21 @@ func analyzeWithRTA(ctx context.Context, log *slog.Logger, repoPath string, surv
 }
 
 // failedPackages reports likely causes before downstream failures.
-func failedPackages(pkgs []*packages.Package) string {
+func failedPackages(pkgs []*packages.Package) (string, bool) {
+	var sourceError, commandError bool
 	var causes, others []string
 	packages.Visit(pkgs, nil, func(p *packages.Package) {
-		own := len(p.Errors) != 0 || (p.Module != nil && p.Module.Error != nil)
+		moduleError := p.Module != nil && p.Module.Error != nil
+		commandError = commandError || moduleError
+		for _, err := range p.Errors {
+			switch err.Kind {
+			case packages.ParseError, packages.TypeError:
+				sourceError = true
+			case packages.ListError:
+				commandError = true
+			}
+		}
+		own := len(p.Errors) != 0 || moduleError
 		if !own && !p.IllTyped && p.Types != nil {
 			return
 		}
@@ -159,14 +184,14 @@ func failedPackages(pkgs []*packages.Package) string {
 	slices.Sort(others)
 	names := slices.Concat(causes, others)
 	if len(names) == 0 {
-		return ""
+		return "", false
 	}
-	return fmt.Sprintf("failed packages: %s (total %d, %s)", strings.Join(names[:min(20, len(names))], ", "), len(names), runtime.Version())
+	return fmt.Sprintf("failed packages: %s (total %d, %s)", strings.Join(names[:min(20, len(names))], ", "), len(names), runtime.Version()), sourceError && !commandError
 }
 
 // goReachableSet builds the reachable-function set from the seeded entrypoints.
 // A nil set means no seeds. A successful fallback can carry a diagnostic.
-func goReachableSet(prog *ssa.Program, ssaPkgs []*ssa.Package, analyze rtaAnalysis) (map[*ssa.Function]bool, string) {
+func goReachableSet(prog *ssa.Program, ssaPkgs []*ssa.Package, analyze rtaAnalysis) (map[*ssa.Function]bool, string, ScanSkipReason) {
 	// AllPackages leaves nil entries for packages that failed type checking.
 	valid := slices.DeleteFunc(slices.Clone(ssaPkgs), func(p *ssa.Package) bool { return p == nil })
 	mains := ssautil.MainPackages(valid)
@@ -183,7 +208,7 @@ func goReachableSet(prog *ssa.Program, ssaPkgs []*ssa.Package, analyze rtaAnalys
 	roots = append(roots, extraEntrypoints(prog)...)
 
 	if len(roots) == 0 {
-		return nil, ""
+		return nil, "", SkipReachabilityError
 	}
 	var result *rta.Result
 	var diagnostic string
@@ -206,7 +231,12 @@ func goReachableSet(prog *ssa.Program, ssaPkgs []*ssa.Package, analyze rtaAnalys
 	// Traverse CHA independently: a node also reached by RTA may have
 	// additional dynamic callees when reached from an open handler.
 	reachable := map[*ssa.Function]bool{}
+	var reason ScanSkipReason
 	if len(roots) > 0 {
+		reason = SkipGoBroadAnalysis
+		if len(mains) > 0 && result == nil {
+			reason = SkipGoPreciseAnalysisFailed
+		}
 		markCHA(prog, roots, reachable)
 	}
 	if result != nil {
@@ -214,7 +244,7 @@ func goReachableSet(prog *ssa.Program, ssaPkgs []*ssa.Package, analyze rtaAnalys
 			reachable[fn] = true
 		}
 	}
-	return reachable, diagnostic
+	return reachable, diagnostic, reason
 }
 
 // CHA enumerates package functions but skips methods on uninstantiated
@@ -481,23 +511,30 @@ func relPath(repoPath string, fset *token.FileSet, file *ast.File) string {
 	return filepath.ToSlash(rel)
 }
 
-// goToolchainVersion reports the Go toolchain version present at scan time, for
-// ScanExecutorInfo.toolchains.go (audit + drift detection). It prefers the
-// runtime version the worker was compiled with (always present, no subprocess);
-// falls back to `go version` only if needed. Returns "" when neither resolves.
-func goToolchainVersion() string {
-	if v := runtime.Version(); v != "" {
-		return strings.TrimPrefix(v, "go")
-	}
-	cmd := exec.Command("go", "version") //nolint:gosec // fixed binary
+// goToolchainVersion never downloads a toolchain. Loading the packages has
+// already fetched the Go that go.mod selects; otherwise it asks the installed one.
+func goToolchainVersion(ctx context.Context, dir string, loaded bool, limit time.Duration) string {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "env", "GOVERSION")
+	cmd.Dir = dir
 	cmd.Env = runtimeenv.FilterRunnerOnly(cmd.Environ())
+	if !loaded {
+		cmd.Env = append(cmd.Env, "GOTOOLCHAIN=local")
+	}
+	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
-	if err != nil {
+	if err != nil || ctx.Err() != nil {
 		return ""
 	}
-	fields := strings.Fields(string(out))
-	if len(fields) >= 3 {
-		return strings.TrimPrefix(fields[2], "go")
+	return strings.TrimSpace(string(out))
+}
+
+func newerGo(host, scanner string) bool {
+	language := func(v string) string {
+		v, _, _ = strings.Cut(v, " ")
+		return version.Lang(v)
 	}
-	return ""
+	h, s := language(host), language(scanner)
+	return h != "" && s != "" && version.Compare(h, s) > 0
 }

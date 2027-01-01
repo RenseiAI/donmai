@@ -28,6 +28,7 @@ import (
 //
 //	{
 //	  "status": "ok" | "partial",         // partial = timeout/file-cap/parse-fail
+//	  "reason": "timeout" | "error" | "missing", // optional on partial
 //	  "language": "ts",
 //	  "symbols": [
 //	    { "file": "app/api/x/route.ts", "symbol": "GET",
@@ -57,6 +58,7 @@ const (
 
 // tsReachabilityReport is the JSON the node script prints to stdout.
 type tsReachabilityReport struct {
+	Reason   string            `json:"reason,omitempty"`
 	Status   string            `json:"status"`
 	Language string            `json:"language"`
 	Symbols  []tsReachableSpan `json:"symbols"`
@@ -183,6 +185,7 @@ func analyzeTSReachability(ctx context.Context, log *slog.Logger, runner tsRunne
 	if !ok {
 		log.Warn("code-survival: ts reachability toolchain absent (node/script); degrading")
 		res.partial = true
+		res.reason = SkipPoolIncapableNode
 		return res
 	}
 
@@ -193,6 +196,10 @@ func analyzeTSReachability(ctx context.Context, log *slog.Logger, runner tsRunne
 	if err != nil {
 		log.Warn("code-survival: ts reachability subprocess failed; degrading", "err", err)
 		res.partial = true
+		res.reason = SkipReachabilityError
+		if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			res.reason = SkipReachabilityTimeout
+		}
 		return res
 	}
 
@@ -200,10 +207,19 @@ func analyzeTSReachability(ctx context.Context, log *slog.Logger, runner tsRunne
 	if perr != nil {
 		log.Warn("code-survival: ts reachability produced unparseable output; degrading", "err", perr)
 		res.partial = true
+		res.reason = SkipReachabilityError
 		return res
 	}
 	if report.Status != "ok" {
 		res.partial = true
+		switch report.Reason {
+		case "timeout":
+			res.reason = SkipReachabilityTimeout
+		case "missing":
+			res.reason = SkipPoolIncapableNode
+		default:
+			res.reason = SkipReachabilityError
+		}
 	}
 	for _, s := range report.Symbols {
 		res.spans = append(res.spans, symbolSpan{

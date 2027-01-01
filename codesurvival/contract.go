@@ -46,7 +46,7 @@ const (
 	StatusFailed ScanStatus = "failed"
 )
 
-// ScanSkipReason explains a skipped/degraded scan. Mirrors the platform union.
+// ScanSkipReason explains a skip, degraded pass or broader analysis.
 type ScanSkipReason string
 
 const (
@@ -55,6 +55,18 @@ const (
 	// SkipShallowHistory — history cannot reach mergeSha (force-push / rewrite /
 	// too-shallow clone).
 	SkipShallowHistory ScanSkipReason = "shallow_history"
+)
+
+// Reachability reasons are fixed wire values. Diagnostics stay in the host log.
+const (
+	SkipGoNewerThanScanner      ScanSkipReason = "go_newer_than_scanner"
+	SkipReachabilityError       ScanSkipReason = "reachability_error"
+	SkipReachabilityTimeout     ScanSkipReason = "reachability_timeout"
+	SkipPoolIncapableGo         ScanSkipReason = "pool_incapable_go"
+	SkipPoolIncapableNode       ScanSkipReason = "pool_incapable_node"
+	SkipLanguageNotSupported    ScanSkipReason = "language_not_supported"
+	SkipGoPreciseAnalysisFailed ScanSkipReason = "go_precise_analysis_failed"
+	SkipGoBroadAnalysis         ScanSkipReason = "go_broad_analysis"
 )
 
 // SymbolReachability mirrors the platform union. RW4 emits these per surviving
@@ -110,12 +122,13 @@ type ScanExecutorInfo struct {
 	Toolchains ScanToolchains `json:"toolchains"`
 }
 
-// ScanToolchains mirrors the platform `{ go?, node?, git? }` shape. omitempty so
+// ScanToolchains mirrors the platform `{ go?, goScanner?, node?, git? }` shape. omitempty so
 // absent toolchains serialize away rather than as empty strings.
 type ScanToolchains struct {
-	Go   string `json:"go,omitempty"`
-	Node string `json:"node,omitempty"`
-	Git  string `json:"git,omitempty"`
+	Go        string `json:"go,omitempty"`
+	GoScanner string `json:"goScanner,omitempty"`
+	Node      string `json:"node,omitempty"`
+	Git       string `json:"git,omitempty"`
 }
 
 // CodeSurvivalScanResult is the payload POSTed to the platform ingestion
