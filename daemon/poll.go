@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -643,7 +642,7 @@ type PollOptions struct {
 const maxConcurrentKgExtract = 2
 
 // Queueing and execution share one budget inside the one-hour claim.
-const codeSurvivalTimeout = 50 * time.Minute
+const codeSurvivalTimeout = codesurvival.ClaimTimeout
 
 // PollService manages the periodic poll goroutine. Like HeartbeatService it is
 // safe to Start / Stop multiple times; consecutive Starts are idempotent.
@@ -666,10 +665,9 @@ type PollService struct {
 	kgWG  sync.WaitGroup
 	kgSem chan struct{}
 
-	scanRunTimeout time.Duration
-	scanWG         sync.WaitGroup
-	scans          *scanLimiter
-	scanQueue      *scanQueue
+	scanWG    sync.WaitGroup
+	scans     *scanLimiter
+	scanQueue *scanQueue
 }
 
 // NewPollService constructs a PollService from opts. OnWork must be non-nil.
@@ -701,23 +699,13 @@ func NewPollService(opts PollOptions) *PollService {
 	if opts.OnCodeSurvival == nil {
 		opts.OnCodeSurvival = daemonScanLane(opts.WorkerVersion).Handler
 	}
-	// Leave time for three serial runs within the shared receipt deadline.
-	runTimeout := 15 * time.Minute
-	if raw := os.Getenv("DONMAI_CODE_SURVIVAL_RUN_TIMEOUT"); raw != "" {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 && d <= codeSurvivalTimeout {
-			runTimeout = d
-		} else {
-			opts.LogWarn("daemon poll: invalid DONMAI_CODE_SURVIVAL_RUN_TIMEOUT, using %s", runTimeout)
-		}
-	}
 	return &PollService{
-		scanRunTimeout: runTimeout,
-		scans:          processScans,
-		scanQueue:      &scanQueue{},
-		opts:           opts,
-		workerID:       opts.WorkerID,
-		jwt:            opts.RuntimeJWT,
-		kgSem:          make(chan struct{}, maxConcurrentKgExtract),
+		scans:     processScans,
+		scanQueue: &scanQueue{},
+		opts:      opts,
+		workerID:  opts.WorkerID,
+		jwt:       opts.RuntimeJWT,
+		kgSem:     make(chan struct{}, maxConcurrentKgExtract),
 	}
 }
 
@@ -1078,10 +1066,8 @@ func (p *PollService) dispatchCodeSurvival(parent context.Context, item worker.B
 			err = context.DeadlineExceeded
 		}
 		if err == nil {
-			run, stop := context.WithTimeout(ctx, p.scanRunTimeout)
-			defer stop()
 			defer p.recoverBatch("code-survival", item.BatchJobID)
-			err = p.opts.OnCodeSurvival(run, item)
+			err = p.opts.OnCodeSurvival(ctx, item)
 		}
 		if err != nil {
 			p.opts.LogWarn("daemon poll: code-survival scan %q incomplete: %q", item.BatchJobID, err)

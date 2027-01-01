@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -69,6 +70,13 @@ func analyzeGoReachability(ctx context.Context, log *slog.Logger, repoPath strin
 type rtaAnalysis func([]*ssa.Function, bool) *rta.Result
 
 func analyzeWithRTA(ctx context.Context, log *slog.Logger, repoPath string, survivingByFile map[string][]int, analyze rtaAnalysis) reachabilityResult {
+	return goRelease(runtime.Version()).analyzeWithRTA(ctx, log, repoPath, survivingByFile, analyze)
+}
+
+// goRelease is the Go version this program was built with.
+type goRelease string
+
+func (g goRelease) analyzeWithRTA(ctx context.Context, log *slog.Logger, repoPath string, survivingByFile map[string][]int, analyze rtaAnalysis) reachabilityResult {
 	res := reachabilityResult{language: "go"}
 	targets := goFiles(survivingByFile)
 	if len(targets) == 0 {
@@ -81,8 +89,25 @@ func analyzeWithRTA(ctx context.Context, log *slog.Logger, repoPath string, surv
 		return res
 	}
 
+	env, selected, step := g.selectGo(ctx, log, repoPath)
+	if ctx.Err() != nil {
+		res.partial = true
+		res.reason = SkipReachabilityTimeout
+		res.diagnostic = "the scan ended while " + step
+		return res
+	}
+	// A panic in the analysis must not lose the chosen version.
+	res = runReachabilityPass(func() reachabilityResult {
+		return analyzeGoPackages(ctx, log, repoPath, targets, env, analyze)
+	})
+	res.goVersion = selected
+	return res
+}
+
+func analyzeGoPackages(ctx context.Context, log *slog.Logger, repoPath string, targets, env []string, analyze rtaAnalysis) reachabilityResult {
+	res := reachabilityResult{language: "go"}
 	cfg := &packages.Config{
-		Env: runtimeenv.FilterRunnerOnly(os.Environ()),
+		Env: env,
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax |
 			packages.NeedTypes | packages.NeedTypesInfo | packages.NeedDeps |
 			packages.NeedImports | packages.NeedModule,
@@ -511,30 +536,80 @@ func relPath(repoPath string, fset *token.FileSet, file *ast.File) string {
 	return filepath.ToSlash(rel)
 }
 
-// goToolchainVersion never downloads a toolchain. Loading the packages has
-// already fetched the Go that go.mod selects; otherwise it asks the installed one.
+var plainGoRelease = regexp.MustCompile(`^go[0-9]+\.[0-9]+\.[0-9]+$`)
+
+// selectGo decides once which Go a scan uses. It returns the environment for
+// the go command, the version that answered in it (empty if none did) and the
+// last step, for a scan whose time runs out here. Go resolves workspace
+// requirements and user settings in the scanned directory. A fetch has no limit
+// of its own: it counts against the time of the scan.
+func (g goRelease) selectGo(ctx context.Context, log *slog.Logger, dir string) (env []string, selected, step string) {
+	env = runtimeenv.FilterRunnerOnly(os.Environ())
+	build := string(g)
+	step = "asking Go which version the repository needs"
+	if !plainGoRelease.MatchString(build) || !version.IsValid(build) {
+		return env, "", step
+	}
+	host := goEnvOutput(ctx, exec.CommandContext(ctx, "go", "env", "GOVERSION"), dir, env)
+	if strings.ContainsAny(host, "\r\n") || goLanguage(host) == "" {
+		return env, "", step
+	}
+	if !newerGo(host, build) {
+		return env, host, step
+	}
+	step = "reading the Go settings"
+	settings := goEnvOutput(ctx, exec.CommandContext(ctx, "go", "env", "GOTOOLCHAIN", "GOPROXY"), dir, env)
+	mode, proxy, ok := strings.Cut(settings, "\n")
+	if !ok || (mode != "auto" && mode != "local+auto") || proxy == "" || proxy == "off" || strings.Contains(proxy, "\n") {
+		return env, host, step
+	}
+	step = "fetching the Go release " + build
+	candidate := slices.Concat(env, []string{"GOTOOLCHAIN=" + build + "+auto"})
+	selected = goEnvOutput(ctx, exec.CommandContext(ctx, "go", "env", "GOVERSION"), dir, candidate)
+	if ctx.Err() != nil {
+		return env, host, step
+	}
+	// Log only version components, never arbitrary command output.
+	hostRelease, _, _ := strings.Cut(host, " ")
+	hostRelease, _, _ = strings.Cut(hostRelease, "-")
+	if strings.ContainsAny(selected, "\r\n") || goLanguage(selected) != version.Lang(build) {
+		log.Warn("code-survival: using host Go after scanner toolchain probe failed", "host", hostRelease, "scanner", build)
+		return env, host, step
+	}
+	log.Info("code-survival: using scanner Go toolchain", "host", hostRelease, "scanner", build)
+	return candidate, selected, step
+}
+
+// goToolchainVersion reports the Go of a scan that chose none. It never
+// downloads a toolchain: loading the packages has already fetched the Go that
+// go.mod selects; otherwise it asks the installed one.
 func goToolchainVersion(ctx context.Context, dir string, loaded bool, limit time.Duration) string {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "env", "GOVERSION")
-	cmd.Dir = dir
-	cmd.Env = runtimeenv.FilterRunnerOnly(cmd.Environ())
+	env := runtimeenv.FilterRunnerOnly(os.Environ())
 	if !loaded {
-		cmd.Env = append(cmd.Env, "GOTOOLCHAIN=local")
+		env = append(env, "GOTOOLCHAIN=local")
 	}
+	return goEnvOutput(ctx, exec.CommandContext(ctx, "go", "env", "GOVERSION"), dir, env)
+}
+
+func goEnvOutput(ctx context.Context, cmd *exec.Cmd, dir string, env []string) string {
+	cmd.Dir = dir
+	cmd.Env = env
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if err != nil || ctx.Err() != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSuffix(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n")
+}
+
+func goLanguage(v string) string {
+	v, _, _ = strings.Cut(v, " ")
+	return version.Lang(v)
 }
 
 func newerGo(host, scanner string) bool {
-	language := func(v string) string {
-		v, _, _ = strings.Cut(v, " ")
-		return version.Lang(v)
-	}
-	h, s := language(host), language(scanner)
+	h, s := goLanguage(host), goLanguage(scanner)
 	return h != "" && s != "" && version.Compare(h, s) > 0
 }

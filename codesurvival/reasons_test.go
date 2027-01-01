@@ -84,7 +84,7 @@ func TestHandleReasons(t *testing.T) {
 					GoReachability: func(context.Context, *slog.Logger, string, map[string][]int) reachabilityResult { return tc.goPass },
 					TSRunner:       &stubTSRunner{avail: true, out: []byte(`{"status":"partial","reason":"timeout"}`)},
 				})
-				e.goVersions = func(context.Context, string, bool) (string, string) { return "go1.27", "go1.26" }
+				e.goVersions = func(context.Context, string, bool, string) (string, string) { return "go1.27", "go1.26" }
 				err := e.Handle(ctx, item)
 				if got.ContractVersion != 1 || posts != 1 || got.Status != tc.status {
 					t.Fatalf("posts=%d result=%+v err=%v", posts, got, err)

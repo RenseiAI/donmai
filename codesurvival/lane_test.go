@@ -3,8 +3,11 @@ package codesurvival
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/RenseiAI/donmai/worker"
 )
@@ -69,5 +72,38 @@ func TestCodeSurvivalLaneReturnsIncompleteResults(t *testing.T) {
 	}
 	if hits.Load() != 1 || result.Status != StatusSkipped {
 		t.Error("expected one skipped result")
+	}
+}
+
+func TestScanRunTimeout(t *testing.T) {
+	for setting, want := range map[string]time.Duration{"": 15 * time.Minute, "4m": 4 * time.Minute, "50m": 50 * time.Minute, "invalid": 15 * time.Minute, "0s": 15 * time.Minute, "1h": 15 * time.Minute} {
+		t.Run("timeout="+setting, func(t *testing.T) {
+			t.Setenv("DONMAI_CODE_SURVIVAL_RUN_TIMEOUT", setting)
+			var logs strings.Builder
+			git := &versionProbe{stubGit: newStubGit()}
+			e := NewExecutor(Options{GitRunner: git, CallerLogsFailures: true, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+			item := fixtureItem("")
+			item.GitCredential.CloneURL = ""
+			if err := e.Handle(context.Background(), item); err == nil || strings.Contains(err.Error(), "RUN_TIMEOUT") {
+				t.Errorf("unexpected result %v", err)
+			}
+			deadline, ok := git.ctx.Deadline()
+			if left := time.Until(deadline); !ok || left > want || left < want-time.Minute {
+				t.Errorf("scan has %s, want %s", left, want)
+			}
+			if warned := strings.Contains(logs.String(), "invalid DONMAI_CODE_SURVIVAL_RUN_TIMEOUT"); warned != (setting != "" && want == 15*time.Minute) {
+				t.Errorf("unexpected log %q", logs.String())
+			}
+		})
+	}
+}
+
+// The setting cannot help a scan whose claim ran out first.
+func TestScanClaimExpiry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	err := NewExecutor(Options{GitRunner: newStubGit(), CallerLogsFailures: true}).Handle(ctx, fixtureItem(""))
+	if err == nil || err.Error() != context.DeadlineExceeded.Error() {
+		t.Errorf("unexpected result %v", err)
 	}
 }

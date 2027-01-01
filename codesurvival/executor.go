@@ -19,6 +19,12 @@ import (
 	"github.com/RenseiAI/donmai/tempown"
 )
 
+// ClaimTimeout is the time the daemon allows for queueing and running a scan,
+// and the longest run time that can be configured. It fits in the one-hour claim.
+const ClaimTimeout = 50 * time.Minute
+
+const runTimeoutEnv = "DONMAI_CODE_SURVIVAL_RUN_TIMEOUT"
+
 // resultPostTimeout bounds the result POST within the scan deadline.
 const resultPostTimeout = 30 * time.Second
 
@@ -60,6 +66,7 @@ type Executor struct {
 	logger        *slog.Logger
 	workerVersion string
 	returnErrors  bool
+	runTimeout    time.Duration
 	// poolProviderID stamps ScanExecutorInfo.poolProviderId (e.g. "e2b",
 	// "local"). Empty falls back to "unknown".
 	poolProviderID string
@@ -73,7 +80,7 @@ type Executor struct {
 	// goReachability lets tests stub the (expensive, filesystem-bound) Go pass.
 	// nil falls back to analyzeGoReachability.
 	goReachability func(ctx context.Context, log *slog.Logger, repoPath string, survivingByFile map[string][]int) reachabilityResult
-	goVersions     func(ctx context.Context, dir string, loaded bool) (host, scanner string)
+	goVersions     func(ctx context.Context, dir string, loaded bool, selected string) (host, scanner string)
 	// now is injectable for deterministic tests.
 	now func() time.Time
 }
@@ -117,9 +124,12 @@ func NewExecutor(opts Options) *Executor {
 		tsRunner:       opts.TSRunner,
 		wCold:          opts.WCold,
 		goReachability: opts.GoReachability,
-		goVersions: func(ctx context.Context, dir string, loaded bool) (string, string) {
-			// The limit only stops a go command that hangs.
-			return goToolchainVersion(ctx, dir, loaded, 10*time.Second), runtime.Version()
+		goVersions: func(ctx context.Context, dir string, loaded bool, selected string) (string, string) {
+			if selected == "" {
+				// The limit only stops a go command that hangs.
+				selected = goToolchainVersion(ctx, dir, loaded, 10*time.Second)
+			}
+			return selected, runtime.Version()
 		},
 		now: time.Now,
 	}
@@ -150,13 +160,25 @@ func NewExecutor(opts Options) *Executor {
 	if e.goReachability == nil {
 		e.goReachability = analyzeGoReachability
 	}
+	// Leave the daemon time for three serial runs within one claim.
+	e.runTimeout = 15 * time.Minute
+	if raw := os.Getenv(runTimeoutEnv); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 && d <= ClaimTimeout {
+			e.runTimeout = d
+		} else {
+			e.logger.Warn("code-survival: invalid "+runTimeoutEnv+", using the default", "default", e.runTimeout, "maximum", ClaimTimeout)
+		}
+	}
 	return e
 }
 
 // Handle rejects invalid claims and returns attempt errors without posting.
 // By default it logs delivery failures and returns nil after attempting to
 // post. CallerLogsFailures hands incomplete outcomes to the caller for logging.
-func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) (err error) {
+// Every scan runs under the configured run time, whoever starts it.
+func (e *Executor) Handle(parent context.Context, item BatchWorkItem) (err error) {
+	ctx, cancel := context.WithTimeout(parent, e.runTimeout)
+	defer cancel()
 	var diagnostic string
 	defer func() {
 		if v := recover(); v != nil {
@@ -164,6 +186,9 @@ func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) (err error) {
 		}
 		if err != nil && diagnostic != "" {
 			err = fmt.Errorf("%w (reachability: %s)", err, diagnostic)
+		}
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil && parent.Err() == nil {
+			err = fmt.Errorf("%w; the scan used its %s, set %s to allow up to %s", err, e.runTimeout, runTimeoutEnv, ClaimTimeout)
 		}
 	}()
 	if err := ctx.Err(); err != nil {
@@ -412,7 +437,7 @@ func (e *Executor) applyReachability(ctx context.Context, log *slog.Logger, base
 		})
 	}
 
-	host, scanner := e.goVersions(ctx, repoPath, gr.loadedGo)
+	host, scanner := e.goVersions(ctx, repoPath, gr.loadedGo, gr.goVersion)
 	tc := &base.Executor.Toolchains
 	tc.Go = strings.TrimPrefix(host, "go")
 	tc.GoScanner = strings.TrimPrefix(scanner, "go")
