@@ -90,6 +90,9 @@ const (
 	socketSuffix    = ".sock"
 	tombstoneSuffix = ".tombstone.json"
 	logSuffix       = ".log"
+	// unreadableSuffix is added to the record of an ended session that could
+	// not be read. No reader lists it.
+	unreadableSuffix = ".unreadable"
 )
 
 // TombstoneName is the legacy v1 identity-only tombstone alias. New writes also

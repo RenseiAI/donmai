@@ -334,6 +334,8 @@ type WorkerSpawner struct {
 	// or a reaper cleanup overlapping a launch cannot overwrite each
 	// other's entries and leak a directory past a restart.
 	sessionTmpRecordMu     sync.Mutex
+	pendingScratch         func(string, string) bool
+	removeScratch          func(string) error
 	sessionHistory         map[string]struct{}
 	sessionHistoryOrder    []string
 	admission              spawnerAdmissionMode

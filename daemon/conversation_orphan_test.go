@@ -32,7 +32,7 @@ func newOrphanTestEnv(t *testing.T) orphanTestEnv {
 	}
 	return orphanTestEnv{
 		convDir:      t.TempDir(),
-		registryDir:  t.TempDir(),
+		registryDir:  privateRegistryDir(t),
 		adoptRoot:    t.TempDir(),
 		worktreeRoot: wtRoot,
 		now:          time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC),

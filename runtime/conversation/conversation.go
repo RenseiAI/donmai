@@ -321,9 +321,22 @@ const (
 
 // Record is the durable per-session conversation record a host keeps.
 type Record struct {
-	SessionID string `json:"sessionId"`
+	// SessionID is the storage key. OriginalSessionID stays with the run
+	// when an open record moves to an archive key.
+	OriginalSessionID string `json:"originalSessionId,omitempty"`
+	ResolvedStatePath string `json:"resolvedStatePath,omitempty"`
+	// RunPublicationAssumed marks a run whose worker sends no publication
+	// time, so that the daemon recorded the one it knew.
+	RunPublicationAssumed bool `json:"runPublicationAssumed,omitempty"`
+	// RunRetention is missing while the setting cannot be read.
+	RunRetention *time.Duration `json:"runRetention,omitempty"`
+	// RunRetentionLost: a later launch replaced the setting before it was read.
+	RunRetentionLost bool   `json:"runRetentionLost,omitempty"`
+	SessionID        string `json:"sessionId"`
 	Capture
 	CapturedAt time.Time `json:"capturedAt"`
+	// SupersededAt is when the next run was published, if this one was open then.
+	SupersededAt time.Time `json:"supersededAt,omitzero"`
 	// EndedAt is set when the session ended, or when the host closed it as
 	// failed on proof that its harness process is dead.
 	EndedAt   *time.Time `json:"endedAt,omitempty"`
@@ -337,6 +350,41 @@ type Record struct {
 	// CredentialsDeleted lists the declared credential files removed at
 	// the end.
 	CredentialsDeleted []string `json:"credentialsDeleted,omitempty"`
+}
+
+// StateCapture uses the original target even after a parent link changes.
+// Credential files validated at capture are direct children of that target.
+func (r Record) StateCapture() Capture {
+	c := r.Capture
+	if r.ResolvedStatePath != "" && r.ResolvedStatePath != c.StatePath {
+		c.StatePath = r.ResolvedStatePath
+		c.CredentialFiles = nil
+		for _, f := range r.CredentialFiles {
+			if filepath.Dir(filepath.Clean(f)) == filepath.Clean(r.StatePath) && codexCredentialFiles[filepath.Base(f)] {
+				c.CredentialFiles = append(c.CredentialFiles, filepath.Join(c.StatePath, filepath.Base(f)))
+			}
+		}
+	}
+	return c
+}
+
+// Evidence tells when a process of a session started, when it was seen ended
+// and what it ran. What is not known stays zero and contradicts nothing.
+type Evidence struct {
+	Started, Observed time.Time
+	ConversationID    string
+}
+
+// Owns reports whether evidence of the session was recorded for this run. The
+// process of a later run started after the capture, or ended after that run
+// was published.
+func (r Record) Owns(e Evidence) bool {
+	// Released versions kept the capture time of an open run for the next one.
+	captured := !r.CapturedAt.Before(r.RunPublishedAt)
+	return (!captured || !e.Started.After(r.CapturedAt)) &&
+		(e.Observed.IsZero() || !e.Observed.Before(r.CapturedAt) && e.Observed.After(r.RunPublishedAt) &&
+			(r.SupersededAt.IsZero() || e.Observed.Before(r.SupersededAt))) &&
+		(e.ConversationID == "" || e.ConversationID == r.ConversationID)
 }
 
 // Ended reports whether the record carries an end.

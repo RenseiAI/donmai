@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,12 +14,14 @@ import (
 )
 
 func TestConversationLiveSuccessorInheritance(t *testing.T) {
-	t.Parallel()
+	t.Setenv("TMPDIR", t.TempDir())
 	for _, tc := range []struct {
-		name, receiptOrg string
-		local            bool
-		wantSource       string
+		name, receiptOrg  string
+		local, unreadable bool
+		wantSource        string
 	}{
+		{name: "unreadable foreign shim", unreadable: true},
+		{name: "known unrelated org", unreadable: true, receiptOrg: "org-default", wantSource: "pred"},
 		{name: "live local session", local: true},
 		{name: "live shim with unknown org"},
 		{name: "live shim with matching receipt", receiptOrg: "org-other"},
@@ -57,6 +60,13 @@ func TestConversationLiveSuccessorInheritance(t *testing.T) {
 				rec := validShimDiscoveryRecord(registry.Dir(), id, 1, sessionshim.ProcessIdentity{PID: 4242}, "shim-succ")
 				if err := registry.Put(rec); err != nil {
 					t.Fatal(err)
+				}
+				if tc.unreadable {
+					path := filepath.Join(registry.Dir(), id.RecordName())
+					mustChmod(t, path, 0)
+					if os.Geteuid() == 0 {
+						mustWrite(t, path, []byte("{"), 0o600)
+					}
 				}
 			}
 			w := httptest.NewRecorder()

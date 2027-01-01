@@ -265,58 +265,25 @@ func TestSessionTmpRecord_RoundTrip(t *testing.T) {
 	}
 }
 
-// TestSweepSessionTmpDirs pins crash recovery: recorded directories of dead
-// sessions are removed, live sessions' are kept, and entries that are
-// already gone, malformed, or no longer provably ours are dropped without
-// deleting. Nothing outside the record is touched.
+// Missing paths leave the record. Unsafe paths stay until verified.
 func TestSweepSessionTmpDirs(t *testing.T) {
-	t.Parallel()
+	t.Setenv("TMPDIR", t.TempDir())
 	recordDir := t.TempDir()
 	s := NewWorkerSpawner(SpawnerOptions{SessionTmpRecordDir: recordDir})
-
-	dead := filepath.Join("/tmp", "sweep-removes-dead")
-	_ = os.RemoveAll(dead)
-	if _, err := ensureSessionTmpDir(dead); err != nil {
-		t.Fatal(err)
-	}
-	live := filepath.Join("/tmp", "sweep-keeps-live")
-	_ = os.RemoveAll(live)
-	if _, err := ensureSessionTmpDir(live); err != nil {
-		t.Fatal(err)
-	}
-	// A recorded path outside /tmp must be dropped without deleting, on
-	// every platform. os.MkdirTemp("", ...) cannot pin that: on Linux it
-	// lands inside /tmp, where it passes validation and is removed. A
-	// scratch entry built under recordDir (t.TempDir()) is nested at least
-	// two levels under the platform temp dir on every platform, so it
-	// always fails validation as "not a direct child" and is dropped.
-	squat := filepath.Join(recordDir, "outside-tmp", "sweep-squat-outside-tmp")
-	if err := os.MkdirAll(squat, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(squat) })
-	loose := filepath.Join("/tmp", "sweep-drops-loose-mode")
-	_ = os.RemoveAll(loose)
-	t.Cleanup(func() { _ = os.RemoveAll(loose) })
-	if err := os.MkdirAll(loose, 0o755); err != nil { //nolint:gosec // G301: a deliberately loose sweep fixture the ownership check must drop.
-		t.Fatal(err)
-	}
-	innocent := filepath.Join("/tmp", "sweep-ignores-unrecorded")
-	_ = os.RemoveAll(innocent)
-	if _, err := ensureSessionTmpDir(innocent); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(innocent) })
-
+	dead, live, gone := restartScratch(t), restartScratch(t), restartScratch(t)
+	requireScratchOK(t, os.Remove(gone))
+	squat := t.TempDir()
+	loose, innocent := restartScratch(t), restartScratch(t)
+	requireScratchOK(t, widenRecoveryDir(loose))
 	record := sessionTmpRecord{Version: 1, Entries: map[string]sessionTmpRecordEntry{
 		"dead":    {Path: dead},
 		"live":    {Path: live},
-		"gone":    {Path: filepath.Join("/tmp", "sweep-already-gone")},
+		"gone":    {Path: gone},
 		"bad":     {Path: "/var/tmp/sweep-malformed"},
 		"outside": {Path: squat},
 		"loose":   {Path: loose},
 	}}
-	_ = os.RemoveAll(filepath.Join("/tmp", "sweep-already-gone"))
+
 	if err := saveSessionTmpRecord(recordDir, record); err != nil {
 		t.Fatal(err)
 	}
@@ -325,8 +292,8 @@ func TestSweepSessionTmpDirs(t *testing.T) {
 	if report.Examined != 6 {
 		t.Fatalf("examined = %d, want 6", report.Examined)
 	}
-	if report.Removed != 1 || report.KeptLive != 1 || report.Dropped != 4 {
-		t.Fatalf("report = %+v, want {Removed:1 KeptLive:1 Dropped:4}", report)
+	if report.Removed != 1 || report.KeptLive != 1 || report.Dropped != 1 || report.OwnershipFailed != 3 {
+		t.Fatalf("report = %+v, want {Removed:1 KeptLive:1 Dropped:1 OwnershipFailed:3}", report)
 	}
 	if _, err := os.Lstat(dead); !os.IsNotExist(err) {
 		t.Fatalf("dead session directory survives the sweep: %v", err)
@@ -339,7 +306,7 @@ func TestSweepSessionTmpDirs(t *testing.T) {
 		t.Fatalf("unrecorded-parent entry deleted: %v", err)
 	}
 	if _, err := os.Lstat(loose); err != nil {
-		t.Fatalf("loose-mode entry deleted instead of dropped: %v", err)
+		t.Fatalf("loose-mode entry deleted: %v", err)
 	}
 	if _, err := os.Lstat(innocent); err != nil {
 		t.Fatalf("unrecorded directory touched: %v", err)
@@ -348,8 +315,8 @@ func TestSweepSessionTmpDirs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(after.Entries) != 1 || after.Entries["live"].Path != live {
-		t.Fatalf("record after sweep = %+v, want only the live entry", after.Entries)
+	if len(after.Entries) != 4 || after.Entries["loose"].Path != loose || after.Entries["outside"].Path != squat || after.Entries["bad"].Path != "/var/tmp/sweep-malformed" || after.Entries["live"].Path != live {
+		t.Fatalf("record after sweep = %+v, want live and unsafe entries", after.Entries)
 	}
 }
 
@@ -483,25 +450,21 @@ func TestSweepSessionTmpDirs_DisabledWithoutRecordDir(t *testing.T) {
 // generation never removes a newer generation's directory sharing the same
 // path (the continued-turn shape), and a missing marker refuses removal.
 func TestSessionTmpOwnerMarker(t *testing.T) {
-	t.Parallel()
-	dir := filepath.Join("/tmp", "owner-marker-exact")
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	_ = os.RemoveAll(dir)
-	if _, err := ensureSessionTmpDir(dir); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("TMPDIR", t.TempDir())
+	spawner := NewWorkerSpawner(SpawnerOptions{})
+	dir := restartScratch(t)
 	old := sessionTmpClaim{Dir: dir, Gen: 7}
 	newer := sessionTmpClaim{Dir: dir, Gen: 8}
 	if err := writeSessionTmpOwner(dir, "s1", old.Gen); err != nil {
 		t.Fatal(err)
 	}
-	if !sessionTmpOwnerMatches(dir, old) {
+	if !sessionTmpOwnerMatches("s1", old) {
 		t.Fatal("marker does not match the claim that wrote it")
 	}
-	if sessionTmpOwnerMatches(dir, newer) {
+	if sessionTmpOwnerMatches("s1", newer) {
 		t.Fatal("marker matches a generation that never owned the directory")
 	}
-	if removeSessionTmpClaimDir(newer) {
+	if spawner.removeSessionTmpClaimDir("s1", newer) {
 		t.Fatal("removed a directory on another generation's marker")
 	}
 	if _, err := os.Lstat(dir); err != nil {
@@ -510,13 +473,13 @@ func TestSessionTmpOwnerMarker(t *testing.T) {
 	if err := writeSessionTmpOwner(dir, "s1", newer.Gen); err != nil {
 		t.Fatal(err)
 	}
-	if !removeSessionTmpClaimDir(newer) {
+	if !spawner.removeSessionTmpClaimDir("s1", newer) {
 		t.Fatal("refused to remove our own marked generation")
 	}
 	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
 		t.Fatalf("directory survives its own removal: %v", err)
 	}
-	if removeSessionTmpClaimDir(newer) {
+	if spawner.removeSessionTmpClaimDir("s1", newer) {
 		t.Fatal("second removal of the same claim reports success")
 	}
 }
@@ -532,7 +495,7 @@ func TestScratchRecoveryOverlapsNewClaim(t *testing.T) {
 		}
 		return false
 	})
-	if claim, ok := s.sessionTmpClaimFor(id); !ok || !sessionTmpOwnerMatches(dir, claim) {
+	if claim, ok := s.sessionTmpClaimFor(id); !ok || !sessionTmpOwnerMatches(id, claim) {
 		t.Fatal("recovery removed the new launch's scratch")
 	}
 }

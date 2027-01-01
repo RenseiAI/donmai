@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -113,6 +114,21 @@ func (s *Store) SnapshotEndedOverrides(id string) (func() error, error) {
 		}
 		return errors.Join(errs...)
 	}, nil
+}
+
+// KeepRetention stores the session's setting in an open run that has none of
+// its own, before the next launch replaces it. One that is lost stays missing.
+func (s *Store) KeepRetention(id string, period time.Duration, lost bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, found, err := s.getLocked(id)
+	if err != nil || !found || rec.Ended() || rec.RunRetention != nil || rec.RunRetentionLost {
+		return err
+	}
+	if rec.RunRetentionLost = lost; !lost {
+		rec.RunRetention = &period
+	}
+	return s.putLocked(rec)
 }
 
 // ClearRunOverrides removes policy left by an earlier run before a
@@ -315,17 +331,55 @@ func (s *Store) PutRetentionDays(id string, days int) error {
 
 // RetentionDaysOf reads a session's retention override, if one was set.
 func (s *Store) RetentionDaysOf(id string) (int, bool) {
-	dir, err := s.sessionDir(id)
-	if err != nil {
+	days, err := s.retentionDays(id)
+	if err != nil || days == nil {
 		return 0, false
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, retentionFileName)) //nolint:gosec // G304: this store's own root joined with a validated session id.
+	return *days, true
+}
+
+// RetentionOverride distinguishes an absent policy from one that cannot
+// safely be snapshotted. A successor's explicit directive takes precedence.
+func (s *Store) RetentionOverride(id string) (*int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir, err := s.sessionDir(id)
 	if err != nil {
-		return 0, false
+		return nil, err
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, resumeFileName)) //nolint:gosec // validated session directory
+	if err == nil {
+		var out *ResumeOutcome
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, err
+		}
+		if out == nil {
+			return nil, errors.New("conversation: invalid resume outcome")
+		}
+		if out.RetentionDays != nil {
+			return out.RetentionDays, nil
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	return s.retentionDays(id)
+}
+
+func (s *Store) retentionDays(id string) (*int, error) {
+	dir, err := s.sessionDir(id)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, retentionFileName)) //nolint:gosec // validated session directory
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	days, err := strconv.Atoi(strings.TrimSpace(string(raw)))
 	if err != nil {
-		return 0, false
+		return nil, err
 	}
-	return days, true
+	return &days, nil
 }

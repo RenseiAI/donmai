@@ -41,7 +41,7 @@ func TestRecordResumeKeyAfterRolloutFlush(t *testing.T) {
 	t.Setenv(sessionshim.EnvCodexResumeSession, id.SessionID)
 	recordResumeKey(home, "thread-live")
 	record, err := registry.Get(id)
-	if err != nil || record.ResumeKey == nil || record.ResumeKey.CodexHome != home || record.ResumeKey.ThreadID != "thread-live" {
+	if err != nil || record.ResumeKey == nil || !sameResolvedPath(record.ResumeKey.CodexHome, home) || record.ResumeKey.ThreadID != "thread-live" {
 		t.Fatalf("resume key = %+v, err=%v", record.ResumeKey, err)
 	}
 }

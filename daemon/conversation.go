@@ -201,14 +201,29 @@ func (d *Daemon) finalizeConversation(id, status, reason string) (missing bool) 
 			}
 		}
 	}
-	retention := d.conversationRetention()
-	out, hasOutcome := store.ResumeOutcomeOf(id)
-	if hasOutcome && out.RetentionDays != nil {
-		retention = SessionConversationConfig{RetentionDays: out.RetentionDays}.RetentionPeriod()
-	} else if days, ok := store.RetentionDaysOf(id); ok {
-		retention = SessionConversationConfig{RetentionDays: &days}.RetentionPeriod()
+	// A missing detail cannot authorize closing a published run. Older
+	// workers that never carried a publication still match a legacy record.
+	var published time.Time
+	if detail, ok := d.SessionDetail(id); ok {
+		published = detail.RunPublishedAt
 	}
-	rec, found, err := store.Finalize(id, status, reason, d.conversationNow(), retention)
+	prior, exists, err := store.Get(id)
+	if err != nil || exists && !prior.RunPublishedAt.Equal(published) {
+		return false
+	}
+	retention, err := d.runRetention(id, &prior)
+	if err != nil {
+		logRunStaysOpen(id, err)
+		return false
+	}
+	opts := conversation.FinalizeOptions{Status: status, Reason: reason, EndedAt: d.conversationNow(), Retention: retention}
+	out, hasOutcome := store.ResumeOutcomeOf(id)
+	if exists {
+		opts.Expected = &prior
+	} else {
+		opts.ExpectedPublication = &published
+	}
+	rec, found, err := store.FinalizeWith(id, opts)
 	if err != nil {
 		slog.Warn( //nolint:gosec // G706: structured slog handler escapes values; the id is a daemon-validated session id
 			"daemon: conversation retention incomplete", "session_id", id, "err", err)
@@ -234,6 +249,12 @@ func (d *Daemon) finalizeConversation(id, status, reason string) (missing bool) 
 		logConversationRetention(rec)
 	}
 	return !found && err == nil
+}
+
+// logRunStaysOpen names the one reason why a proven end does not close a run.
+// Any period of our own could delete the only copy too early.
+func logRunStaysOpen(id string, err error) {
+	slog.Warn("daemon: conversation stays open, its retention setting cannot be read", "session_id", id, "err", err) //nolint:gosec // G706: structured slog handler escapes values; the id is a daemon-validated session id
 }
 
 func logConversationRetention(rec conversation.Record) {
@@ -342,17 +363,37 @@ func endedEvidence(reason string) string {
 // session left an org-scoped tombstone proving it reaped the harness
 // process group.
 func (d *Daemon) harnessProvenGoneScoped(rec *conversation.Record, orgID string) (string, time.Time) {
-	if evidence := d.harnessProcessGone(rec.Capture); evidence != "" {
+	if orgID == "" {
+		orgID = rec.OrganizationID
+	}
+	// A missing end marker is a zero one, which belongs to no run.
+	tomb, _ := d.shimTombstone(runSessionID(rec), orgID)
+	return d.runProvenGone(rec, tomb)
+}
+
+// runProvenGone judges a run by its own process, or else by the one of the
+// session's end markers that was recorded for this run.
+func (d *Daemon) runProvenGone(rec *conversation.Record, tombs ...sessionshim.Tombstone) (string, time.Time) {
+	evidence := d.harnessProcessGone(rec.Capture)
+	// An unresolved start identity vetoes the markers, but a bare PID may
+	// have been reused.
+	if evidence != "" || rec.HarnessPID > 0 && (rec.HarnessStartedAt != 0 || rec.HarnessStartTicks != 0) {
 		return evidence, time.Time{}
 	}
-	lookupOrg := orgID
-	if lookupOrg == "" {
-		lookupOrg = rec.OrganizationID
+	var own []sessionshim.Tombstone
+	for _, t := range tombs {
+		e := conversation.Evidence{Started: time.Unix(0, t.HarnessStartedAt), Observed: t.ObservedAt()}
+		if t.ResumeKey != nil {
+			e.ConversationID = t.ResumeKey.ThreadID
+		}
+		if rec.Owns(e) {
+			own = append(own, t)
+		}
 	}
-	if tomb, ok := d.shimReapedTombstone(rec.SessionID, lookupOrg); ok {
-		return EvidenceShimReaped, tomb.ObservedAt()
+	if len(own) != 1 || !own[0].GroupReaped {
+		return "", time.Time{}
 	}
-	return "", time.Time{}
+	return EvidenceShimReaped, own[0].ObservedAt()
 }
 
 // harnessProcessGone is the process half of harnessProvenGoneScoped. A
@@ -388,6 +429,15 @@ func (d *Daemon) harnessProcessGone(c conversation.Capture) string {
 	return ""
 }
 
+// Archived records have their own storage key but share the session's registry and policy.
+func runSessionID(rec *conversation.Record) string {
+	if rec.OriginalSessionID != "" {
+		return rec.OriginalSessionID
+	}
+	// Pre-upgrade archives used the capture timestamp as a suffix.
+	return strings.TrimSuffix(rec.SessionID, fmt.Sprintf("-run-%d", rec.CapturedAt.UnixNano()))
+}
+
 // sweepConversations closes proven-dead unended records and removes
 // records past their retention.
 func (d *Daemon) sweepConversations(now time.Time) {
@@ -397,15 +447,36 @@ func (d *Daemon) sweepConversations(now time.Time) {
 	}
 	unended, err := store.Unended()
 	if err != nil {
+		// Each record below is judged on its own evidence. One that cannot be
+		// read stays, and must not keep the login files of the others.
 		slog.Warn("daemon: conversation sweep could not list records", "err", err)
 	}
+	scan := d.scratchRegistryScan()
+	warned := map[string]bool{}
 	for i := range unended {
 		if d.landingCtx != nil && d.landingCtx.Err() != nil {
 			return
 		}
-		liveness, evidence, endedAt, _ := d.probeLiveness(unended[i].SessionID, unended[i].OrganizationID, &unended[i])
-		if liveness == conversation.LivenessProvenDead && (d.landingCtx == nil || d.landingCtx.Err() == nil) {
-			d.finalizeConversationAt(unended[i].SessionID, conversation.EndStatusFailed, provenGoneEndReasons[evidence], endedAt)
+		rec := &unended[i]
+		id := runSessionID(rec)
+		inv := scan()
+		if inv == nil || inv.live[id] || d.sessionRunningHere(id) {
+			continue
+		}
+		// The registry names a live record after its session, so a file that
+		// cannot be used keeps exactly one run open. Any other name, and a
+		// damaged end record, never speaks for a running session.
+		key := sessionshim.Identity{OrgID: d.effectiveShimOrgID(rec.OrganizationID), SessionID: id}
+		if err := inv.unusable[key.RecordName()]; err != nil {
+			if !warned[key.RecordName()] {
+				slog.Warn("daemon: conversation stays open, its session record cannot be read", "session_id", id, "err", err) //nolint:gosec // G706: structured slog handler escapes values; the id is a daemon-validated session id
+			}
+			warned[key.RecordName()] = true
+			continue
+		}
+		evidence, endedAt := d.runProvenGone(rec, inv.tombs[key]...)
+		if evidence != "" && (d.landingCtx == nil || d.landingCtx.Err() == nil) {
+			d.finalizeJudgedConversation(rec.SessionID, conversation.EndStatusFailed, provenGoneEndReasons[evidence], endedAt, rec)
 		}
 	}
 	// Retry deferred scratch on every pass, including records closed by
@@ -413,7 +484,7 @@ func (d *Daemon) sweepConversations(now time.Time) {
 	if d.landingCtx != nil && d.landingCtx.Err() != nil {
 		return
 	}
-	d.sweepSessionTmpDirs()
+	d.sweepScratchWithScan(scan)
 	if d.landingCtx != nil && d.landingCtx.Err() != nil {
 		return
 	}
@@ -426,9 +497,7 @@ func (d *Daemon) sweepConversations(now time.Time) {
 	}
 }
 
-// finalizeConversationAt closes id's record preserving endedAt (when
-// non-zero and not in the future) so retention clocks are never restarted.
-func (d *Daemon) finalizeConversationAt(id, status, reason string, endedAt time.Time) {
+func (d *Daemon) finalizeJudgedConversation(id, status, reason string, endedAt time.Time, expected *conversation.Record) {
 	store := d.conversationStore()
 	if store == nil || id == "" {
 		return
@@ -438,8 +507,16 @@ func (d *Daemon) finalizeConversationAt(id, status, reason string, endedAt time.
 	if end.IsZero() || end.After(now) {
 		end = now
 	}
-	retention := d.conversationRetentionFor(id)
+	if expected == nil {
+		return
+	}
+	retention, err := d.runRetention(id, expected)
+	if err != nil {
+		logRunStaysOpen(id, err)
+		return
+	}
 	rec, found, err := store.FinalizeWith(id, conversation.FinalizeOptions{
+		Expected:  expected,
 		Status:    status,
 		Reason:    reason,
 		EndedAt:   end,
@@ -460,7 +537,10 @@ func (d *Daemon) startConversationSweepLoop(ctx context.Context) {
 	if d.conversationStore() == nil {
 		return
 	}
+	done := make(chan struct{})
+	d.conversationSweepDone = done
 	go func() {
+		defer close(done)
 		d.sweepConversations(time.Now())
 		ticker := time.NewTicker(conversationSweepInterval)
 		defer ticker.Stop()
@@ -574,7 +654,15 @@ func (s *Server) handleConversationCapture(w http.ResponseWriter, r *http.Reques
 	if capture.OrganizationID == "" {
 		capture.OrganizationID = receipt.OrganizationID
 	}
-	rec, err := store.CaptureForRun(id, capture, s.daemon.conversationNow(), started)
+	// A refused report would lose the conversation with the worker's scratch
+	// directory. Without a period the run stays open until one can be read.
+	var period *time.Duration
+	if retention, err := s.daemon.conversationRetentionFor(id); err == nil {
+		period = &retention
+	} else {
+		slog.Warn("daemon: conversation recorded without its retention setting", "session_id", id, "err", err) //nolint:gosec // G706: structured slog handler escapes values; the id is a daemon-validated session id
+	}
+	rec, err := store.CaptureWithRetention(id, capture, s.daemon.conversationNow(), started, period)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -1107,12 +1195,13 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(owns
 			claimTarget = res.inheritedFrom
 		}
 	}
-	if res.needsFinalizeProvenDead {
-		d.finalizeConversationAt(
+	if res.liveness == conversation.LivenessProvenDead && res.finalizeRecord != nil {
+		d.finalizeJudgedConversation(
 			claimTarget,
 			conversation.EndStatusFailed,
 			provenGoneEndReasons[res.eval.evidence],
 			res.livenessEndedAt,
+			res.finalizeRecord,
 		)
 		res = d.resolveResume(input)
 		if res.inheritedFrom != "" {
@@ -1222,7 +1311,11 @@ func (d *Daemon) admitResume(spec SessionSpec, detail *SessionDetail) (func(owns
 		out := outcome
 		detail.Resume = &out
 	}
-	if err := store.PutResumeOutcome(spec.SessionID, outcome); err != nil {
+	err := d.keepRunRetention(store, spec.SessionID)
+	if err == nil {
+		err = store.PutResumeOutcome(spec.SessionID, outcome)
+	}
+	if err != nil {
 		if created {
 			store.ReleaseSuccessor(claimTarget, spec.SessionID)
 		}
@@ -1462,12 +1555,25 @@ func cloneDays(in *int) *int {
 	return &days
 }
 
+// keepRunRetention hands the session's setting to an open run that has none,
+// directly before a launch replaces it. A launch refused earlier changes nothing.
+func (d *Daemon) keepRunRetention(store *conversation.Store, id string) error {
+	period, unread := d.conversationRetentionFor(id)
+	return store.KeepRetention(id, period, unread != nil)
+}
+
 // recordHarnessStateRetention keeps the work item's
 // harnessStateRetentionDays for the session, read when it ends.
 func (d *Daemon) recordHarnessStateRetention(spec SessionSpec) error {
 	store := d.conversationStore()
 	if store == nil {
 		return nil
+	}
+	// With a directive, the resume admission already replaced the setting.
+	if spec.Resume == nil {
+		if err := d.keepRunRetention(store, spec.SessionID); err != nil {
+			slog.Warn("daemon accept: earlier conversation setting not saved", "session_id", spec.SessionID, "err", err)
+		}
 	}
 	if err := store.ClearRunOverrides(spec.SessionID, spec.Resume != nil); err != nil {
 		return err

@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,6 +83,18 @@ func NewRegistry(dir string) (*Registry, error) {
 	return &Registry{dir: dir}, nil
 }
 
+// OpenExistingRegistry checks the directory without creating or repairing it.
+func OpenExistingRegistry(dir string) (*Registry, error) {
+	if dir == "" {
+		return nil, errors.New("sessionshim: registry directory is required")
+	}
+	r := &Registry{dir: filepath.Clean(dir)}
+	if err := r.checkDirMode(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
 // Dir returns the registry directory path.
 func (r *Registry) Dir() string { return r.dir }
 
@@ -94,11 +108,66 @@ func (r *Registry) SocketPath(id Identity) string {
 // Put durably publishes a discovery record, replacing any previous record for
 // the same identity.
 func (r *Registry) Put(rec Record) error {
+	recordWriteMu.Lock()
+	defer recordWriteMu.Unlock()
+	_, err := r.putRecord(rec, false)
+	return err
+}
+
+// publishedKey keeps the first home of this thread through phase changes and
+// exit. Older records may still carry a link, so even a carried key is resolved.
+//
+// Resolving only improves the value. Once a session is published, neither a
+// record that cannot be read nor a home that is gone may stop a write, or a
+// dead session would stay recorded as living. Only a first publication, one
+// with republish false and no record of this incarnation, refuses such a home.
+func (r *Registry) publishedKey(id Identity, shim string, epoch uint64, key *ResumeKey, republish bool) (*ResumeKey, error) {
+	if key != nil {
+		if err := key.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	previous, err := r.readBase(id.RecordName())
+	switch {
+	case err != nil:
+		// An unreadable record may be this session's own. The caller's key is
+		// then the best evidence left.
+		republish = republish || !errors.Is(err, fs.ErrNotExist)
+	case previous.ShimID == shim && previous.ProcessEpoch == epoch:
+		republish = true
+		if previous.ResumeKey != nil && (key == nil || previous.ResumeKey.ThreadID == key.ThreadID) {
+			key = previous.ResumeKey
+		}
+	}
+	if key == nil {
+		return nil, nil
+	}
+	home, err := filepath.EvalSymlinks(key.CodexHome)
+	if err != nil {
+		if !republish {
+			return nil, fmt.Errorf("sessionshim: resolve conversation home: %w", err)
+		}
+		return key, nil
+	}
+	return &ResumeKey{CodexHome: home, ThreadID: key.ThreadID}, nil
+}
+
+func (r *Registry) putRecord(rec Record, retain bool) (*ResumeKey, error) {
+	if retain || rec.ResumeKey != nil {
+		key, err := r.publishedKey(rec.Identity(), rec.ShimID, rec.ProcessEpoch, rec.ResumeKey, retain)
+		if err != nil {
+			return nil, err
+		}
+		rec.ResumeKey = key
+	}
 	data, err := rec.encode()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return r.publish(rec.Identity().RecordName(), data)
+	if err := r.publish(rec.Identity().RecordName(), data); err != nil {
+		return nil, err
+	}
+	return rec.ResumeKey, nil
 }
 
 // recordWriteMu serializes every read-modify-write of a live discovery record.
@@ -135,7 +204,8 @@ func (r *Registry) PutResumeKey(id Identity, key ResumeKey) error {
 		return nil
 	}
 	rec.ResumeKey = &key
-	return r.Put(rec)
+	_, err = r.putRecord(rec, true)
+	return err
 }
 
 // PutRetainingResumeKey publishes rec while carrying forward the resume key the
@@ -153,16 +223,7 @@ func (r *Registry) PutResumeKey(id Identity, key ResumeKey) error {
 func (r *Registry) PutRetainingResumeKey(rec Record) (*ResumeKey, error) {
 	recordWriteMu.Lock()
 	defer recordWriteMu.Unlock()
-	if rec.ResumeKey == nil {
-		if previous, err := r.readBase(rec.Identity().RecordName()); err == nil &&
-			previous.ShimID == rec.ShimID && previous.ProcessEpoch == rec.ProcessEpoch {
-			rec.ResumeKey = previous.ResumeKey
-		}
-	}
-	if err := r.Put(rec); err != nil {
-		return nil, err
-	}
-	return rec.ResumeKey, nil
+	return r.putRecord(rec, true)
 }
 
 // PutTombstone durably publishes a per-incarnation terminal tombstone AND
@@ -181,11 +242,11 @@ func (r *Registry) PutTombstone(t Tombstone) error {
 	// between its two halves would be withdrawn without ever being carried.
 	recordWriteMu.Lock()
 	defer recordWriteMu.Unlock()
-	if t.ResumeKey == nil {
-		if rec, err := r.readBase(t.Identity().RecordName()); err == nil && rec.ShimID == t.ShimID && rec.ProcessEpoch == t.ProcessEpoch {
-			t.ResumeKey = rec.ResumeKey
-		}
+	key, err := r.publishedKey(t.Identity(), t.ShimID, t.ProcessEpoch, t.ResumeKey, true)
+	if err != nil {
+		return err
 	}
+	t.ResumeKey = key
 	data, err := t.encode()
 	if err != nil {
 		return err
@@ -210,6 +271,9 @@ func (r *Registry) PutTombstone(t Tombstone) error {
 	if err := r.RemoveIncarnation(t.Identity(), t.ShimID, t.ProcessEpoch); err != nil {
 		return err
 	}
+	if err := r.setAsideUnreadable(t); err != nil {
+		return err
+	}
 	if err := r.removeDurableAck(t.Identity(), t.ShimID, t.ProcessEpoch); err != nil {
 		return err
 	}
@@ -217,6 +281,42 @@ func (r *Registry) PutTombstone(t Tombstone) error {
 	// Leaving it beside a tombstone would report a degradation for a harness
 	// that is provably gone.
 	return r.RemoveStreamFlow(t.Identity(), t.ShimID, t.ProcessEpoch)
+}
+
+// setAsideUnreadable takes an ended session's unreadable record out of the live
+// listing. RemoveIncarnation cannot match such a record, and while it is listed
+// it holds a slot and stops every cleanup of the host.
+//
+// The file is renamed, not deleted: it may name a conversation that nothing
+// else recorded. A record that still names another incarnation stays. So does
+// one whose read failed without showing that the record itself is at fault.
+func (r *Registry) setAsideUnreadable(t Tombstone) error {
+	name := t.Identity().RecordName()
+	_, err := r.readBase(name)
+	if !errors.Is(err, ErrRecordInvalid) && !errors.Is(err, ErrRegistryUnsafe) && !errors.Is(err, fs.ErrPermission) {
+		return nil
+	}
+	root, err := r.openRoot()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	var owner struct {
+		ShimID       string `json:"shimId"`
+		ProcessEpoch uint64 `json:"processEpoch"`
+	}
+	if f, err := root.Open(name); err == nil {
+		// What does not decode names nobody.
+		_ = json.NewDecoder(io.LimitReader(f, MaxRecordBytes)).Decode(&owner)
+		_ = f.Close()
+	}
+	if owner.ShimID != "" && (owner.ShimID != t.ShimID || owner.ProcessEpoch != t.ProcessEpoch) {
+		return nil
+	}
+	if err := root.Rename(name, name+unreadableSuffix); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("sessionshim: set aside unreadable record: %w", err)
+	}
+	return nil
 }
 
 func tombstoneIncarnationName(t Tombstone) string {
@@ -482,6 +582,63 @@ func (r *Registry) scan(ctx context.Context, read func(string) (Record, error)) 
 		out = append(out, e)
 	}
 	return out, nil
+}
+
+// ScanCleanup reads live and terminal evidence in one directory listing. Like
+// Scan it reports a live record it cannot use as an entry with Err set, since
+// that puts only the session of the file in doubt. A record under a foreign
+// name keeps its contents. A damaged end record proves nothing and is left
+// out, as in GetTombstone.
+func (r *Registry) ScanCleanup(ctx context.Context) ([]ScanEntry, []Tombstone, error) {
+	entries, tombs, err := r.scanCleanup(ctx)
+	if slices.ContainsFunc(entries, func(e ScanEntry) bool { return errors.Is(e.Err, fs.ErrNotExist) }) {
+		// A concurrent retirement may have replaced the listed record with a tombstone.
+		return r.scanCleanup(ctx)
+	}
+	return entries, tombs, err
+}
+
+func (r *Registry) scanCleanup(ctx context.Context) ([]ScanEntry, []Tombstone, error) {
+	if err := r.checkDirMode(); err != nil {
+		return nil, nil, err
+	}
+	names, err := r.entryNames(recordSuffix)
+	if err != nil {
+		return nil, nil, err
+	}
+	var entries []ScanEntry
+	// A legacy alias and its incarnation file carry the same proof.
+	unique := make(map[terminalIncarnation]Tombstone)
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if strings.HasSuffix(name, tombstoneSuffix) {
+			raw, err := r.readEntry(name)
+			if err != nil {
+				continue
+			}
+			tomb, err := decodeTombstone(raw)
+			if err != nil {
+				continue
+			}
+			if name == tomb.Identity().TombstoneName() || name == tombstoneIncarnationName(tomb) {
+				unique[terminalIncarnationForTombstone(tomb)] = tomb
+			}
+			continue
+		}
+		e := ScanEntry{Name: name}
+		e.Record, e.Err = r.readLive(name)
+		if e.Err == nil && name != e.Record.Identity().RecordName() {
+			e.Err = fmt.Errorf("%w: file name does not match its session", ErrRecordInvalid)
+		}
+		entries = append(entries, e)
+	}
+	tombs := make([]Tombstone, 0, len(unique))
+	for _, tomb := range unique {
+		tombs = append(tombs, tomb)
+	}
+	return entries, tombs, nil
 }
 
 // ScanTombstones reads every tombstone in the registry, sorted by filename.

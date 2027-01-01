@@ -2,11 +2,14 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"time"
 
 	providercodex "github.com/RenseiAI/donmai/provider/harness/codex"
+	"github.com/RenseiAI/donmai/runtime/conversation"
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
@@ -66,7 +69,31 @@ func (d *Daemon) sweepCodexOrphans(ctx context.Context) providercodex.SweepRepor
 	if sweep == nil {
 		return providercodex.SweepReport{}
 	}
-	protected := d.liveAdoptedCodexHomes()
+	protected, ok := d.liveAdoptedCodexHomes(ctx)
+	openRuns := 0
+	cause := "registry_unreadable"
+	if store := d.conversationStore(); store != nil {
+		open, err := store.Unended()
+		if err != nil {
+			ok = false
+			cause = "conversation_store_unreadable"
+		}
+		for _, rec := range open {
+			if rec.StateKind == conversation.StateKindCodexHome {
+				openRuns++
+				if !protectCodexHome(protected, rec.StatePath, rec.ResolvedStatePath) {
+					ok = false
+					cause = "home_unresolved"
+				}
+			}
+		}
+	}
+	if !ok {
+		if ctx.Err() == nil {
+			d.codexSweepWarning.Do(func() { slog.Warn("daemon: codex orphan sweep skipped", cause, 1, "open_runs", openRuns) })
+		}
+		return providercodex.SweepReport{}
+	}
 	var merged providercodex.SweepReport
 	for _, root := range providercodex.DedupeCodexHomeRoots(providercodex.DefaultCodexHomeRoots()) {
 		sweepCtx, cancel := context.WithTimeout(ctx, codexOrphanSweepTimeout)
@@ -89,7 +116,7 @@ func (d *Daemon) sweepCodexOrphans(ctx context.Context) providercodex.SweepRepor
 	}
 	report := merged
 	slog.Info("daemon: codex orphan sweep complete",
-		"scanned", report.Scanned,
+		"scanned", report.Scanned, "open_runs", openRuns,
 		"reclaimed", report.Reclaimed,
 		"partiallyReclaimed", report.PartiallyReclaimed,
 		"expiredRetained", report.ExpiredRetained,
@@ -140,22 +167,18 @@ func (d *Daemon) runCodexOrphanSweepLoop(ctx context.Context, interval time.Dura
 }
 
 // liveAdoptedCodexHomes collects the absolute codex-home paths still
-// referenced by live adopted sessions' resume keys. Best-effort: any failure
-// (no registry, unreadable entry) protects nothing rather than blocking
-// startup — the sweep's own owner-liveness and age gates still apply to
-// every entry.
-func (d *Daemon) liveAdoptedCodexHomes() map[string]struct{} {
-	registry, err := d.sessionShimRegistry()
-	if err != nil {
-		return nil
+// referenced by live adopted sessions' resume keys. It reports false when a
+// registry cannot be listed. A record that cannot be read conceals only its
+// own home. The open conversation of that session still protects it, and the
+// sweep's owner-liveness and age gates apply to every entry.
+func (d *Daemon) liveAdoptedCodexHomes(ctx context.Context) (map[string]struct{}, bool) {
+	out := map[string]struct{}{}
+	inv := d.cleanupRecords(ctx)
+	if inv == nil {
+		return out, false
 	}
-	entries, err := registry.Scan()
-	if err != nil {
-		return nil
-	}
-	var out map[string]struct{}
-	for _, entry := range entries {
-		if entry.Err != nil || entry.Record.ResumeKey == nil {
+	for _, entry := range inv.entries {
+		if entry.Record.ResumeKey == nil {
 			continue
 		}
 		home := filepath.Clean(entry.Record.ResumeKey.CodexHome)
@@ -167,12 +190,26 @@ func (d *Daemon) liveAdoptedCodexHomes() map[string]struct{} {
 		if terminalSessionShimPhase(entry.Record.Phase) {
 			continue
 		}
-		if out == nil {
-			out = map[string]struct{}{}
+		if !protectCodexHome(out, home, "") {
+			return out, false
 		}
-		out[home] = struct{}{}
 	}
-	return out
+	return out, true
+}
+
+// Keep the publication-time target even if the link has since moved.
+// Older records can only supply the current spelling and target.
+func protectCodexHome(out map[string]struct{}, home, saved string) bool {
+	out[filepath.Clean(home)] = struct{}{}
+	if saved != "" {
+		out[filepath.Clean(saved)] = struct{}{}
+	}
+	path, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	out[path] = struct{}{}
+	return true
 }
 
 // terminalSessionShimPhase reports whether a registry record's phase is a

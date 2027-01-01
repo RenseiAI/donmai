@@ -91,6 +91,7 @@ import (
 
 	"github.com/RenseiAI/donmai/runtime/conversation"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
+	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 // SessionTmpDirEnv is the advisory key that declares a seat's scratch
@@ -391,16 +392,9 @@ func writeSessionTmpOwner(dir, sessionID string, gen uint64) error {
 // this exact claim. A missing or unreadable marker, or one naming another
 // claim, refuses the removal — the directory is either already gone or no
 // longer ours to remove.
-func sessionTmpOwnerMatches(dir string, claim sessionTmpClaim) bool {
-	raw, err := os.ReadFile(filepath.Join(dir, sessionTmpOwnerFile)) //nolint:gosec // G304: dir is a validated /tmp child and the name a constant.
-	if err != nil {
-		return false
-	}
-	var record sessionTmpOwnerRecord
-	if err := json.Unmarshal(raw, &record); err != nil {
-		return false
-	}
-	return record.Gen == claim.Gen && record.Gen != 0
+func sessionTmpOwnerMatches(sessionID string, claim sessionTmpClaim) bool {
+	owner, found, err := readSessionTmpOwnerRecord(claim.Dir)
+	return err == nil && found && owner.SessionID == sessionID && owner.Gen == claim.Gen && owner.Gen != 0
 }
 
 // applySessionTmpBindings returns env with the three scratch bindings and
@@ -445,7 +439,10 @@ type sessionTmpRecordEntry struct {
 	// in this process (another daemon sharing the state home), which
 	// removes it itself. Zero — an entry written before the field existed
 	// — always counts as a previous process's.
-	PID int `json:"pid,omitempty"`
+	PID        int    `json:"pid,omitempty"`
+	StartedAt  int64  `json:"startedAt,omitempty"`
+	StartTicks int64  `json:"startTicks,omitempty"`
+	BootID     string `json:"bootId,omitempty"`
 }
 
 // sessionTmpRecord is the executor-side record of created scratch
@@ -594,7 +591,7 @@ func (s *WorkerSpawner) prepareSessionTmpDir(sessionID, raw string) (sessionTmpC
 	// already fails closed with an error, and wiping on a bookkeeping
 	// failure would destroy data that is not ours to delete.
 	removeOwn := func() {
-		if created && sessionTmpOwnerMatches(dir, claim) {
+		if created && sessionTmpOwnerMatches(sessionID, claim) {
 			_ = os.RemoveAll(dir)
 		}
 	}
@@ -663,7 +660,11 @@ func (s *WorkerSpawner) prepareSessionTmpDir(sessionID, raw string) (sessionTmpC
 		if old, ok := record.Entries[sessionID]; ok && old.Path != dir {
 			record.Entries[sessionID+"\x00"+old.Path] = old
 		}
-		record.Entries[sessionID] = sessionTmpRecordEntry{Path: dir, CreatedAt: time.Now().UTC().Format(time.RFC3339), PID: os.Getpid()}
+		entry := sessionTmpRecordEntry{Path: dir, CreatedAt: time.Now().UTC().Format(time.RFC3339), PID: os.Getpid()}
+		if self, err := sessionshim.Self(); err == nil {
+			entry.StartedAt, entry.StartTicks, entry.BootID = self.StartedAt, self.StartTicks, self.BootID
+		}
+		record.Entries[sessionID] = entry
 		err = saveSessionTmpRecord(recordDir, record)
 		if err != nil {
 			s.forgetSessionTmpClaim(sessionID, claim)
@@ -684,26 +685,31 @@ func (s *WorkerSpawner) forgetSessionTmpClaim(sessionID string, claim sessionTmp
 	}
 }
 
-// forgetSessionTmpRecordEntry drops one record entry and persists. A missing
-// record directory (memory-only mode) makes it a no-op. The read-modify-save
-// runs under the record mutex so a reaper cleanup overlapping a launch
-// cannot overwrite the launch's entry.
-func (s *WorkerSpawner) forgetSessionTmpRecordEntry(sessionID, dir string) {
+// finishScratchRecord runs under sessionTmpRecordMu. Clear the process
+// only for a verified claim whose removal can be retried by this daemon.
+func (s *WorkerSpawner) finishScratchRecord(sessionID, dir string, removed bool) {
 	recordDir := s.opts.SessionTmpRecordDir
 	if recordDir == "" {
 		return
 	}
-	s.sessionTmpRecordMu.Lock()
-	defer s.sessionTmpRecordMu.Unlock()
 	record, err := loadSessionTmpRecord(recordDir)
 	if err != nil {
+		slog.Warn("session scratch record unreadable", "path", dir, "err", err)
 		return
 	}
-	if record.Entries[sessionID].Path != dir {
+	entry := record.Entries[sessionID]
+	if entry.Path != dir {
 		return
 	}
-	delete(record.Entries, sessionID)
-	_ = saveSessionTmpRecord(recordDir, record)
+	if removed {
+		delete(record.Entries, sessionID)
+	} else {
+		entry.PID, entry.StartedAt, entry.StartTicks, entry.BootID = 0, 0, 0, ""
+		record.Entries[sessionID] = entry
+	}
+	if err := saveSessionTmpRecord(recordDir, record); err != nil {
+		slog.Warn("session scratch record update failed", "path", dir, "err", err)
+	}
 }
 
 // sessionTmpClaimFor reports the live scratch-directory claim for a session,
@@ -717,21 +723,28 @@ func (s *WorkerSpawner) sessionTmpClaimFor(sessionID string) (sessionTmpClaim, b
 	return claim, ok && claim.owned()
 }
 
+func (s *WorkerSpawner) removeScratchDir(path string) error {
+	if s.removeScratch != nil {
+		return s.removeScratch(path)
+	}
+	return os.RemoveAll(path)
+}
+
 // removeSessionTmpClaimDir removes the claimed directory after proving the
 // ownership marker still names the claim. Anything else — a missing marker,
 // one naming another generation, a path that no longer validates — refuses
 // the removal and reports false.
-func removeSessionTmpClaimDir(claim sessionTmpClaim) bool {
+func (s *WorkerSpawner) removeSessionTmpClaimDir(sessionID string, claim sessionTmpClaim) bool {
 	if !claim.owned() {
 		return false
 	}
 	if _, err := validateSessionTmpDir(claim.Dir); err != nil {
 		return false
 	}
-	if !sessionTmpOwnerMatches(claim.Dir, claim) {
+	if !sessionTmpOwnerMatches(sessionID, claim) {
 		return false
 	}
-	if err := os.RemoveAll(claim.Dir); err != nil {
+	if err := s.removeScratchDir(claim.Dir); err != nil {
 		return false
 	}
 	return true
@@ -747,6 +760,8 @@ func (s *WorkerSpawner) cleanupSessionTmpClaim(sessionID string, claim sessionTm
 	if !claim.owned() {
 		return
 	}
+	s.sessionTmpRecordMu.Lock()
+	defer s.sessionTmpRecordMu.Unlock()
 	s.mu.Lock()
 	current, ok := s.sessionTmpDirs[sessionID]
 	if !ok || current != claim {
@@ -755,9 +770,25 @@ func (s *WorkerSpawner) cleanupSessionTmpClaim(sessionID string, claim sessionTm
 	}
 	delete(s.sessionTmpDirs, sessionID)
 	s.mu.Unlock()
-	if removeSessionTmpClaimDir(claim) {
-		s.forgetSessionTmpRecordEntry(sessionID, claim.Dir)
+	dir := claim.Dir
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		s.finishScratchRecord(sessionID, dir, true)
+		return
 	}
+	if err != nil || verifySessionTmpExisting(dir, fi, os.Getuid()) != nil || !sessionTmpOwnerMatches(sessionID, claim) {
+		slog.Warn("session scratch ownership check failed", "path", dir)
+		return
+	}
+	if s.pendingScratch != nil && s.pendingScratch(sessionID, dir) {
+		s.finishScratchRecord(sessionID, dir, false)
+		return
+	}
+	removed := s.removeSessionTmpClaimDir(sessionID, claim)
+	if !removed {
+		slog.Warn("session scratch removal failed", "path", dir)
+	}
+	s.finishScratchRecord(sessionID, dir, removed)
 }
 
 // CleanupSessionTmpDir removes the live scratch-directory claim for a
@@ -765,17 +796,22 @@ func (s *WorkerSpawner) cleanupSessionTmpClaim(sessionID string, claim sessionTm
 // point for owners that only know the session id, such as quarantine
 // recovery. Ordinary terminal events use the exact generation's claim.
 func (s *WorkerSpawner) CleanupSessionTmpDir(sessionID string) {
-	s.mu.Lock()
-	claim, ok := s.sessionTmpDirs[sessionID]
-	if !ok {
-		s.mu.Unlock()
-		return
+	if claim, ok := s.sessionTmpClaimFor(sessionID); ok {
+		s.cleanupSessionTmpClaim(sessionID, claim)
 	}
-	delete(s.sessionTmpDirs, sessionID)
-	s.mu.Unlock()
-	if removeSessionTmpClaimDir(claim) {
-		s.forgetSessionTmpRecordEntry(sessionID, claim.Dir)
+}
+
+func (e sessionTmpRecordEntry) processAlive() bool {
+	if e.PID == 0 {
+		return false
 	}
+	if e.StartedAt != 0 || e.StartTicks != 0 {
+		alive, err := (sessionshim.ProcessIdentity{PID: e.PID, StartedAt: e.StartedAt, StartTicks: e.StartTicks, BootID: e.BootID}).Alive()
+		if err == nil {
+			return alive
+		}
+	}
+	return !conversation.ProcessGone(e.PID)
 }
 
 // SessionTmpSweepReport counts one startup sweep of recorded scratch
@@ -790,8 +826,13 @@ type SessionTmpSweepReport struct {
 	// running session, or recorded by this process itself.
 	KeptLive int
 	// Dropped is the number of record entries discarded without deleting:
-	// already gone, malformed, or no longer provably ours.
-	Dropped int
+	// already gone or duplicated by a protected entry.
+	Dropped             int
+	ProcessAlive        int
+	OwnershipFailed     int
+	RemovalFailed       int
+	ConversationPending int
+	failedPaths         string
 }
 
 // SweepSessionTmpDirs removes recorded scratch directories whose sessions
@@ -818,14 +859,17 @@ func (s *WorkerSpawner) sweepSessionTmpDirs(ctx context.Context, liveIDs map[str
 	for id := range liveIDs {
 		protected[id] = struct{}{}
 	}
-	s.mu.Lock()
-	for id := range s.sessions {
-		protected[id] = struct{}{}
+	refresh := func() {
+		s.mu.Lock()
+		for id := range s.sessions {
+			protected[id] = struct{}{}
+		}
+		for id := range s.spawnReservations {
+			protected[id] = struct{}{}
+		}
+		s.mu.Unlock()
 	}
-	for id := range s.spawnReservations {
-		protected[id] = struct{}{}
-	}
-	s.mu.Unlock()
+	refresh()
 	// Atomic replacement gives us a snapshot. Do all external reads
 	// without blocking launches, then fence against a changed stamp.
 	before, err := loadSessionTmpRecord(recordDir)
@@ -839,9 +883,13 @@ func (s *WorkerSpawner) sweepSessionTmpDirs(ctx context.Context, liveIDs map[str
 		}
 		id, _, _ := strings.Cut(key, "\x00")
 		_, live := protected[id]
-		if entry.PID != 0 && !conversation.ProcessGone(entry.PID) {
+		if live {
+			continue
+		}
+		if entry.processAlive() {
+			report.ProcessAlive++
 			delete(before.Entries, key) // Ineligible even if the process exits mid-pass.
-		} else if !live && keep != nil && keep(id) {
+		} else if keep != nil && keep(id) {
 			delete(before.Entries, key)
 		}
 	}
@@ -852,6 +900,7 @@ func (s *WorkerSpawner) sweepSessionTmpDirs(ctx context.Context, liveIDs map[str
 		slog.Warn("session scratch sweep: unreadable record, reclaiming nothing", "err", err)
 		return report
 	}
+	refresh()
 	isLive := func(key string, entry sessionTmpRecordEntry) bool {
 		id, _, _ := strings.Cut(key, "\x00")
 		_, live := protected[id]
@@ -861,13 +910,19 @@ func (s *WorkerSpawner) sweepSessionTmpDirs(ctx context.Context, liveIDs map[str
 	// Protected paths: a live entry's path is never deleted, even by a
 	// dead entry naming the same path (a duplicated stamp). A dead entry
 	// sharing a live path is dropped without deleting.
+	resolved := func(path string) string {
+		if canonical, err := filepath.EvalSymlinks(path); err == nil {
+			return canonical
+		}
+		return path
+	}
 	protectedPaths := map[string]struct{}{}
 	for sessionID, entry := range record.Entries {
 		if ctx.Err() != nil {
 			return report
 		}
 		if isLive(sessionID, entry) && entry.Path != "" {
-			protectedPaths[entry.Path] = struct{}{}
+			protectedPaths[resolved(entry.Path)] = struct{}{}
 		}
 	}
 	changed := false
@@ -880,19 +935,39 @@ func (s *WorkerSpawner) sweepSessionTmpDirs(ctx context.Context, liveIDs map[str
 			report.KeptLive++
 			continue
 		}
-		if _, shielded := protectedPaths[entry.Path]; shielded {
+		if _, shielded := protectedPaths[resolved(entry.Path)]; shielded {
 			delete(record.Entries, sessionID)
 			changed = true
 			report.Dropped++
 			continue
 		}
-		if dropSessionTmpSweepEntry(entry) {
+		_, invalid := validateSessionTmpDir(entry.Path)
+		fi, err := os.Lstat(entry.Path)
+		if invalid == nil && errors.Is(err, os.ErrNotExist) {
 			delete(record.Entries, sessionID)
 			changed = true
 			report.Dropped++
 			continue
 		}
-		if err := os.RemoveAll(entry.Path); err != nil {
+		if invalid != nil || err != nil || verifySessionTmpExisting(entry.Path, fi, os.Getuid()) != nil {
+			report.OwnershipFailed++
+			report.failedPaths += entry.Path + " "
+			continue
+		}
+		id, _, _ := strings.Cut(sessionID, "\x00")
+		owner, marked, err := readSessionTmpOwnerRecord(entry.Path)
+		if err != nil || marked && (owner.SessionID != id || owner.Gen == 0) {
+			report.OwnershipFailed++
+			report.failedPaths += entry.Path + " "
+			continue
+		}
+		if s.pendingScratch != nil && s.pendingScratch(id, "") {
+			report.ConversationPending++
+			continue
+		}
+		if err := s.removeScratchDir(entry.Path); err != nil {
+			report.RemovalFailed++
+			report.failedPaths += entry.Path + " "
 			continue
 		}
 		delete(record.Entries, sessionID)
@@ -914,6 +989,41 @@ func (s *WorkerSpawner) sweepSessionTmpDirs(ctx context.Context, liveIDs map[str
 // alive by design, so its worker's live scratch must survive the sweep.
 // It never fails startup.
 func (d *Daemon) sweepSessionTmpDirs() {
+	d.sweepScratchWithScan(d.scratchRegistryScan())
+}
+
+// The conversation and scratch phases share one inventory. Every org
+// with the same session id must prove its process gone.
+func (d *Daemon) scratchRegistryScan() func() *cleanupInventory {
+	return sync.OnceValue(func() *cleanupInventory {
+		ctx := d.landingCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		inv := d.cleanupRecords(ctx)
+		if inv == nil {
+			return nil
+		}
+		inv.live = map[string]bool{}
+		for _, e := range inv.entries {
+			if ctx.Err() != nil {
+				return nil
+			}
+			r := e.Record
+			if r.SessionID == "" {
+				continue
+			}
+			alive := r.PID <= 0 || d.ownerProcessAlive(r.PID, r.ProcessStartedAt, r.ProcessStartTicks, r.BootID)
+			// Under a foreign name a record can prove life, not death.
+			if alive || e.Err == nil {
+				inv.live[r.SessionID] = inv.live[r.SessionID] || alive
+			}
+		}
+		return inv
+	})
+}
+
+func (d *Daemon) sweepScratchWithScan(scan func() *cleanupInventory) {
 	spawner := d.Spawner()
 	if spawner == nil {
 		return
@@ -941,71 +1051,44 @@ func (d *Daemon) sweepSessionTmpDirs() {
 	}
 	// A corrupt file conceals its identity. A readable ended shim
 	// still supplies its own proof, but absence needs a complete scan.
-	scan := sync.OnceValues(func() (map[string]bool, bool) {
-		registry, err := d.sessionShimRegistry()
-		if err != nil {
-			return nil, false
-		}
-		entries, err := registry.ScanContext(ctx)
-		ended := map[string]bool{}
-		complete := err == nil
-		for _, e := range entries {
-			if ctx.Err() != nil {
-				return nil, false
-			}
-			r := e.Record
-			if e.Err != nil || e.Name != r.Identity().RecordName() {
-				complete = false
-				continue
-			}
-			prior, known := ended[r.SessionID]
-			ended[r.SessionID] = (!known || prior) && r.PID > 0 && !d.ownerProcessAlive(r.PID, r.ProcessStartedAt, r.ProcessStartTicks, r.BootID)
-		}
-		return ended, complete
-	})
-	uncertain := 0
+	var unreadable, pending, alive int
 	report := spawner.sweepSessionTmpDirs(ctx, live, func(id string) bool {
-		ended, complete := scan()
-		if dead, known := ended[id]; known && !dead {
-			return true
-		} else if !known && !complete {
-			uncertain++
+		inv := scan()
+		if inv == nil {
+			unreadable++
 			return true
 		}
-		rec, found, err := store.Get(id)
-		if (err != nil && !errors.Is(err, conversation.ErrInvalidSessionID)) || (found && !rec.Ended()) {
-			uncertain++
-			return true
+		running, known := inv.live[id]
+		switch {
+		case running:
+			alive++
+		case !known && len(inv.unusable) > 0:
+			unreadable++
+		case store.PendingScratch(id, ""):
+			pending++
+		default:
+			return false
 		}
-		return false
+		return true
 	})
-	if uncertain > 0 && ctx.Err() == nil {
-		d.scratchWarning.Do(func() {
-			slog.Warn("daemon: session scratch retained pending proof", "directories", uncertain, "record_dir", spawner.opts.SessionTmpRecordDir)
-		})
-	}
 	if report.Examined == 0 {
 		return
 	}
-	slog.Info("daemon: session scratch sweep complete",
-		"examined", report.Examined,
-		"removed", report.Removed,
-		"keptLive", report.KeptLive,
-		"dropped", report.Dropped,
-	)
-}
-
-// dropSessionTmpSweepEntry reports whether a sweep entry must be discarded
-// without deleting: an empty path, one that no longer validates, one
-// already gone, or one that fails the ownership checks (not provably ours
-// anymore — a squat the executor must not "reclaim").
-func dropSessionTmpSweepEntry(entry sessionTmpRecordEntry) bool {
-	if _, err := validateSessionTmpDir(entry.Path); err != nil {
-		return true
+	pending += report.ConversationPending
+	alive += report.ProcessAlive
+	counts := []any{
+		"registry_unreadable", unreadable,
+		"conversation_not_copied", pending,
+		"process_alive", alive,
+		"ownership_failed", report.OwnershipFailed,
+		"removal_failed", report.RemovalFailed,
 	}
-	fi, err := os.Lstat(entry.Path)
-	if err != nil {
-		return true
+	if report.failedPaths != "" {
+		counts = append(counts, "paths", strings.TrimSpace(report.failedPaths))
 	}
-	return verifySessionTmpExisting(entry.Path, fi, os.Getuid()) != nil
+	// A session whose shim answers for it, such as a held one, is no cause for concern.
+	if unreadable+pending+report.ProcessAlive+report.OwnershipFailed+report.RemovalFailed > 0 && ctx.Err() == nil {
+		d.scratchWarning.Do(func() { slog.Warn("daemon: session scratch retained pending proof", counts...) })
+	}
+	slog.Info("daemon: session scratch sweep complete", append(counts, "examined", report.Examined, "removed", report.Removed, "keptLive", report.KeptLive, "dropped", report.Dropped)...)
 }
