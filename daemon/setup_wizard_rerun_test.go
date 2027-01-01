@@ -343,6 +343,62 @@ func TestWizardWithoutPath(t *testing.T) {
 	}
 }
 
+func TestWizardStartingValues(t *testing.T) {
+	t.Setenv("DONMAI_DAEMON_TOKEN", "")
+	const url = "https://example.invalid"
+	const repo = "https://github.com/sample/repo.git"
+	enter := strings.Repeat("\n", 24)
+	run := func(t *testing.T, existing *Config) *Config {
+		t.Helper()
+		answers := enter
+		if existing == nil {
+			// First setup requires an explicit orchestrator URL.
+			answers = enter[:8] + url + enter
+		}
+		cfg, err := RunSetupWizard(WizardOptions{
+			Existing: existing, IsTTY: new(true),
+			Stdin: strings.NewReader(answers), Stdout: &bytes.Buffer{},
+			DetectGitRemote: func() string { return repo },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+
+	t.Run("partial", func(t *testing.T) {
+		fresh := run(t, nil)
+		start := &Config{ProjectAdmissionMode: ProjectAdmissionModeAllRouted}
+		start.Orchestrator.URL = url
+		got := run(t, start)
+		if got.Capacity.MaxConcurrentSessions != fresh.Capacity.MaxConcurrentSessions {
+			t.Errorf("sessions = %d, want %d", got.Capacity.MaxConcurrentSessions, fresh.Capacity.MaxConcurrentSessions)
+		}
+		if got.Machine.Region != "home-network" {
+			t.Errorf("region = %q, want home-network", got.Machine.Region)
+		}
+		if len(got.Repositories) != 1 || got.Repositories[0].Source != "github.com/sample/repo" {
+			t.Error("detected repository missing")
+		}
+		if got.ProjectAdmissionMode != ProjectAdmissionModeAllRouted {
+			t.Errorf("admission = %q, want all-routed", got.ProjectAdmissionMode)
+		}
+	})
+
+	t.Run("loaded", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "daemon.yaml")
+		mustWrite(t, path, []byte("machine: {id: example}\norchestrator: {url: "+url+"}\ncapacity: {maxConcurrentSessions: 0}\n"), 0o600)
+		loaded, err := LoadConfig(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := run(t, loaded)
+		if got.Capacity.MaxConcurrentSessions != 0 || got.Machine.Region != "" || len(got.Repositories) != 0 {
+			t.Errorf("sessions = %d, region = %q, repositories = %d", got.Capacity.MaxConcurrentSessions, got.Machine.Region, len(got.Repositories))
+		}
+	})
+}
+
 func TestWizardRepeatRepository(t *testing.T) {
 	for _, custom := range []bool{false, true} {
 		name := "generated"
