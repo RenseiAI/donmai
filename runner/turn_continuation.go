@@ -629,6 +629,15 @@ const wrapUpPrompt = "This session has used most of its token budget, and the ru
 const retryPrompt = "Your previous turn was cut off by a model provider error before the task was finished. " +
 	"Continue the task from where you stopped."
 
+// retryPromptFor is the retry prompt of a run. One that answers a new message
+// is also asked for its result again: the retry drops that of the broken turn.
+func retryPromptFor(qw QueuedWork) string {
+	if !qw.ResumeHasPrompt {
+		return retryPrompt
+	}
+	return retryPrompt + " If that turn already printed or wrote its result, report it again: it did not count."
+}
+
 // waitRetryBackoff waits before the attempt-th provider-error retry, or
 // returns the context's error when it ends first.
 func (r *Runner) waitRetryBackoff(ctx context.Context, attempt int) error {

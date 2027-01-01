@@ -1091,8 +1091,11 @@ func (r *Runner) run(ctx context.Context, qw QueuedWork, admission *HarnessAdmis
 	stageStart := r.applyStageStart(runCtx, qw)
 	res, runErr := r.runLoop(runCtx, qw, startedAt, admission)
 	if res != nil {
+		if qw.ResumeHasPrompt {
+			qw.settleAnswer(res)
+		}
 		// A stopped follow-up may have left work before its turn was classified.
-		res.answerOnly = res.answerOnly && res.Status == "completed"
+		res.answerOnly = res.answerOnly && (res.Status == "completed" || res.FailureMode == FailureAgentBlocked)
 		qw.answerOnly = res.answerOnly
 	}
 	r.checkpointProviderError(qw, res)

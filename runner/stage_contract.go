@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,19 +40,28 @@ type sessionContract struct {
 	workResult bool
 }
 
+// answerText is the last message of a turn that answers a new message. Some
+// harnesses close a turn with a status word, so the closing text counts only
+// when it repeats a message or when there is no other text.
+func (turn streamObservation) answerText() string {
+	if end := turn.terminalEvent; end != nil && (strings.TrimSpace(turn.lastAssistantText) == "" || slices.Contains(turn.messages, end.Message)) {
+		return end.Message
+	}
+	return turn.lastAssistantText
+}
+
 // A successful answer to a new message owes no inherited delivery unless
 // the agent left work in a mutable checkout. Unknown state keeps the contract.
 func (q QueuedWork) isResumeAnswer(ctx context.Context, res *Result, turn streamObservation) bool {
 	if !q.ResumeHasPrompt || q.isInteractive() || !turn.terminalSuccess || turn.errorEvent != nil || turn.providerError != "" || res.FailureMode != "" {
 		return false
 	}
-	answer := turn.lastAssistantText
-	if turn.terminalEvent != nil && turn.terminalEvent.Message != "" {
-		answer = turn.terminalEvent.Message
-	}
-	if strings.TrimSpace(answer) == "" {
-		return false
-	}
+	return strings.TrimSpace(turn.answerText()) != "" && !q.leavesWork(ctx, res)
+}
+
+// leavesWork reports whether the session changed a checkout. Unknown state
+// counts as work.
+func (q QueuedWork) leavesWork(ctx context.Context, res *Result) bool {
 	timeout := 10 * time.Second
 	if b := q.StageBudget; b != nil && b.CheckoutInspectionTimeoutSeconds > 0 {
 		timeout = time.Duration(b.CheckoutInspectionTimeoutSeconds) * time.Second
@@ -61,21 +71,21 @@ func (q QueuedWork) isResumeAnswer(ctx context.Context, res *Result, turn stream
 	for _, target := range res.rescueTargets {
 		head, err := captureHeadSHA(ctx, target.path)
 		if err != nil || head != target.base {
-			return false
+			return true
 		}
 		status, warning, err := target.porcelainStatusWarn(ctx)
 		if err != nil || warning != "" {
-			return false
+			return true
 		}
 		// Only untracked runtime files can be ignored. A staged or tracked
 		// change (including a rename) is work regardless of its path.
 		for entry := range strings.SplitSeq(status, "\x00") {
 			if entry != "" && (!strings.HasPrefix(entry, "?? ") || !target.excludesFromBackstop(entry[3:])) {
-				return false
+				return true
 			}
 		}
 	}
-	return true
+	return false
 }
 
 // completionContract resolves the session's completion contract. Order:

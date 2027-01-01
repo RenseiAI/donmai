@@ -19,6 +19,7 @@ package runner
 // flapping a session's status because Linear was briefly unavailable.
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"time"
@@ -53,7 +54,7 @@ func (r *Runner) runPostSession(parentCtx context.Context, qw QueuedWork, res *R
 	}()
 
 	workType := qw.WorkType
-	workResult := res.WorkResult
+	workResult := cmp.Or(qw.answerVerdict(res), res.WorkResult)
 	// Whether a merge-queue adapter is available is now DAEMON-ADVERTISED via
 	// the per-session capability flags rather than hardcoded false. The daemon
 	// stamps CapabilityMergeQueue=true only when it actually provides a

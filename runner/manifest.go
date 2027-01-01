@@ -31,7 +31,6 @@ package runner
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,6 +39,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"syscall"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
@@ -204,8 +205,13 @@ func ParseManifest(worktreePath string) (*TurnManifest, error) {
 		return nil, fmt.Errorf("runner: read turn-result manifest: %w", err)
 	}
 
+	return decodeManifest(raw)
+}
+
+// decodeManifest validates and decodes one manifest, written or printed.
+func decodeManifest(raw []byte) (*TurnManifest, error) {
 	if !validateManifestSchema(raw) {
-		return nil, fmt.Errorf("runner: turn-result manifest at %s failed schema validation", path)
+		return nil, errors.New("runner: turn-result manifest failed schema validation")
 	}
 
 	var m TurnManifest
@@ -222,6 +228,17 @@ func ParseManifest(worktreePath string) (*TurnManifest, error) {
 		)
 	}
 
+	var said manifestValues
+	_ = json.Unmarshal(raw, &said)
+	odd := said.Verdict.worst(&m.Verdict, validVerdicts)
+	odd = said.ReviewVerdict.worst(&m.ReviewVerdict, validReviewVerdicts) || odd
+	entries := manifestRepositoryEntries(&m)
+	for i := range min(len(entries), len(said.Repositories)) {
+		odd = said.Repositories[i].Verdict.worst(&entries[i].Verdict, validVerdicts) || odd
+	}
+	if odd && m.Verdict == "passed" && m.ReviewVerdict != "REQUEST_CHANGES" {
+		return nil, errors.New("runner: turn-result manifest gives a verdict key a second value that is no verdict")
+	}
 	// Defensive: the schema enum already constrains verdict, but guard the
 	// struct-level invariant too so a future schema relaxation can't leak an
 	// unrecognised verdict into the resolution order.
@@ -238,6 +255,39 @@ func ParseManifest(worktreePath string) (*TurnManifest, error) {
 	}
 	m.Findings = NormalizeManifestFindings(m.Findings)
 	return &m, nil
+}
+
+// manifestValues is every value a manifest gives for its keys, in any spelling:
+// encoding/json ignores case and would keep the last one.
+type manifestValues struct {
+	SchemaVersion, Verdict, ReviewVerdict jsonValues
+	Repositories                          []struct{ Verdict jsonValues }
+}
+
+type jsonValues []string
+
+func (v *jsonValues) UnmarshalJSON(raw []byte) error {
+	value := string(raw)
+	_ = json.Unmarshal(raw, &value)
+	*v = append(*v, value)
+	return nil
+}
+
+// worst puts the most negative of several values in place of the last one. It
+// reports whether one of them is no verdict.
+func (v jsonValues) worst(kept *string, verdicts map[string]struct{}) (odd bool) {
+	if len(v) < 2 {
+		return false
+	}
+	*kept = ""
+	for _, value := range v {
+		if _, ok := verdicts[value]; ok {
+			*kept = worse(*kept, value, true)
+		} else {
+			odd = true
+		}
+	}
+	return odd
 }
 
 // ParseInlineManifest recovers a turn-result manifest from an `Intended
@@ -279,33 +329,11 @@ func ParseInlineManifest(finalMessage string) (*TurnManifest, error) {
 		return nil, ErrNoInlineManifest
 	}
 
-	if !validateManifestSchema(json.RawMessage(raw)) {
+	m, err := decodeManifest([]byte(raw))
+	if err != nil {
 		return nil, ErrNoInlineManifest
 	}
-
-	var m TurnManifest
-	if err := json.Unmarshal([]byte(raw), &m); err != nil {
-		return nil, ErrNoInlineManifest
-	}
-
-	// Version + verdict gates mirror ParseManifest so the inline tier accepts
-	// exactly what the file tier does — no looser contract via a side door.
-	if m.SchemaVersion != ManifestSchemaVersion {
-		return nil, ErrNoInlineManifest
-	}
-	if _, ok := validVerdicts[m.Verdict]; !ok {
-		return nil, ErrNoInlineManifest
-	}
-	if m.ReviewVerdict != "" {
-		if _, ok := validReviewVerdicts[m.ReviewVerdict]; !ok {
-			return nil, ErrNoInlineManifest
-		}
-	}
-	if err := validateManifestRepositories(manifestRepositoryEntries(&m)); err != nil {
-		return nil, ErrNoInlineManifest
-	}
-	m.Findings = NormalizeManifestFindings(m.Findings)
-	return &m, nil
+	return m, nil
 }
 
 func validateManifestRepositories(repositories []agent.TurnManifestRepository) error {
@@ -379,28 +407,30 @@ func extractBalancedJSONObject(s string) (string, bool) {
 	return "", false
 }
 
+// compiledManifestSchema compiles the manifest JSON Schema once.
+var compiledManifestSchema = sync.OnceValues(func() (*jsonschema.Schema, error) {
+	schemaDoc, err := jsonschema.UnmarshalJSON(strings.NewReader(manifestSchema))
+	if err != nil {
+		return nil, err
+	}
+	c := jsonschema.NewCompiler()
+	if err := c.AddResource("runner://turn-manifest-schema", schemaDoc); err != nil {
+		return nil, err
+	}
+	return c.Compile("runner://turn-manifest-schema")
+})
+
 // validateManifestSchema reports whether raw validates against the manifest
 // JSON Schema. A malformed schema or instance returns false (fail-closed —
 // an unparseable instance can't certify anything). Mirrors
 // agent/oneshot.go::validateAgainstSchema.
 func validateManifestSchema(raw json.RawMessage) bool {
-	schemaDoc, err := jsonschema.UnmarshalJSON(strings.NewReader(manifestSchema))
-	if err != nil {
-		return false
-	}
-	c := jsonschema.NewCompiler()
-	if err := c.AddResource("runner://turn-manifest-schema", schemaDoc); err != nil {
-		return false
-	}
-	sch, err := c.Compile("runner://turn-manifest-schema")
-	if err != nil {
-		return false
-	}
 	instDoc, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 	if err != nil {
 		return false
 	}
-	return sch.Validate(instDoc) == nil
+	sch, err := compiledManifestSchema()
+	return err == nil && sch.Validate(instDoc) == nil
 }
 
 // applyTurnManifest reads the agent-written turn-result manifest and folds it
@@ -462,41 +492,38 @@ func (r *Runner) applyTurnManifest(worktreePath string, qw QueuedWork, res *Resu
 	res.manifestPrinted = !fromFile
 }
 
-// manifestStamp identifies the manifest file's bytes at one moment so the runner
-// can tell whether a follow-up turn rewrote it. Content hash, size and mtime
-// together: an unchanged file keeps all three, and any rewrite — even one with
-// identical content — moves the mtime.
+// manifestStamp identifies the manifest file at one moment so the runner can
+// tell whether a follow-up turn rewrote it. An unchanged file keeps both its
+// content and its mtime, and any rewrite, even one with identical content,
+// moves the mtime.
 type manifestStamp struct {
 	exists  bool
-	size    int64
 	modNano int64
-	sum     [sha256.Size]byte
+	content string
 }
 
 // stampManifest returns the current manifestStamp of
 // `<worktreePath>/.agent/turn-result.json`. A missing or unreadable file stamps
-// as absent.
+// as absent. A named pipe does not wait for a writer.
 func stampManifest(worktreePath string) manifestStamp {
 	if strings.TrimSpace(worktreePath) == "" {
 		return manifestStamp{}
 	}
 	//nolint:gosec // G304: path is owned by the runner via the worktree manager.
-	f, err := os.Open(filepath.Join(worktreePath, state.AgentDirName, ManifestFileName))
+	f, err := os.OpenFile(filepath.Join(worktreePath, state.AgentDirName, ManifestFileName), os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return manifestStamp{}
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return manifestStamp{}
+	}
+	content, err := io.ReadAll(f)
 	if err != nil {
 		return manifestStamp{}
 	}
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return manifestStamp{}
-	}
-	stamp := manifestStamp{exists: true, size: info.Size(), modNano: info.ModTime().UnixNano()}
-	copy(stamp.sum[:], h.Sum(nil))
-	return stamp
+	return manifestStamp{exists: true, modNano: info.ModTime().UnixNano(), content: string(content)}
 }
 
 // reapplyTurnManifest re-resolves the turn verdict after ONE follow-up turn

@@ -6,6 +6,7 @@ package runner
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"io"
@@ -142,9 +143,9 @@ func (r *Runner) recordRoutingFeedback(parentCtx context.Context, qw QueuedWork,
 		return
 	}
 
-	qaResult := res.WorkResult
-	if qaResult == "" {
-		qaResult = "unknown"
+	qaResult := cmp.Or(res.WorkResult, "unknown")
+	if qw.answerOnly {
+		qaResult = cmp.Or(qw.answerVerdict(res), "unknown")
 	}
 	var totalCost float64
 	if res.Cost != nil {

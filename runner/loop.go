@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1542,6 +1543,8 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 	if r.prepObserver != nil {
 		_ = r.prepObserver.Complete()
 	}
+	// Spawn or Resume can write the answer synchronously.
+	answer := answerState{seen: stampManifest(runnerStatePath)}
 	*handedOff = true
 	handle, err := r.spawnWhileOwned(ctx, provider, spec, &qw, pulser)
 	liveBearer := harnessKeptLiveMCPGatewayBearer(provider, effectiveMCPBearerFile.Path)
@@ -1894,7 +1897,7 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 		// A dispatched stage retry policy governs stall retries too.
 		stallFollowUps.limit = qw.Retry.Retries
 	}
-	streamRes, streamErr := r.consumeEventsWithStallRetries(ctx, streamCtx, moveCtrl, provider, &handle, runnerStatePath, qw, res, enforcer, sink, traceProcessor, spec, stallFollowUps, beacons)
+	streamRes, streamErr := r.consumeEventsWithStallRetries(ctx, streamCtx, moveCtrl, provider, &handle, runnerStatePath, qw, res, enforcer, sink, traceProcessor, spec, stallFollowUps, beacons, &answer.seen)
 	// budgetStop is the budget cap that ended the session, once one did: the
 	// provider is stopped and no further turn starts. The turn it ended is
 	// still resolved below (its manifest, verdict and pull request) so the
@@ -1911,27 +1914,7 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 	// so the post-session deferral gate below reads the whole session.
 	streamRes.applyTo(res, provider.Name())
 
-	// 10·M. Turn-result manifest resolution (W3 — deterministic turn outcome).
-	// Resolution order for the verdict: the agent-written
-	// `.agent/turn-result.json` manifest FIRST, then the WORK_RESULT marker the
-	// stream observation already scraped (streamRes.applyTo above), then the
-	// deterministic backstop further down. The manifest WINS when present —
-	// a structured file the agent wrote is more reliable than a marker scraped
-	// out of free-form prose; a written file governs even against the turn's
-	// own marker, which is only the backstop. Best-effort: a missing manifest
-	// is the common case (ErrNoManifest) and recovers an `Intended manifest`
-	// block the agent printed inline when its stage could not write the file;
-	// a malformed one logs + falls through to the scraped marker. A printed
-	// block never raises the turn's own marker verdict, but the envelope
-	// remembers its printed source so a later turn's anchored marker can
-	// raise it (see 11·M). A manifest verdict of "blocked" feeds the same
-	// streamRes.blocked signal the marker scan produces, so the blocked
-	// classification fork below treats both channels identically.
-	r.applyTurnManifest(runnerStatePath, qw, res, &streamRes)
-	// Stamp the manifest file before any follow-up turn so step 11·M can tell
-	// a manifest the follow-up wrote from one it merely left in place.
-	manifestBeforeFollowUp := stampManifest(runnerStatePath)
-
+	verifyCtx := context.WithoutCancel(ctx)
 	// 10·PR. A pull request URL in the conversation is only a candidate. For
 	// work that owes a pull request, accept one only when it exists on the
 	// session's own repository with the session's branch or commit as its
@@ -1943,17 +1926,8 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 	// A rework run's pull request existed before the run: its head at run
 	// start (recorded before the agent's first turn) is what a delivered
 	// rework must have moved past.
-	verifyCtx := context.WithoutCancel(ctx)
 	var prVerifier *sessionPullRequestVerifier
-	// An interrupted turn can still answer on recovery. Once a successful
-	// turn leaves work, later answers cannot waive its delivery.
-	canAnswer := qw.ResumeHasPrompt
 	verifyTurn := func(turn streamObservation) {
-		if canAnswer {
-			qw.answerOnly = qw.isResumeAnswer(verifyCtx, res, turn)
-			res.answerOnly = qw.answerOnly
-			canAnswer = qw.answerOnly || !turn.endedWell()
-		}
 		if qw.answerOnly {
 			res.PullRequestURL, streamRes.pullRequestURL = "", ""
 			return
@@ -1976,7 +1950,86 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 			}
 		}
 	}
-	verifyTurn(streamRes)
+
+	// 10·M. Turn-result manifest resolution (W3 — deterministic turn outcome).
+	// Resolution order for the verdict: the agent-written
+	// `.agent/turn-result.json` manifest FIRST, then the WORK_RESULT marker the
+	// stream observation already scraped (streamRes.applyTo above), then the
+	// deterministic backstop further down. The manifest WINS when present —
+	// a structured file the agent wrote is more reliable than a marker scraped
+	// out of free-form prose; a written file governs even against the turn's
+	// own marker, which is only the backstop. Best-effort: a missing manifest
+	// is the common case (ErrNoManifest) and recovers an `Intended manifest`
+	// block the agent printed inline when its stage could not write the file;
+	// a malformed one logs + falls through to the scraped marker. A printed
+	// block never raises the turn's own marker verdict, but the envelope
+	// remembers its printed source so a later turn's anchored marker can
+	// raise it (see 11·M). A manifest verdict of "blocked" feeds the same
+	// streamRes.blocked signal the marker scan produces, so the blocked
+	// classification fork below treats both channels identically.
+	//
+	// A run that answers a new message has its own rule (answer.go). Once a turn
+	// leaves work, later answers cannot waive its delivery.
+	//
+	// held is what the answer comes to with the latest turn, when that turn broke
+	// off. While it is open whether the turn is retried, the result shows the
+	// answer before it. The retry drops what is held; in every other case it
+	// counts. Without a verdict in it, the verdict before it stays.
+	var held *answerState
+	countHeld := func() {
+		switch {
+		case held == nil:
+		case held.verdict.verdict() != "" || held.verdict.reviewVerdict != "":
+			answer = *held
+		default:
+			answer.text = cmp.Or(held.text, answer.text)
+		}
+		held = nil
+	}
+	answerTurn := func(turn *streamObservation) {
+		countHeld() // another message came instead of a retry
+		if !answer.left {
+			qw.answerOnly = qw.isResumeAnswer(verifyCtx, res, *turn)
+			res.answerOnly = qw.answerOnly
+		}
+		*turn = turn.withVerdict(streamObservation{})
+		_, err := os.Lstat(filepath.Join(runnerStatePath, state.AgentDirName, ManifestFileName))
+		file := stampManifest(runnerStatePath)
+		next := answer.next(qw, *turn, file, !errors.Is(err, os.ErrNotExist))
+		if turn.endedWell() {
+			answer = next
+			*turn = turn.withVerdict(answer.verdict)
+		} else {
+			next.left = answer.left || qw.leavesWork(verifyCtx, res)
+			held = &next
+			if file != answer.seen {
+				answer.before, answer.seen = file, file // old for a retry
+			}
+		}
+		answer.applyTo(res, &streamRes)
+		if held != nil {
+			// A decline before this turn does not keep it from its retry or from
+			// its failure. settleHeld brings back what still counts.
+			streamRes.blocked = false
+		}
+		if m := next.manifest; m != nil && qw.requiresPR() {
+			// Checked before a retry is decided: with its pull request in place
+			// a turn is not retried.
+			res.PullRequestURL = cmp.Or(m.PullRequestURL, res.PullRequestURL)
+		}
+		verifyTurn(*turn)
+		r.logger.Info("answer verdict", "sessionId", qw.SessionID, "work", res.WorkResult, "review", res.ReviewVerdict, "declined", streamRes.blocked, "held", held != nil)
+	}
+	// Stamp the manifest file before any follow-up turn so step 11·M can tell
+	// a manifest the follow-up wrote from one it merely left in place.
+	var manifestBeforeFollowUp manifestStamp
+	if qw.ResumeHasPrompt {
+		answerTurn(&streamRes)
+	} else {
+		r.applyTurnManifest(runnerStatePath, qw, res, &streamRes)
+		manifestBeforeFollowUp = stampManifest(runnerStatePath)
+		verifyTurn(streamRes)
+	}
 
 	// 10a. Structural blocked-agent classification. When the agent
 	// announced a deliberate decline (scanBlocked picked up a
@@ -1989,12 +2042,32 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 	// verifier accepted suppresses the fork; a URL scraped from narrative
 	// never does.
 	// A decline never relabels a recorded failure (mirrors the follow-up fork).
-	if res.FailureMode == "" && classifyBlocked(res, streamRes, prVerifier != nil && prVerifier.accepted != "") {
-		r.logger.Info("agent blocked: deliberate decline detected",
-			"sessionId", qw.SessionID,
-			"reason", streamRes.blockedReason,
-		)
+	endDeclined := func() {
+		if res.FailureMode == "" && classifyBlocked(res, streamRes, prVerifier != nil && prVerifier.accepted != "") {
+			r.logger.Info("agent blocked: deliberate decline detected",
+				"sessionId", qw.SessionID,
+				"reason", streamRes.blockedReason,
+			)
+		}
 	}
+	endDeclined()
+
+	// settleHeld ends the wait for a retry that does not come: what is held
+	// counts, and a decline ends the session as in 10a. The pull request was
+	// checked before (answerTurn).
+	settleHeld := func() {
+		if held == nil {
+			return
+		}
+		countHeld()
+		pullRequest := res.PullRequestURL
+		answer.applyTo(res, &streamRes)
+		if qw.requiresPR() {
+			res.PullRequestURL, streamRes.pullRequestURL = pullRequest, pullRequest
+		}
+		endDeclined()
+	}
+	defer settleHeld() // also when the session is stopped before the retry
 
 	// 11·M (per follow-up turn). After EACH follow-up turn (memory inject,
 	// then steering) re-resolve the turn verdict against it: the agent may
@@ -2005,10 +2078,14 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 	// verdict (see reapplyTurnManifest). Applying it
 	// per turn lets a memory-inject follow-up that declines suppress steering.
 	followUpRan := false
-	applyFollowUp := func(tail streamObservation) {
-		r.reapplyTurnManifest(runnerStatePath, qw, res, &streamRes, tail, manifestBeforeFollowUp)
-		manifestBeforeFollowUp = stampManifest(runnerStatePath)
-		verifyTurn(tail)
+	applyFollowUp := func(tail *streamObservation) {
+		if qw.ResumeHasPrompt {
+			answerTurn(tail)
+		} else {
+			r.reapplyTurnManifest(runnerStatePath, qw, res, &streamRes, *tail, manifestBeforeFollowUp)
+			manifestBeforeFollowUp = stampManifest(runnerStatePath)
+			verifyTurn(*tail)
+		}
 		followUpRan = true
 	}
 	// lastTurn is the latest turn's own observation; tail recovery reads how
@@ -2087,7 +2164,7 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 				turn = injected
 			}
 			turn.applyTo(res, provider.Name())
-			applyFollowUp(turn)
+			applyFollowUp(&turn)
 			lastTurn, lastTurnFollowUp = turn, true
 			if res.Status == "" && !turn.terminalSuccess && quotaUsedUp(turn.upstream) {
 				res.Status, res.FailureMode = "failed", FailureProviderError
@@ -2147,7 +2224,16 @@ tailRecovery:
 		steerView := streamRes
 		steerView.terminalSuccess = lastTurn.terminalSuccess
 		reportedPR := prVerifier.reportsOwnRepository(lastTurn)
-		ending := classifyTurnEnding(res, streamRes, lastTurn, reportedPR, reviewWork)
+		view := *res
+		if held != nil {
+			// No verdict decides whether the turn is retried, neither its own
+			// nor one before it.
+			answerState{}.applyTo(&view, &streamObservation{})
+			if !qw.requiresPR() {
+				view.PullRequestURL = "" // one the agent looked at does not finish its turn
+			}
+		}
+		ending := classifyTurnEnding(&view, streamRes, lastTurn, reportedPR, reviewWork)
 		followUps.undelivered = ""
 		if pullRequestIsTheOnlyResult(res, streamRes, lastTurn, reportedPR, reviewWork) {
 			// The session's pull request is all this turn left: it counts
@@ -2182,6 +2268,11 @@ tailRecovery:
 				return res, heartbeat.ErrLostOwnership
 			}
 			if budgetStop = r.stopAtBudget(qw, handle, enforcer, deadlineErr); budgetStop != nil {
+				break
+			}
+		}
+		if step != tailRetry {
+			if settleHeld(); streamRes.blocked {
 				break
 			}
 		}
@@ -2246,7 +2337,7 @@ tailRecovery:
 			// liveness.
 			tailRes, tailErr := r.consumeEventsWithoutStallDetector(ctx, handle, runnerStatePath, qw, res, enforcer, sink, traceProcessor, beacons)
 			tailRes.applyTo(res, provider.Name())
-			applyFollowUp(tailRes)
+			applyFollowUp(&tailRes)
 			lastTurn = tailRes
 			lastTurnFollowUp = true
 			if lastTurn.endedWell() {
@@ -2272,7 +2363,7 @@ tailRecovery:
 		}
 		wrapUp := enforcer.wrapUpDue()
 		if step == tailRetry {
-			prompt = retryPrompt
+			prompt = retryPromptFor(qw)
 			r.logger.Warn("turn ended on a model provider error; retrying",
 				"sessionId", qw.SessionID,
 				"attempt", followUps.retried+1,
@@ -2337,6 +2428,13 @@ tailRecovery:
 		}
 		if step == tailRetry {
 			followUps.retried++
+			if held != nil && held.verdict.negative() {
+				// An older pass does not come back after a newer rejection,
+				// also when the retry gives no verdict.
+				answer = answer.withoutPass()
+				answer.applyTo(res, &streamRes)
+			}
+			held = nil // the retry has to give its verdict
 		} else {
 			followUps.sentContinuation()
 		}
@@ -2355,7 +2453,7 @@ tailRecovery:
 			return res, stopErr
 		}
 		tail.applyTo(res, provider.Name())
-		applyFollowUp(tail)
+		applyFollowUp(&tail)
 		lastTurn = tail
 		lastTurnFollowUp = true
 		if lastTurn.endedWell() {
@@ -2366,6 +2464,7 @@ tailRecovery:
 			break tailRecovery
 		}
 	}
+	settleHeld()
 	res.TurnContinuations = followUps.report()
 	// A recorded narration nudge always follows sentContinuation, so report
 	// is non-nil whenever sent > 0: there is no nil branch to maintain.
@@ -2390,6 +2489,7 @@ tailRecovery:
 			res.Status = "failed"
 			res.FailureMode = FailureBudgetExceeded
 			res.Error = budgetStop.Error()
+			res.WorkClose = nil // a failed session closes nothing
 			return res, budgetStop
 		}
 		res.Status = "completed"
@@ -2405,12 +2505,7 @@ tailRecovery:
 	// the 10a fork — but only when the runner has recorded no failure of its
 	// own: an agent-authored decline never relabels a crash.
 	if followUpRan {
-		if res.FailureMode == "" && classifyBlocked(res, streamRes, prVerifier != nil && prVerifier.accepted != "") {
-			r.logger.Info("agent blocked: deliberate decline detected after follow-up turn",
-				"sessionId", qw.SessionID,
-				"reason", streamRes.blockedReason,
-			)
-		}
+		endDeclined()
 	}
 
 	// Even a turn with no follow-up must not publish after a committed move.
@@ -2786,6 +2881,11 @@ tailRecovery:
 		res.Error = "the turn ended on a model provider error: " + lastTurn.providerError
 		res.Upstream = agent.CanonicalUpstreamError(lastTurn.upstream)
 	}
+	// A later message that broke off does not take back the answer before it.
+	if res.Status == "completed" && answer.answered && !qw.requiresPR() {
+		qw.answerOnly, res.answerOnly = true, true
+		verifyTurn(lastTurn)
+	}
 	// Ensure every failed headless run carries structured evidence:
 	// phase/decider, null exit code when unknown, and a bounded
 	// redacted tail. Unavailable upstream details stay nil.
@@ -2840,6 +2940,12 @@ tailRecovery:
 		}
 	}
 
+	// The readers below see no pass of an answer whose session failed. Run does
+	// the same for the returns above.
+	if qw.ResumeHasPrompt {
+		qw.settleAnswer(res)
+	}
+
 	// 11b. Post-session Linear state transition. Runs after
 	// the Result.Status has been finalised so resolveTargetStatus sees
 	// the same "completed"/"failed" classification the platform will
@@ -2847,8 +2953,9 @@ tailRecovery:
 	// has no IssueID to address (e.g. governor work types without a
 	// Linear-side row), and for a work item that carries stage
 	// transitions: Run applies those instead (stage_outcome.go), and the
-	// name-keyed status tables are never consulted for it.
-	if !qw.answerOnly && qw.Transitions == nil && !r.skipPostSession && qw.IssueID != "" {
+	// name-keyed status tables are never consulted for it. An answer without
+	// a verdict moves nothing.
+	if (!qw.answerOnly || qw.answerVerdict(res) != "") && qw.Transitions == nil && !r.skipPostSession && qw.IssueID != "" {
 		r.runPostSession(ctx, qw, res)
 	}
 
@@ -2931,6 +3038,7 @@ func (r *Runner) consumeEventsWithStallRetries(
 	spec agent.Spec,
 	followUps *turnFollowUps,
 	beacons *statusBeaconReporter,
+	seen *manifestStamp, // moves past a file that a stalled request left
 ) (streamObservation, error) {
 	limit := followUps.limit
 	for attempt := 0; ; attempt++ {
@@ -2997,7 +3105,8 @@ func (r *Runner) consumeEventsWithStallRetries(
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = (*handle).Stop(stopCtx)
 		stopCancel()
-		next, resumed, rerr := r.resumeWithDirective(ctx, provider, *handle, spec, qw, retryPrompt, nil)
+		*seen = stampManifest(worktreePath)
+		next, resumed, rerr := r.resumeWithDirective(ctx, provider, *handle, spec, qw, retryPromptFor(qw), nil)
 		moveCtrl.finishTurnStart(next)
 		if rerr != nil || !resumed {
 			r.logger.Warn("stalled model request could not resume a new turn; failing the seat as a provider error",
@@ -3368,6 +3477,8 @@ type streamObservation struct {
 	// final message carried the WORK_RESULT marker (2026-06-10 codex
 	// qa/acceptance rehearsals).
 	lastAssistantText string
+	// messages is every such message of an answer to a new message (answer.go).
+	messages []string
 	// blocked is set when the agent emitted an explicit decline marker
 	// ("WORK_RESULT:blocked" or "AGENT_BLOCKED: …") — a deliberate,
 	// reasoned refusal to proceed (ambiguous spec, unmet preconditions)
@@ -4087,7 +4198,7 @@ func (r *Runner) wrapUpMidTurn(ctx context.Context, handle agent.Handle, enforce
 // InitEvent. It is a best-effort status post (step change + bounded rate
 // inside the reporter); a refused or unavailable endpoint never affects
 // the stream. Nil is the common case in unit tests.
-func (r *Runner) observeEvent(ev agent.Event, obs *streamObservation, worktreePath string, _ QueuedWork, beacons *statusBeaconReporter) {
+func (r *Runner) observeEvent(ev agent.Event, obs *streamObservation, worktreePath string, qw QueuedWork, beacons *statusBeaconReporter) {
 	switch e := ev.(type) {
 	case agent.InitEvent:
 		obs.providerID = e.SessionID
@@ -4101,6 +4212,9 @@ func (r *Runner) observeEvent(ev agent.Event, obs *streamObservation, worktreePa
 	case agent.AssistantTextEvent:
 		if strings.TrimSpace(e.Text) != "" {
 			obs.lastAssistantText = e.Text
+			if qw.ResumeHasPrompt {
+				obs.messages = append(obs.messages, e.Text)
+			}
 			obs.toolAfterLastAssistant = false
 			obs.providerError = ""
 			obs.providerErrorNotRetryable = false

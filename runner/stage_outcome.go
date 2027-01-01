@@ -127,6 +127,8 @@ func classifyStageOutcome(qw QueuedWork, res *Result) stageDecision {
 	switch {
 	case res.WorkClose != nil:
 		return stageDecision{outcome: stagewire.OutcomeClose, reason: "close", comment: closeCommentBody(*res.WorkClose)}
+	case qw.answerOnly && qw.answerVerdict(res) == "":
+		return stageDecision{reason: "answer-only"}
 	case res.FailureMode == FailureAgentBlocked:
 		return stageDecision{outcome: stagewire.OutcomeBlocked, reason: "blocked"}
 	case res.FailureMode == FailureOperatorCancelled:
@@ -146,8 +148,6 @@ func classifyStageOutcome(qw QueuedWork, res *Result) stageDecision {
 		return stageDecision{outcome: stagewire.OutcomeFailure, reason: reason}
 	case res.WorkResult == "failed", res.ReviewVerdict == "REQUEST_CHANGES":
 		return stageDecision{outcome: stagewire.OutcomeFailure, reason: "failed"}
-	case qw.answerOnly:
-		return stageDecision{reason: "answer-only"}
 	}
 	contract := qw.completionContract()
 	switch {
@@ -157,7 +157,7 @@ func classifyStageOutcome(qw QueuedWork, res *Result) stageDecision {
 		return stageDecision{reason: "no-verdict", comment: diagnosticCommentBody()}
 	case res.Status == "completed":
 		reason := "completed"
-		if res.WorkResult == "passed" {
+		if res.WorkResult == "passed" || qw.answerOnly {
 			reason = "passed"
 		}
 		return stageDecision{outcome: stagewire.OutcomeSuccess, reason: reason}

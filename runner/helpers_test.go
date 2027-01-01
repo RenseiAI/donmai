@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -116,6 +117,9 @@ type recordingPlatformServer struct {
 	// "running" transition, in order: the terminal status the platform
 	// received.
 	statuses [][]byte
+	feedback routingFeedbackBody
+	// issueWrites are the states or status names written to the issue, in order.
+	issueWrites []string
 	// stepHeartbeats are the bodies of every /step-heartbeat post, in order.
 	stepHeartbeats [][]byte
 	// stepBeatNotify, when non-nil, gets a non-blocking send for every
@@ -219,6 +223,34 @@ func newRecordingPlatformServer(t *testing.T) *recordingPlatformServer {
 	t.Helper()
 	rec := &recordingPlatformServer{}
 	rec.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/routing-feedback") {
+			rec.mu.Lock()
+			if err := json.NewDecoder(r.Body).Decode(&rec.feedback); err != nil {
+				t.Error(err)
+			}
+			rec.mu.Unlock()
+		}
+		if strings.HasSuffix(r.URL.Path, "/issue-tracker-proxy") {
+			var call struct {
+				Method string `json:"method"`
+				Args   []any  `json:"args"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&call); err != nil {
+				t.Error(err)
+			}
+			if len(call.Args) == 2 && strings.HasPrefix(call.Method, "updateIssue") {
+				target := call.Args[1]
+				if state, ok := target.(map[string]any); ok {
+					target = state["stateId"]
+				}
+				rec.mu.Lock()
+				rec.issueWrites = append(rec.issueWrites, fmt.Sprint(target))
+				rec.mu.Unlock()
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"success":true}`))
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/progress") {
 			body, _ := io.ReadAll(r.Body)
 			rec.mu.Lock()
