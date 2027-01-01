@@ -347,9 +347,22 @@ type Record struct {
 	Retained      bool       `json:"retained"`
 	RetainedFiles int        `json:"retainedFiles,omitempty"`
 	RetainUntil   *time.Time `json:"retainUntil,omitempty"`
+	// Earlier describes a copy in state/ that an earlier run made. Empty: a copy
+	// there is this run's own. Absent: nobody can tell whose copy it is. On an
+	// ended record it says that the turns of this run are missing from the copy.
+	Earlier *EarlierCopy `json:"earlierCopy,omitempty"`
 	// CredentialsDeleted lists the declared credential files removed at
 	// the end.
 	CredentialsDeleted []string `json:"credentialsDeleted,omitempty"`
+}
+
+// EarlierCopy is the deadline of an earlier run's copy and whose it is.
+type EarlierCopy struct {
+	Until time.Time `json:"until,omitzero"`
+	// CopiedAt is the modification time of the copy's folder.
+	CopiedAt       time.Time  `json:"copiedAt,omitzero"`
+	Credential     Credential `json:"credential,omitzero"`
+	OrganizationID string     `json:"organizationId,omitempty"`
 }
 
 // StateCapture uses the original target even after a parent link changes.

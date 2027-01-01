@@ -667,13 +667,18 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 				res.eval = resumeEvaluation{refused: true, reasons: []conversation.Reason{{Code: conversation.ReasonStateUnreadable, Message: "cannot read retention policy"}}}
 				return res
 			}
-			res.stateReadable = conversation.CaptureReadable(rec.StateCapture())
+			// The close ignores the receipt, so the store judges the stored record.
+			readable, earlier := store.PreviewRetained(*res.finalizeRecord, now)
+			res.stateReadable = readable
 			// Evaluate preconditions as if closed as failed, without mutating disk.
 			endCopy := endedAt
 			if endCopy.IsZero() {
 				endCopy = now
 			}
 			until := endCopy.Add(retention)
+			if !earlier.IsZero() && earlier.Before(until) {
+				until = earlier
+			}
 			if rec.RetainUntil != nil && rec.RetainUntil.Before(until) {
 				until = *rec.RetainUntil
 			}
@@ -1303,6 +1308,7 @@ func (d *Daemon) retainCandidateOnce(
 		EndedAt:     cand.originalEndedAt,
 		Retention:   retention,
 		RetainUntil: cand.retainUntil,
+		Now:         now,
 	})
 	if err != nil {
 		return nil, err

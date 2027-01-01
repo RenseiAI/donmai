@@ -70,6 +70,8 @@ type FinalizeOptions struct {
 	// deadline: the stricter (earlier) of EndedAt+Retention and RetainUntil
 	// is kept so clocks are never restarted forward.
 	RetainUntil time.Time
+	// Now decides whether an earlier copy's deadline has passed. Zero: time.Now().
+	Now time.Time
 }
 
 // Store keeps one directory per session under root:
@@ -179,7 +181,29 @@ func (s *Store) getLocked(id string) (Record, bool, error) {
 		rec.Credential = Credential{}
 		rec.CredentialUnverified = true
 	}
+	if e := rec.Earlier; e != nil && !e.Until.IsZero() {
+		// An older version can replace the copy and leave the entry as it was.
+		if at, err := s.copiedAt(id); err == nil && !at.Equal(e.CopiedAt) {
+			rec.Earlier = nil
+		}
+	}
 	return rec, true, nil
+}
+
+// copiedAt is the modification time of a session's copy, zero without one.
+func (s *Store) copiedAt(id string) (time.Time, error) {
+	dst, err := s.RetainedPath(id)
+	if err != nil {
+		return time.Time{}, err
+	}
+	info, err := os.Lstat(dst)
+	if errors.Is(err, fs.ErrNotExist) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return info.ModTime().UTC(), nil
 }
 
 func (s *Store) putLocked(rec Record) error {
@@ -243,6 +267,7 @@ func ArchiveKey(id string, at time.Time) string {
 func (s *Store) archiveLocked(rec Record) error {
 	rec.OriginalSessionID = rec.SessionID
 	rec.SessionID = ArchiveKey(rec.SessionID, rec.CapturedAt)
+	rec.Earlier = &EarlierCopy{}
 	dir, err := s.sessionDir(rec.SessionID)
 	if err != nil {
 		return err
@@ -364,7 +389,9 @@ func (s *Store) CaptureWithRetention(id string, c Capture, now, started time.Tim
 		return Record{}, err
 	}
 	c.RunPublishedAt = started
+	earlier := &EarlierCopy{}
 	if replacing {
+		earlier = s.earlierCopyLocked(rec, now, retention)
 		if c.OrganizationID == "" && !rec.Ended() {
 			c.OrganizationID = rec.OrganizationID
 		}
@@ -387,7 +414,7 @@ func (s *Store) CaptureWithRetention(id string, c Capture, now, started time.Tim
 		return Record{}, fmt.Errorf("conversation: session %s already ended", id)
 	}
 	if !found {
-		rec = Record{SessionID: id, OriginalSessionID: id, CapturedAt: now}
+		rec = Record{SessionID: id, OriginalSessionID: id, CapturedAt: now, Earlier: earlier}
 	}
 	if rec.RunRetention == nil && !rec.RunRetentionLost {
 		rec.RunRetention = retention
@@ -440,6 +467,7 @@ func (s *Store) Finalize(id, status, reason string, now time.Time, retention tim
 		Reason:    reason,
 		EndedAt:   now,
 		Retention: retention,
+		Now:       now,
 	})
 }
 
@@ -479,12 +507,23 @@ func (s *Store) FinalizeWith(id string, opts FinalizeOptions) (Record, bool, err
 			}
 		}
 	}
-	retained, rerr := s.retainLocked(rec)
+	if opts.Now.IsZero() {
+		opts.Now = time.Now()
+	}
+	retained, kept, rerr := s.retainLocked(rec, opts.Now)
 	if rerr != nil {
 		// Never delete credential files or seal the record when copying
 		// state failed: the source transcript and its credential proof must
 		// survive for a retry.
 		return rec, true, rerr
+	}
+	if !kept {
+		// state/ now holds this run's own copy. Without this an interrupted end
+		// would leave the earlier deadline on it.
+		rec.Earlier = &EarlierCopy{}
+		if err := s.putLocked(rec); err != nil {
+			return rec, true, err
+		}
 	}
 	rec.RetainedFiles = retained
 	rec.Retained = retained > 0
@@ -504,6 +543,9 @@ func (s *Store) FinalizeWith(id string, opts FinalizeOptions) (Record, bool, err
 	if rec.RetainUntil != nil && rec.RetainUntil.Before(until) {
 		until = *rec.RetainUntil
 	}
+	if e := rec.Earlier; e != nil && !e.Until.IsZero() && e.Until.Before(until) {
+		until = e.Until
+	}
 	rec.EndedAt, rec.EndStatus, rec.EndReason, rec.RetainUntil = &end, opts.Status, opts.Reason, &until
 	if err := s.putLocked(rec); err != nil {
 		return rec, true, err
@@ -515,27 +557,34 @@ func (s *Store) FinalizeWith(id string, opts FinalizeOptions) (Record, bool, err
 // retention directory atomically via a temporary sibling directory, so a
 // mid-copy failure or crash never leaves partial state or destroys a prior
 // retained copy.
-func (s *Store) retainLocked(rec Record) (int, error) {
+func (s *Store) retainLocked(rec Record, now time.Time) (int, bool, error) {
 	dir, err := s.sessionDir(rec.SessionID)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	dst, err := s.RetainedPath(rec.SessionID)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if err := os.MkdirAll(dir, dirMode); err != nil {
-		return 0, fmt.Errorf("conversation: create session dir: %w", err)
+		return 0, false, fmt.Errorf("conversation: create session dir: %w", err)
 	}
 	files, err := conversationFiles(rec.StateCapture())
 	if err != nil {
-		return 0, err
+		return 0, false, err
+	}
+	kept, err := s.keptFilesLocked(rec, files, now)
+	if err != nil {
+		return 0, false, err
+	}
+	if len(kept) > 0 {
+		return len(kept), true, os.RemoveAll(dst + ".old")
 	}
 	// Publish even an empty copy so the previous run's files cannot
 	// inherit this run's retention deadline.
 	tmpDir, err := os.MkdirTemp(dir, ".state-tmp-*")
 	if err != nil {
-		return 0, fmt.Errorf("conversation: create temp retained dir: %w", err)
+		return 0, false, fmt.Errorf("conversation: create temp retained dir: %w", err)
 	}
 	cleanupTmp := true
 	defer func() {
@@ -546,9 +595,17 @@ func (s *Store) retainLocked(rec Record) (int, error) {
 	copied := 0
 	for _, f := range files {
 		if err := copyFile(f.src, filepath.Join(tmpDir, f.rel)); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		copied++
+	}
+	if e := rec.Earlier; e != nil && !e.Until.IsZero() {
+		// If the end breaks off from here on, nobody can tell whose copy it is:
+		// a later run must not take this one for the earlier run's.
+		rec.Earlier = nil
+		if err := s.putLocked(rec); err != nil {
+			return 0, false, err
+		}
 	}
 	// Swap into place safely: move any previous retained dir aside first so
 	// a failure renaming tmpDir into dst restores the previous copy.
@@ -557,25 +614,141 @@ func (s *Store) retainLocked(rec Record) (int, error) {
 		backup = dst + ".old"
 		_ = os.RemoveAll(backup)
 		if err := os.Rename(dst, backup); err != nil {
-			return 0, fmt.Errorf("conversation: rotate previous retained copy: %w", err)
+			return 0, false, fmt.Errorf("conversation: rotate previous retained copy: %w", err)
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return 0, fmt.Errorf("conversation: inspect previous retained copy: %w", err)
+		return 0, false, fmt.Errorf("conversation: inspect previous retained copy: %w", err)
 	}
 	if err := os.Rename(tmpDir, dst); err != nil {
 		if backup != "" {
 			_ = os.Rename(backup, dst)
 		}
-		return 0, fmt.Errorf("conversation: publish retained copy: %w", err)
+		return 0, false, fmt.Errorf("conversation: publish retained copy: %w", err)
 	}
 	cleanupTmp = false
 	if backup != "" {
 		_ = os.RemoveAll(backup)
 	}
-	return copied, nil
+	return copied, false, nil
 }
 
 type stateFile struct{ src, rel string }
+
+// earlierCopyLocked says what the next run of the session must know about the
+// copy in state/ when it replaces rec.
+func (s *Store) earlierCopyLocked(rec Record, now time.Time, period *time.Duration) *EarlierCopy {
+	at, err := s.copiedAt(rec.SessionID)
+	if err != nil {
+		return nil
+	}
+	e := &EarlierCopy{CopiedAt: at, Credential: rec.Credential, OrganizationID: rec.OrganizationID}
+	if rec.Ended() {
+		if rec.Retained && rec.RetainUntil != nil {
+			e.Until = *rec.RetainUntil
+			return e
+		}
+		return &EarlierCopy{}
+	}
+	if rec.Earlier == nil || !rec.Earlier.Until.IsZero() {
+		return rec.Earlier
+	}
+	// The end of rec may have been interrupted after copying.
+	if files, err := s.savedFilesLocked(rec); err == nil && len(files) == 0 {
+		return &EarlierCopy{}
+	}
+	if rec.RunRetention != nil {
+		period = rec.RunRetention
+	}
+	if period == nil {
+		return nil
+	}
+	e.Until = now.Add(*period)
+	return e
+}
+
+func (s *Store) savedFilesLocked(rec Record) ([]stateFile, error) {
+	dst, err := s.RetainedPath(rec.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	saved := rec.Capture
+	saved.StatePath, saved.CredentialFiles = dst, nil
+	return conversationFiles(saved)
+}
+
+// keptFilesLocked lists the saved copy that stays because the run left no
+// conversation of its own (files).
+func (s *Store) keptFilesLocked(rec Record, files []stateFile, now time.Time) ([]stateFile, error) {
+	e := rec.Earlier
+	if holdsConversation(rec.Capture, files) || e == nil {
+		return nil, nil
+	}
+	if !e.Until.IsZero() && (!now.Before(e.Until) || !e.Credential.Known() || e.Credential != rec.Credential || e.OrganizationID != rec.OrganizationID) {
+		return nil, nil
+	}
+	saved, err := s.savedFilesLocked(rec)
+	if err != nil && e.Until.IsZero() {
+		return nil, nil // the run's own copy: waiting for it could keep the run open for good
+	}
+	if err != nil || !holdsConversation(rec.Capture, saved) {
+		return nil, err
+	}
+	return saved, nil
+}
+
+// holdsConversation: Claude's side files alone cannot be resumed.
+func holdsConversation(c Capture, files []stateFile) bool {
+	for _, f := range files {
+		dir, name := filepath.Split(f.rel)
+		if c.StateKind != StateKindClaudeConfig || name == c.ConversationID+".jsonl" && filepath.Dir(filepath.Clean(dir)) == "projects" {
+			return true
+		}
+	}
+	return false
+}
+
+// PreviewRetained tells without writing whether closing the open run rec, as
+// stored, leaves a readable copy, and the deadline of an earlier run's copy.
+func (s *Store) PreviewRetained(rec Record, now time.Time) (bool, time.Time) {
+	if !rec.CredentialUnverified && !rec.Credential.Known() && len(rec.CredentialFiles) > 0 {
+		rec.Credential = StateCredential(rec.StateCapture())
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	files, err := conversationFiles(rec.StateCapture())
+	if err != nil {
+		return false, time.Time{}
+	}
+	kept, err := s.keptFilesLocked(rec, files, now)
+	if err != nil {
+		return false, time.Time{}
+	}
+	if len(kept) > 0 {
+		return true, rec.Earlier.Until
+	}
+	return CaptureReadable(rec.StateCapture()), time.Time{}
+}
+
+// removeEarlierCopy deletes only an earlier run's copy whose deadline passed.
+// It reads the record again: a run that ended since has its own copy there.
+func (s *Store) removeEarlierCopy(id string, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, found, err := s.getLocked(id)
+	if err != nil || !found || !rec.earlierDue(now) {
+		return err
+	}
+	dst, err := s.RetainedPath(id)
+	if err != nil {
+		return err
+	}
+	// Without the copy the entry counts no more, so the copy goes last.
+	return errors.Join(os.RemoveAll(dst+".old"), os.RemoveAll(dst))
+}
+
+func (r Record) earlierDue(now time.Time) bool {
+	return !r.Ended() && r.Earlier != nil && !r.Earlier.Until.IsZero() && !now.Before(r.Earlier.Until)
+}
 
 // forbiddenRetainedFiles are raw credential/login filenames that must never
 // enter a retained conversation copy even if omitted from CredentialFiles.
@@ -866,6 +1039,11 @@ func (s *Store) Sweep(now time.Time, retention time.Duration, running func(id, o
 			continue
 		case found:
 			expired = rec.Expired(now)
+			if rec.earlierDue(now) {
+				if err := s.removeEarlierCopy(id, now); err != nil {
+					errs = append(errs, fmt.Errorf("conversation: remove earlier copy of %s: %w", id, err))
+				}
+			}
 		default:
 			receipt, hasReceipt, rerr := s.GetLaunchReceipt(id)
 			org = receipt.OrganizationID
@@ -944,7 +1122,7 @@ func (s *Store) removeExpired(id, dir string, before map[string]fs.FileInfo, liv
 	if !live {
 		return true, os.RemoveAll(dir)
 	}
-	names := []string{retainedDirName, successorFileName}
+	names := []string{retainedDirName, retainedDirName + ".old", successorFileName}
 	// A terminal outcome belongs to the expired run, not to the launch.
 	// Without its record it would lead a follow-up to the predecessor, so the
 	// record also stays while the outcome cannot be read.
