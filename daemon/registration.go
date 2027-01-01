@@ -20,6 +20,10 @@ import (
 
 // RegistrationOptions configure a single Register call.
 type RegistrationOptions struct {
+	// report makes this registration carry dead sessions. Only the watcher of
+	// the direct session list sets it; every other registration leaves it nil.
+	report *deadReport
+
 	OrchestratorURL   string
 	RegistrationToken string
 
@@ -143,6 +147,10 @@ type RegistrationOptions struct {
 // this field is present. Omitted on older daemon versions; the platform
 // falls back to provider-class defaults in that case.
 type RegisterRequest struct {
+	// DeadSessions names sessions whose process is gone since an earlier daemon
+	// ran them. The orchestrator answers in DeadSessionsAccepted.
+	DeadSessions []DeadSession `json:"deadSessions,omitempty"`
+
 	MachineID string              `json:"machineId,omitempty"`
 	Hostname  string              `json:"hostname"`
 	Capacity  int                 `json:"capacity"`
@@ -257,6 +265,10 @@ type ProvideCapability struct {
 // Field names mirror the wire shape; helper methods provide seconds-based
 // accessors used by the heartbeat scheduler.
 type RegisterResponse struct {
+	// DeadSessionsAccepted names every reported session that is settled, also
+	// one that had already ended or that the orchestrator does not know.
+	DeadSessionsAccepted []string `json:"deadSessionsAccepted,omitempty"`
+
 	WorkerID              string                        `json:"workerId"`
 	HeartbeatInterval     int                           `json:"heartbeatInterval"` // ms
 	PollInterval          int                           `json:"pollInterval"`      // ms
@@ -496,6 +508,9 @@ func Register(ctx context.Context, opts RegistrationOptions) (*RegisterResponse,
 		WorkareaExecutors:          append([]workarea.ExecutorCapabilityAttestation(nil), opts.WorkareaExecutors...),
 	}
 	req.ExecutionSecurityEnforcement = &enforcement
+	if opts.report != nil {
+		req.DeadSessions = opts.report.sessions
+	}
 	if req.MachineID == "" {
 		// The stable machine identity, NOT the hostname. Falling back to the
 		// hostname is what let one machine present itself under every
@@ -636,12 +651,21 @@ func callRegisterEndpoint(ctx context.Context, opts RegistrationOptions, body *R
 		errBuf, _ := io.ReadAll(io.LimitReader(res.Body, 2048))
 		return nil, &registerHTTPError{status: res.StatusCode, body: strings.TrimSpace(string(errBuf))}
 	}
+	if opts.report != nil {
+		opts.report.arrived = true
+	}
 	var resp RegisterResponse
 	if err := json.NewDecoder(res.Body).Decode(&resp); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
+	if opts.report != nil {
+		opts.report.accepted = resp.DeadSessionsAccepted
+	}
 	if resp.WorkerID == "" {
 		return nil, fmt.Errorf("registration response missing workerId")
+	}
+	if opts.report != nil && resp.RuntimeToken == "" {
+		return nil, fmt.Errorf("registration response missing runtimeToken")
 	}
 	return &resp, nil
 }

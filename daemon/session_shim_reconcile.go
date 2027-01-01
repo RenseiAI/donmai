@@ -89,6 +89,7 @@ const (
 	sessionShimReconcileCauseRevisionAdvanced = "adoption-revision-advanced"
 	sessionShimReconcileCauseHeartbeatRefused = "heartbeat-revision-stale"
 	sessionShimReconcileCausePollRefused      = "poll-session-shim-adoption-not-ready"
+	sessionShimReconcileCauseIdentityReport   = "dead-session-report-running"
 )
 
 // sessionShimCommitOutcomeUnknown classifies one batch-commit error.
@@ -384,6 +385,8 @@ func (d *Daemon) reconcileSessionShimScope(scope string, budget time.Duration) e
 		case <-stopCtx.Done():
 		}
 	}()
+	d.identityUse.RLock()
+	defer d.identityUse.RUnlock()
 	ctx, cancel := context.WithTimeout(stopCtx, budget)
 	defer cancel()
 	if _, err := credentials.Refresh(ctx, sessionShimReconciliationRefreshReason); err != nil {

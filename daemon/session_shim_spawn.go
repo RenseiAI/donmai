@@ -364,6 +364,8 @@ func (d *Daemon) launchSessionShim(spec SessionSpec, project ProjectConfig, env 
 	if !d.shimOwnsSession(spec) {
 		return nil, nil
 	}
+	d.identityUse.RLock()
+	defer d.identityUse.RUnlock()
 	cfg := d.sessionShimConfig()
 	if err := cfg.validateSnapshotCarrier(); err != nil {
 		return nil, err

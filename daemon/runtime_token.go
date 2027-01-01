@@ -150,6 +150,12 @@ func (r *runtimeTokenRefresher) remember(result *RefreshTokenResult) *RefreshTok
 	return result
 }
 
+func (r *runtimeTokenRefresher) forget() {
+	r.mu.Lock()
+	r.last = nil
+	r.mu.Unlock()
+}
+
 func (r *runtimeTokenRefresher) rememberValidated(regOpts RegistrationOptions, result *RefreshTokenResult) (*RefreshTokenResult, error) {
 	if result == nil {
 		return nil, errors.New("runtime token refresh produced no result")

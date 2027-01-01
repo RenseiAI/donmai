@@ -30,6 +30,7 @@ type compositionHarness struct {
 
 	mu               sync.Mutex
 	registerBodies   [][]byte
+	registerReply    func(http.ResponseWriter, []byte) bool
 	refreshBodies    [][]byte
 	heartbeatBodies  []heartbeatRequestBody
 	registerBlockFor time.Duration
@@ -181,8 +182,12 @@ func newParallelCompositionHarness(t *testing.T) *compositionHarness {
 			raw, _ := io.ReadAll(r.Body)
 			h.mu.Lock()
 			h.registerBodies = append(h.registerBodies, append([]byte(nil), raw...))
+			reply := h.registerReply
 			block := h.registerBlockFor
 			h.mu.Unlock()
+			if reply != nil && reply(w, raw) {
+				return
+			}
 			if block > 0 {
 				time.Sleep(block)
 			}

@@ -39,6 +39,7 @@ func TestSessionShimAttributedInputSystemPacedHumanImmediate(t *testing.T) {
 	// session actually reach a live, published carrier — none of them do
 	// anything this test cares about beyond that.
 	d.opts.SessionShim.PrepareAdoption = func(_ context.Context, preparation SessionShimAdoptionPreparation) (sessionshim.PreparedAdoption, error) {
+		needsIdentity(t, d)
 		resume := preparation.LastHostSeq + 1
 		return sessionshim.PreparedAdoption{
 			ControllerGeneration: preparation.CurrentControllerGeneration + 1,

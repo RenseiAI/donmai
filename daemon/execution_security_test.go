@@ -127,9 +127,14 @@ func TestHandlePollWorkItemRefusesMalformedStampPermanently(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			orchestrator := &recordingOrchestrator{statusCode: tc.statusCode}
-			server := httptest.NewServer(orchestrator.handler(t))
+			var d *Daemon
+			answer := orchestrator.handler(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				needsIdentity(t, d)
+				answer(w, r)
+			}))
 			t.Cleanup(server.Close)
-			d := startClaimGateDaemon(t, &stubClaimGateProvider{})
+			d = startClaimGateDaemon(t, &stubClaimGateProvider{})
 			d.mu.Lock()
 			d.workerID, d.jwt = "worker-es", "runtime-es"
 			d.mu.Unlock()

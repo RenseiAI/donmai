@@ -700,6 +700,13 @@ type Daemon struct {
 	// mutation re-registration cannot publish credentials after Stop.
 	registrationReloadCtx    context.Context
 	registrationReloadCancel context.CancelFunc
+	// identityUse is read-held by every step that presents the worker identity in
+	// more than one request. A report of dead sessions can replace the identity,
+	// so it runs only when nobody holds the lock, and only ever tries it. Never
+	// wait for it while holding another lock.
+	identityUse sync.RWMutex
+	// directWatchDone closes when the watcher of the direct session list ends.
+	directWatchDone <-chan struct{}
 
 	// shims is the daemon's live view of per-session shim ownership: which
 	// shims it adopted at startup, which it quarantined, and the restart fence
@@ -2304,6 +2311,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 	}
 	d.wireShimAdmission(&spawnerOpts)
 	spawner := NewWorkerSpawner(spawnerOpts)
+	if regResp != nil {
+		spawner.direct = loadDirectSessions(d.opts.JWTPath + ".sessions")
+	}
 	d.configureSessionCleanup(spawner)
 	// Constructor zero retains its default semantics; loaded zero is an exact
 	// admission limit and must take effect before the spawner is published.
@@ -2687,6 +2697,18 @@ func (d *Daemon) Start(ctx context.Context) error {
 	// stays inert with no goroutine and no network calls. Nothing below
 	// fails, so a failed Start can never leak the loop.
 	d.startAutoUpdateScheduler()
+	// Dead sessions of an earlier daemon are reported from here on, apart from
+	// every registration above, so a refused report costs this daemon nothing.
+	if _, watch := spawner.direct.pending(); watch && d.credentials != nil && !isStubRuntimeToken(regResp.RuntimeToken) {
+		done := make(chan struct{})
+		d.mu.Lock()
+		d.directWatchDone = done
+		d.mu.Unlock()
+		go func() {
+			defer close(done)
+			spawner.direct.monitor(d.registrationReloadCtx, d.credentials, &d.identityUse)
+		}()
+	}
 	localStarted = true
 	started = true
 	// The first heartbeat has been answered, so a session whose carrier could
@@ -3195,6 +3217,7 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	d.stopAntigravityReads()
 	d.mu.RLock()
 	reloadCancel := d.registrationReloadCancel
+	directWatchDone := d.directWatchDone
 	credentials := d.credentials
 	d.mu.RUnlock()
 	if reloadCancel != nil {
@@ -3236,6 +3259,19 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	var reloadErr error
 	if credentials != nil {
 		reloadErr = credentials.WaitReregister(ctx)
+	}
+	if reloadErr == nil {
+		reloadErr = waitCompletionContext(ctx, directWatchDone)
+	}
+	if reloadErr == nil && spawner != nil {
+		// A session that just ended may still be writing the list. Wait for it as
+		// long as the caller allows, but an unfinished write never fails a stop.
+		saved := make(chan struct{})
+		go func() {
+			defer close(saved)
+			spawner.direct.save()
+		}()
+		_ = waitCompletionContext(ctx, saved)
 	}
 	attemptErr := drainErr
 	if attemptErr == nil {
@@ -3724,6 +3760,11 @@ func (d *Daemon) handlePollWorkItem(item PollWorkItem, orchestratorURL string) e
 		}
 		// No handler wired: fall through to the unchanged session path.
 	}
+
+	// The detail, its receipts and the launch all name one identity. A claim made
+	// under an identity replaced since is refused below and goes back to the queue.
+	d.identityUse.RLock()
+	defer d.identityUse.RUnlock()
 
 	// Use d.spawner.AllProjects() so that satellite-org projects registered
 	// via AddProjects after daemon start are visible to the slug→URL

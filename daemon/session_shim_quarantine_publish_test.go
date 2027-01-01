@@ -30,8 +30,9 @@ func TestQuarantineChangeIsPublished(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
 	var published []SessionShimAdoptionBatch
-	d := New(Options{SkipRegistration: true, SessionShim: SessionShimConfig{
-		HostIDForOrg: func(context.Context, string) (string, error) { return "wh_test_host", nil },
+	var d *Daemon
+	d = New(Options{SkipRegistration: true, SessionShim: SessionShimConfig{
+		HostIDForOrg: func(context.Context, string) (string, error) { needsIdentity(t, d); return "wh_test_host", nil },
 		OnAdoptionBatch: func(_ context.Context, batch SessionShimAdoptionBatch) (SessionShimAdoptionBatchReceipt, error) {
 			mu.Lock()
 			defer mu.Unlock()

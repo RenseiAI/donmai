@@ -312,7 +312,8 @@ func (t *realPumpDrainTimer) Stop() bool          { return t.timer.Stop() }
 
 // WorkerSpawner manages the lifecycle of worker child processes.
 type WorkerSpawner struct {
-	opts SpawnerOptions
+	direct *directSessions
+	opts   SpawnerOptions
 
 	mu sync.Mutex
 	// seatBudgetMu guards seatBudget separately from mu: SetSeatBudget
@@ -1505,6 +1506,9 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 			s.shimSpawnReservations[spec.SessionID] = struct{}{}
 			s.mu.Unlock()
 		}
+		// An earlier host may have run this session directly. Its entry must
+		// not report the run that starts now.
+		s.direct.ended(spec.SessionID)
 		handle, claim, handled, err := s.spawnThroughShim(spec, project)
 		sessionTmp = claim
 		if explicitSelect && !handled && err == nil {
@@ -1648,7 +1652,9 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 		return nil, bindErr
 	}
 
+	s.direct.begin(spec.SessionID)
 	if err := s.startCommand(cmd); err != nil {
+		s.direct.ended(spec.SessionID)
 		closeWorkerPipes()
 		cancel()
 		startErr := fmt.Errorf("start worker: %w", err)
@@ -1665,6 +1671,7 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 	pid := 0
 	if cmd.Process != nil {
 		pid = cmd.Process.Pid
+		s.direct.started(spec.SessionID, pid)
 	}
 
 	handle := SessionHandle{
@@ -2156,11 +2163,19 @@ func (s *WorkerSpawner) finishSession(event SessionEvent, claim sessionTmpClaim)
 func (s *WorkerSpawner) emitAndReleaseSession(id string, expected *spawnedSession, event SessionEvent) {
 	s.finishSession(event, expected.sessionTmp)
 	s.mu.Lock()
-	if s.sessions[id] == expected {
+	release := s.sessions[id] == expected
+	if release {
+		// The entry goes before the ID is free, so it cannot be the one of a
+		// next start. The file is written after the lock: a slow disk must not
+		// hold up everyone who counts sessions.
+		s.direct.forget(id)
 		delete(s.sessions, id)
 		close(expected.released)
 	}
 	s.mu.Unlock()
+	if release {
+		s.direct.save()
+	}
 }
 
 // sessionRelease returns a signal for the exact currently owned generation.
