@@ -830,7 +830,8 @@ func runAgentRun(ctx context.Context, cmd *cobra.Command, opts *agentRunOpts) er
 							LostWork:    lost,
 						}, nil
 					},
-					Abort: ctrl.Abort,
+					Retain: ctrl.RetainMoveFolder,
+					Abort:  ctrl.Abort,
 					Commit: func(commitCtx context.Context) error {
 						_, err := ctrl.Commit(commitCtx, movebudget.Remaining(commitCtx))
 						return err

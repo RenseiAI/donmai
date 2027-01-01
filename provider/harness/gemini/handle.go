@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/movebudget"
 )
 
 // eventBufferSize matches provider/claude. Sized to absorb a burst of
@@ -133,6 +134,10 @@ type Handle struct {
 	// Inject. The driver closes the events channel on exit.
 	shutdownOnce sync.Once
 	shutdown     chan struct{}
+	// clock bounds a running tool and the MCP servers in a session move.
+	clock movebudget.Clock
+	// driven closes when the driver and its MCP servers have ended.
+	driven chan struct{}
 
 	closeOnce    sync.Once
 	eventsClosed atomic.Bool
@@ -165,9 +170,10 @@ func startSession(ctx context.Context, p sessionParams) (*Handle, error) {
 		inject:             make(chan injectMsg, 4),
 		contents:           append([]requestContent(nil), p.plan.initialContents...),
 		shutdown:           make(chan struct{}),
+		driven:             make(chan struct{}),
 		state:              &turnState{model: p.model, providerConfig: p.providerConfig},
 	}
-	h.executor.policy = p.policy
+	h.executor.policy, h.executor.clock = p.policy, &h.clock
 
 	// Init event first; channel is buffered so this never blocks.
 	h.events <- agent.InitEvent{SessionID: p.sessionID}
@@ -213,20 +219,33 @@ func (h *Handle) Inject(ctx context.Context, text string) error {
 
 // Stop aborts the conversation. Idempotent. Safe after the events
 // channel has closed.
-func (h *Handle) Stop(_ context.Context) error {
+//
+// A running tool is killed at once. In a session move it has the grace of the
+// move to finish, and Stop returns when nothing runs anymore.
+func (h *Handle) Stop(ctx context.Context) error {
+	h.clock.Join(ctx)
 	h.shutdownOnce.Do(func() {
 		close(h.shutdown)
 		h.cancel()
 	})
-	return nil
+	if !h.clock.Moving() {
+		return nil
+	}
+	select {
+	case <-h.driven:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("provider/gemini: session still running at the end of its move: %w", ctx.Err())
+	}
 }
 
 // drive is the single conversation-driver goroutine. It runs turns,
 // surfaces events, and pauses for injected tool results / steering.
 // Closes the events channel exactly once on exit.
 func (h *Handle) drive(ctx context.Context) {
+	defer close(h.driven)
 	defer h.closeEvents()
-	defer h.mcp.Close() // nil-safe; releases bridged MCP server connections
+	defer func() { h.mcp.closeOn(&h.clock) }() // nil-safe; releases bridged MCP server connections
 
 	for {
 		select {

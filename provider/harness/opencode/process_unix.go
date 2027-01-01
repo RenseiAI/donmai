@@ -5,6 +5,8 @@ package opencode
 import (
 	"os/exec"
 	"syscall"
+
+	"github.com/RenseiAI/donmai/internal/processgroup"
 )
 
 // configureProcessGroup places the child process in its own process
@@ -19,18 +21,7 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
-// signalProcessGroup sends sig to the entire process group whose
-// leader is cmd.Process. Falls back to signalling the leader alone
-// when the process group could not be discovered.
+// signalProcessGroup sends sig to the child and to every helper in its group.
 func signalProcessGroup(cmd *exec.Cmd, sig syscall.Signal) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	pid := cmd.Process.Pid
-	pgid, err := syscall.Getpgid(pid)
-	if err != nil {
-		_ = cmd.Process.Signal(sig)
-		return
-	}
-	_ = syscall.Kill(-pgid, sig)
+	processgroup.Signal(cmd, sig)
 }

@@ -15,8 +15,31 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+// Capture disk names, modes and empty directories before deciding whether
+// to rehearse. Git trees alone can hide a case or executable-bit change.
+type moveSourceScan struct {
+	files   map[string]moveFile
+	ignored map[string]bool
+}
+
+func scanMoveSource(ctx context.Context, dir string, rec *MoveCheckpointRepo) (moveSourceScan, error) {
+	ignored := make(map[string]bool, len(rec.IgnoredFiles))
+	for _, p := range rec.IgnoredFiles {
+		ignored[p] = true
+	}
+	digest := sha256.New()
+	files, empty, err := scanMoveFolder(ctx, dir, ignored, digest)
+	if err != nil {
+		return moveSourceScan{}, err
+	}
+	rec.IgnoredFiles = append(rec.IgnoredFiles, empty...)
+	slices.Sort(rec.IgnoredFiles)
+	rec.diskTree = string(digest.Sum(nil))
+	return moveSourceScan{files: files, ignored: ignored}, nil
+}
+
 // Borrow only local objects. This repository has no remote or promisor.
-func rehearseMove(ctx context.Context, repo discoveredWorkareaRepo, target, objects string, rec *MoveCheckpointRepo) error {
+func rehearseMove(ctx context.Context, repo discoveredWorkareaRepo, target, objects string, rec *MoveCheckpointRepo, source moveSourceScan) error {
 	dst := moveRepository{target, moveCheckpointHardenedConfig()}
 	if _, err := runMoveGit(ctx, "", "", nil, nil, withGitConfig(dst.config, "init", "--", target)...); err != nil {
 		return fmt.Errorf("initialize rehearsal: %w", err)
@@ -56,7 +79,7 @@ func rehearseMove(ctx context.Context, repo discoveredWorkareaRepo, target, obje
 		return err
 	}
 	src := moveRepository{repo.absPath, repo.config}
-	return compareMoveFolders(ctx, src, dst, &rec.IgnoredFiles)
+	return compareMoveFolders(ctx, src, dst, source)
 }
 
 type moveFile struct {
@@ -80,7 +103,7 @@ func (r moveReader) Read(p []byte) (int, error) {
 
 // Paths are the actual directory entries, even on a case-insensitive volume.
 // A nonempty directory's spelling is included in every descendant's name.
-func scanMoveFolder(ctx context.Context, dir string, ignored map[string]bool) (map[string]moveFile, []string, error) {
+func scanMoveFolder(ctx context.Context, dir string, ignored map[string]bool, digest io.Writer) (map[string]moveFile, []string, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, nil, err
@@ -139,6 +162,13 @@ func scanMoveFolder(ctx context.Context, dir string, ignored map[string]bool) (m
 		default:
 			return fmt.Errorf("unsupported file type %s at %q", f.kind, path)
 		}
+		if digest != nil {
+			// WalkDir visits entries in lexical order. Quote arbitrary names
+			// and symlink targets so each entry has an unambiguous boundary.
+			if _, err := fmt.Fprintf(digest, "%q %d %t %q %x\n", path, f.kind, f.executable, f.link, f.digest); err != nil {
+				return err
+			}
+		}
 		files[path] = f
 		return nil
 	})
@@ -149,21 +179,12 @@ func scanMoveFolder(ctx context.Context, dir string, ignored map[string]bool) (m
 	return files, dirs, err
 }
 
-func compareMoveFolders(ctx context.Context, src, dst moveRepository, omitted *[]string) error {
-	ignored := map[string]bool{}
-	for _, p := range *omitted {
-		ignored[p] = true
-	}
-	a, empty, err := scanMoveFolder(ctx, src.dir, ignored)
+func compareMoveFolders(ctx context.Context, src, dst moveRepository, source moveSourceScan) error {
+	a, ignored := source.files, source.ignored
+	b, _, err := scanMoveFolder(ctx, dst.dir, ignored, nil)
 	if err != nil {
 		return err
 	}
-	b, _, err := scanMoveFolder(ctx, dst.dir, ignored)
-	if err != nil {
-		return err
-	}
-	*omitted = append(*omitted, empty...)
-	slices.Sort(*omitted)
 	for path, f := range a {
 		if err := ctx.Err(); err != nil {
 			return err

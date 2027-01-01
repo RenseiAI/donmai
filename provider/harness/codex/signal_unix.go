@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	"github.com/RenseiAI/donmai/internal/processgroup"
 )
 
@@ -30,6 +31,8 @@ type ownedProcess struct {
 	request chan struct{}
 	grace   atomic.Int64 // shortest requested grace; MaxInt64 means no request
 	stopped chan struct{}
+	// clock holds the clock of a session move. It replaces every grace below.
+	clock movebudget.Clock
 	// Optional per-owner test observation, set before wait starts. It does not
 	// grant signal authority to the observer.
 	graceStarted chan struct{}
@@ -82,7 +85,7 @@ func (p *ownedProcess) wait() error {
 	if p.stopErr == nil {
 		p.stopErr = stopOwnedProcessGroupWithUpdates(p.cmd, grace, p.request, func() time.Duration {
 			return time.Duration(p.grace.Load())
-		}, p.graceStarted, processgroup.Inspect, syscall.Kill)
+		}, &p.clock, p.graceStarted, processgroup.Inspect, syscall.Kill)
 	}
 	// On failure there is no quiescence proof. Return the error promptly and
 	// retain the home; the sole waiter still reaps the child when it exits.
@@ -105,10 +108,10 @@ func (p *ownedProcess) wait() error {
 func stopOwnedProcessGroup(cmd *exec.Cmd, grace time.Duration,
 	inspect func(int) (processgroup.State, error), signal func(int, syscall.Signal) error,
 ) error {
-	return stopOwnedProcessGroupWithUpdates(cmd, grace, nil, nil, nil, inspect, signal)
+	return stopOwnedProcessGroupWithUpdates(cmd, grace, nil, nil, nil, nil, inspect, signal)
 }
 
-func stopOwnedProcessGroupWithUpdates(cmd *exec.Cmd, grace time.Duration, updates <-chan struct{}, shortestGrace func() time.Duration, graceStarted chan<- struct{},
+func stopOwnedProcessGroupWithUpdates(cmd *exec.Cmd, grace time.Duration, updates <-chan struct{}, shortestGrace func() time.Duration, clock *movebudget.Clock, graceStarted chan<- struct{},
 	inspect func(int) (processgroup.State, error), signal func(int, syscall.Signal) error,
 ) error {
 	if cmd.Process == nil || cmd.ProcessState != nil || cmd.SysProcAttr == nil ||
@@ -142,8 +145,10 @@ func stopOwnedProcessGroupWithUpdates(cmd *exec.Cmd, grace time.Duration, update
 	if err != nil || !running {
 		return err
 	}
-	if err := send(syscall.SIGTERM); err != nil {
-		return err
+	if clock.Term(group) {
+		if err := send(syscall.SIGTERM); err != nil {
+			return err
+		}
 	}
 	graceStart := time.Now()
 	if graceStarted != nil {
@@ -163,7 +168,13 @@ func stopOwnedProcessGroupWithUpdates(cmd *exec.Cmd, grace time.Duration, update
 				limit = requested
 			}
 		}
-		if !killed && time.Since(graceStart) >= limit {
+		due := time.Since(graceStart) >= limit
+		// In a move nothing shortens or outlasts the grace of the move.
+		if left, moving := clock.Left(); moving {
+			due = left == 0
+		}
+		if !killed && due {
+			clock.RecordKill()
 			if err := send(syscall.SIGKILL); err != nil {
 				return err
 			}

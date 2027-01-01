@@ -155,6 +155,7 @@ func (h *serverHandle) Inject(ctx context.Context, text string) error {
 // Stop aborts the session, stops the SSE subscription, tears down the child,
 // and closes the events channel. Idempotent.
 func (h *serverHandle) Stop(ctx context.Context) error {
+	h.child.joinMove(ctx)
 	h.stopOnce.Do(func() { h.stopErr = h.doStop(ctx) })
 	return h.stopErr
 }

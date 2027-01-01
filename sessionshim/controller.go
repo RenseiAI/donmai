@@ -890,6 +890,9 @@ func (c *Controller) handshake(rec Record, opts ControllerOptions) error {
 			shimwire.ErrStaleGeneration, proposed, hello.Generation)
 	}
 
+	// A strict controller must opt in to the extra commit field. Keep the
+	// negotiated value local to this adoption, even for shared options.
+	extensions = extensions.WithControllerExtensions(hello.Extensions)
 	welcome := shimwire.Welcome{
 		Protocol:           shimwire.ProtocolName,
 		Selected:           selected,
@@ -927,6 +930,8 @@ func (c *Controller) handshake(rec Record, opts ControllerOptions) error {
 	if err := validateAdoptionCommit(adopted, proposed, extensions); err != nil {
 		return err
 	}
+	// Only preparation-owned values belong in the adoption evidence.
+	adopted.Extensions = adopted.Extensions.PreparedOnly()
 	c.adopted, c.gen, c.selected = adopted, adopted.Generation, selected
 	return nil
 }

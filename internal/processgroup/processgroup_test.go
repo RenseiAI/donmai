@@ -5,6 +5,8 @@ package processgroup
 import (
 	"errors"
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -166,5 +168,54 @@ func TestInspect_FollowsRealGroup(t *testing.T) {
 	reaped = true
 	if state, err := Inspect(group); err == nil && state.Anchored {
 		t.Errorf("a reaped leader still anchors its group: %+v", state)
+	}
+}
+
+// TestHelperOfExitedLeader: the helper still counts and still gets signals after
+// its leader has exited, reaped or not.
+func TestHelperOfExitedLeader(t *testing.T) {
+	t.Parallel()
+	for _, reaped := range []bool{false, true} {
+		cmd := exec.Command("sh", "-c", "sleep 60 & exit 0")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		group := cmd.Process.Pid
+		t.Cleanup(func() { _ = syscall.Kill(-group, syscall.SIGKILL) })
+		if reaped {
+			_ = cmd.Wait()
+		}
+		await := func(want bool) {
+			for deadline := time.Now().Add(testlimit.Hang); LeftBehind(group) != want; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("reaped %v: left behind %v", reaped, !want)
+				}
+			}
+		}
+		await(true)
+		if Reused(group) {
+			t.Fatalf("reaped %v: the group of an own child belongs to a stranger", reaped)
+		}
+		Signal(cmd, syscall.SIGTERM)
+		await(false)
+	}
+}
+
+// TestReused: job control makes a grandchild the leader of its own group. It
+// needs bash, because dash has no job control without a terminal.
+func TestReused(t *testing.T) {
+	t.Parallel()
+	out, err := exec.Command("bash", "-c", "set -m; sleep 60 >/dev/null 2>&1 & echo $!").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-group, syscall.SIGKILL) })
+	if !Reused(group) || LeftBehind(group) {
+		t.Fatalf("the group of a stranger: reused %v, left behind %v", Reused(group), LeftBehind(group))
 	}
 }

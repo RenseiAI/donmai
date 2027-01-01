@@ -17,6 +17,7 @@ import (
 // default ErrNoTurnRunning, as a protocol harness's handle does once its
 // turn is over).
 type idleHandle struct {
+	onStop  func()
 	mu      sync.Mutex
 	sid     string
 	err     error
@@ -42,7 +43,13 @@ func (h *idleHandle) Inject(context.Context, string) error {
 	h.mu.Unlock()
 	return h.err
 }
-func (h *idleHandle) Stop(context.Context) error { return nil }
+
+func (h *idleHandle) Stop(context.Context) error {
+	if h.onStop != nil {
+		h.onStop()
+	}
+	return nil
+}
 
 func (h *idleHandle) injectCount() int {
 	h.mu.Lock()

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/url"
 	"os"
 	"os/exec"
@@ -136,15 +137,19 @@ func validateMoveRemoteName(remote string) error {
 // MoveCheckpointRepo records the pushed checkpoint commit and metadata for one
 // repository inside a workarea.
 type MoveCheckpointRepo struct {
-	RepoPath        string   `json:"repoPath"`
-	Remote          string   `json:"remote"`
-	RemoteURL       string   `json:"remoteUrl,omitempty"`
-	Branch          string   `json:"branch"`
-	BaseCommitSHA   string   `json:"baseCommitSha"`
-	CheckpointSHA   string   `json:"checkpointSha"`
-	CheckpointRef   string   `json:"checkpointRef"`
-	IgnoredFiles    []string `json:"ignoredFiles,omitempty"`
-	pushUnconfirmed bool
+	RepoPath      string `json:"repoPath"`
+	Remote        string `json:"remote"`
+	RemoteURL     string `json:"remoteUrl,omitempty"`
+	Branch        string `json:"branch"`
+	BaseCommitSHA string `json:"baseCommitSha"`
+	CheckpointSHA string `json:"checkpointSha"`
+	CheckpointRef string `json:"checkpointRef"`
+	// AlternateCheckpointRef is present when publication could not be confirmed.
+	AlternateCheckpointRef string   `json:"alternateCheckpointRef,omitempty"`
+	IgnoredFiles           []string `json:"ignoredFiles,omitempty"`
+	pushUnconfirmed        bool
+	// Compare content, not the random attempt and timestamps in commit IDs.
+	indexTree, workTree, diskTree, intent string
 }
 
 // MoveCheckpointResult records every pushed repository checkpoint and every
@@ -157,6 +162,8 @@ type MoveCheckpointResult struct {
 
 // CreateMoveCheckpointOptions configures CreateMoveCheckpoint.
 type CreateMoveCheckpointOptions struct {
+	// Workarea pins the original directory across both captures when supplied.
+	Workarea *os.File
 	// Remote selects the git remote name to push to. Defaults to "origin".
 	Remote string
 	// ExtraNotCrossed lists additional paths known to have been left behind
@@ -217,6 +224,41 @@ func CreateMoveCheckpoint(
 // PublishMoveCheckpoint leaves rollback to the caller so it can release the
 // session first. Even on error, roll back any non-nil result.
 func PublishMoveCheckpoint(ctx context.Context, workareaRoot, moveID string, opts CreateMoveCheckpointOptions) (*MoveCheckpointResult, error) {
+	return publishMoveCheckpoint(ctx, workareaRoot, moveID, opts, nil)
+}
+
+// RefreshMoveCheckpoint replays the hardened capture after exit. On error
+// the returned checkpoint still identifies the original recovery points.
+func RefreshMoveCheckpoint(ctx context.Context, root string, first MoveCheckpointResult, opts CreateMoveCheckpointOptions) (MoveCheckpointResult, error) {
+	first.Repos = slices.Clone(first.Repos)
+	final, err := publishMoveCheckpoint(ctx, root, first.MoveID, opts, &first)
+	if err != nil {
+		return first, err
+	}
+	return *final, nil
+}
+
+// CheckWorkarea verifies that the path still names the held directory.
+func (opts CreateMoveCheckpointOptions) CheckWorkarea(path string) error {
+	if opts.Workarea == nil {
+		return nil
+	}
+	held, err := opts.Workarea.Stat()
+	if err != nil {
+		return err
+	}
+	current, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !current.IsDir() || !os.SameFile(held, current) {
+		return errors.New("original work folder unavailable or replaced")
+	}
+	return nil
+}
+
+func publishMoveCheckpoint(ctx context.Context, workareaRoot, moveID string, opts CreateMoveCheckpointOptions, first *MoveCheckpointResult) (*MoveCheckpointResult, error) {
+	cleanup := ctx
 	if _, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
 		ctx, cancel = movebudget.Phase(ctx, 4)
@@ -235,6 +277,9 @@ func PublishMoveCheckpoint(ctx context.Context, workareaRoot, moveID string, opt
 	}
 	if workareaRoot == "" {
 		return nil, errors.New("empty move workarea root")
+	}
+	if err := opts.CheckWorkarea(workareaRoot); err != nil {
+		return nil, err
 	}
 	absRoot, err := filepath.Abs(workareaRoot)
 	if err != nil {
@@ -273,7 +318,7 @@ func PublishMoveCheckpoint(ctx context.Context, workareaRoot, moveID string, opt
 
 	if len(repos) == 0 {
 		if err := checkMoveSurroundings(ctx, absRoot); err != nil {
-			return nil, &MoveCheckpointError{Op: "preflight", RepoPath: ".", Err: errors.Join(ErrMoveCheckpointPushFailed, err)}
+			return nil, &MoveCheckpointError{Op: "preflight", RepoPath: ".", Err: errors.Join(ErrMoveCheckpointPushFailed, err, ctx.Err())}
 		}
 	}
 	// Prepare every draft before publishing the first reference.
@@ -293,7 +338,7 @@ func PublishMoveCheckpoint(ctx context.Context, workareaRoot, moveID string, opt
 			repo.sparse, err = r.checkFiles(ctx)
 		}
 		if err != nil {
-			return nil, &MoveCheckpointError{Op: "preflight", RepoPath: repo.relPath, Err: errors.Join(ErrMoveCheckpointPushFailed, err)}
+			return nil, &MoveCheckpointError{Op: "preflight", RepoPath: repo.relPath, Err: errors.Join(ErrMoveCheckpointPushFailed, err, ctx.Err())}
 		}
 	}
 	var pushes []*movePush
@@ -303,32 +348,19 @@ func PublishMoveCheckpoint(ctx context.Context, workareaRoot, moveID string, opt
 		if err != nil {
 			return nil, errors.Join(err, ctx.Err())
 		}
-		if remotes[push.remote] {
+		if remotes[push.record.RemoteURL] {
 			return nil, &MoveCheckpointError{Op: "preflight", RepoPath: repo.relPath, Err: fmt.Errorf("%w: two repositories share a remote, move them separately", ErrMoveCheckpointPushFailed)}
 		}
-		remotes[push.remote] = true
+		remotes[push.record.RemoteURL] = true
 		pushes = append(pushes, push)
 	}
-	for i, push := range pushes {
-		if err := push.rehearse(); err != nil {
-			return nil, &MoveCheckpointError{Op: "rehearse", RepoPath: repos[i].relPath, Err: errors.Join(ErrMoveCheckpointPushFailed, err, ctx.Err())}
-		}
-	}
-	for i, push := range pushes {
-		repo := repos[i]
-		rec, pushErr := push.publish()
-		if pushErr != nil {
-			if rec.CheckpointSHA != "" {
-				result.Repos = append(result.Repos, rec)
-			}
-			return result, errors.Join(pushErr, ctx.Err())
-		}
-		result.Repos = append(result.Repos, rec)
+	for _, push := range pushes {
+		rec := push.record
 		for _, ig := range rec.IgnoredFiles {
-			if repo.relPath == "." {
+			if rec.RepoPath == "." {
 				notCrossedSet[ig] = struct{}{}
 			} else {
-				notCrossedSet[repo.relPath+"/"+ig] = struct{}{}
+				notCrossedSet[rec.RepoPath+"/"+ig] = struct{}{}
 			}
 		}
 	}
@@ -339,6 +371,89 @@ func PublishMoveCheckpoint(ctx context.Context, workareaRoot, moveID string, opt
 			result.NotCrossed = append(result.NotCrossed, path)
 		}
 		slices.Sort(result.NotCrossed)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := opts.CheckWorkarea(workareaRoot); err != nil {
+		return nil, err
+	}
+	if first != nil {
+		changed, err := moveCheckpointChanged(first, result, pushes)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			return first, nil
+		}
+		// With no repositories only the final list of local files changes.
+		if len(pushes) == 0 {
+			return result, nil
+		}
+	}
+	for i, push := range pushes {
+		if err := push.rehearse(); err != nil {
+			return nil, &MoveCheckpointError{Op: "rehearse", RepoPath: repos[i].relPath, Err: errors.Join(ErrMoveCheckpointPushFailed, err, ctx.Err())}
+		}
+	}
+	if first != nil {
+		return replaceMoveCheckpoint(cleanup, first, result, pushes, opts.GitAuth)
+	}
+	for _, push := range pushes {
+		err := push.publish("", "")
+		result.Repos = append(result.Repos, *push.record)
+		if err != nil {
+			return result, errors.Join(err, ctx.Err())
+		}
+	}
+	return result, nil
+}
+
+func moveCheckpointChanged(first, result *MoveCheckpointResult, pushes []*movePush) (bool, error) {
+	if len(pushes) != len(first.Repos) {
+		return false, errors.New("move repository set changed")
+	}
+	changed := !slices.Equal(first.NotCrossed, result.NotCrossed)
+	for i, push := range pushes {
+		old, next := first.Repos[i], push.record
+		if old.RepoPath != next.RepoPath || old.RemoteURL != next.RemoteURL || old.CheckpointRef != next.CheckpointRef || !branchTipSHA(old.CheckpointSHA) {
+			return false, errors.New("move repository or destination changed")
+		}
+		if old.Branch != next.Branch || old.BaseCommitSHA != next.BaseCommitSHA ||
+			old.indexTree != next.indexTree || old.workTree != next.workTree ||
+			old.diskTree != next.diskTree || old.intent != next.intent || !slices.Equal(old.IgnoredFiles, next.IgnoredFiles) {
+			changed = true
+		}
+	}
+	return changed, nil
+}
+
+// A lease protects the canonical ref. The same atomic transaction gives
+// the old commit a recovery ref, even if the reply is lost or another
+// repository subsequently fails. Only retire those refs after all pushes.
+func replaceMoveCheckpoint(ctx context.Context, first, result *MoveCheckpointResult, pushes []*movePush, auth GitAuth) (*MoveCheckpointResult, error) {
+	backupID := "recovery-" + rand.Text()
+	backup := MoveCheckpointRefPrefix + backupID
+	for i, push := range pushes {
+		old := &first.Repos[i]
+		if err := push.publish(old.CheckpointSHA, backup); err != nil {
+			// A timed-out push can still advance the primary after this
+			// probe. Only the backup proves the atomic update landed.
+			if push.locate(ctx, backup, old.CheckpointSHA) == backup {
+				old.CheckpointRef = backup
+			} else {
+				old.AlternateCheckpointRef = backup
+			}
+			return nil, fmt.Errorf("replacement failed (alternate recovery ref %s): %w", backup, err)
+		}
+		old.CheckpointRef = backup
+		result.Repos = append(result.Repos, *push.record)
+	}
+	// Cleanup is leased and best effort, as for an aborted first publish.
+	backups := *first
+	backups.MoveID = backupID
+	if err := backups.Rollback(ctx, auth); err != nil {
+		slog.Warn("move checkpoint recovery ref cleanup failed", "error", err)
 	}
 	return result, nil
 }
@@ -644,8 +759,9 @@ func movePushDetail(out []byte, remote, header string) string {
 
 type movePush struct {
 	rehearse func() error
-	remote   string
-	publish  func() (MoveCheckpointRepo, error)
+	record   *MoveCheckpointRepo
+	publish  func(expected, backup string) error
+	locate   func(context.Context, string, string) string
 }
 
 func prepareRepoMoveCheckpoint(
@@ -911,7 +1027,6 @@ func prepareRepoMoveCheckpoint(
 		}
 	}
 
-	slices.Sort(ignoredFiles)
 	refspec := checkpointSHA + ":" + checkpointRef
 	pushEnv := []string{"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + objectsDir}
 	rec := MoveCheckpointRepo{
@@ -923,16 +1038,39 @@ func prepareRepoMoveCheckpoint(
 		CheckpointSHA: checkpointSHA,
 		CheckpointRef: checkpointRef,
 		IgnoredFiles:  ignoredFiles,
+		indexTree:     stagedTreeSHA,
+		workTree:      treeSHA,
+		intent:        intent.String(),
 	}
-	return &movePush{remote: dialURL, rehearse: func() error {
-		return rehearseMove(ctx, repo, filepath.Join(tmpDir, "replay"), objectsDir, &rec)
-	}, publish: func() (MoveCheckpointRepo, error) {
-		if out, err := runMoveGit(ctx, dialURL, authHeader, pushEnv, nil, withGitConfig(baseCfg, "-C", pushRepoDir, "push", "--force-with-lease="+checkpointRef+":", "--no-verify", "--receive-pack=git-receive-pack", "--", dialURL, refspec)...); err != nil {
-			rec.pushUnconfirmed = ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded)
-			return rec, &MoveCheckpointError{Op: "push", RepoPath: repo.relPath, Remote: remote, Ref: checkpointRef, Detail: movePushDetail(out, dialURL, authHeader), Err: errors.Join(ErrMoveCheckpointPushFailed, err)}
-		}
-		return rec, nil
-	}}, nil
+	source, err := scanMoveSource(ctx, repo.absPath, &rec)
+	if err != nil {
+		return nil, &MoveCheckpointError{Op: "scan", RepoPath: repo.relPath, Err: errors.Join(ErrMoveCheckpointPushFailed, err, ctx.Err())}
+	}
+	return &movePush{
+		record: &rec,
+		rehearse: func() error {
+			return rehearseMove(ctx, repo, filepath.Join(tmpDir, "replay"), objectsDir, &rec, source)
+		},
+		locate: func(probe context.Context, backup, sha string) string {
+			ref, _ := locateMoveCheckpoint(probe, baseCfg, dialURL, authHeader, checkpointRef, backup, sha)
+			return ref
+		},
+		publish: func(expected, backup string) error {
+			args := withGitConfig(baseCfg, "-C", pushRepoDir, "push", "--force-with-lease="+checkpointRef+":"+expected, "--no-verify", "--receive-pack=git-receive-pack")
+			if backup != "" {
+				args = append(args, "--atomic", "--force-with-lease="+backup+":")
+			}
+			args = append(args, "--", dialURL, refspec)
+			if backup != "" {
+				args = append(args, expected+":"+backup)
+			}
+			if out, err := runMoveGit(ctx, dialURL, authHeader, pushEnv, nil, args...); err != nil {
+				rec.pushUnconfirmed = ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded)
+				return &MoveCheckpointError{Op: "push", RepoPath: repo.relPath, Remote: remote, Ref: checkpointRef, Detail: movePushDetail(out, dialURL, authHeader), Err: errors.Join(ErrMoveCheckpointPushFailed, err)}
+			}
+			return nil
+		},
+	}, nil
 }
 
 // stageWorkingTreeWithoutFilters populates the temporary index referenced by
@@ -1131,7 +1269,8 @@ type MaterializeMoveCheckpointSpec struct {
 	MoveID string
 	// CheckpointRef is the full ref (refs/donmai/move-checkpoints/<move-id>).
 	// Derived from MoveID when empty.
-	CheckpointRef string
+	CheckpointRef          string
+	AlternateCheckpointRef string
 	// WorkBranch overrides the work branch name to restore. When empty, the
 	// branch name is read from the checkpoint commit's Donmai-Work-Branch
 	// trailer.
@@ -1322,6 +1461,15 @@ func fetchMoveRepo(ctx context.Context, spec MaterializeMoveCheckpointSpec, targ
 			Err:    fmt.Errorf("%w: %w", ErrMoveCheckpointMaterializeFailed, err),
 		}
 	}
+	if alt := spec.AlternateCheckpointRef; alt != "" {
+		if _, err := ValidateMoveCheckpointRef(alt); err != nil {
+			return nil, err
+		}
+		checkpointRef, err = locateMoveCheckpoint(ctx, cfg, dialURL, authHeader, checkpointRef, alt, spec.ExpectedCheckpointSHA)
+		if err != nil {
+			return nil, &MoveCheckpointError{Op: "locate", Ref: spec.CheckpointRef, Err: errors.Join(ErrMoveCheckpointMaterializeFailed, err)}
+		}
+	}
 	fetchSpec := checkpointRef + ":" + checkpointRef
 	if out, err := runMoveGit(ctx, dialURL, authHeader, nil, nil, withGitConfig(cfg, "-C", targetDir, "fetch", "--no-tags", "--upload-pack=git-upload-pack", "--", originRemote, fetchSpec)...); err != nil {
 		return nil, &MoveCheckpointError{
@@ -1496,14 +1644,15 @@ func MaterializeWorkareaFromMoveCheckpoint(
 			}
 		}
 		specs = append(specs, MaterializeMoveCheckpointSpec{
-			TargetDir:             repoTarget,
-			RemoteURL:             repo.RemoteURL,
-			MoveID:                checkpoint.MoveID,
-			CheckpointRef:         repo.CheckpointRef,
-			WorkBranch:            repo.Branch,
-			ExpectedBaseCommitSHA: repo.BaseCommitSHA,
-			ExpectedCheckpointSHA: repo.CheckpointSHA,
-			GitAuth:               auth,
+			TargetDir:              repoTarget,
+			RemoteURL:              repo.RemoteURL,
+			MoveID:                 checkpoint.MoveID,
+			CheckpointRef:          repo.CheckpointRef,
+			AlternateCheckpointRef: repo.AlternateCheckpointRef,
+			WorkBranch:             repo.Branch,
+			ExpectedBaseCommitSHA:  repo.BaseCommitSHA,
+			ExpectedCheckpointSHA:  repo.CheckpointSHA,
+			GitAuth:                auth,
 		})
 	}
 	return materializeMoveRepos(ctx, absRoot, specs)
@@ -1923,4 +2072,22 @@ func runMoveGitEnv(ctx context.Context, env []string, stdin []byte, strict bool,
 		return nil, errors.New("git reported a warning while checking ignores")
 	}
 	return stdout.Bytes(), nil
+}
+
+// Query both names together. The fetched object is checked again before checkout.
+func locateMoveCheckpoint(ctx context.Context, cfg []string, url, header, primary, backup, sha string) (string, error) {
+	if !branchTipSHA(sha) {
+		return "", errors.New("expected checkpoint SHA required")
+	}
+	out, err := runMoveGit(ctx, url, header, nil, nil, withGitConfig(cfg, "ls-remote", "--upload-pack=git-upload-pack", "--", url, primary, backup)...)
+	if err != nil {
+		return "", err
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		oid, ref, ok := strings.Cut(line, "\t")
+		if ok && (ref == primary || ref == backup) && strings.EqualFold(oid, sha) {
+			return ref, nil
+		}
+	}
+	return "", errors.New("neither recovery ref matches the expected checkpoint SHA")
 }

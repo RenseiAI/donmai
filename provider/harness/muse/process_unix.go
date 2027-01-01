@@ -5,6 +5,8 @@ package muse
 import (
 	"os/exec"
 	"syscall"
+
+	"github.com/RenseiAI/donmai/internal/processgroup"
 )
 
 // configureProcessGroup places the serve child in its own process
@@ -18,22 +20,7 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
-// signalProcessGroup sends sig to the entire process group whose
-// leader is cmd.Process, falling back to the leader alone.
-//
-// configureProcessGroup sets Setpgid, so the group id is the leader's
-// pid. Signal -pid directly instead of looking the group up: once the
-// leader has been reaped, Getpgid fails while the helpers it forked
-// still live in the group.
+// signalProcessGroup sends sig to the child and to every helper in its group.
 func signalProcessGroup(cmd *exec.Cmd, sig syscall.Signal) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	pid := cmd.Process.Pid
-	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid && pid > 0 {
-		if err := syscall.Kill(-pid, sig); err == nil {
-			return
-		}
-	}
-	_ = cmd.Process.Signal(sig)
+	processgroup.Signal(cmd, sig)
 }

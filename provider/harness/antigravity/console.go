@@ -64,7 +64,7 @@ type consoleHandshakeError struct {
 // consoleEventLine is one NDJSON line emitted by the console on
 // ConsoleEventsFD.
 type consoleEventLine struct {
-	Type         string                 `json:"type"` // "ready", "handshake_err", "event", "marker", "condition", "no_reopen", "notice_result", "cost"
+	Type         string                 `json:"type"` // "ready", "handshake_err", "event", "marker", "condition", "no_reopen", "notice_result", "cost", "killed"
 	Event        json.RawMessage        `json:"event,omitempty"`
 	Marker       string                 `json:"marker,omitempty"`
 	Condition    *ConditionError        `json:"condition,omitempty"`
@@ -106,6 +106,7 @@ type consoleSession struct {
 	replayingHistory atomic.Bool
 
 	approvalCh chan approvalRequest
+	termed     chan struct{} // closed at SIGTERM
 
 	idleNoticeMu    sync.Mutex
 	idleNoticeID    string
@@ -201,6 +202,7 @@ func RunConsole(ctx context.Context, stdin *os.File, stdout io.Writer, cfgR *os.
 		renderer:   newConsoleRenderer(stdout, rawMode, login == loginHost),
 		evW:        evW,
 		approvalCh: make(chan approvalRequest),
+		termed:     make(chan struct{}),
 	}
 
 	// Launch exactly the installed program resolved in New, as `agy acp`
@@ -232,6 +234,20 @@ func RunConsole(ctx context.Context, stdin *os.File, stdout io.Writer, cfgR *os.
 	h.proc = proc
 
 	hctx, hcancel := context.WithTimeout(ctx, cfg.StartTimeout)
+	// TERM can also arrive during the handshake, or when the loop has ended
+	// and waits for the program to exit.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	go func() {
+		select {
+		case <-sigCh:
+			h.ownerKills.Store(!h.closing.Load())
+			close(cs.termed)
+			hcancel()
+		case <-proc.Exited():
+		}
+	}()
 	cond, handErr := cs.handshake(hctx, login)
 	hcancel()
 	if handErr != nil {
@@ -523,10 +539,6 @@ func (c *consoleSession) ackIdleNotice(status, errMsg string) {
 }
 
 func (c *consoleSession) loop(ctx context.Context, stdin io.Reader, ctrlR io.Reader) int {
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
 	keyCh := make(chan keyEvent, 64)
 	if stdin != nil {
 		go readKeys(stdin, keyCh)
@@ -658,7 +670,7 @@ func (c *consoleSession) loop(ctx context.Context, stdin io.Reader, ctrlR io.Rea
 		select {
 		case <-ctx.Done():
 			return stopSession()
-		case <-sigCh:
+		case <-c.termed:
 			return stopSession()
 		case <-c.h.proc.Exited():
 			if turnActive {
@@ -717,6 +729,7 @@ func (c *consoleSession) loop(ctx context.Context, stdin io.Reader, ctrlR io.Rea
 			}
 			switch ctrl.Type {
 			case "stop":
+				c.h.closing.Store(true)
 				return stopSession()
 			case "notice":
 				if strings.TrimSpace(ctrl.Text) == "" {
@@ -745,6 +758,7 @@ func (c *consoleSession) loop(ctx context.Context, stdin io.Reader, ctrlR io.Rea
 			}
 			switch ev.kind {
 			case keyEOF:
+				c.h.closing.Store(true)
 				failQueuedNotices()
 				denyApproval()
 				if turnActive {
@@ -768,6 +782,7 @@ func (c *consoleSession) loop(ctx context.Context, stdin io.Reader, ctrlR io.Rea
 					continue
 				}
 				if !editor.Composing() && !turnActive {
+					c.h.closing.Store(true)
 					failQueuedNotices()
 					return c.finish(agent.ResultEvent{Success: true, Message: lastMessage}, 0)
 				}
@@ -955,6 +970,9 @@ func (c *consoleSession) finish(terminal agent.ResultEvent, exitCode int) int {
 	c.finished = true
 	c.renderer.flushStream()
 	c.h.shutdownProcess()
+	if c.h.killed.Load() {
+		c.emitLine(consoleEventLine{Type: "killed"})
+	}
 	acct := c.h.mapper.accounting(&terminal)
 	if terminal.ObservedCostUsd != nil && terminal.Cost == nil {
 		terminal.Cost = &agent.CostData{TotalCostUsd: *terminal.ObservedCostUsd}

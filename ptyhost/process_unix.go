@@ -7,24 +7,14 @@ import (
 	"syscall"
 
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/processgroup"
 )
 
-// signalProcessGroup sends sig to the entire process group whose leader is
-// cmd.Process. pty.StartWithSize sets Setsid=true, so the child is a session +
-// process-group leader (pgid == pid); signalling the group reaches any tool
-// subprocesses it forked (generalized from the PTY-harness precedent). Falls
-// back to the leader alone when the pgid cannot be resolved.
+// signalProcessGroup sends sig to the child and to the tool subprocesses it
+// forked. pty.StartWithSize makes the child a session leader (Setsid), so it
+// also leads its process group.
 func signalProcessGroup(cmd *exec.Cmd, sig syscall.Signal) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	pid := cmd.Process.Pid
-	pgid, err := syscall.Getpgid(pid)
-	if err != nil {
-		_ = cmd.Process.Signal(sig)
-		return
-	}
-	_ = syscall.Kill(-pgid, sig)
+	processgroup.Signal(cmd, sig)
 }
 
 // signalName maps a syscall.Signal to its conventional name for the Exit

@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/runner"
 	"github.com/RenseiAI/donmai/runtime/worktree"
 )
@@ -40,6 +39,9 @@ git add .; git commit -qm one; echo a2>a.txt; git commit -qam two; git push -q o
 
 func TestMoveWorkFolder(t *testing.T) {
 	t.Parallel()
+	// Each case spawns many Git processes. Bound fan-out independently of the
+	// machine's CPU count so concurrent shim handshakes can still make progress.
+	slots := make(chan struct{}, 4)
 	const (
 		clone    = "git clone -q $T/repo.git $W; cd $W; git checkout -q -b topic; "
 		mainRepo = "git clone -q $T/repo.git $T/real; cd $T/real; "
@@ -114,8 +116,8 @@ func TestMoveWorkFolder(t *testing.T) {
 		{"dangling-grafts", clone + `ln -s missing .git/info/grafts`, refuse},
 		{"empty-and-link", clone + `mkdir empty; ln -s empty link`, "empty"},
 		{"control-dirty", clone + "echo x>>a.txt; echo n>new.txt; echo s>st.txt; git add st.txt; rm dir/b.txt", move},
-		{"root-symlink", realRepo + "echo n>new.txt; ln -s $T/real $W", move},
-		{"root-symlink-parent-of-repo", "mkdir $T/real; git clone -q $T/repo.git $T/real/r; cd $T/real/r; git checkout -q -b topic; echo n>new.txt; ln -s $T/real $W", move},
+		{"root-symlink", realRepo + "echo n>new.txt; ln -s $T/real $W", refuse},
+		{"root-symlink-parent-of-repo", "mkdir $T/real; git clone -q $T/repo.git $T/real/r; cd $T/real/r; git checkout -q -b topic; echo n>new.txt; ln -s $T/real $W", refuse},
 		{"root-below-repo-top", realRepo + "echo n>dir/new.txt; echo $T/real/dir >$T/root", refuse},
 		{"root-empty-dotgit-inside-outer", realRepo + "mkdir -p dir/w/.git; echo n>dir/w/new.txt; echo $T/real/dir/w >$T/root", refuse},
 		{"root-no-repo-files", "mkdir $W; echo n>$W/n.txt", "n.txt"},
@@ -230,13 +232,19 @@ func TestMoveWorkFolder(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-t.Context().Done():
+				t.Fatal(t.Context().Err())
+			}
 			checkMoveFolder(t, tc.name, tc.setup, tc.want)
 		})
 	}
 }
 
 func checkMoveFolder(t *testing.T, name, setup, want string) {
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	if os.Geteuid() == 0 && strings.HasPrefix(name, "unreadable") {
 		exe, err := os.Executable()
@@ -294,16 +302,9 @@ func checkMoveFolder(t *testing.T, name, setup, want string) {
 			}
 		})
 	}
-	sess, err := ptyhost.Spawn(ptyhost.Spec{Command: []string{"cat"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sess.Stop(ctx) }()
-	d := &Daemon{}
-	if err := d.RegisterMoveSession(&MoveSessionBinding{SessionID: "live", Class: MoveSessionClassPTY, WorkareaRoot: root, Handle: &daemonMovePTYHandle{sess: sess}}); err != nil {
-		t.Fatal(err)
-	}
-	res, err := d.StopForMove(ctx, StopForMoveRequest{SessionID: "live", MoveID: "folder", PTYQuietInterval: time.Millisecond})
+	d, _, shim, _ := startAndAdoptPTYShim(t, "org", "live", "", "", []string{"cat"})
+	sess := shim.Session()
+	res, err := d.StopForMove(ctx, StopForMoveRequest{SessionID: "live", MoveID: "folder", WorkareaRoot: root, PTYQuietInterval: time.Millisecond})
 	if _, e := os.Stat(filepath.Join(dir, "PWNED")); !os.IsNotExist(e) {
 		t.Error("executed local configuration")
 	}
@@ -367,8 +368,6 @@ func checkMoveFolder(t *testing.T, name, setup, want string) {
 			t.Error("unexpected repository")
 		}
 		return
-	case "root-symlink-parent-of-repo":
-		src = filepath.Join(src, "r")
 	}
 	if len(res.Checkpoint.Repos) != 1 {
 		t.Fatal("missing repository")

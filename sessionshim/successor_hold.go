@@ -362,13 +362,13 @@ func (s *Shim) serveHoldCancel(w *shimwire.Writer, req shimwire.OrphanHold) erro
 	s.mu.Unlock()
 	s.logger.Warn("sessionshim: held orphan cancelled locally; reaping harness process group",
 		"session", s.id.String(), "shim", s.shimID, "holder", req.HolderID, "reason", req.Reason)
-	go func() {
+	go s.besideNoMove(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), s.orphan.TerminationGrace+5*time.Second)
 		defer cancel()
 		if err := s.Terminate(ctx); err != nil {
 			s.logger.Error("sessionshim: cancelled orphan termination", "session", s.id.String(), "error", err)
 		}
-	}()
+	})()
 	if err := writeTyped(w, shimwire.TypeHeartbeat, func() ([]byte, error) {
 		return shimwire.EncodeHeartbeat(shimwire.HeartbeatMsg{Phase: shimwire.PhaseExited, Hold: &answer})
 	}); err != nil {

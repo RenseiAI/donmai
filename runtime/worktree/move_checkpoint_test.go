@@ -970,16 +970,18 @@ func TestMoveIndexBytes(t *testing.T) {
 }
 
 func TestMoveLatePush(t *testing.T) {
+	t.Parallel()
 	repo, remote := moveAttemptFixture(t)
 	hook := filepath.Join(remote, "hooks", "post-receive")
-	if err := testexec.WriteFile(hook, []byte("#!/bin/sh\nread -r old new ref\ncase $new in 0000000000000000000000000000000000000000) exit 0;; esac\necho stored >stored\nsleep 40\n"), 0o700); err != nil {
+	if err := testexec.WriteFile(hook, []byte("#!/bin/sh\nread -r old new ref\ncase $new in 0000000000000000000000000000000000000000) exit 0;; esac\necho stored >stored\nsleep 120\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	// A real leased rollback needs time for both the probe and the delete.
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { _, err := CreateMoveCheckpoint(ctx, repo, "late", CreateMoveCheckpointOptions{}); done <- err }()
-	setup := time.After(12 * time.Second)
+	setup := time.After(25 * time.Second)
 	for {
 		if _, err := os.Stat(filepath.Join(remote, "stored")); err == nil {
 			break
@@ -1320,5 +1322,101 @@ func TestMoveOtherWorktree(t *testing.T) {
 				t.Fatalf("expected refusal naming helper: %v", err)
 			}
 		})
+	}
+}
+
+func TestMoveOfflineRecovery(t *testing.T) {
+	repo, remote := moveAttemptFixture(t)
+	first, err := PublishMoveCheckpoint(t.Context(), repo, "offline", CreateMoveCheckpointOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := first.Repos[0]
+	var backup string
+	push := &movePush{publish: func(sha, ref string) error {
+		backup = ref
+		runTestGit(t, remote, "update-ref", ref, sha)
+		runTestGit(t, remote, "update-ref", old.CheckpointRef, old.BaseCommitSHA)
+		return context.DeadlineExceeded
+	}, locate: func(context.Context, string, string) string { return "" }}
+	if _, err = replaceMoveCheckpoint(t.Context(), first, &MoveCheckpointResult{}, []*movePush{push}, nil); err == nil {
+		t.Fatal("unconfirmed replacement succeeded")
+	}
+	if first.Repos[0].AlternateCheckpointRef != backup {
+		t.Fatal("missing recovery ref")
+	}
+	for _, primary := range []bool{false, true} {
+		if primary {
+			runTestGit(t, remote, "update-ref", old.CheckpointRef, old.CheckpointSHA)
+			runTestGit(t, remote, "update-ref", "-d", backup)
+		}
+		restored, err := MaterializeWorkareaFromMoveCheckpoint(t.Context(), filepath.Join(t.TempDir(), "restore"), first)
+		if err != nil || len(restored) != 1 || restored[0].CheckpointSHA != old.CheckpointSHA {
+			t.Fatalf("restore primary=%v: %v", primary, err)
+		}
+	}
+}
+
+func TestMoveCheckpointLateReplacement(t *testing.T) {
+	repo, remote := moveAttemptFixture(t)
+	runTestGit(t, remote, "config", "http.receivepack", "true")
+	root := filepath.Dir(remote)
+	backend := &cgi.Handler{
+		Path: filepath.Join(strings.TrimSpace(runTestGit(t, repo, "--exec-path")), "git-http-backend"),
+		Dir:  root,
+		Env:  []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1"},
+	}
+	received := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backend.ServeHTTP(w, r)
+		if strings.HasSuffix(r.URL.Path, "/git-receive-pack") {
+			received <- struct{}{}
+		}
+	}))
+	defer server.Close()
+	runTestGit(t, repo, "remote", "set-url", "origin", server.URL+"/"+filepath.Base(remote))
+	first, err := PublishMoveCheckpoint(t.Context(), repo, "late", CreateMoveCheckpointOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := first.Repos[0]
+	// Hold receive-pack until the timed-out client has probed the still-old primary.
+	const hook = `#!/bin/sh
+i=0
+while [ "$i" -lt 20 ]; do
+	i=$((i+1))
+	test -f release && exit 0
+	sleep 1
+done
+exit 1
+`
+	if err := testexec.WriteFile(filepath.Join(remote, "hooks", "pre-receive"), []byte(hook), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "late"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	kept, err := RefreshMoveCheckpoint(ctx, repo, *first, CreateMoveCheckpointOptions{})
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("expected replacement timeout with time for lookup, got %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(remote, "release"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		select {
+		case <-received:
+		case <-time.After(5 * time.Second):
+			t.Fatal("receive-pack did not finish")
+		}
+	}
+	if strings.TrimSpace(runTestGit(t, remote, "rev-parse", old.CheckpointRef)) == old.CheckpointSHA {
+		t.Fatal("late replacement did not land")
+	}
+	restored, err := MaterializeWorkareaFromMoveCheckpoint(t.Context(), filepath.Join(t.TempDir(), "restore"), &kept)
+	if err != nil || len(restored) != 1 || restored[0].CheckpointSHA != old.CheckpointSHA || restored[0].CheckpointRef != kept.Repos[0].AlternateCheckpointRef {
+		t.Fatalf("restore after late replacement: %v", err)
 	}
 }

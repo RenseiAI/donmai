@@ -18,6 +18,7 @@ import (
 	"unicode"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	"github.com/RenseiAI/donmai/runtime/confinement"
 )
 
@@ -165,6 +166,9 @@ type Handle struct {
 	// env (piHandshakeEnvVar). The policy extension echoes it on every
 	// round-trip; the handle rejects any request whose token does not match.
 	token string
+
+	// clock holds the wait between TERM and KILL. A move replaces it.
+	clock movebudget.Clock
 
 	// onStop runs once from Stop, after the child is reaped: launch sets it
 	// to remove the session credential files, so a finished session leaves
@@ -418,8 +422,10 @@ func (h *Handle) Inject(_ context.Context, text string) error {
 }
 
 // Stop aborts the session: send abort, wait ≤abortGrace for a clean settle,
-// then SIGTERM the process group → termGrace → SIGKILL (design §2). Idempotent.
+// then SIGTERM the process group → termGrace → SIGKILL (design §2). In a
+// session move the clock of the move replaces termGrace. Idempotent.
 func (h *Handle) Stop(ctx context.Context) error {
+	h.clock.Join(ctx)
 	h.closeOnce.Do(func() {
 		_ = h.client.WriteCommand(map[string]any{"type": "abort"})
 		// Give pi a moment to settle and exit cleanly.
@@ -454,7 +460,9 @@ func (h *Handle) killChild(ctx context.Context) {
 	if h.cmd == nil || h.cmd.Process == nil {
 		return
 	}
-	signalProcessGroup(h.cmd, syscall.SIGTERM)
+	if h.clock.Term(h.cmd.Process.Pid) {
+		signalProcessGroup(h.cmd, syscall.SIGTERM)
+	}
 	done := make(chan struct{})
 	go func() { _, _ = h.cmd.Process.Wait(); close(done) }()
 	grace := termGrace
@@ -463,9 +471,9 @@ func (h *Handle) killChild(ctx context.Context) {
 			grace = rem
 		}
 	}
-	select {
-	case <-done:
-	case <-time.After(grace):
+	// The grace above already respects ctx.
+	if !h.clock.Wait(context.Background(), done, grace) {
+		h.clock.RecordKill()
 		signalProcessGroup(h.cmd, syscall.SIGKILL)
 		<-done
 	}

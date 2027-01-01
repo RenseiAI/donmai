@@ -121,6 +121,10 @@ type SpawnOptions struct {
 	// (os/exec.Cmd.ExtraFiles: entry i becomes descriptor 3+i in the child).
 	// Nil keeps the default (only the PTY slave on descriptors 0-2).
 	ExtraFiles []*os.File
+
+	// StopBeside stops a process that runs beside the terminal program, on
+	// the clock of a session move (sessionshim.PTYMoveHooks).
+	StopBeside func(ctx context.Context) error
 }
 
 // SpawnWithOptions is Spawn with the optional per-spawn controls in opts.
@@ -179,7 +183,8 @@ func SpawnWithOptions(ctx context.Context, binary string, argv []string, spec ag
 	}
 	if shim != nil {
 		shim.SetPTYMoveHooks(sessionshim.PTYMoveHooks{
-			CleanExit: shim.Session().InterruptForMove,
+			CleanExit:  shim.Session().InterruptForMove,
+			StopBeside: opts.StopBeside,
 		})
 	}
 	// The session is up the instant ptyhost.Spawn returns (pty.StartWithSize
@@ -438,6 +443,9 @@ func (h *Handle) Inject(context.Context, string) error {
 		agent.ErrUnsupported,
 	)
 }
+
+// RecordKill routes to the underlying ptyhost.Session's RecordKill.
+func (h *Handle) RecordKill() { h.sess.RecordKill() }
 
 // Stop routes to the underlying ptyhost.Session's Stop (SIGTERM→grace→
 // SIGKILL escalation it already implements). Idempotent; safe after the

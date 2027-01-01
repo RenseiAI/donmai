@@ -486,7 +486,7 @@ func (s *Shim) dispatchHeadless(ctrl *controllerConn, msg shimwire.Message) (end
 		if !s.authorized(st.Generation) {
 			return sendError(ctrl.w, shimwire.CodeStaleGeneration, "stop rejected: stale controller generation") != nil
 		}
-		go func() {
+		go s.besideNoMove(func() {
 			// A fenced Stop ends the run the way the runner's own exit
 			// would, with the completed cause: the outbox record the
 			// tombstone names carries the runner's terminal state.
@@ -495,7 +495,7 @@ func (s *Shim) dispatchHeadless(ctrl *controllerConn, msg shimwire.Message) (end
 			if err := s.terminateHeadlessStop(ctx, st.Reason); err != nil {
 				s.logger.Error("sessionshim: headless stop", "session", s.id.String(), "error", err)
 			}
-		}()
+		})()
 		return false
 	case shimwire.TypeHeartbeat:
 		heartbeat, err := shimwire.DecodeHeartbeat(msg.Body)

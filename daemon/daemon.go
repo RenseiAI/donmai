@@ -671,11 +671,11 @@ type Daemon struct {
 	// stopped by Stop.
 	quotaPoller *quotaPoller
 
-	// moveSessions tracks live cooperative session-move bindings keyed by
-	// session ID (ADR-2026-11-23 D2 step 3, D5, D10).
-	moveSessionsMu sync.Mutex
-	moveSessions   map[string]*MoveSessionBinding
-	moveInProgress map[string]bool
+	moveInProgressMu sync.Mutex
+	moveInProgress   map[string]bool
+	// Checkpoint overrides isolate deadline tests from Git.
+	movePublish func(context.Context, string, string, worktree.CreateMoveCheckpointOptions) (*worktree.MoveCheckpointResult, error)
+	moveRefresh func(context.Context, string, worktree.MoveCheckpointResult, worktree.CreateMoveCheckpointOptions) (worktree.MoveCheckpointResult, error)
 
 	// observationScan bounds host-observation rescans and remembers the
 	// last two completed scans for the new marks.

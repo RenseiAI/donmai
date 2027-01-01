@@ -3,6 +3,8 @@
 package sessionshim
 
 import (
+	"context"
+	"errors"
 	"os/exec"
 	"syscall"
 	"testing"
@@ -96,5 +98,61 @@ func TestProcessGroupMemberCountNeverTurnsAReadErrorIntoGone(t *testing.T) {
 		if (err != nil) != tc.wantErr {
 			t.Fatalf("%s: liveGroupMember error = %v, want error %v", tc.name, err, tc.wantErr)
 		}
+	}
+}
+
+func TestMoveGroupSignalPermission(t *testing.T) {
+	const pgid = 4242
+	members := make([]unix.KinfoProc, 2)
+	for i := range members {
+		members[i].Eproc.Pgid = pgid
+	}
+	members[0].Proc.P_stat = darwinZombie
+	if live, err := liveGroupMember(pgid, members, nil); !live || err != nil {
+		t.Fatalf("zombie hid live member: %v, %v", live, err)
+	}
+
+	cmd := exec.Command("/bin/sleep", "60")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	pid := cmd.Process.Pid
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	for _, denied := range []error{syscall.EPERM, syscall.EIO} {
+		err := stopMoveGroupWithKill(ctx, pid, func(group int, sig syscall.Signal) error {
+			if sig == 0 {
+				return syscall.Kill(group, sig)
+			}
+			return denied
+		})
+		if !errors.Is(err, denied) {
+			t.Fatalf("live group: got %v, want %v", err, denied)
+		}
+	}
+	// Reproduce the race between a successful probe and the signal.
+	pending, finish := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer finish()
+	signaled := false
+	err := stopMoveGroupWithKill(pending, pid, func(group int, sig syscall.Signal) error {
+		if sig == 0 {
+			return syscall.Kill(group, sig)
+		}
+		signaled = true
+		if err := cmd.Process.Kill(); err != nil {
+			return err
+		}
+		for pending.Err() == nil {
+			if _, err := processGroupHasLiveMember(pid); errors.Is(err, errZombieMemberPending) {
+				return syscall.EPERM
+			}
+			time.Sleep(time.Millisecond)
+		}
+		return errors.New("child never became a zombie")
+	})
+	if !signaled || !errors.Is(err, context.DeadlineExceeded) || pending.Err() == nil {
+		t.Fatalf("signal during exit: %v", err)
 	}
 }

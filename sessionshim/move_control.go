@@ -40,6 +40,9 @@ type PTYMoveHooks struct {
 	SupportsRead    bool
 	ReadTranscript  func(ctx context.Context) (agent.TranscriptReadResult, error)
 	HadTailEvents   func() bool
+	// StopBeside stops a process of the session that runs beside the terminal
+	// program. It returns once that process is gone.
+	StopBeside func(ctx context.Context) error
 }
 
 // HeadlessMovePrepareResult reports what a headless runner observed while
@@ -102,7 +105,7 @@ func (s *Shim) clearPreparedMoveLocked() {
 // takePreparedMoveAbortLocked clears prepared-move state and returns a
 // callback to run after releasing s.mu that unfreezes PTY input or aborts
 // headless quiesce. Controller loss must also cancel an in-flight PTY clean exit.
-func (s *Shim) takePreparedMoveAbortLocked() func() {
+func (s *Shim) takePreparedMoveAbortLocked(controllerLost bool) func() {
 	owner := s.moveOwner
 	if owner == nil || owner.ctx.Err() != nil {
 		return nil
@@ -116,11 +119,17 @@ func (s *Shim) takePreparedMoveAbortLocked() func() {
 	s.headlessMovePrep = nil
 	sess, runner := s.sess, s.runner
 	return func() {
+		if sess != nil {
+			sess.ResolveMoveHold(controllerLost)
+		}
 		if sess != nil && owner.ownsFreeze {
 			sess.AbortPreparedMove(func() { s.releaseMove(owner) })
 			return
 		}
 		if coord, ok := runner.(HeadlessMoveCoordinator); ok && coord != nil {
+			if r, ok := runner.(*InProcessRunner); ok && controllerLost {
+				r.retainMoveFolder()
+			}
 			coord.AbortMoveStop()
 		}
 		s.releaseMove(owner)
@@ -133,7 +142,7 @@ func (s *Shim) autoAbortPreparedMove(gen uint64) {
 		s.mu.Unlock()
 		return
 	}
-	abortFn := s.takePreparedMoveAbortLocked()
+	abortFn := s.takePreparedMoveAbortLocked(false)
 	s.mu.Unlock()
 	if abortFn != nil {
 		abortFn()
@@ -319,6 +328,7 @@ type moveAttempt struct {
 	id         uint64
 	ctx        context.Context
 	cancel     context.CancelFunc
+	released   chan struct{} // closes when the attempt no longer owns the session
 }
 
 func (s *Shim) releaseMove(owner *moveAttempt) {
@@ -327,6 +337,44 @@ func (s *Shim) releaseMove(owner *moveAttempt) {
 	if s.moveOwner == owner {
 		s.moveOwner = nil
 		s.headlessMovePrep = nil
+		close(owner.released)
+	}
+}
+
+// besideNoMove returns teardown so that it never runs beside a move. A commit
+// finishes first, because only its clock may kill. Before the commit the
+// teardown ends the move, and until it returns no other move can start.
+func (s *Shim) besideNoMove(teardown func()) func() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.teardowns++
+	var ready func()
+	if owner := s.moveOwner; owner != nil && owner.committing {
+		ready = func() { <-owner.released }
+	} else {
+		// Ending the move lets waiting turns go on, so the run ends first.
+		if r, ok := s.runner.(*InProcessRunner); ok && r.cancel != nil && s.moveOwner != nil {
+			r.cancel()
+		}
+		ready = s.takePreparedMoveAbortLocked(false)
+	}
+	return func() {
+		if ready != nil {
+			ready()
+		}
+		teardown()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.teardowns--
+	}
+}
+
+// explainStop names the end of the session as the reason of a refusal.
+func (s *Shim) explainStop(reply *shimwire.MoveControl) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.teardowns > 0 || s.tombstoned {
+		reply.Status, reply.RefusalCode, reply.RefusalMessage = "refused", "session_not_running", "the session is stopping or has ended"
 	}
 }
 
@@ -347,17 +395,28 @@ func (s *Shim) dispatchMoveControl(ctrl *controllerConn, heartbeat shimwire.Hear
 	run := func(owner *moveAttempt) shimwire.MoveControl {
 		phaseCtx, finish := context.WithDeadline(owner.ctx, end.Add(-left/20))
 		defer finish()
-		return handle(phaseCtx, ctrl, req)
+		if req.Action != shimwire.MoveControlCommit {
+			return handle(phaseCtx, ctrl, req)
+		}
+		phaseCtx, exit := movebudget.WithExit(phaseCtx, req.ExitGraceMs, time.Duration(req.FinalCaptureReserveMs)*time.Millisecond)
+		result := handle(phaseCtx, ctrl, req)
+		grace, killed := exit.Result()
+		result.EscalatedToSignal = result.EscalatedToSignal || killed
+		if req.ExitGraceMs != nil {
+			result.ExitGraceMs = new(grace.Milliseconds())
+		}
+		return result
 	}
 	reply := shimwire.MoveControl{Action: req.Action, RequestID: req.RequestID, Status: "refused", RefusalCode: "invalid_request", RefusalMessage: "move is busy or no longer prepared"}
+	s.explainStop(&reply)
 	s.mu.Lock()
 	owner := s.moveOwner
 	matches := owner != nil && owner.ctrl == ctrl && owner.id == req.PrepareID && owner.ctx.Err() == nil
 	switch {
 	case s.ctrl != ctrl:
-	case req.Action == shimwire.MoveControlPrepare && owner == nil && req.RequestID != 0:
+	case req.Action == shimwire.MoveControlPrepare && owner == nil && req.RequestID != 0 && s.teardowns == 0:
 		ctx, cancel := context.WithCancel(context.Background())
-		owner = &moveAttempt{ctrl: ctrl, id: req.RequestID, ctx: ctx, cancel: cancel}
+		owner = &moveAttempt{ctrl: ctrl, id: req.RequestID, ctx: ctx, cancel: cancel, released: make(chan struct{})}
 		if req.TimeoutNanos > 0 {
 			owner.leaseEnd = end
 		}
@@ -368,19 +427,33 @@ func (s *Shim) dispatchMoveControl(ctrl *controllerConn, heartbeat shimwire.Hear
 			if result.Status != "prepared" {
 				cancel()
 				s.releaseMove(owner)
+				s.explainStop(&result)
 			}
 			s.sendMoveControlReply(ctrl, end, result)
 		}()
 		return nil
 	case matches && req.Action == shimwire.MoveControlCommit && s.movePrepared:
 		owner.committing = true
+		owner.leaseEnd = end
 		s.clearPreparedMoveLocked()
 		s.mu.Unlock()
 		go func() {
 			result := run(owner)
+			if result.Status == "refused" {
+				if s.sess != nil {
+					s.sess.ResolveMoveHold(false)
+				}
+				owner.cancel()
+				s.releaseMove(owner)
+				s.sendMoveControlReply(ctrl, end, result)
+				return
+			}
+			s.sendMoveControlReply(ctrl, end, result)
+			if s.sess != nil {
+				s.sess.ResolveMoveHold(true)
+			}
 			owner.cancel()
 			s.releaseMove(owner)
-			s.sendMoveControlReply(ctrl, end, result)
 		}()
 		return nil
 	case matches && owner.committing:
@@ -393,7 +466,7 @@ func (s *Shim) dispatchMoveControl(ctrl *controllerConn, heartbeat shimwire.Hear
 		reply.Status = "aborted"
 		reply.RefusalCode, reply.RefusalMessage = "", ""
 	case matches && req.Action == shimwire.MoveControlAbort:
-		abort := s.takePreparedMoveAbortLocked()
+		abort := s.takePreparedMoveAbortLocked(false)
 		s.mu.Unlock()
 		if abort != nil {
 			abort()
@@ -430,6 +503,17 @@ func (s *Shim) handlePTYMoveControl(moveCtx context.Context, ctrl *controllerCon
 			reply.RefusalMessage = "PTY session is not active"
 			return reply
 		}
+		if !s.sess.PrepareMoveHold() {
+			reply.Status = "refused"
+			reply.RefusalCode = "session_not_running"
+			reply.RefusalMessage = "work folder teardown already started"
+			return reply
+		}
+		defer func() {
+			if reply.Status != "prepared" {
+				s.sess.ResolveMoveHold(false)
+			}
+		}()
 		ownsFreeze := false
 		alreadyExited := false
 		select {
@@ -498,6 +582,20 @@ func (s *Shim) handlePTYMoveControl(moveCtx context.Context, ctrl *controllerCon
 			reply.RefusalMessage = "PTY session is not active"
 			return reply
 		}
+		// The run limit can stop the session before or beside this commit.
+		// That stop then belongs to the move, also if it is over already.
+		joinCtx, cancelJoin := movebudget.SignalPhase(moveCtx)
+		defer cancelJoin()
+		joinStop := func() bool {
+			select {
+			case <-s.sess.Stopping():
+				s.sess.JoinMove(joinCtx)
+				return true
+			default:
+				return false
+			}
+		}
+		stopping := joinStop()
 		alreadyExited := false
 		select {
 		case <-s.sess.Done():
@@ -509,19 +607,30 @@ func (s *Shim) handlePTYMoveControl(moveCtx context.Context, ctrl *controllerCon
 			return reply
 		}
 		if !alreadyExited {
-			reply.CleanExitUsed = true
 			exitCtx, cancelExit := movebudget.Phase(moveCtx, 3)
+			go func() {
+				select {
+				case <-s.sess.Stopping():
+					joinStop()
+					cancelExit()
+				case <-exitCtx.Done():
+				}
+			}()
 			var exitErr error
-			if hooks.CleanExit != nil {
+			switch {
+			case stopping:
+				cancelExit() // the program may be saving already
+			case hooks.CleanExit != nil:
 				exitErr = hooks.CleanExit(exitCtx)
-			} else {
+			default:
 				exitErr = ptyhost.RequestMoveExit(exitCtx, s.sess, s.sess.Done(), hooks.CleanExitBytes)
 			}
+			reply.CleanExitUsed = !stopping
 			if errors.Is(exitErr, ptyhost.ErrMoveSignal) {
 				cancelExit()
 			}
 			if exitErr != nil && exitCtx.Err() == nil {
-				reversible := ptyhost.CanRefuseCleanExit(exitCtx, s.sess.Done(), exitErr)
+				reversible := !s.sess.MoveExitWritten() && ptyhost.CanRefuseCleanExit(exitCtx, s.sess.Done(), exitErr)
 				cancelExit()
 				if ownsFreeze {
 					_ = s.sess.UnfreezeInput()
@@ -577,6 +686,20 @@ func (s *Shim) handlePTYMoveControl(moveCtx context.Context, ctrl *controllerCon
 			return reply
 		}
 
+		s.sess.JoinMove(joinCtx)
+		if err := stopMoveGroup(moveCtx, s.sess.PID()); err != nil {
+			reply.Status = "failed"
+			reply.RefusalMessage = "PTY process group exit unconfirmed"
+			return reply
+		}
+		if hooks.StopBeside != nil {
+			if err := hooks.StopBeside(moveCtx); err != nil {
+				reply.Status = "failed"
+				reply.RefusalMessage = "exit of the process beside the PTY unconfirmed"
+				return reply
+			}
+		}
+		reply.GroupExited = ctrl != nil && ctrl.moveGroupExit
 		if hooks.ActivityFlushed != nil {
 			if flCh := hooks.ActivityFlushed(); flCh != nil {
 				flushCtx, cancel := movebudget.Phase(moveCtx, 2)
@@ -600,9 +723,14 @@ func (s *Shim) handlePTYMoveControl(moveCtx context.Context, ctrl *controllerCon
 		)
 		if hooks.SupportsRead && hooks.ReadTranscript != nil {
 			supported = true
-			tr, err := hooks.ReadTranscript(moveCtx)
+			// Only optional transcript work yields time to the daemon's
+			// final capture. Never shorten the process-group exit deadline.
+			left := movebudget.Remaining(moveCtx)
+			readCtx, cancel := context.WithTimeout(moveCtx, left-time.Duration(req.FinalCaptureReserveMs)*time.Millisecond)
+			tr, err := hooks.ReadTranscript(readCtx)
 			readEvents, readGaps = tr.Events, tr.Gaps
-			readErr = movebudget.TranscriptError(moveCtx, err)
+			readErr = movebudget.TranscriptError(readCtx, err)
+			cancel()
 			if readErr == nil {
 				if tr.Completeness == agent.TranscriptCompletenessNone && hadTail && len(readGaps) == 0 {
 					readGaps = append(readGaps, "post-stop transcript unavailable; falling back to live tail")
@@ -721,6 +849,12 @@ func (s *Shim) handleHeadlessMoveControl(moveCtx context.Context, ctrl *controll
 			reply.RefusalMessage = err.Error()
 			return reply
 		}
+		if gone, err := s.runner.HarnessGroupsReaped(); err != nil || !gone {
+			reply.Status = "failed"
+			reply.RefusalMessage = "headless process group exit unconfirmed"
+			return reply
+		}
+		reply.GroupExited = ctrl != nil && ctrl.moveGroupExit
 		s.mu.Lock()
 		prep := s.headlessMovePrep
 		s.headlessMovePrep = nil

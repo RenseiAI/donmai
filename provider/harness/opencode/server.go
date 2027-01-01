@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 )
 
@@ -50,6 +51,8 @@ type serveChild struct {
 	endpoint string // http://127.0.0.1:<port>
 	logger   *slog.Logger
 
+	// clock holds the wait between TERM and KILL. A move replaces it.
+	clock    movebudget.Clock
 	stopOnce sync.Once
 	done     chan struct{} // closed when the reaper's cmd.Wait returns
 	waitErr  atomic.Pointer[error]
@@ -169,7 +172,8 @@ func (s *serveChild) waitErrValue() error {
 	return nil
 }
 
-// stop tears down the child: SIGTERM the process group, 5s grace, SIGKILL.
+// stop tears down the child: SIGTERM the process group, 5s grace, SIGKILL. In
+// a session move the clock of the move replaces the 5s.
 // Idempotent; safe after the child has already exited.
 func (s *serveChild) stop() {
 	s.stopOnce.Do(func() {
@@ -181,14 +185,27 @@ func (s *serveChild) stop() {
 		if s.cmd == nil || s.cmd.Process == nil {
 			return
 		}
-		signalProcessGroup(s.cmd, syscall.SIGTERM)
-		select {
-		case <-s.done:
-		case <-time.After(stopGracePeriod):
+		if s.clock.Term(s.cmd.Process.Pid) {
+			signalProcessGroup(s.cmd, syscall.SIGTERM)
+		}
+		if !s.clock.Wait(context.Background(), s.done, stopGracePeriod) {
+			s.clock.RecordKill()
 			signalProcessGroup(s.cmd, syscall.SIGKILL)
 			<-s.done
 		}
 	})
+}
+
+// joinMove puts the stop of the child on the clock of a session move. The shim
+// then also stops the child's process group and proves it gone. This includes a
+// child that has already exited: a helper in its group may still save files, and
+// the move must report if the child was killed.
+func (s *serveChild) joinMove(ctx context.Context) {
+	if s == nil || s.cmd == nil || s.cmd.Process == nil {
+		return
+	}
+	s.clock.Join(ctx)
+	s.clock.Watch(s.cmd.Process.Pid)
 }
 
 // exited reports whether the child process has already terminated (used by the

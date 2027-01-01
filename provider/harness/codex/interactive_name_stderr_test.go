@@ -47,6 +47,8 @@ const (
 	//                     simulating a crash (e.g. during MCP server
 	//                     startup) after the bootstrap has already
 	//                     succeeded and the session is considered live.
+	//   "save_on_term"  — answers SIGTERM by renaming "partial" to "saved" in
+	//                     its working directory, which takes a second.
 	codexFakeNamedAppServerCrashModeEnv = "DONMAI_CODEX_FAKE_NAMED_APP_SERVER_CRASH"
 
 	// codexFakePTYClientEnv makes the package test binary exit 0 immediately
@@ -91,6 +93,16 @@ func runCodexFakeNamedAppServer() {
 		go func() {
 			<-stopped
 			writeStderr()
+			os.Exit(0)
+		}()
+	}
+	if crashMode == "save_on_term" {
+		stopped := make(chan os.Signal, 1)
+		signal.Notify(stopped, syscall.SIGTERM)
+		go func() {
+			<-stopped
+			time.Sleep(time.Second)
+			_ = os.Rename("partial", "saved")
 			os.Exit(0)
 		}()
 	}

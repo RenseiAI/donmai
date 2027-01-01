@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/movebudget"
+	"github.com/RenseiAI/donmai/internal/processgroup"
 	"github.com/RenseiAI/donmai/runtime/confinement"
 )
 
@@ -83,6 +85,8 @@ type Handle struct {
 	// (failNow → closeEvents) re-enters shutdownChild on the same
 	// goroutine, and a re-entrant Once.Do deadlocks.
 	childStopping atomic.Bool
+	// clock holds the wait between TERM and KILL. A move replaces it.
+	clock movebudget.Clock
 	// exited closes once watchExit has reaped the serve child. Nil
 	// when no real process was started.
 	exited chan struct{}
@@ -239,6 +243,7 @@ func (h *Handle) Inject(ctx context.Context, text string) error {
 // Stop interrupts the active turn, stops the host child, and closes
 // the events channel. Idempotent.
 func (h *Handle) Stop(ctx context.Context) error {
+	h.clock.Join(ctx)
 	h.closeOnce.Do(func() {
 		if h.client != nil && h.SessionID() != "" {
 			h.turnMu.RLock()
@@ -801,8 +806,9 @@ func (h *Handle) watchExit() {
 }
 
 // shutdownChild stops the serve child's whole process group (SIGTERM,
-// then SIGKILL after the grace period) and closes its pipes. Idempotent
-// and re-entrant: only the first caller does the work.
+// then SIGKILL after the grace period) and closes its pipes. In a session
+// move the clock of the move replaces the grace period. Idempotent and
+// re-entrant: only the first caller does the work.
 func (h *Handle) shutdownChild(reason string) error {
 	if !h.childStopping.CompareAndSwap(false, true) {
 		return nil
@@ -811,15 +817,20 @@ func (h *Handle) shutdownChild(reason string) error {
 		h.client.Stop(errors.New("muse handle shutdown: " + reason))
 	}
 	if h.cmd != nil && h.cmd.Process != nil && h.exited != nil {
-		signalProcessGroup(h.cmd, sigTERM())
-		select {
-		case <-h.exited:
-		case <-time.After(stopGracePeriod):
+		if h.clock.Term(h.cmd.Process.Pid) {
+			signalProcessGroup(h.cmd, sigTERM())
 		}
+		exited := h.clock.Wait(context.Background(), h.exited, stopGracePeriod)
 		// Sweep the group even when the leader exited on SIGTERM:
 		// helpers it forked (MCP servers, tool shells) share the
-		// group and may outlive it.
-		signalProcessGroup(h.cmd, sigKILL())
+		// group and may outlive it. In a move they may still save
+		// files, so the shim gives them the rest of the grace.
+		if !exited || !h.clock.Moving() {
+			if !exited || processgroup.LeftBehind(h.cmd.Process.Pid) {
+				h.clock.RecordKill()
+			}
+			signalProcessGroup(h.cmd, sigKILL())
+		}
 	}
 	for _, pipe := range []io.Closer{h.stdin, h.stdout, h.stderr} {
 		if pipe != nil {

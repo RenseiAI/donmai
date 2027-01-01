@@ -435,10 +435,13 @@ type MoveControlLostWork struct {
 // request (controller -> shim) or correlated response (shim -> controller).
 type MoveControl struct {
 	// PrepareID echoes the prepare request ID on commit and abort.
-	PrepareID      uint64            `json:"prepareId,omitempty"`
-	RequestID      uint64            `json:"requestId"`
-	Action         MoveControlAction `json:"action"`
-	StopBoundNanos int64             `json:"stopBound,omitempty"`
+	PrepareID             uint64            `json:"prepareId,omitempty"`
+	RequestID             uint64            `json:"requestId"`
+	Action                MoveControlAction `json:"action"`
+	StopBoundNanos        int64             `json:"stopBound,omitempty"`
+	GroupExited           bool              `json:"groupExited,omitempty"`
+	ExitGraceMs           *int64            `json:"exitGraceMs,omitempty"`
+	FinalCaptureReserveMs int64             `json:"finalCaptureReserveMs,omitempty"`
 	// TimeoutNanos is the remaining move budget at send time.
 	TimeoutNanos           int64                 `json:"timeout,omitempty"`
 	QuietIntervalNanos     int64                 `json:"quietInterval,omitempty"`

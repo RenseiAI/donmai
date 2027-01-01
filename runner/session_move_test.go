@@ -3,8 +3,6 @@ package runner
 import (
 	"context"
 	"errors"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -208,332 +206,12 @@ func TestHeadlessMoveController_StopForMove(t *testing.T) {
 	}
 }
 
-type fakePTYMoveHandle struct {
-	sess            *ptyhost.Session
-	events          chan agent.Event
-	cleanExitCalled atomic.Bool
-	cleanExitFn     func(ctx context.Context) error
-	stopCalled      atomic.Bool
-	turnWaiting     bool
-	turnCh          chan struct{}
-	hasTurnSignal   bool
-	transcriptRes   agent.TranscriptReadResult
-	transcriptErr   error
-	transcriptRead  atomic.Bool
-	mu              sync.Mutex
-}
-
-func (f *fakePTYMoveHandle) SessionID() string                            { return "fake-pty" }
-func (f *fakePTYMoveHandle) Events() <-chan agent.Event                   { return f.events }
-func (f *fakePTYMoveHandle) Inject(context.Context, string) error         { return nil }
-func (f *fakePTYMoveHandle) InteractiveSession() agent.InteractiveSession { return f.sess }
-
-func (f *fakePTYMoveHandle) Stop(ctx context.Context) error {
-	f.stopCalled.Store(true)
-	return f.sess.Stop(ctx)
-}
-
-func (f *fakePTYMoveHandle) CleanExit(ctx context.Context) error {
-	f.cleanExitCalled.Store(true)
-	if f.cleanExitFn != nil {
-		return f.cleanExitFn(ctx)
-	}
-	_, err := f.sess.WriteCleanExit(ctx, []byte{0x04})
-	return err
-}
-
-func (f *fakePTYMoveHandle) ReadTranscript(context.Context) (agent.TranscriptReadResult, error) {
-	f.transcriptRead.Store(true)
-	return f.transcriptRes, f.transcriptErr
-}
-
-type fakePTYTurnSignalHandle struct {
-	*fakePTYMoveHandle
-}
-
-func (f *fakePTYTurnSignalHandle) TurnCompleted() (bool, <-chan struct{}) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.turnWaiting, f.turnCh
-}
-
-func TestStopPTYForMove_SafePointRefusalLeavesPredecessorAliveAndUnfrozen(t *testing.T) {
-	t.Parallel()
-
-	sess, err := ptyhost.Spawn(ptyhost.Spec{
-		Command: []string{"/bin/sh", "-c", "while true; do printf 'busy\\n'; sleep 0.01; done"},
-	})
-	if err != nil {
-		t.Fatalf("ptyhost.Spawn: %v", err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = sess.Stop(ctx)
-	})
-
-	h := &fakePTYMoveHandle{
-		sess:   sess,
-		events: make(chan agent.Event),
-	}
-
-	_, err = StopPTYForMove(context.Background(), h, agent.Capabilities{}, PTYMoveStopOptions{
-		QuietInterval: 100 * time.Millisecond,
-		StopBound:     120 * time.Millisecond,
-	})
-	var refusal *MoveStopRefusalError
-	if !errors.As(err, &refusal) || refusal.Code != MoveRefusalSafePointTimeout {
-		t.Fatalf("StopPTYForMove err = %v, want *MoveStopRefusalError{Code: %q}", err, MoveRefusalSafePointTimeout)
-	}
-	if sess.InputFrozen() {
-		t.Error("PTY input must remain unfrozen on safe-point refusal")
-	}
-	if h.cleanExitCalled.Load() || h.stopCalled.Load() {
-		t.Error("predecessor must not be exited or signalled on safe-point refusal")
-	}
-	select {
-	case <-sess.Done():
-		t.Fatal("predecessor exited on safe-point refusal; must stay running")
-	default:
-	}
-}
-
-func TestStopPTYForMove_QuietSafePointCleanExitAndTranscriptCompleteness(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name             string
-		supportsRead     bool
-		hadTailEvents    bool
-		transcriptRes    agent.TranscriptReadResult
-		transcriptErr    error
-		wantCompleteness agent.TranscriptCompleteness
-	}{
-		{
-			name:         "complete via SupportsTranscriptRead",
-			supportsRead: true,
-			transcriptRes: agent.TranscriptReadResult{
-				Events:       []agent.Event{agent.AssistantTextEvent{Text: "done"}},
-				Completeness: agent.TranscriptCompletenessComplete,
-			},
-			wantCompleteness: agent.TranscriptCompletenessComplete,
-		},
-		{
-			name:         "partial via SupportsTranscriptRead with gaps",
-			supportsRead: true,
-			transcriptRes: agent.TranscriptReadResult{
-				Events:       []agent.Event{agent.AssistantTextEvent{Text: "part"}},
-				Completeness: agent.TranscriptCompletenessPartial,
-				Gaps:         []string{"missing trailing line"},
-			},
-			wantCompleteness: agent.TranscriptCompletenessPartial,
-		},
-		{
-			name:             "none with live tail",
-			supportsRead:     true,
-			hadTailEvents:    true,
-			transcriptRes:    agent.TranscriptReadResult{Completeness: agent.TranscriptCompletenessNone},
-			wantCompleteness: agent.TranscriptCompletenessPartial,
-		},
-		{
-			name:             "partial without SupportsTranscriptRead when tail existed",
-			supportsRead:     false,
-			hadTailEvents:    true,
-			wantCompleteness: agent.TranscriptCompletenessPartial,
-		},
-		{
-			name:             "none without SupportsTranscriptRead and no tail",
-			supportsRead:     false,
-			hadTailEvents:    false,
-			wantCompleteness: agent.TranscriptCompletenessNone,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			sess, err := ptyhost.Spawn(ptyhost.Spec{
-				Command: []string{"/bin/sh", "-c", "cat"},
-			})
-			if err != nil {
-				t.Fatalf("ptyhost.Spawn: %v", err)
-			}
-			t.Cleanup(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				_ = sess.Stop(ctx)
-			})
-
-			h := &fakePTYMoveHandle{
-				sess:          sess,
-				events:        make(chan agent.Event),
-				transcriptRes: tc.transcriptRes,
-				transcriptErr: tc.transcriptErr,
-			}
-
-			var sawFrozenDuringCheckpoint bool
-			res, err := StopPTYForMove(context.Background(), h, agent.Capabilities{
-				SupportsTranscriptRead: tc.supportsRead,
-			}, PTYMoveStopOptions{
-				QuietInterval: 30 * time.Millisecond,
-				StopBound:     2 * time.Second,
-				HadTailEvents: tc.hadTailEvents,
-				CheckpointFn: func(context.Context) error {
-					sawFrozenDuringCheckpoint = sess.InputFrozen()
-					return nil
-				},
-			})
-			if err != nil {
-				t.Fatalf("StopPTYForMove: %v", err)
-			}
-			if !sawFrozenDuringCheckpoint {
-				t.Error("expected PTY input to be frozen before checkpoint push and clean exit")
-			}
-			if res.SafePointSource != "terminal_quiet" {
-				t.Errorf("SafePointSource = %q, want terminal_quiet", res.SafePointSource)
-			}
-			if !res.CleanExitUsed || !h.cleanExitCalled.Load() {
-				t.Error("expected harness clean exit path to be invoked")
-			}
-			if res.EscalatedToSignal || h.stopCalled.Load() {
-				t.Error("should not escalate to signal when clean exit succeeds within bound")
-			}
-			if res.TranscriptCompleteness != tc.wantCompleteness {
-				t.Errorf("TranscriptCompleteness = %q, want %q", res.TranscriptCompleteness, tc.wantCompleteness)
-			}
-			if tc.supportsRead && !h.transcriptRead.Load() {
-				t.Error("expected ReadTranscript to be invoked when SupportsTranscriptRead=true")
-			}
-			if !tc.supportsRead && h.transcriptRead.Load() {
-				t.Error("ReadTranscript must not be invoked when SupportsTranscriptRead=false")
-			}
-		})
-	}
-}
-
-func TestStopPTYForMove_TurnCompletedSignalAndCheckpointRefusalUnfreezes(t *testing.T) {
-	t.Parallel()
-
-	t.Run("turn-completed signal triggers safe point ahead of quiet interval", func(t *testing.T) {
-		t.Parallel()
-		sess, err := ptyhost.Spawn(ptyhost.Spec{
-			Command: []string{"/bin/sh", "-c", "cat"},
-		})
-		if err != nil {
-			t.Fatalf("ptyhost.Spawn: %v", err)
-		}
-		t.Cleanup(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_ = sess.Stop(ctx)
-		})
-
-		turnCh := make(chan struct{})
-		base := &fakePTYMoveHandle{
-			sess:          sess,
-			events:        make(chan agent.Event),
-			hasTurnSignal: true,
-			turnCh:        turnCh,
-		}
-		h := &fakePTYTurnSignalHandle{fakePTYMoveHandle: base}
-
-		go func() {
-			time.Sleep(25 * time.Millisecond)
-			close(turnCh)
-		}()
-
-		res, err := StopPTYForMove(context.Background(), h, agent.Capabilities{}, PTYMoveStopOptions{
-			QuietInterval: 10 * time.Second, // would time out if quiet heuristic were used
-			StopBound:     2 * time.Second,
-		})
-		if err != nil {
-			t.Fatalf("StopPTYForMove: %v", err)
-		}
-		if res.SafePointSource != "turn_completed" {
-			t.Errorf("SafePointSource = %q, want turn_completed", res.SafePointSource)
-		}
-	})
-
-	t.Run("checkpoint failure unfreezes input and leaves PTY alive", func(t *testing.T) {
-		t.Parallel()
-		sess, err := ptyhost.Spawn(ptyhost.Spec{
-			Command: []string{"/bin/sh", "-c", "cat"},
-		})
-		if err != nil {
-			t.Fatalf("ptyhost.Spawn: %v", err)
-		}
-		t.Cleanup(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_ = sess.Stop(ctx)
-		})
-
-		h := &fakePTYMoveHandle{
-			sess:   sess,
-			events: make(chan agent.Event),
-		}
-
-		_, err = StopPTYForMove(context.Background(), h, agent.Capabilities{}, PTYMoveStopOptions{
-			QuietInterval: 20 * time.Millisecond,
-			StopBound:     1 * time.Second,
-			CheckpointFn: func(context.Context) error {
-				return errors.New("pre-receive hook rejected")
-			},
-		})
-		var refusal *MoveStopRefusalError
-		if !errors.As(err, &refusal) || refusal.Code != MoveRefusalCheckpointPushFailed {
-			t.Fatalf("err = %v, want *MoveStopRefusalError{Code: %q}", err, MoveRefusalCheckpointPushFailed)
-		}
-		if sess.InputFrozen() {
-			t.Fatal("PTY input must be unfrozen after checkpoint push refusal")
-		}
-		if _, writeErr := sess.WriteInput([]byte("still alive\n")); writeErr != nil {
-			t.Fatalf("WriteInput after refusal unfreeze failed: %v", writeErr)
-		}
-		if h.cleanExitCalled.Load() || h.stopCalled.Load() {
-			t.Error("predecessor must not be stopped after checkpoint refusal")
-		}
-	})
-
-	t.Run("escalates to signal only when clean exit exceeds stop bound", func(t *testing.T) {
-		t.Parallel()
-		sess, err := ptyhost.Spawn(ptyhost.Spec{
-			// Ignores stdin EOF so clean exit cannot finish it; requires signal escalation.
-			Command: []string{"/bin/sh", "-c", "sleep 30"},
-		})
-		if err != nil {
-			t.Fatalf("ptyhost.Spawn: %v", err)
-		}
-		t.Cleanup(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_ = sess.Stop(ctx)
-		})
-
-		h := &fakePTYMoveHandle{
-			sess:   sess,
-			events: make(chan agent.Event),
-		}
-
-		res, err := StopPTYForMove(context.Background(), h, agent.Capabilities{}, PTYMoveStopOptions{
-			QuietInterval: 20 * time.Millisecond,
-			StopBound:     80 * time.Millisecond,
-		})
-		if err != nil {
-			t.Fatalf("StopPTYForMove: %v", err)
-		}
-		if !res.CleanExitUsed || !res.EscalatedToSignal || !h.stopCalled.Load() {
-			t.Fatalf("expected clean exit + signal escalation on timeout, got %+v (stopCalled=%v)", res, h.stopCalled.Load())
-		}
-	})
-}
-
 func TestFailedMoveHeadless(t *testing.T) {
 	h := newFakeInterruptibleHandle()
 	h.stopFn = func(context.Context) error { return context.DeadlineExceeded }
 	c := NewHeadlessMoveController(h, agent.Capabilities{})
 	_, err := c.StopForMove(t.Context(), HeadlessMoveStopOptions{})
-	if !errors.Is(err, context.DeadlineExceeded) || c.CanStartNewTurn() {
+	if !errors.Is(err, context.DeadlineExceeded) || c.CanStartNewTurn() || !c.moveHold.AwaitMoveDecision(time.Second) {
 		t.Fatalf("turns allowed=%v err=%v", c.CanStartNewTurn(), err)
 	}
 }
@@ -592,76 +270,6 @@ func TestUncertainMoveWakesTurn(t *testing.T) {
 	}
 }
 
-type stalledPTYMoveHandle struct {
-	*fakePTYMoveHandle
-	stopErr error
-}
-
-func (h *stalledPTYMoveHandle) Stop(context.Context) error {
-	h.stopCalled.Store(true)
-	return h.stopErr
-}
-
-func TestMovePTYUncertainSignal(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name    string
-		stopErr error
-	}{
-		{"error", errors.New("signal failed")},
-		{"missing exit", nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			sess, err := ptyhost.Spawn(ptyhost.Spec{Command: []string{"/bin/cat"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				_ = sess.Stop(ctx)
-			})
-			h := &stalledPTYMoveHandle{&fakePTYMoveHandle{sess: sess, cleanExitFn: func(context.Context) error { return nil }}, tc.stopErr}
-			result := make(chan error, 1)
-			go func() {
-				_, err := StopPTYForMove(t.Context(), h, agent.Capabilities{}, PTYMoveStopOptions{QuietInterval: 10 * time.Millisecond, StopBound: 200 * time.Millisecond})
-				result <- err
-			}()
-			select {
-			case err := <-result:
-				var refusal *MoveStopRefusalError
-				want := tc.stopErr
-				if want == nil {
-					want = context.DeadlineExceeded
-				}
-				if !errors.Is(err, want) || errors.As(err, &refusal) || !h.stopCalled.Load() || sess.InputFrozen() {
-					t.Fatalf("signalled=%v frozen=%v err=%v", h.stopCalled.Load(), sess.InputFrozen(), err)
-				}
-			case <-time.After(7 * time.Second):
-				t.Fatal("still waiting for exit after signal grace")
-			}
-		})
-	}
-}
-
-func TestFailedMovePTY(t *testing.T) {
-	sess, err := ptyhost.Spawn(ptyhost.Spec{Command: []string{"/bin/cat"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sess.Stop(context.Background()) }()
-	failure := errors.New("clean exit failed")
-	h := &fakePTYMoveHandle{sess: sess, cleanExitFn: func(context.Context) error { return failure }}
-	_, err = StopPTYForMove(t.Context(), h, agent.Capabilities{}, PTYMoveStopOptions{QuietInterval: 20 * time.Millisecond, StopBound: 300 * time.Millisecond})
-	if !errors.Is(err, failure) || h.stopCalled.Load() || sess.InputFrozen() {
-		t.Fatalf("signalled=%v frozen=%v err=%v", h.stopCalled.Load(), sess.InputFrozen(), err)
-	}
-	if _, err := sess.WriteInput([]byte("alive\n")); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestHeadlessMoveDeadline(t *testing.T) {
 	for _, limit := range []time.Duration{time.Second, 6 * time.Minute} {
 		ctx, cancel := context.WithTimeout(t.Context(), limit)
@@ -708,35 +316,6 @@ func TestMoveRefusesExpiredPrepare(t *testing.T) {
 	}
 }
 
-type moveTimeoutReader struct{ *fakePTYMoveHandle }
-
-func (h moveTimeoutReader) ReadTranscript(ctx context.Context) (agent.TranscriptReadResult, error) {
-	<-ctx.Done()
-	return agent.TranscriptReadResult{}, ctx.Err()
-}
-
-func TestPTYMoveDeadline(t *testing.T) {
-	sess, err := ptyhost.Spawn(ptyhost.Spec{Command: []string{"/bin/cat"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sess.Stop(context.Background()) }()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	h := moveTimeoutReader{&fakePTYMoveHandle{sess: sess, cleanExitFn: func(exit context.Context) error {
-		d, _ := exit.Deadline()
-		end, _ := ctx.Deadline()
-		if !d.Before(end) {
-			t.Error("no signal budget after clean exit")
-		}
-		return sess.Stop(exit)
-	}}}
-	res, err := StopPTYForMove(ctx, h, agent.Capabilities{SupportsTranscriptRead: true}, PTYMoveStopOptions{QuietInterval: 10 * time.Millisecond, HadTailEvents: true})
-	if err != nil || ctx.Err() != nil || res.TranscriptCompleteness != agent.TranscriptCompletenessPartial || len(res.TranscriptGaps) == 0 || !strings.Contains(res.TranscriptGaps[0], "timeout") {
-		t.Fatalf("read outlived move or gap missing: %+v err=%v", res, err)
-	}
-}
-
 func TestMoveRejectsLateTool(t *testing.T) {
 	for _, name := range []string{"running", "finished"} {
 		t.Run(name, func(t *testing.T) {
@@ -757,36 +336,29 @@ func TestMoveRejectsLateTool(t *testing.T) {
 	}
 }
 
-type failedMoveFreeze struct{ *ptyhost.Session }
-
-func (s failedMoveFreeze) FreezeInput(ctx context.Context) error {
-	if err := s.Session.FreezeInput(ctx); err != nil {
-		return err
+func TestMoveLostHeadlessController(t *testing.T) {
+	c := NewHeadlessMoveController(newFakeInterruptibleHandle(), agent.Capabilities{})
+	if _, err := c.Prepare(t.Context(), time.Second); err != nil {
+		t.Fatal(err)
 	}
-	return errors.New("marker failed")
+	c.RetainMoveFolder()
+	c.Abort()
+	if !c.CanStartNewTurn() || !c.moveHold.AwaitMoveDecision(time.Second) {
+		t.Fatal("lost controller must release turns and retain work")
+	}
 }
 
-type freezeHandle struct{ *fakePTYMoveHandle }
-
-func (h freezeHandle) InteractiveSession() agent.InteractiveSession { return failedMoveFreeze{h.sess} }
-
-func TestMoveFreezeOwnership(t *testing.T) {
-	for _, prior := range []bool{true, false} {
-		sess, err := ptyhost.Spawn(ptyhost.Spec{Command: []string{"cat"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = sess.Stop(t.Context()) }()
-		quiet := time.Millisecond
-		if prior {
-			if err := sess.FreezeInput(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			quiet = time.Hour
-		}
-		_, err = StopPTYForMove(t.Context(), freezeHandle{&fakePTYMoveHandle{sess: sess}}, agent.Capabilities{}, PTYMoveStopOptions{QuietInterval: quiet, StopBound: 300 * time.Millisecond})
-		if err == nil || sess.InputFrozen() != prior {
-			t.Errorf("prior freeze=%v, now frozen=%v", prior, sess.InputFrozen())
-		}
+func TestMoveSingleFolderHold(t *testing.T) {
+	sess := &ptyhost.Session{}
+	c := NewHeadlessMoveController(newInteractivePTYHandle(sess), agent.Capabilities{})
+	if !sess.PrepareMoveHold() {
+		t.Fatal("prepare failed")
+	}
+	sess.ResolveMoveHold(true)
+	if !c.moveHold.AwaitMoveDecision(time.Second) {
+		t.Fatal("runner did not share the terminal hold")
+	}
+	if sess.PrepareMoveHold() {
+		t.Fatal("terminal prepared during teardown")
 	}
 }

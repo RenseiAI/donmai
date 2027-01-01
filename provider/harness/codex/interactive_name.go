@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	"github.com/coder/websocket"
 )
 
@@ -35,7 +37,6 @@ func attachToExistingNamedSession(spec agent.Spec) bool {
 type namedInteractiveAppServer struct {
 	remoteURL string
 	cmd       *exec.Cmd
-	waitCh    <-chan error
 	socketDir string
 
 	// sessionName is spec.SessionName, kept only to label the exit-log line
@@ -51,16 +52,15 @@ type namedInteractiveAppServer struct {
 	// exitDone is closed exactly once, when cmd.Wait() returns; exitErr is
 	// safe to read only after a receive from exitDone (channel-close
 	// happens-before its close(exitDone) call, and every reader receives
-	// rather than reads the field directly). Unlike waitCh — a single-value,
-	// single-consumer channel close()'s own SIGTERM/kill escalation already
-	// owns, and that the direct-construction test still supplies directly —
-	// exitDone is a broadcast: close()'s own unexpected-exit precheck and
-	// the always-on logAppServerExit watcher each observe it independently.
-	// A nil exitDone (the direct-construction test again) simply never
-	// becomes ready in a select, which is exactly the pre-existing behavior
-	// close() had before this field existed — see close()'s doc comment.
+	// rather than reads the field directly). close, stopForMove and the
+	// always-on logAppServerExit watcher each observe it independently.
 	exitDone chan struct{}
 	exitErr  error
+
+	// clock holds the wait after TERM. A move replaces it. killGrace is the
+	// wait outside a move, interactiveNameBootstrapShutdownTimeout when zero.
+	clock     movebudget.Clock
+	killGrace time.Duration
 
 	// closeRequested records whether close() had already been asked to run
 	// BEFORE the process exited — the difference between "we tore this
@@ -178,7 +178,9 @@ func startNamedInteractiveAppServer(
 	remoteURL := "unix://" + socketPath
 	args = append(args, appServerConfigArgs(launch.argv)...)
 	args = append(args, "--listen", remoteURL)
-	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // binary and args use the provider's resolved harness configuration.
+	// Not bound to ctx: os/exec would kill the server the moment the run ends,
+	// in a move too. The cleanup of the PTY handle stops it then.
+	cmd := exec.Command(bin, args...) //nolint:gosec // binary and args use the provider's resolved harness configuration.
 	cmd.Dir = spec.Cwd
 	cmd.Env = mergeEnv(childEnv, nil, codexHome)
 	// Let exec own the copy so Wait joins stderr capture before exitDone is
@@ -198,21 +200,17 @@ func startNamedInteractiveAppServer(
 	// donmaiOwnerManifest's doc comment for why identity, not bare PID.
 	writeDonmaiOwnerManifest(socketDir)
 	pinDonmaiChildIdentity(socketDir, cmd.Process.Pid)
-	waitCh := make(chan error, 1)
 	server := &namedInteractiveAppServer{
 		remoteURL:   remoteURL,
 		cmd:         cmd,
-		waitCh:      waitCh,
 		socketDir:   socketDir,
 		sessionName: spec.SessionName,
 		stderr:      stderrBuf,
 		exitDone:    make(chan struct{}),
 	}
 	go func() {
-		waitErr := cmd.Wait()
-		server.exitErr = waitErr
+		server.exitErr = cmd.Wait()
 		close(server.exitDone)
-		waitCh <- waitErr
 	}()
 	go server.logAppServerExit() //nolint:gosec // G118: this exit-log line must outlive setupCtx, which is scoped to the handshake, not the process
 	probe, err := dialInteractiveAppServer(setupCtx, socketPath)
@@ -750,10 +748,7 @@ func (s *namedInteractiveAppServer) closeClient() error {
 // is surfaced as an error (and only when the exit itself was abnormal — see
 // below): a clean self-exit the process happened to make a moment before
 // close() ran is not evidence of anything wrong, and every ordinary,
-// intentional teardown races this exact same check. A nil exitDone (only
-// the direct-construction concurrency test builds one, and never sets it)
-// never becomes ready in the select, so it always falls through to the
-// original SIGTERM/kill escalation below, unchanged.
+// intentional teardown races this exact same check.
 func (s *namedInteractiveAppServer) close() error {
 	s.closeOnce.Do(func() {
 		s.closeRequested.Store(true)
@@ -774,14 +769,13 @@ func (s *namedInteractiveAppServer) close() error {
 			if s.cmd.Process != nil {
 				_ = s.cmd.Process.Signal(syscallSIGTERM())
 			}
-			select {
-			case <-s.waitCh:
-			case <-time.After(interactiveNameBootstrapShutdownTimeout):
+			if !s.clock.Wait(context.Background(), s.exitDone, cmp.Or(s.killGrace, interactiveNameBootstrapShutdownTimeout)) {
 				if s.cmd.Process != nil {
+					s.clock.RecordKill()
 					_ = s.cmd.Process.Kill()
 				}
 				select {
-				case <-s.waitCh:
+				case <-s.exitDone:
 				case <-time.After(interactiveNameBootstrapShutdownTimeout):
 					s.closeErr = errors.Join(s.closeErr, appServerDidNotExitError(s.stderr.Excerpt()))
 				}
@@ -790,6 +784,20 @@ func (s *namedInteractiveAppServer) close() error {
 		s.closeErr = errors.Join(s.closeErr, os.RemoveAll(s.socketDir))
 	})
 	return s.closeErr
+}
+
+// stopForMove is close on the clock of the move in ctx. The server runs beside
+// the terminal and writes the session's files, so the stop of the terminal does
+// not cover it. close may have started already, or be over.
+func (s *namedInteractiveAppServer) stopForMove(ctx context.Context) error {
+	s.clock.Join(ctx)
+	_ = s.close() // the cleanup of the PTY handle reports this error
+	select {
+	case <-s.exitDone:
+		return nil
+	default:
+		return appServerDidNotExitError(s.stderr.Excerpt())
+	}
 }
 
 // logAppServerExit emits exactly one structured line the moment this

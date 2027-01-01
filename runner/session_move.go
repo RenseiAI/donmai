@@ -2,7 +2,6 @@ package runner
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -10,7 +9,6 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/movebudget"
-	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
@@ -105,18 +103,27 @@ type activeToolRecord struct {
 	name string
 }
 
+// A PTY shim and the runner must fence teardown on the same decision.
+type folderMoveHold interface {
+	PrepareMoveHold() bool
+	ResolveMoveHold(bool)
+	AwaitMoveDecision(time.Duration) bool
+}
+
 // HeadlessMoveController tracks active turns and in-flight tool calls for a
 // running headless session so a cooperative StopReasonSessionMove can stop
 // starting new turns, interrupt at a safe point if SupportsInterrupt, wait up
 // to the stop bound for active tool calls, and record any interrupted tool
 // calls in LostWork.
 type HeadlessMoveController struct {
-	caps agent.Capabilities
+	moveHold folderMoveHold
+	caps     agent.Capabilities
 
 	mu                         sync.Mutex
 	turnGate                   chan struct{} // non-nil from Prepare until the move resolves
 	starting                   chan struct{} // closed once the new handle is bound or the attempt fails
 	committed                  bool
+	stopped                    <-chan struct{} // closes when a stop or takeover ends the run; nil never does
 	toolStarts, preparedStarts uint64
 
 	handle      agent.Handle
@@ -130,7 +137,14 @@ type HeadlessMoveController struct {
 func NewHeadlessMoveController(handle agent.Handle, caps agent.Capabilities) *HeadlessMoveController {
 	idle := make(chan struct{})
 	close(idle)
+	var hold folderMoveHold = &movebudget.Hold{}
+	if h, ok := handle.(agent.InteractiveCapable); ok {
+		if session, ok := h.InteractiveSession().(folderMoveHold); ok {
+			hold = session
+		}
+	}
 	return &HeadlessMoveController{
+		moveHold:    hold,
 		handle:      handle,
 		caps:        caps,
 		activeTools: make(map[string]activeToolRecord),
@@ -183,7 +197,7 @@ func (c *HeadlessMoveController) beginTurn(ctx context.Context) error {
 func (c *HeadlessMoveController) awaitTurn(ctx context.Context, reserve bool) error {
 	for c != nil {
 		c.mu.Lock()
-		if c.committed {
+		if c.committed || c.stoppedNow() {
 			c.mu.Unlock()
 			return context.Canceled
 		}
@@ -330,7 +344,12 @@ func (c *HeadlessMoveController) Prepare(
 		c.mu.Unlock()
 		return HeadlessMovePrepareResult{}, &MoveStopRefusalError{Code: MoveRefusalInvalidRequest, Message: "move already in progress"}
 	}
-	c.turnGate = make(chan struct{})
+	if !c.moveHold.PrepareMoveHold() {
+		c.mu.Unlock()
+		return HeadlessMovePrepareResult{}, &MoveStopRefusalError{Code: MoveRefusalSessionNotRunning, Message: "work folder teardown already started"}
+	}
+	gate := make(chan struct{})
+	c.turnGate = gate
 	starting := c.starting
 	c.mu.Unlock()
 
@@ -403,10 +422,20 @@ func (c *HeadlessMoveController) Prepare(
 		LostWork:    lostWork,
 	}
 	c.mu.Lock()
+	if c.turnGate != gate {
+		c.mu.Unlock()
+		return HeadlessMovePrepareResult{}, &MoveStopRefusalError{Code: MoveRefusalSessionNotRunning, Message: "the move ended during its preparation"}
+	}
 	resCopy := res
 	c.prepared = &resCopy
 	c.mu.Unlock()
 	return res, nil
+}
+
+// RetainMoveFolder protects the pending capture when its controller is lost.
+// Abort still reopens the turn gate so a live program can continue.
+func (c *HeadlessMoveController) RetainMoveFolder() {
+	c.moveHold.ResolveMoveHold(true)
 }
 
 // Abort reverses Phase 1 if the git move checkpoint push fails so the
@@ -420,7 +449,33 @@ func (c *HeadlessMoveController) Abort() {
 	c.mu.Unlock()
 }
 
+// stoppedNow reports a session that must not move or start a turn any more.
+func (c *HeadlessMoveController) stoppedNow() bool {
+	select {
+	case <-c.stopped:
+		return true
+	default:
+		return false
+	}
+}
+
+// refuseWhenStopped ends a pending move once the session is stopped or taken
+// over, so that the run does not wait for its decision. The caller ends the watch.
+func (c *HeadlessMoveController) refuseWhenStopped() (end func()) {
+	ended := make(chan struct{})
+	go func() {
+		select {
+		case <-c.stopped:
+			c.moveHold.AwaitMoveDecision(0) // admits no later preparation
+			c.Abort()
+		case <-ended:
+		}
+	}()
+	return func() { close(ended) }
+}
+
 func (c *HeadlessMoveController) releaseTurnsLocked() {
+	c.moveHold.ResolveMoveHold(c.committed)
 	c.prepared = nil
 	if c.turnGate != nil {
 		close(c.turnGate)
@@ -456,6 +511,11 @@ func (c *HeadlessMoveController) Commit(
 		c.releaseTurnsLocked()
 		c.mu.Unlock()
 		return nil, &MoveStopRefusalError{Code: MoveRefusalSessionNotRunning, Message: "headless session is no longer prepared"}
+	}
+	if c.stoppedNow() {
+		c.releaseTurnsLocked()
+		c.mu.Unlock()
+		return nil, &MoveStopRefusalError{Code: MoveRefusalSessionNotRunning, Message: "the session was stopped or taken over"}
 	}
 	if c.toolStarts != c.preparedStarts {
 		c.releaseTurnsLocked()
@@ -514,295 +574,6 @@ func (c *HeadlessMoveController) StopForMove(
 	return c.Commit(ctx, opts.StopBound)
 }
 
-// PTYMoveStopOptions configures a PTY cooperative session-move stop.
-type PTYMoveStopOptions struct {
-	// QuietInterval is the terminal-quiet duration treated as a safe point
-	// when the handle provides no agent.TurnSignalSource. Defaults to 10s.
-	QuietInterval time.Duration
-
-	// StopBound bounds waiting for a safe point. Defaults to 30s.
-	StopBound time.Duration
-
-	// CleanExitBytes may specify a single Ctrl-D for EOF-safe programs.
-	// Otherwise use bounded Ctrl-C attempts.
-	CleanExitBytes []byte
-
-	// HadTailEvents reports whether the live transcript tail delivered any
-	// structured conversation events prior to stop.
-	HadTailEvents bool
-
-	// CheckpointFn, when non-nil, runs AFTER reaching the safe point and
-	// freezing viewer input, and BEFORE invoking clean exit or signalling.
-	// On error, input is unfrozen, the predecessor keeps running, and
-	// MoveRefusalCheckpointPushFailed is returned.
-	CheckpointFn func(ctx context.Context) error
-}
-
-// PTYMoveStopResult records the outcome of a PTY cooperative move stop.
-type PTYMoveStopResult struct {
-	StopReason             shimwire.StopReason          `json:"stopReason"`
-	SafePointSource        string                       `json:"safePointSource"`
-	CleanExitUsed          bool                         `json:"cleanExitUsed"`
-	EscalatedToSignal      bool                         `json:"escalatedToSignal"`
-	TranscriptEvents       []agent.Event                `json:"-"`
-	TranscriptCompleteness agent.TranscriptCompleteness `json:"transcriptCompleteness"`
-	TranscriptGaps         []string                     `json:"transcriptGaps,omitempty"`
-}
-
-// StopPTYForMove executes the PTY cooperative session-move stop protocol
-// (ADR-2026-11-23 D2 step 3, D3.3, D8):
-//  1. Wait up to StopBound for a safe point (adapter TurnSignalSource where
-//     available, otherwise terminal quiet for QuietInterval, default 10s).
-//     If not reached within StopBound, refuse with MoveRefusalSafePointTimeout
-//     without ending the predecessor or leaving input frozen.
-//  2. Freeze viewer input (notifying attached viewers that the session is about
-//     to move and unsent typed text is lost).
-//  3. Run opts.CheckpointFn if set; if it fails, unfreeze viewer input, leave
-//     the predecessor running, and refuse with MoveRefusalCheckpointPushFailed.
-//  4. Request a non-submitting exit, then signal if the program stays alive.
-//  5. Read and normalize the final transcript via SupportsTranscriptRead
-//     (agent.TranscriptReader) when supported and compute completeness
-//     (complete | partial | none).
-func StopPTYForMove(
-	ctx context.Context,
-	handle agent.Handle,
-	caps agent.Capabilities,
-	opts PTYMoveStopOptions,
-) (*PTYMoveStopResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ic, ok := handle.(agent.InteractiveCapable)
-	if !ok || ic == nil || ic.InteractiveSession() == nil {
-		return nil, &MoveStopRefusalError{
-			Code:    MoveRefusalSessionNotRunning,
-			Message: "PTY interactive session is not active",
-		}
-	}
-	isess := ic.InteractiveSession()
-	moveCtrl, _ := isess.(agent.InteractiveMoveController)
-
-	quietInterval := opts.QuietInterval
-	if quietInterval <= 0 {
-		quietInterval = DefaultPTYQuietInterval
-	}
-	stopBound := opts.StopBound
-	if stopBound <= 0 {
-		stopBound = DefaultMoveStopBound
-	}
-	result := &PTYMoveStopResult{
-		StopReason: StopReasonSessionMove,
-	}
-
-	alreadyExited := false
-	select {
-	case <-isess.Done():
-		alreadyExited = true
-		result.SafePointSource = "already_exited"
-	default:
-	}
-
-	// 1. Wait for safe point bounded by stopBound.
-	safeCtx, cancelSafe := context.WithTimeout(ctx, stopBound)
-	defer cancelSafe()
-	if !alreadyExited {
-		source, err := waitPTYSafePoint(safeCtx, handle, isess, moveCtrl, quietInterval)
-		if err != nil {
-			return nil, &MoveStopRefusalError{
-				Code:    MoveRefusalSafePointTimeout,
-				Message: "PTY session did not reach a safe point within the stop bound; predecessor left running",
-				Cause:   err,
-			}
-		}
-		result.SafePointSource = source
-	}
-
-	// 2. Freeze viewer input before checkpointing / clean exit.
-	ownsFreeze := !alreadyExited && moveCtrl != nil && !moveCtrl.InputFrozen()
-	if ownsFreeze {
-		if err := moveCtrl.FreezeInput(safeCtx); err != nil {
-			if moveCtrl.InputFrozen() {
-				_ = moveCtrl.UnfreezeInput()
-			}
-			if safeCtx.Err() != nil {
-				return nil, &MoveStopRefusalError{Code: MoveRefusalSafePointTimeout, Message: "PTY input still busy at the safe point deadline", Cause: err}
-			}
-			if !isPTYExited(isess) {
-				return nil, &MoveStopRefusalError{
-					Code:    MoveRefusalSessionNotRunning,
-					Message: "failed to freeze PTY input",
-					Cause:   err,
-				}
-			}
-		}
-	}
-
-	// 3. Push the git move checkpoint BEFORE ending the predecessor.
-	// If it fails, unfreeze input and leave the predecessor alive.
-	if opts.CheckpointFn != nil {
-		if err := opts.CheckpointFn(ctx); err != nil {
-			if ownsFreeze {
-				_ = moveCtrl.UnfreezeInput()
-			}
-			return nil, &MoveStopRefusalError{
-				Code:    MoveRefusalCheckpointPushFailed,
-				Message: "move checkpoint push failed; predecessor left running with PTY input unfrozen",
-				Cause:   err,
-			}
-		}
-	}
-
-	if err := ctx.Err(); err != nil {
-		if ownsFreeze {
-			_ = moveCtrl.UnfreezeInput()
-		}
-		return nil, &MoveStopRefusalError{Code: MoveRefusalSafePointTimeout, Message: "move canceled or timed out before clean exit", Cause: err}
-	}
-	// 4. Reserve a third for signal escalation and transcript capture.
-	if !alreadyExited && !isPTYExited(isess) {
-		// Standalone callers without a move deadline supply only StopBound.
-		if _, ok := ctx.Deadline(); !ok {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, stopBound)
-			defer cancel()
-		}
-		exitCtx, cancelExit := movebudget.Phase(ctx, 3)
-		var exitErr error
-		if exiter, ok := handle.(agent.CleanExiter); ok {
-			result.CleanExitUsed = true
-			exitErr = exiter.CleanExit(exitCtx)
-		} else if moveCtrl != nil {
-			result.CleanExitUsed = true
-			exitErr = ptyhost.RequestMoveExit(exitCtx, moveCtrl, isess.Done(), opts.CleanExitBytes)
-		}
-		if !result.CleanExitUsed || errors.Is(exitErr, ptyhost.ErrMoveSignal) {
-			cancelExit()
-		}
-		if exitErr != nil && exitCtx.Err() == nil {
-			reversible := ptyhost.CanRefuseCleanExit(exitCtx, isess.Done(), exitErr)
-			cancelExit()
-			if ownsFreeze {
-				_ = moveCtrl.UnfreezeInput()
-			}
-			if !reversible {
-				return nil, fmt.Errorf("PTY clean exit uncertain: %w", exitErr)
-			}
-			return nil, &MoveStopRefusalError{Code: MoveRefusalNotSupported, Message: "PTY clean exit failed", Cause: exitErr}
-		}
-
-		select {
-		case <-isess.Done():
-			// Harness exited cleanly.
-		case <-exitCtx.Done():
-			if err := ctx.Err(); err != nil {
-				cancelExit()
-				if ownsFreeze {
-					_ = moveCtrl.UnfreezeInput()
-				}
-				return nil, fmt.Errorf("PTY clean exit uncertain: %w", err)
-			}
-			result.EscalatedToSignal = true
-			sigCtx, cancelSig := movebudget.SignalPhase(ctx)
-			err := handle.Stop(sigCtx)
-			if err == nil {
-				select {
-				case <-isess.Done():
-				case <-sigCtx.Done():
-					err = sigCtx.Err()
-				}
-			}
-			cancelSig()
-			if err != nil {
-				cancelExit()
-				if ownsFreeze {
-					_ = moveCtrl.UnfreezeInput()
-				}
-				return nil, fmt.Errorf("PTY signal stop uncertain: %w", err)
-			}
-		}
-		cancelExit()
-	}
-
-	// 5. Wait briefly for any trailing activity flush, then invoke optional
-	// SupportsTranscriptRead hook and compute completeness.
-	if flusher, ok := handle.(agent.InteractiveActivityFlusher); ok {
-		flushCtx, cancel := movebudget.Phase(ctx, 2)
-		select {
-		case <-flusher.ActivityFlushed():
-		case <-flushCtx.Done():
-		}
-		cancel()
-	}
-
-	// Reserve the final tenth for terminal status and the reply.
-	readCtx, cancelRead := movebudget.Phase(ctx, 10)
-	defer cancelRead()
-
-	var (
-		readEvents []agent.Event
-		readGaps   []string
-		readErr    error
-		supported  bool
-	)
-	if caps.SupportsTranscriptRead {
-		if reader, ok := handle.(agent.TranscriptReader); ok {
-			supported = true
-			tr, err := reader.ReadTranscript(readCtx)
-			readEvents, readGaps = tr.Events, tr.Gaps
-			readErr = movebudget.TranscriptError(readCtx, err)
-			if readErr == nil {
-				if tr.Completeness == agent.TranscriptCompletenessNone && opts.HadTailEvents && len(readGaps) == 0 {
-					readGaps = append(readGaps, "post-stop transcript unavailable; falling back to live tail")
-				}
-				if tr.Completeness.Known() && len(readGaps) == 0 && (tr.Completeness != agent.TranscriptCompletenessComplete || len(readEvents) > 0) {
-					result.TranscriptEvents = readEvents
-					result.TranscriptCompleteness = tr.Completeness
-					result.TranscriptGaps = tr.Gaps
-					return result, nil
-				}
-			}
-		}
-	}
-
-	completeness, gaps := agent.ComputeTranscriptCompleteness(supported, readErr, readEvents, readGaps, opts.HadTailEvents)
-	result.TranscriptEvents = readEvents
-	result.TranscriptCompleteness = completeness
-	result.TranscriptGaps = gaps
-	return result, nil
-}
-
-func waitPTYSafePoint(
-	ctx context.Context,
-	handle agent.Handle,
-	isess agent.InteractiveSession,
-	moveCtrl agent.InteractiveMoveController,
-	quietInterval time.Duration,
-) (string, error) {
-	if turnSrc, ok := handle.(agent.TurnSignalSource); ok {
-		waiting, ch := turnSrc.TurnCompleted()
-		if waiting {
-			return "turn_completed", nil
-		}
-		if ch != nil {
-			select {
-			case <-ch:
-				return "turn_completed", nil
-			case <-isess.Done():
-				return "already_exited", nil
-			case <-ctx.Done():
-				return "", ctx.Err()
-			}
-		}
-	}
-	if moveCtrl == nil {
-		return "", errors.New("PTY session does not expose terminal quiet observation")
-	}
-	if err := moveCtrl.WaitQuiet(ctx, quietInterval); err != nil {
-		return "", err
-	}
-	return "terminal_quiet", nil
-}
-
 func (r *Runner) setActiveMoveController(sessionID string, ctrl *HeadlessMoveController) {
 	if r == nil || sessionID == "" {
 		return
@@ -833,14 +604,5 @@ func (r *Runner) observeMoveEvent(sessionID string, ev agent.Event) {
 	r.moveCtrlMu.Unlock()
 	if ctrl != nil {
 		ctrl.ObserveEvent(ev)
-	}
-}
-
-func isPTYExited(isess agent.InteractiveSession) bool {
-	select {
-	case <-isess.Done():
-		return true
-	default:
-		return false
 	}
 }

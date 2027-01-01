@@ -235,6 +235,7 @@ type Shim struct {
 	movePrepareTimer   *time.Timer
 	movePrepareTimeout time.Duration
 	moveOwner          *moveAttempt
+	teardowns          int // ordinary teardowns that run or wait, see besideNoMove
 
 	closeOnce                sync.Once
 	stopOnce                 sync.Once
@@ -264,6 +265,9 @@ type Shim struct {
 
 // controllerConn is one attached controller.
 type controllerConn struct {
+	// moveGroupExit is the controller’s opt-in to the extra commit reply field.
+	moveGroupExit bool
+
 	conn        *net.UnixConn
 	w           *shimwire.Writer
 	lifecycleMu sync.Mutex
@@ -779,8 +783,18 @@ func (s *Shim) Close() error {
 	s.closeOnce.Do(func() {
 		_ = s.ln.Close()
 		s.mu.Lock()
+		// The runner may close us as soon as the tombstone is durable.
+		// Let a terminal move finish sending its reply within its deadline.
+		if owner := s.moveOwner; s.tombstoned && owner != nil && owner.committing {
+			s.mu.Unlock()
+			select {
+			case <-owner.ctx.Done():
+			case <-time.After(time.Until(owner.leaseEnd)):
+			}
+			s.mu.Lock()
+		}
 		s.closed = true
-		abortPrepared := s.takePreparedMoveAbortLocked()
+		abortPrepared := s.takePreparedMoveAbortLocked(true)
 		ctrl := s.ctrl
 		s.ctrl = nil
 		if s.finalScreenTimer != nil {
@@ -1083,7 +1097,7 @@ func (s *Shim) disarmOrphanLocked() {
 // prior orphan episode. s.mu must be held by the caller.
 func (s *Shim) installControllerLocked(ctrl *controllerConn) (*controllerConn, func()) {
 	prev := s.ctrl
-	abortPrepared := s.takePreparedMoveAbortLocked()
+	abortPrepared := s.takePreparedMoveAbortLocked(true)
 	s.ctrl = ctrl
 	s.disarmOrphanLocked()
 	return prev, abortPrepared
@@ -1102,7 +1116,7 @@ func (s *Shim) loseController(ctrl *controllerConn) {
 	s.ctrl = nil
 	exited := s.phase == shimwire.PhaseExited
 	deadline, episode, armed := s.armOrphanLocked()
-	abortPrepared := s.takePreparedMoveAbortLocked()
+	abortPrepared := s.takePreparedMoveAbortLocked(true)
 	s.mu.Unlock()
 	if abortPrepared != nil {
 		abortPrepared()
@@ -1130,11 +1144,13 @@ func (s *Shim) onOrphanDeadline(episode uint64) {
 	}
 	s.logger.Warn("sessionshim: orphan deadline reached; reaping harness process group",
 		"session", s.id.String(), "shim", s.shimID, "deadline", s.orphan.Deadline)
-	ctx, cancel := context.WithTimeout(context.Background(), s.orphan.TerminationGrace+5*time.Second)
-	defer cancel()
-	if err := s.Terminate(ctx); err != nil {
-		s.logger.Error("sessionshim: orphan termination", "session", s.id.String(), "error", err)
-	}
+	s.besideNoMove(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), s.orphan.TerminationGrace+5*time.Second)
+		defer cancel()
+		if err := s.Terminate(ctx); err != nil {
+			s.logger.Error("sessionshim: orphan termination", "session", s.id.String(), "error", err)
+		}
+	})()
 }
 
 // beginOrphanTermination linearizes one timer callback against adoption. Once
@@ -1439,7 +1455,8 @@ func (s *Shim) handshake(conn *net.UnixConn, w *shimwire.Writer, r *shimwire.Rea
 	}
 	s.gen = welcome.ProposedGeneration
 	ctrl := &controllerConn{
-		conn: conn, w: w, selected: welcome.Selected, profile: hello.Workload,
+		moveGroupExit: welcome.Extensions.Values[shimwire.ExtMoveGroupExit] == "1",
+		conn:          conn, w: w, selected: welcome.Selected, profile: hello.Workload,
 		snapshotLedger:   make(map[uint64]*snapshotLedgerEntry),
 		emissionBySeq:    make(map[uint64]*snapshotLedgerEntry),
 		credentialLedger: make(map[uint64]*credentialLedgerEntry),
@@ -1529,6 +1546,7 @@ func (s *Shim) buildHeadlessHello() shimwire.Hello {
 	gen, phase := s.gen, s.phase
 	s.mu.Unlock()
 	return shimwire.Hello{
+		Extensions:        shimwire.Extensions{Values: map[string]string{shimwire.ExtMoveGroupExit: "1", shimwire.ExtMoveExitGrace: "1"}},
 		Protocol:          shimwire.ProtocolName,
 		Min:               s.protocolMin,
 		Max:               s.protocolMax,
@@ -1628,7 +1646,8 @@ func (s *Shim) handshakeHeadless(conn *net.UnixConn, w *shimwire.Writer, r *shim
 	}
 	s.gen = welcome.ProposedGeneration
 	ctrl := &controllerConn{
-		conn: conn, w: w, selected: welcome.Selected, profile: shimwire.ProfileHeadless,
+		moveGroupExit: welcome.Extensions.Values[shimwire.ExtMoveGroupExit] == "1",
+		conn:          conn, w: w, selected: welcome.Selected, profile: shimwire.ProfileHeadless,
 		snapshotLedger:   make(map[uint64]*snapshotLedgerEntry),
 		emissionBySeq:    make(map[uint64]*snapshotLedgerEntry),
 		credentialLedger: make(map[uint64]*credentialLedgerEntry),
@@ -1723,6 +1742,7 @@ func (s *Shim) buildHello() (shimwire.Hello, error) {
 		continuation = &shimwire.CheckpointCapability{Schema: attachwire.ContinuationSchema, HostEpoch: screen.Epoch}
 	}
 	return shimwire.Hello{
+		Extensions:        shimwire.Extensions{Values: map[string]string{shimwire.ExtMoveGroupExit: "1", shimwire.ExtMoveExitGrace: "1"}},
 		Continuation:      continuation,
 		Protocol:          shimwire.ProtocolName,
 		Min:               s.protocolMin,
@@ -2128,13 +2148,13 @@ func (s *Shim) dispatch(ctrl *controllerConn, msg shimwire.Message) error {
 		if !s.authorized(st.Generation) {
 			return sendError(ctrl.w, shimwire.CodeStaleGeneration, "stop rejected: stale controller generation")
 		}
-		go func() {
+		go s.besideNoMove(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), s.orphan.TerminationGrace+5*time.Second)
 			defer cancel()
 			if err := s.Terminate(ctx); err != nil {
 				s.logger.Error("sessionshim: stop", "session", s.id.String(), "error", err)
 			}
-		}()
+		})()
 	case shimwire.TypeHeartbeat:
 		heartbeat, err := shimwire.DecodeHeartbeat(msg.Body)
 		if err != nil {

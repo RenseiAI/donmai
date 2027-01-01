@@ -30,6 +30,8 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/movebudget"
+	"github.com/RenseiAI/donmai/internal/processgroup"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 )
 
@@ -124,6 +126,9 @@ type Handle struct {
 	// concurrently by SessionID(). Use atomic.Pointer to keep reads
 	// lock-free.
 	sessionID atomic.Pointer[string]
+
+	// clock holds the wait between TERM and KILL. A move replaces it.
+	clock movebudget.Clock
 
 	// stopped guards Stop() against double-cancel.
 	stopOnce sync.Once
@@ -335,7 +340,7 @@ func spawnRaw(
 	// from exec.LookPath; argv values come from a typed agent.Spec
 	// and a closed set of CLI flags. The shell-out target is the
 	// trusted binary (claude or amp).
-	cmd := exec.CommandContext(ctx, binary, argv...)
+	cmd := exec.Command(binary, argv...)
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
@@ -346,16 +351,8 @@ func spawnRaw(
 	// sending SIGTERM to the leader alone leaves stdout-inheriting
 	// orphans that keep the pipe open).
 	configureProcessGroup(cmd)
-	// Override exec.CommandContext's default leader-only kill with
-	// a process-group SIGKILL on ctx cancellation. Without this,
-	// the leader dies but stdout-inheriting forks keep the events
-	// reader blocked.
-	cmd.Cancel = func() error {
-		signalProcessGroup(cmd, syscall.SIGKILL)
-		return nil
-	}
 
-	stdout, stderrBuf, wait, err := startTurn(cmd, stdinPrompt)
+	stdout, stderrBuf, wait, err := startTurn(ctx, cmd, stdinPrompt)
 	if err != nil {
 		_ = removeMCPConfig(mcpConfigPath)
 		return nil, fmt.Errorf("%w: cmd start: %v", agent.ErrSpawnFailed, err)
@@ -395,8 +392,12 @@ func spawnRaw(
 
 	go h.readStdout(stdout, wait)
 
-	// Watch the spawn ctx: when it's cancelled, the subprocess is
-	// already being killed by exec.CommandContext. We additionally
+	// When the spawn ctx ends, kill the whole process group. If only the
+	// leader died, stdout-inheriting forks would keep the events reader
+	// blocked. In a move the clock of the move decides when.
+	go h.clock.KillAtRunEnd(ctx, h.done, func() { signalProcessGroup(cmd, syscall.SIGKILL) })
+
+	// Watch the spawn ctx: when it's cancelled, additionally
 	// trigger a soft shutdown so the events channel closes — between-
 	// turn injection (Inject) is no longer meaningful when the parent
 	// session has been cancelled. The goroutine owns the Handle
@@ -502,10 +503,8 @@ func (h *Handle) Inject(ctx context.Context, text string) error {
 			h.eventsMu.RUnlock()
 		}
 	}()
-	select {
-	case <-h.shutdown:
+	if h.stopping() {
 		return context.Canceled
-	default:
 	}
 
 	// Build the resume argv: the required headless flags, what the harness
@@ -528,7 +527,7 @@ func (h *Handle) Inject(ctx context.Context, text string) error {
 	// nolint:gosec // h.binary was resolved via exec.LookPath at
 	// provider construction; argv values come from a closed set of CLI
 	// flags. Same trust model as parent spawn.
-	cmd := exec.CommandContext(turnCtx, h.binary, argv...)
+	cmd := exec.Command(h.binary, argv...)
 	// Run the resume subprocess in the same working directory as the
 	// parent spawn. Claude segments its on-disk conversation storage by
 	// project (cwd-based); resuming from a different cwd looks under a
@@ -541,23 +540,22 @@ func (h *Handle) Inject(ctx context.Context, text string) error {
 	}
 	cmd.Env = append([]string(nil), h.env...)
 	configureProcessGroup(cmd)
-	cmd.Cancel = func() error {
-		signalProcessGroup(cmd, syscall.SIGKILL)
-		return nil
-	}
 
-	stdout, stderr, wait, err := startTurn(cmd, stdinPrompt)
+	stdout, stderr, wait, err := startTurn(turnCtx, cmd, stdinPrompt)
 	if err != nil {
 		cancel()
 		return fmt.Errorf("start continuation: %w", err)
 	}
 	started = true
 	reply := make(chan error, 1)
+	exited := make(chan struct{})
+	go h.clock.KillAtRunEnd(turnCtx, exited, func() { signalProcessGroup(cmd, syscall.SIGKILL) })
 	go func() {
 		select {
 		case <-h.shutdown:
+			h.stopTurn(cmd, exited)
 			cancel()
-		case <-turnCtx.Done():
+		case <-exited:
 		}
 	}()
 	go func(reply chan error) {
@@ -578,6 +576,7 @@ func (h *Handle) Inject(ctx context.Context, text string) error {
 			select {
 			case h.events <- ev:
 			case <-turnCtx.Done():
+			case <-h.shutdown:
 			}
 		}
 		var result *agent.ResultEvent
@@ -597,9 +596,15 @@ func (h *Handle) Inject(ctx context.Context, text string) error {
 		}
 		_ = stdout.Close()
 		err := <-wait
+		if processgroup.LeftBehind(cmd.Process.Pid) {
+			h.clock.Watch(cmd.Process.Pid) // a later move waits for the helpers of this turn
+		}
+		close(exited)
 		switch {
 		case turnCtx.Err() != nil:
 			err = turnCtx.Err()
+		case err != nil && h.stopping():
+			err = context.Canceled // the stop asked this turn to end
 		case err != nil:
 			tail := stderr.String()
 			h.logger.Warn("provider/claude: Inject resume subprocess exited non-zero",
@@ -635,9 +640,11 @@ func (h *Handle) Inject(ctx context.Context, text string) error {
 // has closed (returns nil in that case).
 //
 // Stop sends SIGTERM, waits up to stopGracePeriod for graceful exit,
-// then sends SIGKILL. ctx cancellation overrides the grace period.
+// then sends SIGKILL. ctx cancellation overrides the grace period. In a
+// session move the clock of the move replaces both.
 // The MCP tmpfile is removed before returning.
 func (h *Handle) Stop(ctx context.Context) error {
+	h.clock.Join(ctx)
 	h.stopOnce.Do(func() {
 		h.stopErr = h.doStop(ctx)
 	})
@@ -668,29 +675,41 @@ func (h *Handle) doStop(ctx context.Context) error {
 	if h.cmd != nil && h.cmd.Process != nil {
 		// SIGTERM the whole process group first so any forked
 		// helpers terminate too.
-		signalProcessGroup(h.cmd, syscall.SIGTERM)
+		if h.clock.Term(h.cmd.Process.Pid) {
+			signalProcessGroup(h.cmd, syscall.SIGTERM)
+		}
 	}
 
 	// Wait for graceful exit, but no longer than grace period or
 	// caller's ctx, whichever fires first.
-	timer := time.NewTimer(stopGracePeriod)
-	defer timer.Stop()
-
-	select {
-	case <-h.done:
-		// Graceful exit observed.
-	case <-timer.C:
+	if !h.clock.Wait(ctx, h.done, stopGracePeriod) {
 		if h.cmd != nil && h.cmd.Process != nil {
-			signalProcessGroup(h.cmd, syscall.SIGKILL)
-		}
-		<-h.done
-	case <-ctx.Done():
-		if h.cmd != nil && h.cmd.Process != nil {
+			h.clock.RecordKill()
 			signalProcessGroup(h.cmd, syscall.SIGKILL)
 		}
 		<-h.done
 	}
 	return nil
+}
+
+func (h *Handle) stopping() bool {
+	select {
+	case <-h.shutdown:
+		return true
+	default:
+		return false
+	}
+}
+
+// stopTurn prepares the end of a follow-up turn, whose context the caller then
+// cancels. An ordinary stop gives it no time after TERM. In a move it has the
+// grace, and the shim proves its group gone.
+func (h *Handle) stopTurn(cmd *exec.Cmd, exited <-chan struct{}) {
+	h.clock.Watch(cmd.Process.Pid)
+	if h.clock.Term(cmd.Process.Pid) {
+		signalProcessGroup(cmd, syscall.SIGTERM)
+	}
+	h.clock.Wait(context.Background(), exited, 0)
 }
 
 // readStdout is the per-handle goroutine that drains the parent
@@ -770,7 +789,10 @@ func (h *Handle) readStdout(stdout io.ReadCloser, wait <-chan error) {
 // startTurn lets os/exec own the child pipes. Wait reaps the leader
 // immediately, then bounds the drain if descendants inherited descriptors.
 // Closing the stream after the copies finish preserves buffered JSONL.
-func startTurn(cmd *exec.Cmd, prompt string) (*io.PipeReader, *boundedBuffer, <-chan error, error) {
+func startTurn(ctx context.Context, cmd *exec.Cmd, prompt string) (*io.PipeReader, *boundedBuffer, <-chan error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
+	}
 	reader, writer := io.Pipe()
 	stderr := newBoundedBuffer(stderrBufferSize)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(prompt), writer, stderr

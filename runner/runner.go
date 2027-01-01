@@ -1102,7 +1102,8 @@ func (r *Runner) run(ctx context.Context, qw QueuedWork, admission *HarnessAdmis
 	if res != nil {
 		res.Result.PostSessionWarnings = res.PostSessionWarnings
 	}
-	teardownRequired := shouldTeardown(res, r.preserveOnFail, r.preserveAlways)
+	retainForMove := res != nil && res.retainForMove
+	teardownRequired := !retainForMove && shouldTeardown(res, r.preserveOnFail, r.preserveAlways)
 	// Never delete work that exists nowhere else: a teardown first archives
 	// every checkout's unpublished work under the rescue directory, and keeps
 	// the workarea when the archive cannot be written. Interactive sessions
@@ -1163,7 +1164,11 @@ func (r *Runner) run(ctx context.Context, qw QueuedWork, admission *HarnessAdmis
 			} else {
 				terminalResultID = computedTerminalResultID
 				disposition := "destroy"
-				if r.preserveAlways || retainUnpreserved {
+				if retainForMove {
+					// Even a requested lease released before the move reply
+					// must leave the source in place for final capture.
+					disposition = "pause"
+				} else if r.preserveAlways || retainUnpreserved {
 					disposition = "archive"
 				}
 				acquireSpec := workarea.AcquireSpec{

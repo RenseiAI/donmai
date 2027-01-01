@@ -49,6 +49,10 @@ package antigravity
 //	stderr-holder  before reading, start a process that inherits standard
 //	          error and outlives the stub by stderrHolderLife; its pid is
 //	          written beside the report (stderrHolderPath)
+//	save-on-exit  ignore SIGTERM and once the input is closed, save a file for
+//	          stubSaveTime
+//	ignore-exit  ignore SIGTERM and stay for stubStayTime once the input is
+//	          closed
 //
 // Prompts are scripted by their text:
 //
@@ -59,6 +63,7 @@ package antigravity
 //	             else allow_once, allow_always, reject_once); answers with
 //	             the chosen option id or "cancelled"
 //	wait-cancel  answers "working", then waits for session/cancel
+//	             (with ignore-exit it ends 300 ms after the cancel)
 //	quota        a quota notice as message text, then end_turn
 //	say <x>      answers x
 //	signin-link  a message whose authorization link is split across chunks,
@@ -111,11 +116,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/term"
@@ -289,6 +296,9 @@ func runStubAgent(script string) int {
 	if a.flags["stderr-holder"] {
 		startStderrHolder()
 	}
+	if a.flags["save-on-exit"] || a.flags["ignore-exit"] {
+		signal.Ignore(syscall.SIGTERM)
+	}
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	for sc.Scan() {
@@ -329,8 +339,22 @@ func runStubAgent(script string) int {
 			go a.request(m)
 		}
 	}
+	if a.flags["save-on-exit"] {
+		time.Sleep(stubSaveTime)
+		_ = os.Rename("partial", "saved")
+	}
+	if a.flags["ignore-exit"] {
+		time.Sleep(stubStayTime)
+	}
 	return 0
 }
+
+// stubSaveTime is how long the save-on-exit flag saves.
+const stubSaveTime = 2 * time.Second
+
+// stubStayTime is how long the ignore-exit flag stays. Every stop kills the
+// stub long before that.
+const stubStayTime = 30 * time.Second
 
 // stderrHolderLife is how long the stderr-holder process keeps the stub's
 // standard error open.
@@ -632,6 +656,11 @@ func (a *stubAgent) prompt(m stubMsg) {
 	case text == "wait-cancel":
 		a.chunk(sid, "m1", "working")
 		<-a.cancelled
+		if a.flags["ignore-exit"] {
+			// The console starts its limit when the turn ends. This gap
+			// keeps that limit clearly after the TERM of the owner.
+			time.Sleep(300 * time.Millisecond)
+		}
 		end("cancelled")
 	case text == "quota":
 		a.chunk(sid, "m1", "RESOURCE_EXHAUSTED: You have exhausted your capacity on this model. Resets in 3h 10m.")

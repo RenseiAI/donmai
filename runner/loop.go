@@ -22,6 +22,7 @@ import (
 	"github.com/RenseiAI/donmai/internal/diagnostic"
 	"github.com/RenseiAI/donmai/internal/interview"
 	"github.com/RenseiAI/donmai/internal/kit"
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	"github.com/RenseiAI/donmai/internal/providerretry"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/runtime/conversation"
@@ -1596,8 +1597,21 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 	}()
 
 	moveCtrl := NewHeadlessMoveController(handle, caps)
+	if !qw.isInteractive() && pulser != nil {
+		moveCtrl.stopped = pulser.LostOwnership()
+	}
 	r.setActiveMoveController(qw.SessionID, moveCtrl)
-	defer r.clearActiveMoveController(qw.SessionID)
+	defer func() {
+		// Wait for a decision even when the program exited during capture.
+		// A canceled run can afford only a short grace before retaining.
+		bound := movebudget.DefaultTimeout
+		if ctx.Err() != nil {
+			bound = time.Second
+		}
+		defer moveCtrl.refuseWhenStopped()()
+		res.retainForMove = moveCtrl.moveHold.AwaitMoveDecision(bound)
+		r.clearActiveMoveController(qw.SessionID)
+	}()
 	if r.onMoveControllerReady != nil {
 		r.onMoveControllerReady(moveCtrl)
 	}

@@ -458,6 +458,8 @@ func (q *QueuedWork) isInteractive() bool {
 type Result struct {
 	agent.Result
 
+	retainForMove bool
+
 	// HarnessRef is the independently admitted loop-driver identity. It is
 	// distinct from Result.ProviderName, the legacy concrete registry key.
 	HarnessRef *executioncell.HarnessRef `json:"harnessRef,omitempty"`
