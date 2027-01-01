@@ -17,10 +17,9 @@ import (
 func TestConversationBeforeScratchCleanup(t *testing.T) {
 	for _, mode := range []string{"direct", "failure", "stop", "cancel", "shim", "shim failure", "shim signal"} {
 		t.Run(mode, func(t *testing.T) {
-			dir, err := deriveSessionTmpDir("conversation-")
-			if err != nil {
-				t.Fatal(err)
-			}
+			t.Setenv("TMPDIR", t.TempDir())
+			dir := restartScratch(t)
+			requireScratchOK(t, os.Mkdir(filepath.Join(dir, "home"), 0o700))
 			script := `set -e
 cd "$TMPDIR"
 mkdir -p home/sessions
@@ -102,9 +101,15 @@ touch home/auth.json home/mcp-gateway-fallback-bearer`
 func TestEmptyConversationWarning(t *testing.T) {
 	for harness, kind := range map[string]string{conversation.HarnessCodex: conversation.StateKindCodexHome, conversation.HarnessClaude: conversation.StateKindClaudeConfig} {
 		t.Run(harness, func(t *testing.T) {
+			t.Setenv("TMPDIR", t.TempDir())
 			d := newConversationDaemon(t)
 			for _, id := range []string{"ended", "recovered"} {
 				capture := conversation.Capture{Harness: harness, StateKind: kind, StatePath: t.TempDir(), ConversationID: "thread"}
+				if harness == conversation.HarnessCodex {
+					login := filepath.Join(capture.StatePath, "auth.json")
+					mustWrite(t, login, []byte("login"), 0o600)
+					capture.CredentialFiles = []string{login}
+				}
 				if _, err := d.conversationStore().Capture(id, capture, time.Now()); err != nil {
 					t.Fatal(err)
 				}
@@ -112,7 +117,18 @@ func TestEmptyConversationWarning(t *testing.T) {
 			logs, restore := captureSlog(t)
 			defer restore()
 			d.finalizeConversation("ended", conversation.EndStatusEnded, "")
-			d.finalizeConversationAt("recovered", conversation.EndStatusFailed, "", time.Now())
+			prior, _, err := d.conversationStore().Get("recovered")
+			requireScratchOK(t, err)
+			d.finalizeJudgedConversation("recovered", conversation.EndStatusFailed, "", time.Now(), &prior)
+			for _, id := range []string{"ended", "recovered"} {
+				rec, ok, err := d.conversationStore().Get(id)
+				if err != nil || !ok || !rec.Ended() || rec.RetainUntil == nil {
+					t.Error("empty run did not expire")
+				}
+				if _, err := os.Stat(filepath.Join(rec.StatePath, "auth.json")); harness == conversation.HarnessCodex && !os.IsNotExist(err) {
+					t.Error("login survived")
+				}
+			}
 			output := string(logs.snapshot())
 			if strings.Count(output, `"level":"WARN"`) != 2 || strings.Count(output, "no conversation files") != 2 || strings.Contains(output, "conversation retained") {
 				t.Error("empty copies must warn on both end paths")

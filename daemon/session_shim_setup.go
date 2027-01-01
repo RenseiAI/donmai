@@ -401,7 +401,10 @@ func (d *Daemon) holdReleasedSessionShims(cfg SessionShimConfig, afterFailure bo
 		previous.release()
 		return
 	}
-	if _, err := os.Stat(cfg.RegistryDir); err != nil && previous == nil {
+	if _, err := os.Stat(cfg.RegistryDir); err == nil {
+		// An empty hold can be released before the first cleanup pass.
+		d.seenShimRegistries.Store(filepath.Clean(cfg.RegistryDir), struct{}{})
+	} else if previous == nil {
 		// Nothing was ever launched here, and looking must not create it.
 		return
 	}

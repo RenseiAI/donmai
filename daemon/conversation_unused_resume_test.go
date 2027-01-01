@@ -15,7 +15,8 @@ import (
 func unusedResumeDaemon(t *testing.T, next func(d *Daemon, url string)) (*Daemon, func(string) *SessionDetail, <-chan struct{}) {
 	t.Helper()
 	d, seen, ended := claimResumeDaemon(t, claimKeyCredential())
-	d.spawner.On(d.onSessionEndedConversation)
+	// Match production ordering: finalize before the terminal listener drops the run detail.
+	d.configureSessionCleanup(d.spawner)
 	url := newQuotaTestServer(t, d).URL + "/api/daemon/sessions/succ/conversation"
 	hook := d.spawner.opts.OnPreSpawn
 	d.spawner.opts.OnPreSpawn = func(spec SessionSpec, env []string) ([]string, error) {

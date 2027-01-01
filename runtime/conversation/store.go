@@ -1,13 +1,16 @@
 package conversation
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -52,8 +55,12 @@ const (
 
 // FinalizeOptions controls how a conversation record is closed and retained.
 type FinalizeOptions struct {
-	Status string
-	Reason string
+	// Expected fences a decision made from an earlier read.
+	Expected *Record
+	// ExpectedPublication fences a late first capture when no record was visible at exit.
+	ExpectedPublication *time.Time
+	Status              string
+	Reason              string
 	// EndedAt is the original session end time. When zero, time.Now() is used.
 	EndedAt time.Time
 	// Retention is the configured retention period applied from EndedAt.
@@ -175,6 +182,10 @@ func (s *Store) getLocked(id string) (Record, bool, error) {
 }
 
 func (s *Store) putLocked(rec Record) error {
+	return s.publishLocked(rec, false)
+}
+
+func (s *Store) publishLocked(rec Record, exclusive bool) error {
 	dir, err := s.sessionDir(rec.SessionID)
 	if err != nil {
 		return err
@@ -196,6 +207,10 @@ func (s *Store) putLocked(rec Record) error {
 		_ = os.Remove(tmp.Name())
 		return fmt.Errorf("conversation: write record: %w", err)
 	}
+	if exclusive {
+		defer func() { _ = os.Remove(tmp.Name()) }()
+		return os.Link(tmp.Name(), filepath.Join(dir, recordFileName))
+	}
 	if err := os.Rename(tmp.Name(), filepath.Join(dir, recordFileName)); err != nil {
 		_ = os.Remove(tmp.Name())
 		return fmt.Errorf("conversation: publish record: %w", err)
@@ -209,9 +224,113 @@ func (s *Store) Capture(id string, c Capture, now time.Time) (Record, error) {
 	return s.CaptureForRun(id, c, now, time.Time{})
 }
 
-// CaptureForRun permits replacing a frozen conversation only with evidence
-// that the daemon published a new worker after the prior run ended.
+func sameCapture(a, b Record) bool {
+	return a.ResolvedStatePath == b.ResolvedStatePath && a.OriginalSessionID == b.OriginalSessionID && a.SessionID == b.SessionID && a.CapturedAt.Equal(b.CapturedAt) && reflect.DeepEqual(a.Capture, b.Capture)
+}
+
+// The session digest scopes unreadable archives to their owner without
+// embedding a variable-length id. Readable records carry the identity.
+func archivePrefix(id string) string { return fmt.Sprintf("run-%x-", sha256.Sum256([]byte(id))) }
+
+// ArchiveKey identifies a captured run independently of session id length.
+func ArchiveKey(id string, at time.Time) string {
+	return fmt.Sprintf("%s%x", archivePrefix(id), sha256.Sum256([]byte(at.UTC().Format(time.RFC3339Nano))))
+}
+
+// archiveLocked publishes the old run before replacing the primary record.
+// After a crash the same run may already be here, possibly already copied.
+func (s *Store) archiveLocked(rec Record) error {
+	rec.OriginalSessionID = rec.SessionID
+	rec.SessionID = ArchiveKey(rec.SessionID, rec.CapturedAt)
+	dir, err := s.sessionDir(rec.SessionID)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if info != nil && !info.IsDir() {
+		return errors.New("conversation: unsafe archive destination")
+	}
+	prior, found, err := s.getLocked(rec.SessionID)
+	if err != nil {
+		return err
+	}
+	if found {
+		if !sameCapture(prior, rec) {
+			return errors.New("conversation: archive name in use")
+		}
+		return nil
+	}
+	// A staged session can own a directory before it has a record.
+	// Only an interrupted publication can leave an empty directory or
+	// temporary record files here without occupying the name.
+	if info != nil {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !strings.HasPrefix(entry.Name(), ".record-") {
+				return errors.New("conversation: archive directory in use")
+			}
+		}
+	}
+	if err := s.publishLocked(rec, true); err != nil {
+		return fmt.Errorf("conversation: archive open run: %w", err)
+	}
+	slog.Info("conversation archived open run", "record", rec.SessionID)
+	return nil
+}
+
+// CaptureForRun compares publications because recovery may close an earlier
+// run after the next worker has already started.
 func (s *Store) CaptureForRun(id string, c Capture, now, started time.Time) (Record, error) {
+	return s.CaptureWithRetention(id, c, now, started, nil)
+}
+
+// classifyReport distinguishes a refresh from a replacement and a report
+// without enough evidence. A replacement sharing the same files needs no archive.
+// A worker that sends no time may refresh the run it began. It replaces only a
+// run without a time in the same files, where nothing can be lost.
+func classifyReport(rec Record, found bool, c Capture, home string, started, now time.Time) (replace, shared bool, err error) {
+	missing := c.RunPublishedAt.IsZero()
+	if started.After(now) || (!missing && !started.Equal(c.RunPublishedAt)) ||
+		(found && (started.Before(rec.RunPublishedAt) || missing && !rec.RunPublishedAt.IsZero() && !rec.RunPublicationAssumed)) {
+		return false, false, errors.New("conversation: stale run")
+	}
+	if !found {
+		return false, false, nil
+	}
+	prior := rec.ResolvedStatePath
+	// Released records carry no resolved path. An ended run is judged by its
+	// times alone, and a folder that is gone shares no files with the new one.
+	if prior == "" && !rec.Ended() {
+		prior, err = filepath.EvalSymlinks(rec.StatePath)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return false, false, fmt.Errorf("conversation: resolve previous state: %w", err)
+		}
+	}
+	shared = prior == home && (home != "" || rec.StatePath == c.StatePath) &&
+		rec.ConversationID == c.ConversationID && rec.StateKind == c.StateKind
+	replace = started.After(rec.RunPublishedAt) || (!rec.Ended() && !shared)
+	untimed := rec.RunPublishedAt.IsZero() && !rec.Ended()
+	switch {
+	case untimed:
+		replace = !shared || !rec.Owns(Evidence{Started: started})
+	case rec.RunPublishedAt.IsZero():
+		replace = started.After(*rec.EndedAt)
+	}
+	if missing && replace && !(untimed && shared) {
+		return false, false, errors.New("conversation: stale run")
+	}
+	return replace, shared, nil
+}
+
+// CaptureWithRetention snapshots the daemon's policy on the first report that
+// has one. Without it the run is stored but must stay open.
+func (s *Store) CaptureWithRetention(id string, c Capture, now, started time.Time, retention *time.Duration) (Record, error) {
 	if err := c.Validate(); err != nil {
 		return Record{}, err
 	}
@@ -221,18 +340,45 @@ func (s *Store) CaptureForRun(id string, c Capture, now, started time.Time) (Rec
 	if err != nil {
 		return Record{}, err
 	}
-	replacing := found && rec.Ended() && started.After(*rec.EndedAt) && !started.After(now)
-	// A worker must echo the publication that authorized this report.
-	// Compare the stored boundary too, in case the handler was already
-	// processing the previous worker's report when the new one arrived.
-	if !c.RunPublishedAt.IsZero() && !started.Equal(c.RunPublishedAt) ||
-		found && c.RunPublishedAt.Before(rec.RunPublishedAt) ||
-		replacing && c.RunPublishedAt.IsZero() {
-		return Record{}, errors.New("conversation: stale run")
+	if found && rec.OriginalSessionID != "" && rec.OriginalSessionID != id {
+		return Record{}, errors.New("conversation: archive name in use")
 	}
+	// The first report of a run fixes its home. A link that moved or vanished
+	// since must not lead the run to files and logins of somebody else.
+	home := rec.ResolvedStatePath
+	if home == "" || started.IsZero() && c.StatePath != rec.StatePath || !started.Equal(rec.RunPublishedAt) ||
+		rec.ConversationID != c.ConversationID || rec.StateKind != c.StateKind {
+		home, err = filepath.EvalSymlinks(c.StatePath)
+		// Claude creates its folder after its first report.
+		if errors.Is(err, fs.ErrNotExist) && c.StateKind == StateKindClaudeConfig {
+			home, err = "", nil
+		}
+		if err != nil {
+			return Record{}, fmt.Errorf("conversation: resolve state: %w", err)
+		}
+	}
+	assumed := c.RunPublishedAt.IsZero() && !started.IsZero()
+	replacing, shared, err := classifyReport(rec, found, c, home, started, now)
+	if err != nil {
+		return Record{}, err
+	}
+	c.RunPublishedAt = started
 	if replacing {
-		if rec.OrganizationID != c.OrganizationID {
+		if c.OrganizationID == "" && !rec.Ended() {
+			c.OrganizationID = rec.OrganizationID
+		}
+		// An open run may have been recorded before its organization was known.
+		if rec.SessionID != id || rec.OrganizationID != c.OrganizationID && (rec.Ended() || rec.OrganizationID != "") {
 			return Record{}, errors.New("conversation: run organization changed")
+		}
+		// Another conversation of the same run ends with that run.
+		if started.After(rec.RunPublishedAt) && started.After(rec.CapturedAt) {
+			rec.SupersededAt = started
+		}
+		if !rec.Ended() && !shared {
+			if err := s.archiveLocked(rec); err != nil {
+				return Record{}, err
+			}
 		}
 		found = false
 	}
@@ -240,8 +386,12 @@ func (s *Store) CaptureForRun(id string, c Capture, now, started time.Time) (Rec
 		return Record{}, fmt.Errorf("conversation: session %s already ended", id)
 	}
 	if !found {
-		rec = Record{SessionID: id, CapturedAt: now}
+		rec = Record{SessionID: id, OriginalSessionID: id, CapturedAt: now}
 	}
+	if rec.RunRetention == nil && !rec.RunRetentionLost {
+		rec.RunRetention = retention
+	}
+	rec.ResolvedStatePath, rec.RunPublicationAssumed = home, assumed
 	if c.LaunchCredentialVersion != LaunchCredentialVersion || c.CredentialUnverified {
 		c.Credential = Credential{}
 		c.CredentialUnverified = true
@@ -303,15 +453,25 @@ func (s *Store) FinalizeWith(id string, opts FinalizeOptions) (Record, bool, err
 	if err != nil || !found {
 		return rec, found, err
 	}
+	if publication := opts.ExpectedPublication; publication != nil && !rec.RunPublishedAt.Equal(*publication) {
+		return Record{}, false, nil
+	}
+	if expected := opts.Expected; expected != nil && !sameCapture(rec, *expected) {
+		return Record{}, false, nil
+	}
 	if rec.Ended() {
 		return rec, true, nil
+	}
+	// A launch may have replaced the setting since the caller read it.
+	if rec.RunRetention == nil && rec.RunRetentionLost {
+		return rec, true, errors.New("conversation: retention setting of the run is lost")
 	}
 	// A record that names no account yet (an adopted or pre-ship home)
 	// takes it from the login file in its own state location, and that is
 	// recorded durably BEFORE anything deletes credentials: once deleted
 	// the account can never be proven again.
 	if !rec.CredentialUnverified && !rec.Credential.Known() && len(rec.CredentialFiles) > 0 {
-		if cred := StateCredential(rec.Capture); cred.Known() {
+		if cred := StateCredential(rec.StateCapture()); cred.Known() {
 			rec.Credential = cred
 			if err := s.putLocked(rec); err != nil {
 				return rec, true, err
@@ -327,11 +487,14 @@ func (s *Store) FinalizeWith(id string, opts FinalizeOptions) (Record, bool, err
 	}
 	rec.RetainedFiles = retained
 	rec.Retained = retained > 0
-	deleted, derr := deleteCredentialFiles(rec.Capture)
+	deleted, derr := deleteCredentialFiles(rec.StateCapture())
 	rec.CredentialsDeleted = deleted
 	end := opts.EndedAt
 	if end.IsZero() {
 		end = time.Now()
+	}
+	if rec.RunRetention != nil {
+		opts.Retention = *rec.RunRetention
 	}
 	until := end.Add(opts.Retention)
 	if !opts.RetainUntil.IsZero() && opts.RetainUntil.Before(until) {
@@ -363,10 +526,12 @@ func (s *Store) retainLocked(rec Record) (int, error) {
 	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return 0, fmt.Errorf("conversation: create session dir: %w", err)
 	}
-	files, err := conversationFiles(rec.Capture)
+	files, err := conversationFiles(rec.StateCapture())
 	if err != nil {
 		return 0, err
 	}
+	// Publish even an empty copy so the previous run's files cannot
+	// inherit this run's retention deadline.
 	tmpDir, err := os.MkdirTemp(dir, ".state-tmp-*")
 	if err != nil {
 		return 0, fmt.Errorf("conversation: create temp retained dir: %w", err)
@@ -393,6 +558,8 @@ func (s *Store) retainLocked(rec Record) (int, error) {
 		if err := os.Rename(dst, backup); err != nil {
 			return 0, fmt.Errorf("conversation: rotate previous retained copy: %w", err)
 		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return 0, fmt.Errorf("conversation: inspect previous retained copy: %w", err)
 	}
 	if err := os.Rename(tmpDir, dst); err != nil {
 		if backup != "" {
@@ -505,6 +672,10 @@ func conversationFiles(c Capture) ([]stateFile, error) {
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("conversation: list claude projects: %w", err)
 		}
+		// A folder of somebody else may be unreadable. It matters only when no
+		// other one holds the transcript.
+		var unread error
+		found := false
 		for _, project := range entries {
 			if !project.IsDir() || project.Type()&fs.ModeSymlink != 0 {
 				continue
@@ -514,11 +685,18 @@ func conversationFiles(c Capture) ([]stateFile, error) {
 				if err := add(transcript); err != nil {
 					return nil, err
 				}
+				found = true
+			} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				unread = fmt.Errorf("conversation: inspect claude transcript: %w", err)
+				continue
 			}
 			side := filepath.Join(projects, project.Name(), c.ConversationID)
-			_ = filepath.WalkDir(side, func(path string, d fs.DirEntry, err error) error {
+			err := filepath.WalkDir(side, func(path string, d fs.DirEntry, err error) error {
 				if err != nil {
-					return nil //nolint:nilerr // an absent sidechain directory is normal
+					if path == side && errors.Is(err, fs.ErrNotExist) {
+						return nil // The conversation may have no sidechains.
+					}
+					return err
 				}
 				if d.Type()&fs.ModeSymlink != 0 {
 					return nil
@@ -528,6 +706,12 @@ func conversationFiles(c Capture) ([]stateFile, error) {
 				}
 				return nil
 			})
+			if err != nil {
+				return nil, fmt.Errorf("conversation: list claude sidechains: %w", err)
+			}
+		}
+		if unread != nil && !found {
+			return nil, unread
 		}
 	}
 	return out, nil
@@ -561,6 +745,65 @@ func (s *Store) RetainedReadable(id string) bool {
 	}
 	entries, err := os.ReadDir(dst)
 	return err == nil && len(entries) > 0
+}
+
+// PendingScratch protects all runs during recovery. At worker exit only
+// state inside the claim blocks removal. A failed read always blocks it.
+func (s *Store) PendingScratch(id, dir string) bool {
+	if s == nil {
+		return false
+	}
+	if _, err := s.sessionDir(id); err != nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		return !errors.Is(err, fs.ErrNotExist)
+	}
+	prefix := archivePrefix(id)
+	for _, entry := range entries {
+		name := entry.Name()
+		if name != id && !strings.HasPrefix(name, prefix) && !strings.HasPrefix(name, id+"-run-") {
+			continue
+		}
+		if !entry.IsDir() {
+			return true
+		}
+		rec, found, err := s.getLocked(name)
+		if err != nil || found && rec.SessionID != name {
+			return true
+		}
+		if rec.OriginalSessionID != "" && rec.OriginalSessionID != id {
+			continue
+		}
+		if !found || rec.Ended() && (!rec.Retained || s.RetainedReadable(name)) {
+			continue
+		}
+		if dir == "" {
+			return true
+		}
+		root, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return true
+		}
+		if rec.ResolvedStatePath == root || within(root, rec.ResolvedStatePath) {
+			return true
+		}
+		state, err := filepath.EvalSymlinks(rec.StatePath)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return true
+		}
+		rel, err := filepath.Rel(root, state)
+		if err != nil || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // Stage copies the predecessor's retained conversation into a directory
@@ -619,7 +862,12 @@ func (s *Store) Sweep(now time.Time, retention time.Duration) ([]string, error) 
 		case found:
 			expired = rec.Expired(now)
 		default:
-			if receipt, hasReceipt, rerr := s.getLaunchReceiptLocked(id); rerr == nil && hasReceipt {
+			receipt, hasReceipt, rerr := s.getLaunchReceiptLocked(id)
+			if rerr != nil {
+				errs = append(errs, fmt.Errorf("conversation: inspect receipt for %s: %w", id, rerr))
+				continue
+			}
+			if hasReceipt {
 				expired = receipt.Expired(now, retention)
 			} else {
 				info, ierr := e.Info()
@@ -650,16 +898,21 @@ func (s *Store) Unended() ([]Record, error) {
 		return nil, fmt.Errorf("conversation: list store: %w", err)
 	}
 	var out []Record
+	var errs []error
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
 		rec, found, err := s.getLocked(e.Name())
-		if err == nil && found && !rec.Ended() {
+		if err != nil {
+			errs = append(errs, fmt.Errorf("conversation: inventory %s: %w", e.Name(), err))
+			continue
+		}
+		if found && !rec.Ended() {
 			out = append(out, rec)
 		}
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // CopyTree copies the regular files under src into dst, keeping their

@@ -755,9 +755,12 @@ type Daemon struct {
 
 	// conversations is the conversation store (conversation.go), created
 	// on first use.
-	conversationsOnce sync.Once
-	scratchWarning    sync.Once
-	conversations     *conversation.Store
+	conversationsOnce     sync.Once
+	scratchWarning        sync.Once
+	seenShimRegistries    sync.Map // configured registry paths observed during this daemon lifetime
+	codexSweepWarning     sync.Once
+	conversationSweepDone chan struct{}
+	conversations         *conversation.Store
 	// conversationLocks serializes claim-time orphan adoption and successor
 	// admission per predecessor session id.
 	conversationLocksMu sync.Mutex
@@ -1724,6 +1727,7 @@ func (d *Daemon) ActiveSessions() []SessionHandle {
 
 func (d *Daemon) configureSessionCleanup(spawner *WorkerSpawner) {
 	spawner.beforeSessionCleanup = d.onSessionEndedConversation
+	spawner.pendingScratch = d.conversationStore().PendingScratch
 }
 
 // Spawner returns the daemon's WorkerSpawner so callers can subscribe to
@@ -3224,6 +3228,9 @@ func (d *Daemon) Stop(ctx context.Context) error {
 
 	pollErr := errors.Join(waitCompletionContext(ctx, pollDone), waitCompletionContext(ctx, localDone))
 	landingErr := waitCompletionContext(ctx, landingDone)
+	if landingErr == nil {
+		landingErr = waitCompletionContext(ctx, d.conversationSweepDone)
+	}
 	var reloadErr error
 	if credentials != nil {
 		reloadErr = credentials.WaitReregister(ctx)

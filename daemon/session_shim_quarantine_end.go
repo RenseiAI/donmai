@@ -52,7 +52,12 @@ func (d *Daemon) endQuarantinedSession(key shimIncarnation, reapedAt time.Time) 
 		if current, held := d.sessionDetails.leaseOf(id); !held || current != lease {
 			return
 		}
-		d.finalizeConversationAt(id, conversation.EndStatusFailed, provenGoneEndReasons[EvidenceShimReaped], reapedAt)
+		if store := d.conversationStore(); store != nil {
+			detail, held := d.SessionDetail(id)
+			if rec, found, err := store.Get(id); held && err == nil && found && rec.RunPublishedAt.Equal(detail.RunPublishedAt) {
+				d.finalizeJudgedConversation(id, conversation.EndStatusFailed, provenGoneEndReasons[EvidenceShimReaped], reapedAt, &rec)
+			}
+		}
 		// Before Start has made the spawner, its sweep removes the directory: the
 		// session is no longer in the quarantine set that the sweep protects.
 		if spawner := d.Spawner(); spawner != nil {

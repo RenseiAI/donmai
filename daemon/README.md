@@ -276,10 +276,16 @@ the background at startup and hourly. It copies conversations before removing
 scratch. A continued turn can add another directory for the same session.
 Recovery retries previous directories until their recording processes and
 sessions have ended and the open conversation of the session has been saved.
-If the session starts again before that, its new run replaces the open
-conversation, and the earlier one is not copied. The sweep only removes
-recorded paths that still pass the checks above. It never matches by name
-prefix.
+If the session starts again first, recovery keeps the earlier open record
+for a separate copy unless both runs share the same conversation and state
+path. In that case the new copy includes the earlier files. A process ID,
+an end marker and a retention setting count only for the run they were
+recorded for. Without proof of its own end a run stays open and keeps its
+login files. A run that never reported a conversation cannot be recovered.
+Without a recorded process ID an earlier run can leave its directory in
+place indefinitely. Two daemons sharing one state home cannot coordinate
+recovery. The sweep only removes recorded paths that still pass the checks
+above. It never matches by name prefix.
 
 ### Tool output bound (`maxToolOutputBytes`)
 

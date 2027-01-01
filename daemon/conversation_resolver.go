@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -259,21 +260,32 @@ func (d *Daemon) ownerProcessAlive(pid int, startedAt, startTicks int64, bootID 
 	return !conversation.ProcessGone(pid)
 }
 
+func (d *Daemon) runRetention(id string, rec *conversation.Record) (time.Duration, error) {
+	if rec != nil && rec.SessionID != "" {
+		if rec.RunRetention != nil {
+			return *rec.RunRetention, nil
+		}
+		if rec.RunRetentionLost {
+			return 0, errors.New("the session's setting belongs to a later run")
+		}
+		id = runSessionID(rec)
+	}
+	return d.conversationRetentionFor(id)
+}
+
 // conversationRetentionFor returns the effective retention period for id,
 // honoring per-session overrides when recorded.
-func (d *Daemon) conversationRetentionFor(id string) time.Duration {
-	retention := d.conversationRetention()
-	store := d.conversationStore()
-	if store == nil || id == "" {
-		return retention
+func (d *Daemon) conversationRetentionFor(id string) (time.Duration, error) {
+	if store := d.conversationStore(); store != nil && id != "" {
+		days, err := store.RetentionOverride(id)
+		if err != nil {
+			return 0, fmt.Errorf("conversation retention unavailable: %w", err)
+		}
+		if days != nil {
+			return SessionConversationConfig{RetentionDays: days}.RetentionPeriod(), nil
+		}
 	}
-	if out, ok := store.ResumeOutcomeOf(id); ok && out.RetentionDays != nil {
-		return SessionConversationConfig{RetentionDays: out.RetentionDays}.RetentionPeriod()
-	}
-	if days, ok := store.RetentionDaysOf(id); ok {
-		return SessionConversationConfig{RetentionDays: &days}.RetentionPeriod()
-	}
-	return retention
+	return d.conversationRetention(), nil
 }
 
 // effectiveShimOrgID resolves the exact organization id used for shim
@@ -286,22 +298,113 @@ func (d *Daemon) effectiveShimOrgID(organizationID string) string {
 	return d.sessionShimConfig().orgID()
 }
 
-// shimTombstone reads the exact org-scoped tombstone for (orgID, sessionID).
-// It never scans across other organizations by sessionID alone.
+// cleanupRegistries never installs a registry or repairs its permissions.
+// A directory lost after launch or adoption is not evidence of absence.
+func (d *Daemon) cleanupRegistries() ([]*sessionshim.Registry, error) {
+	paths := []string{d.sessionShimConfig().RegistryDir}
+	require := func(path string) {
+		paths = append(paths, path)
+		d.seenShimRegistries.Store(filepath.Clean(path), struct{}{})
+	}
+	if declared := d.opts.SessionShimPendingSetup; declared != nil {
+		paths = append(paths, resolveSessionShimConfig(SessionShimConfig{RegistryDir: declared.RegistryDir}).RegistryDir)
+	}
+	if d.shims != nil {
+		if setup := d.announcedSessionShimSetup(); setup != nil {
+			paths = append(paths, setup.cfg.RegistryDir)
+		}
+		if hold := d.currentSessionShimHold(); hold != nil && hold.registry != nil {
+			require(hold.registry.Dir())
+		}
+		if opened := d.openedShimRegistry(); opened != nil {
+			require(opened.Dir())
+		}
+	}
+	var out []*sessionshim.Registry
+	resolved := make(map[string]bool)
+	for _, path := range dedupePaths(paths) {
+		// Setup can announce an unused directory. Once observed, its
+		// disappearance makes absence of live sessions unprovable.
+		canonical, err := filepath.EvalSymlinks(path)
+		if errors.Is(err, os.ErrNotExist) {
+			if _, seen := d.seenShimRegistries.Load(path); !seen {
+				if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+					continue
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		d.seenShimRegistries.Store(path, struct{}{})
+		if resolved[canonical] {
+			continue
+		}
+		resolved[canonical] = true
+		reg, err := sessionshim.OpenExistingRegistry(path)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, reg)
+	}
+	return out, nil
+}
+
+type cleanupInventory struct {
+	entries []sessionshim.ScanEntry
+	tombs   map[sessionshim.Identity][]sessionshim.Tombstone
+	// unusable holds the live records that are no evidence, by file name.
+	unusable map[string]error
+	// live has one value for each session with a usable record: false means
+	// that its process is gone.
+	live map[string]bool
+}
+
+// A nil inventory means that a registry could not be listed, so no absence
+// or terminal proof can be trusted.
+func (d *Daemon) cleanupRecords(ctx context.Context) *cleanupInventory {
+	regs, err := d.cleanupRegistries()
+	if err != nil {
+		return nil
+	}
+	inv := &cleanupInventory{tombs: make(map[sessionshim.Identity][]sessionshim.Tombstone), unusable: make(map[string]error)}
+	for _, reg := range regs {
+		entries, tombs, err := reg.ScanCleanup(ctx)
+		if err != nil {
+			return nil
+		}
+		inv.entries = append(inv.entries, entries...)
+		for _, e := range entries {
+			if e.Err != nil {
+				inv.unusable[e.Name] = e.Err
+			}
+		}
+		for _, tomb := range tombs {
+			inv.tombs[tomb.Identity()] = append(inv.tombs[tomb.Identity()], tomb)
+		}
+	}
+	return inv
+}
+
+// shimTombstone reads only unambiguous, exact organization matches.
 func (d *Daemon) shimTombstone(sessionID, organizationID string) (sessionshim.Tombstone, bool) {
-	if sessionID == "" {
+	regs, err := d.cleanupRegistries()
+	if err != nil || sessionID == "" {
 		return sessionshim.Tombstone{}, false
 	}
-	registry, err := d.sessionShimRegistry()
-	if err != nil {
-		return sessionshim.Tombstone{}, false
+	id := sessionshim.Identity{OrgID: d.effectiveShimOrgID(organizationID), SessionID: sessionID}
+	var found sessionshim.Tombstone
+	for _, reg := range regs {
+		tomb, err := reg.GetTombstone(id)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || found.SessionID != "" {
+			return sessionshim.Tombstone{}, false
+		}
+		found = tomb
 	}
-	orgID := d.effectiveShimOrgID(organizationID)
-	tomb, err := registry.GetTombstone(sessionshim.Identity{OrgID: orgID, SessionID: sessionID})
-	if err != nil {
-		return sessionshim.Tombstone{}, false
-	}
-	return tomb, true
+	return found, found.SessionID != ""
 }
 
 // shimReapedTombstone returns the exact org-scoped tombstone when it proves
@@ -317,47 +420,49 @@ func (d *Daemon) shimReapedTombstone(sessionID, organizationID string) (sessions
 // shimLiveness distinguishes a missing or dead shim from a registry
 // that cannot establish whether a session is still running.
 func (d *Daemon) shimLiveness(sessionID, organizationID string) conversation.Liveness {
-	registry, err := d.sessionShimRegistry()
+	return d.lookupShimLiveness(sessionID, organizationID, false)
+}
+
+func (d *Daemon) lookupShimLiveness(sessionID, organizationID string, hasConversation bool) conversation.Liveness {
+	regs, err := d.cleanupRegistries()
 	if err != nil {
 		return conversation.LivenessUnproven
 	}
-	classify := func(rec sessionshim.Record) conversation.Liveness {
-		if rec.PID <= 0 {
+	id := sessionshim.Identity{OrgID: d.effectiveShimOrgID(organizationID), SessionID: sessionID}
+	for _, reg := range regs {
+		// Legacy receipts carry no organization. A matching live record
+		// in any organization still prevents inheritance.
+		if strings.TrimSpace(organizationID) == "" {
+			entries, err := reg.Scan()
+			if err != nil {
+				return conversation.LivenessUnproven
+			}
+			for _, entry := range entries {
+				if entry.Err != nil {
+					// A direct follow-up may ignore malformed debris outside
+					// the fixed-width record namespace. Inheritance needs a
+					// complete scan, including misnamed records.
+					if hasConversation && len(entry.Name) != len(id.RecordName()) && errors.Is(entry.Err, sessionshim.ErrRecordInvalid) {
+						continue
+					}
+					return conversation.LivenessUnproven
+				}
+				r := entry.Record
+				if r.SessionID == sessionID && (r.PID <= 0 || d.ownerProcessAlive(r.PID, r.ProcessStartedAt, r.ProcessStartTicks, r.BootID)) {
+					return conversation.LivenessRunning
+				}
+			}
+			continue
+		}
+		rec, err := reg.Get(id)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || rec.Identity() != id || rec.PID <= 0 {
 			return conversation.LivenessUnproven
 		}
 		if d.ownerProcessAlive(rec.PID, rec.ProcessStartedAt, rec.ProcessStartTicks, rec.BootID) {
 			return conversation.LivenessRunning
-		}
-		return conversation.LivenessEnded
-	}
-	if orgID := strings.TrimSpace(organizationID); orgID != "" {
-		// Get only reads the named entry. Check the directory as Scan does,
-		// including when a cached registry has since become inaccessible.
-		info, err := os.Stat(registry.Dir())
-		if err != nil || !info.IsDir() || info.Mode().Perm()&^sessionshim.RegistryDirMode != 0 {
-			return conversation.LivenessUnproven
-		}
-		rec, err := registry.Get(sessionshim.Identity{OrgID: orgID, SessionID: sessionID})
-		if errors.Is(err, os.ErrNotExist) {
-			return conversation.LivenessEnded
-		}
-		if err != nil {
-			return conversation.LivenessUnproven
-		}
-		return classify(rec)
-	}
-	entries, err := registry.Scan()
-	if err != nil {
-		return conversation.LivenessUnproven
-	}
-	for _, entry := range entries {
-		if entry.Err != nil {
-			return conversation.LivenessUnproven
-		}
-		if entry.Record.SessionID == sessionID {
-			if state := classify(entry.Record); state != conversation.LivenessEnded {
-				return state
-			}
 		}
 	}
 	return conversation.LivenessEnded
@@ -381,29 +486,29 @@ type resolvedCandidate struct {
 // resumeResolution captures every outcome of the shared read-only resolver
 // so preview, claim, and diagnostics observe the exact same resolution.
 type resumeResolution struct {
-	eval                    resumeEvaluation
-	inheritedFrom           string
-	inheritedChain          []string
-	recordState             conversation.RecordState
-	recordErr               error
-	stateReadable           bool
-	liveness                conversation.Liveness
-	livenessEndedAt         time.Time
-	provablyDead            bool
-	needsFinalizeProvenDead bool
-	candidate               *resolvedCandidate
-	discoveryStatus         string
-	discoverySource         string
-	discoveryPath           string
-	discoveryBinding        string
-	discoveryMatches        int
-	discoverySubagents      int
-	discoveryReason         string
-	discoveryMessage        string
-	historicalSource        string
-	historicalProof         conversation.AccountProof
-	originalCwd             string
-	now                     time.Time
+	eval               resumeEvaluation
+	inheritedFrom      string
+	inheritedChain     []string
+	recordState        conversation.RecordState
+	recordErr          error
+	stateReadable      bool
+	liveness           conversation.Liveness
+	livenessEndedAt    time.Time
+	provablyDead       bool
+	finalizeRecord     *conversation.Record
+	candidate          *resolvedCandidate
+	discoveryStatus    string
+	discoverySource    string
+	discoveryPath      string
+	discoveryBinding   string
+	discoveryMatches   int
+	discoverySubagents int
+	discoveryReason    string
+	discoveryMessage   string
+	historicalSource   string
+	historicalProof    conversation.AccountProof
+	originalCwd        string
+	now                time.Time
 }
 
 // Each launch receipt can establish ownership even when a failed spawn
@@ -494,6 +599,10 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 			if got.SessionID != effectiveID || (got.OrganizationID != "" && recordOrg != "" && got.OrganizationID != recordOrg) {
 				return refusedConversationScope(now)
 			}
+			if !got.Ended() && state == conversation.RecordStateValid {
+				snapshot := got
+				res.finalizeRecord = &snapshot
+			}
 			if !got.Credential.Known() && !got.CredentialUnverified {
 				if receipt, hasReceipt, rerr := store.GetLaunchReceipt(effectiveID); rerr == nil && hasReceipt && receipt.Credential.Known() &&
 					(receipt.OrganizationID == "" || orgID == "" || receipt.OrganizationID == orgID) {
@@ -552,14 +661,19 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 		}
 	case conversation.RecordStateValid:
 		if liveness == conversation.LivenessProvenDead {
-			res.needsFinalizeProvenDead = true
-			res.stateReadable = store.RetainedReadable(effectiveID) || conversation.CaptureReadable(rec.Capture)
+			retention, err := d.runRetention(effectiveID, rec)
+			if err != nil {
+				res.finalizeRecord = nil
+				res.eval = resumeEvaluation{refused: true, reasons: []conversation.Reason{{Code: conversation.ReasonStateUnreadable, Message: "cannot read retention policy"}}}
+				return res
+			}
+			res.stateReadable = conversation.CaptureReadable(rec.StateCapture())
 			// Evaluate preconditions as if closed as failed, without mutating disk.
 			endCopy := endedAt
 			if endCopy.IsZero() {
 				endCopy = now
 			}
-			until := endCopy.Add(d.conversationRetentionFor(effectiveID))
+			until := endCopy.Add(retention)
 			if rec.RetainUntil != nil && rec.RetainUntil.Before(until) {
 				until = *rec.RetainUntil
 			}
@@ -570,7 +684,7 @@ func (d *Daemon) resolveResume(in resumeInput) resumeResolution {
 			inMem.Retained = res.stateReadable
 			inMem.RetainUntil = &until
 			if !inMem.CredentialUnverified && !inMem.Credential.Known() && len(inMem.CredentialFiles) > 0 {
-				if cred := conversation.StateCredential(inMem.Capture); cred.Known() {
+				if cred := conversation.StateCredential(inMem.StateCapture()); cred.Known() {
 					inMem.Credential = cred
 					res.historicalSource = "private_login_link"
 					res.historicalProof = conversation.AccountProof{
@@ -921,7 +1035,11 @@ func (d *Daemon) resolveOrphanDiscovery(
 	}
 
 	origEnd := chooseOriginalEndTime(tombEndedAt, hit.OriginalEndedAt, now)
-	retention := d.conversationRetentionFor(in.predecessorID)
+	retention, err := d.conversationRetentionFor(in.predecessorID)
+	if err != nil {
+		*stateReason = &conversation.Reason{Code: conversation.ReasonStateUnreadable, Message: "cannot read retention policy"}
+		return
+	}
 	retainUntil := origEnd.Add(retention)
 
 	cand := &resolvedCandidate{
@@ -1033,7 +1151,7 @@ func (d *Daemon) probeLiveness(sessionID, orgID string, rec *conversation.Record
 	if d.sessionRunningHere(sessionID) {
 		return conversation.LivenessRunning, EvidenceRunningHere, time.Time{}, false
 	}
-	if d.shimLiveness(sessionID, orgID) != conversation.LivenessEnded {
+	if d.lookupShimLiveness(sessionID, orgID, rec != nil) != conversation.LivenessEnded {
 		return conversation.LivenessUnproven, EvidenceNoProof, time.Time{}, false
 	}
 	if rec == nil {
@@ -1133,7 +1251,10 @@ func (d *Daemon) inspectCodexAdopt(
 		return nil, &conversation.Reason{Code: conversation.ReasonStateMissing, Message: "the named codex state cannot be adopted: " + err.Error()}
 	}
 	origEnd := chooseOriginalEndTime(tombEndedAt, c.ModTime, now)
-	retention := d.conversationRetentionFor(predecessorID)
+	retention, err := d.conversationRetentionFor(predecessorID)
+	if err != nil {
+		return nil, &conversation.Reason{Code: conversation.ReasonStateUnreadable, Message: "cannot read retention policy"}
+	}
 	endReason := adoptedEndReason
 	if source == "shim_tombstone" && !tombEndedAt.IsZero() {
 		endReason = orphanReapedEndReason
@@ -1167,18 +1288,27 @@ func (d *Daemon) retainCandidateOnce(
 	if !now.Before(cand.retainUntil) {
 		return nil, errors.New("candidate passed its retention period")
 	}
-	if _, err := store.Capture(predecessorID, cand.capture, cand.originalEndedAt); err != nil {
+	retention, err := d.conversationRetentionFor(predecessorID)
+	if err != nil {
 		return nil, err
 	}
-	rec, _, err := store.FinalizeWith(predecessorID, conversation.FinalizeOptions{
+	captured, err := store.CaptureWithRetention(predecessorID, cand.capture, cand.originalEndedAt, time.Time{}, &retention)
+	if err != nil {
+		return nil, err
+	}
+	rec, found, err := store.FinalizeWith(predecessorID, conversation.FinalizeOptions{
+		Expected:    &captured,
 		Status:      conversation.EndStatusEnded,
 		Reason:      cand.endReason,
 		EndedAt:     cand.originalEndedAt,
-		Retention:   d.conversationRetentionFor(predecessorID),
+		Retention:   retention,
 		RetainUntil: cand.retainUntil,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if !found {
+		return nil, errors.New("conversation changed during adoption")
 	}
 	return &rec, nil
 }

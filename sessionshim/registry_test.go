@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,17 @@ import (
 )
 
 func testIdentity() Identity { return Identity{OrgID: "org-a", SessionID: "sess-a"} }
+
+// resolvedTempDir is a conversation home as the registry publishes it. The
+// system's temporary directory may itself lie behind a link.
+func resolvedTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
 
 func testRecord(t *testing.T, id Identity, reg *Registry) Record {
 	t.Helper()
@@ -313,7 +325,7 @@ func TestRegistryResumeKeySurvivesTerminalPublication(t *testing.T) {
 	if err := reg.Put(testRecord(t, id, reg)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	key := ResumeKey{CodexHome: "/tmp/donmai-codex-home-test", ThreadID: "thread-live"}
+	key := ResumeKey{CodexHome: resolvedTempDir(t), ThreadID: "thread-live"}
 	if err := reg.PutResumeKey(id, key); err != nil {
 		t.Fatalf("PutResumeKey: %v", err)
 	}
@@ -356,7 +368,7 @@ func TestResumeKeySurvivesEveryRepublishOfALiveShim(t *testing.T) {
 	id := Identity{OrgID: "org-resume-live", SessionID: "sess-resume-live"}
 	sh := startInProcessShim(t, reg, dir, id, 1)
 
-	key := ResumeKey{CodexHome: filepath.Join(dir, "codex-home"), ThreadID: "01a0548d-9a06-7a30-a72c-f7c94b8c899c"}
+	key := ResumeKey{CodexHome: resolvedTempDir(t), ThreadID: "01a0548d-9a06-7a30-a72c-f7c94b8c899c"}
 	if err := reg.PutResumeKey(id, key); err != nil {
 		t.Fatalf("PutResumeKey: %v", err)
 	}
@@ -432,7 +444,7 @@ func TestResumeKeyWritersSerializeOnOneLock(t *testing.T) {
 	}
 	id := Identity{OrgID: "org-resume-lock", SessionID: "sess-resume-lock"}
 	sh := startInProcessShim(t, reg, dir, id, 1)
-	key := ResumeKey{CodexHome: filepath.Join(dir, "codex-home"), ThreadID: "01a0548d-9a06-7a30-a72c-f7c94b8c899c"}
+	key := ResumeKey{CodexHome: resolvedTempDir(t), ThreadID: "01a0548d-9a06-7a30-a72c-f7c94b8c899c"}
 
 	for _, tc := range []struct {
 		name string
@@ -1154,5 +1166,353 @@ func TestLegacyTombstoneAliasScopeIsTheIdentity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type retiringContext struct {
+	context.Context
+	retire func()
+}
+
+func (c *retiringContext) Err() error {
+	if c.retire != nil {
+		c.retire()
+		c.retire = nil
+	}
+	return c.Context.Err()
+}
+
+func TestRecoveryRelist(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	reg := newTestRegistry(t)
+	id := Identity{OrgID: "org", SessionID: "session"}
+	if err := reg.Put(testRecord(t, id, reg)); err != nil {
+		t.Fatal(err)
+	}
+	ctx := &retiringContext{Context: t.Context(), retire: func() {
+		if err := os.Remove(filepath.Join(reg.Dir(), id.RecordName())); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	if records, _, err := reg.ScanCleanup(ctx); err != nil || len(records) != 0 {
+		t.Error("did not refresh vanished entry")
+	}
+}
+
+// TestScanCleanupJudgesEachFile pins that a file which cannot be used takes
+// nothing away from the evidence in the others.
+func TestScanCleanupJudgesEachFile(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	reg := newTestRegistry(t)
+	put := func(session string) Identity {
+		id := Identity{OrgID: "org", SessionID: session}
+		if err := reg.Put(testRecord(t, id, reg)); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	write := func(name string) {
+		if err := os.WriteFile(filepath.Join(reg.Dir(), name), []byte("{"), RecordFileMode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	good, moved := put("good"), put("moved")
+	if err := os.Rename(filepath.Join(reg.Dir(), moved.RecordName()), filepath.Join(reg.Dir(), "moved.json")); err != nil {
+		t.Fatal(err)
+	}
+	damaged := Identity{OrgID: "org", SessionID: "damaged"}
+	ended := Identity{OrgID: "org", SessionID: "ended"}
+	if err := reg.PutTombstone(testTombstone(ended, nil)); err != nil {
+		t.Fatal(err)
+	}
+	write(damaged.RecordName())
+	write(damaged.TombstoneName())
+	write("other.tombstone.json")
+	write(damaged.RecordName() + unreadableSuffix)
+
+	entries, tombs, err := reg.ScanCleanup(t.Context())
+	if err != nil {
+		t.Fatalf("one damaged file failed the list: %v", err)
+	}
+	got := make(map[string]ScanEntry)
+	for _, e := range entries {
+		got[e.Name] = e
+	}
+	if len(got) != 3 {
+		t.Errorf("entries = %v, want the good, the damaged and the moved record", got)
+	}
+	if e := got[good.RecordName()]; e.Err != nil || e.Record.Identity() != good {
+		t.Errorf("good record = %+v", e)
+	}
+	if e := got[damaged.RecordName()]; !errors.Is(e.Err, ErrRecordInvalid) || e.Record.SessionID != "" {
+		t.Errorf("damaged record = %+v", e)
+	}
+	if e := got["moved.json"]; !errors.Is(e.Err, ErrRecordInvalid) || e.Record.Identity() != moved {
+		t.Errorf("record under a foreign name = %+v", e)
+	}
+	if len(tombs) != 1 || tombs[0].Identity() != ended {
+		t.Errorf("end records = %+v, want only the readable one", tombs)
+	}
+}
+
+func TestRegistryRelativeHome(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	reg := newTestRegistry(t)
+	rec := testRecord(t, testIdentity(), reg)
+	alias := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), alias); err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(cwd, alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.ResumeKey = &ResumeKey{CodexHome: relative, ThreadID: "thread"}
+	if err := reg.Put(rec); !errors.Is(err, ErrRecordInvalid) {
+		t.Errorf("relative home accepted: %v", err)
+	}
+}
+
+func testTombstone(id Identity, key *ResumeKey) Tombstone {
+	return Tombstone{
+		SchemaVersion: RecordSchemaVersion, OrgID: id.OrgID, SessionID: id.SessionID,
+		ShimID: "shim-1", ProcessEpoch: 1, HarnessPID: 4242, HarnessStartedAt: 17,
+		GroupReaped: true, ObservedAtUnixNano: time.Now().UnixNano(), ResumeKey: key,
+	}
+}
+
+// damageRecord cuts a record short, as a failing disk would.
+func damageRecord(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, info.Size()/2); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func widenRecord(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Chmod(path, 0o644); err != nil { //nolint:gosec // G302: the unsafe mode is the point
+		t.Fatal(err)
+	}
+}
+
+// TestRegistryAlwaysRecordsTheEnd pins that nothing about the live record or the
+// conversation home keeps a dead session recorded as living, and that phase
+// changes before the end are written under the same conditions.
+func TestRegistryAlwaysRecordsTheEnd(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		// spoil changes what is on disk after the key was published.
+		spoil func(t *testing.T, record, home, link string)
+		// unreadable says that the record itself cannot be read any more.
+		unreadable bool
+	}{
+		{name: "damaged record", unreadable: true, spoil: func(t *testing.T, record, _, _ string) {
+			t.Helper()
+			damageRecord(t, record)
+		}},
+		{name: "wrong permissions", unreadable: true, spoil: func(t *testing.T, record, _, _ string) {
+			t.Helper()
+			widenRecord(t, record)
+		}},
+		{name: "home gone", spoil: func(t *testing.T, _, home, _ string) {
+			t.Helper()
+			if err := os.RemoveAll(home); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "link gone", spoil: func(t *testing.T, _, _, link string) {
+			t.Helper()
+			if err := os.Remove(link); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "link and home gone", spoil: func(t *testing.T, _, home, link string) {
+			t.Helper()
+			if err := errors.Join(os.Remove(link), os.RemoveAll(home)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "link in a circle", spoil: func(t *testing.T, _, home, _ string) {
+			t.Helper()
+			if err := errors.Join(os.RemoveAll(home), os.Symlink(home, home)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		for _, phaseChange := range []bool{false, true} {
+			name := tc.name + "/end"
+			if phaseChange {
+				name = tc.name + "/phase change"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				reg := newTestRegistry(t)
+				id := testIdentity()
+				base := resolvedTempDir(t)
+				home, link := filepath.Join(base, "home"), filepath.Join(base, "link")
+				if err := errors.Join(os.Mkdir(home, 0o700), os.Symlink(home, link)); err != nil {
+					t.Fatal(err)
+				}
+				rec := testRecord(t, id, reg)
+				if err := reg.Put(rec); err != nil {
+					t.Fatal(err)
+				}
+				if err := reg.PutResumeKey(id, ResumeKey{CodexHome: link, ThreadID: "thread"}); err != nil {
+					t.Fatal(err)
+				}
+				// The shim holds what its last write returned.
+				held, err := reg.PutRetainingResumeKey(rec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := ResumeKey{CodexHome: home, ThreadID: "thread"}
+				if held == nil || *held != want {
+					t.Fatalf("held key = %+v, want %+v", held, want)
+				}
+				if !tc.unreadable {
+					// The published home wins over another spelling of it.
+					held = &ResumeKey{CodexHome: link, ThreadID: "thread"}
+				}
+				path := filepath.Join(reg.Dir(), id.RecordName())
+				tc.spoil(t, path, home, link)
+
+				if phaseChange {
+					rec.Phase, rec.ResumeKey = shimwire.PhaseOrphaned, held
+					if _, err := reg.PutRetainingResumeKey(rec); err != nil {
+						t.Fatalf("phase change: %v", err)
+					}
+					got, err := reg.Get(id)
+					if err != nil || got.Phase != shimwire.PhaseOrphaned || got.ResumeKey == nil || *got.ResumeKey != want {
+						t.Fatalf("record after the phase change = %+v, key %+v, %v", got, got.ResumeKey, err)
+					}
+				}
+				if err := reg.PutTombstone(testTombstone(id, held)); err != nil {
+					t.Fatalf("end not recorded: %v", err)
+				}
+				tomb, err := reg.GetTombstoneIncarnation(id, "shim-1", 1)
+				if err != nil || tomb.ResumeKey == nil || *tomb.ResumeKey != want {
+					t.Fatalf("end record key = %+v, %v, want %+v", tomb.ResumeKey, err, want)
+				}
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the live record is still there: %v", err)
+				}
+				// An entry that cannot be read would keep this session in doubt.
+				if records, tombs, err := reg.ScanCleanup(t.Context()); err != nil || len(records) != 0 || len(tombs) != 1 {
+					t.Errorf("inventory = %d live, %d ended, %v", len(records), len(tombs), err)
+				}
+			})
+		}
+	}
+}
+
+// TestShimEndsWithoutItsHome drives the same through a running shim whose
+// session removed its own temporary home.
+func TestShimEndsWithoutItsHome(t *testing.T) {
+	if !peerCredSupported() {
+		t.Skip("session shim adoption is unsupported on this platform")
+	}
+	t.Parallel()
+	dir := shortTempDir(t)
+	reg, err := NewRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := Identity{OrgID: "org-home", SessionID: "sess-home"}
+	sh := startInProcessShim(t, reg, dir, id, 1)
+	home := resolvedTempDir(t)
+	want := ResumeKey{CodexHome: home, ThreadID: "thread"}
+	if err := reg.PutResumeKey(id, want); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(home); err != nil {
+		t.Fatal(err)
+	}
+	sh.disarmOrphan()
+	if rec, err := reg.Get(id); err != nil || rec.Phase != shimwire.PhaseRunning || rec.ResumeKey == nil || *rec.ResumeKey != want {
+		t.Errorf("phase change not recorded: phase %q, key %+v, %v", rec.Phase, rec.ResumeKey, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
+	defer cancel()
+	if err := sh.Terminate(ctx); err != nil {
+		t.Fatalf("Terminate: %v", err)
+	}
+	if tomb, err := reg.GetTombstone(id); err != nil || tomb.ResumeKey == nil || *tomb.ResumeKey != want {
+		t.Errorf("end record key = %+v, %v, want %+v", tomb.ResumeKey, err, want)
+	}
+	if _, err := reg.Get(id); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the live record is still there: %v", err)
+	}
+}
+
+// TestUnreadableRecordAtTheEnd pins what happens to the file: its bytes are
+// kept, and one that names another incarnation is not this end's to withdraw.
+func TestUnreadableRecordAtTheEnd(t *testing.T) {
+	t.Parallel()
+	for _, own := range []bool{true, false} {
+		t.Run("own="+strconv.FormatBool(own), func(t *testing.T) {
+			t.Parallel()
+			reg := newTestRegistry(t)
+			id := testIdentity()
+			rec := testRecord(t, id, reg)
+			if !own {
+				rec.ShimID, rec.ProcessEpoch = "shim-2", 2
+			}
+			if err := reg.Put(rec); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(reg.Dir(), id.RecordName())
+			before, err := os.ReadFile(path) //nolint:gosec // G304: a path below this test's own registry
+			if err != nil {
+				t.Fatal(err)
+			}
+			widenRecord(t, path)
+			if err := reg.PutTombstone(testTombstone(id, nil)); err != nil {
+				t.Fatalf("end not recorded: %v", err)
+			}
+			kept := path
+			if own {
+				kept += unreadableSuffix
+			}
+			if after, err := os.ReadFile(kept); err != nil || string(after) != string(before) { //nolint:gosec // G304: as above
+				t.Errorf("record not kept at %s: %v", filepath.Base(kept), err)
+			}
+			if entries, err := reg.Scan(); err != nil || (len(entries) == 0) != own {
+				t.Errorf("listing = %d entries, %v", len(entries), err)
+			}
+		})
+	}
+}
+
+// TestFirstPublicationNeedsItsHome pins the one write that may refuse a home
+// that cannot be resolved. A key that arrives later is kept as it was given.
+func TestFirstPublicationNeedsItsHome(t *testing.T) {
+	t.Parallel()
+	reg := newTestRegistry(t)
+	id := testIdentity()
+	rec := testRecord(t, id, reg)
+	gone := &ResumeKey{CodexHome: filepath.Join(t.TempDir(), "gone"), ThreadID: "thread"}
+	rec.ResumeKey = gone
+	if err := reg.Put(rec); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("first publication = %v, want a missing home", err)
+	}
+	rec.ResumeKey = nil
+	if err := reg.Put(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.PutResumeKey(id, *gone); err != nil {
+		t.Fatalf("PutResumeKey: %v", err)
+	}
+	if got, err := reg.Get(id); err != nil || got.ResumeKey == nil || *got.ResumeKey != *gone {
+		t.Fatalf("key = %+v, %v, want %+v", got.ResumeKey, err, gone)
 	}
 }

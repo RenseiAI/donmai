@@ -48,10 +48,17 @@ func codexConversationFixture(t *testing.T) conversation.Capture {
 	}
 }
 
+func privateRegistryDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	requireScratchOK(t, os.Chmod(dir, sessionshim.RegistryDirMode))
+	return dir
+}
+
 func newConversationDaemon(t *testing.T) *Daemon {
 	t.Helper()
 	// A private shim registry: a resume without a record consults it.
-	return New(Options{ConversationDir: t.TempDir(), SessionShim: SessionShimConfig{RegistryDir: t.TempDir()}, conversationHostCredential: testHostCredential})
+	return New(Options{ConversationDir: t.TempDir(), SessionShim: SessionShimConfig{RegistryDir: privateRegistryDir(t)}, conversationHostCredential: testHostCredential})
 }
 
 func postJSON(t *testing.T, url string, body any) (*http.Response, []byte) {
@@ -412,7 +419,7 @@ func claimResumeDaemon(t *testing.T, credential conversation.Credential) (*Daemo
 		},
 	})
 	d.opts.ConversationDir = t.TempDir()
-	d.opts.SessionShim = SessionShimConfig{RegistryDir: t.TempDir()}
+	d.opts.SessionShim = SessionShimConfig{RegistryDir: privateRegistryDir(t)}
 	d.opts.conversationHostCredential = testHostCredential
 	ended := sessionEnds(d.spawner)
 	c := codexConversationFixture(t)
@@ -917,7 +924,7 @@ func TestSessionResumeAdoptsTheShimResumeKey(t *testing.T) {
 // still refused when it lies outside the directories codex homes live in.
 func TestAdoptCodexStateRefusesAHomeOutsideTheRoots(t *testing.T) {
 	t.Parallel()
-	d := New(Options{ConversationDir: t.TempDir(), SessionShim: SessionShimConfig{RegistryDir: t.TempDir()}, conversationAdoptRoots: []string{t.TempDir()}, conversationHostCredential: testHostCredential})
+	d := New(Options{ConversationDir: t.TempDir(), SessionShim: SessionShimConfig{RegistryDir: privateRegistryDir(t)}, conversationAdoptRoots: []string{t.TempDir()}, conversationHostCredential: testHostCredential})
 	home := adoptableCodexHome(t, "thread-legacy", "/w/legacy")
 	resp, status := d.ResumeSession("legacy", ResumeRequest{Mode: "native", DryRun: true, Adopt: &AdoptCodexState{CodexHome: home, ConversationID: "thread-legacy"}})
 	if status != http.StatusConflict || !hasReason(resp.Reasons, conversation.ReasonStateMissing) {
