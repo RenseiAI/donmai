@@ -312,7 +312,8 @@ func (t *realPumpDrainTimer) Stop() bool          { return t.timer.Stop() }
 
 // WorkerSpawner manages the lifecycle of worker child processes.
 type WorkerSpawner struct {
-	opts SpawnerOptions
+	direct *directSessions
+	opts   SpawnerOptions
 
 	mu sync.Mutex
 	// seatBudgetMu guards seatBudget separately from mu: SetSeatBudget
@@ -1635,7 +1636,16 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 		return nil, bindErr
 	}
 
+	if err := s.direct.begin(spec.SessionID); err != nil {
+		closeWorkerPipes()
+		cancel()
+		if preSpawnOwnsCleanup && s.opts.OnSpawnAborted != nil {
+			s.opts.OnSpawnAborted(spec, err)
+		}
+		return nil, err
+	}
 	if err := s.startCommand(cmd); err != nil {
+		s.direct.ended(spec.SessionID)
 		closeWorkerPipes()
 		cancel()
 		startErr := fmt.Errorf("start worker: %w", err)
@@ -1652,6 +1662,7 @@ func (s *WorkerSpawner) spawn(spec SessionSpec, project *ProjectConfig) (*Sessio
 	pid := 0
 	if cmd.Process != nil {
 		pid = cmd.Process.Pid
+		s.direct.started(spec.SessionID, pid)
 	}
 
 	handle := SessionHandle{
@@ -2144,6 +2155,9 @@ func (s *WorkerSpawner) emitAndReleaseSession(id string, expected *spawnedSessio
 	s.finishSession(event, expected.sessionTmp)
 	s.mu.Lock()
 	if s.sessions[id] == expected {
+		// End listeners may wake the startup scratch sweep. Publish the
+		// removal from both registries together so it sees a released ID.
+		s.direct.ended(id)
 		delete(s.sessions, id)
 		close(expected.released)
 	}

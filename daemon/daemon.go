@@ -1969,6 +1969,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 			workareaExecutors = provider.WorkareaExecutorCapabilities()
 		}
 		regOpts = RegistrationOptions{
+			direct:            loadDirectSessions(d.opts.JWTPath + ".sessions"),
 			OrchestratorURL:   cfg.Orchestrator.URL,
 			RegistrationToken: token,
 			HTTPClient:        d.opts.OrchestratorHTTPClient,
@@ -2302,6 +2303,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	}
 	d.wireShimAdmission(&spawnerOpts)
 	spawner := NewWorkerSpawner(spawnerOpts)
+	spawner.direct = regOpts.direct
 	d.configureSessionCleanup(spawner)
 	// Constructor zero retains its default semantics; loaded zero is an exact
 	// admission limit and must take effect before the spawner is published.
@@ -2685,6 +2687,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 	// stays inert with no goroutine and no network calls. Nothing below
 	// fails, so a failed Start can never leak the loop.
 	d.startAutoUpdateScheduler()
+	if _, watch := regOpts.direct.pending(true); watch {
+		go regOpts.direct.monitor(d.registrationReloadCtx, d.credentials)
+	}
 	localStarted = true
 	started = true
 	// The first heartbeat has been answered, so a session whose carrier could

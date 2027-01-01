@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,7 @@ import (
 
 // RegistrationOptions configure a single Register call.
 type RegistrationOptions struct {
+	direct            *directSessions
 	OrchestratorURL   string
 	RegistrationToken string
 
@@ -143,6 +145,8 @@ type RegistrationOptions struct {
 // this field is present. Omitted on older daemon versions; the platform
 // falls back to provider-class defaults in that case.
 type RegisterRequest struct {
+	DeadSessions []DeadSession `json:"deadSessions,omitempty"`
+
 	MachineID string              `json:"machineId,omitempty"`
 	Hostname  string              `json:"hostname"`
 	Capacity  int                 `json:"capacity"`
@@ -257,6 +261,7 @@ type ProvideCapability struct {
 // Field names mirror the wire shape; helper methods provide seconds-based
 // accessors used by the heartbeat scheduler.
 type RegisterResponse struct {
+	DeadSessionsAccepted  []string                      `json:"deadSessionsAccepted,omitempty"`
 	WorkerID              string                        `json:"workerId"`
 	HeartbeatInterval     int                           `json:"heartbeatInterval"` // ms
 	PollInterval          int                           `json:"pollInterval"`      // ms
@@ -453,6 +458,8 @@ func Register(ctx context.Context, opts RegistrationOptions) (*RegisterResponse,
 	// A cache cannot prove its adoption revision is still current merely because
 	// its bearer has not expired. Refresher lanes may still use the cache as a
 	// candidate, but only after callRefreshEndpoint re-presents it to authority.
+	dead, _ := opts.direct.pending(false)
+	var fallback *RegisterResponse
 	if !opts.ForceReregister && !opts.SessionShim.enabled() {
 		if cached, _ := LoadCachedJWT(opts.JWTPath); cached != nil &&
 			cachedMatchesMode(cached, useStub) && cachedMatchesSessionShim(cached, opts.SessionShim) {
@@ -467,7 +474,10 @@ func Register(ctx context.Context, opts RegistrationOptions) (*RegisterResponse,
 			if err := validateRegistrationCredentials(opts, resp); err != nil {
 				return nil, err
 			}
-			return resp, nil
+			if len(dead) == 0 {
+				return resp, nil
+			}
+			fallback = resp
 		}
 	}
 
@@ -480,6 +490,7 @@ func Register(ctx context.Context, opts RegistrationOptions) (*RegisterResponse,
 		capacity = 1
 	}
 	req := RegisterRequest{
+		DeadSessions:               dead,
 		MachineID:                  opts.MachineID,
 		Hostname:                   opts.Hostname,
 		Capacity:                   capacity,
@@ -511,8 +522,23 @@ func Register(ctx context.Context, opts RegistrationOptions) (*RegisterResponse,
 		resp = buildStubResponse(opts.Hostname)
 	} else {
 		var err error
-		resp, err = callRegisterEndpoint(ctx, opts, &req)
+		callCtx := ctx
+		if len(dead) > 0 {
+			var cancel context.CancelFunc
+			callCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+		}
+		resp, err = callRegisterEndpoint(callCtx, opts, &req)
 		if err != nil {
+			// Preserve cached startup during an outage. The monitor retries
+			// through the shared credential refresher once the daemon is running.
+			var status *registerHTTPError
+			var transport *url.Error
+			unavailable := errors.Is(err, context.DeadlineExceeded) || errors.As(err, &transport) ||
+				(errors.As(err, &status) && status.status >= 500)
+			if fallback != nil && ctx.Err() == nil && unavailable {
+				return fallback, nil
+			}
 			return nil, err
 		}
 	}
@@ -520,6 +546,7 @@ func Register(ctx context.Context, opts RegistrationOptions) (*RegisterResponse,
 		return nil, err
 	}
 
+	opts.direct.delivered(dead, resp.DeadSessionsAccepted)
 	if err := SaveCachedJWT(opts.JWTPath, resp, opts.Now()); err != nil {
 		// Cache write failure is non-fatal — the daemon can still run.
 		// Return the response so the caller can proceed.
