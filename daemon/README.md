@@ -86,6 +86,28 @@ WorkerCommand defaults to `[<self-exe>, "agent", "run"]` resolved via
   child process exits; the daemon's listener removes the entry from
   the store so stale auth tokens do not linger in memory.
 
+### Running host setup again
+
+For individual settings, Enter keeps the file as written, including zero
+sessions and token references. Type a value to set it explicitly. If the
+file has no token, setup saves the one in `DONMAI_DAEMON_TOKEN`, because a
+service started later does not have that variable. Adding a
+repository again enables its original project without duplicating the entry.
+Setup never takes a project away. When only listed projects may run, it shows
+the list before it saves, including repositories of an earlier local queue. To
+take one away, remove it from `enabledProjectIds` and `projects`.
+
+For a local queue, setup shows the current profile, repositories and labels
+and asks **Set up local work again?** The default is **no** for a complete
+setup and **yes** if a profile or repository is missing. No keeps the entire
+block unchanged. Yes runs the first-time questions and asks before replacing
+the profile and all repositories, labels and base branches. Setup keeps an
+authored execution policy and stops if it is invalid.
+
+Setup preserves comments and unknown settings on retained entries. It asks
+before removing a remote token or local runtime. With no changes or no
+terminal, an existing file stays untouched.
+
 ### Project admission and repository resolution
 
 Project admission is independent of repository resources:

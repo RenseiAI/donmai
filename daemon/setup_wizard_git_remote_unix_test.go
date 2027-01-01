@@ -95,7 +95,7 @@ func TestRunSetupWizard_GitRemoteSuggestionIsBounded(t *testing.T) {
 				"2", "1024", "4", "y", // capacity
 				"1", "https://example.invalid", "synthetic-token", "y", // remote orchestrator
 			}, tc.answers...)
-			answers = append(answers, "n", "y", "stable", "manual", "30") // admission, continue, updates
+			answers = append(answers, "n", "y", "stable", "manual", "30", "y") // admission, continue, updates
 			tru := true
 			var out bytes.Buffer
 			type result struct {

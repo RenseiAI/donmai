@@ -6,17 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/term"
 
+	"github.com/RenseiAI/donmai/afclient"
 	"github.com/RenseiAI/donmai/internal/statepath"
 	"github.com/RenseiAI/donmai/internal/usageping"
 	"github.com/RenseiAI/donmai/runtime/worktree"
@@ -140,6 +141,27 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 	if skip {
 		return BuildDefaultConfigFromExisting(opts.Existing, opts.ConfigPath)
 	}
+	var data []byte
+	var stored Config
+	if opts.ConfigPath != "" {
+		raw, err := os.ReadFile(filepath.Clean(opts.ConfigPath))
+		if err == nil {
+			if err := afclient.CheckSetupYAML(raw); err != nil {
+				return nil, err
+			}
+			cfg, authored, err := decodeHostConfig(raw, opts.ConfigPath)
+			if err != nil {
+				return nil, err
+			}
+			// Local runtime defaults project the intake names over the authored list.
+			stored = *cfg
+			applyDefaultsWithCapacityPresence(cfg, authored.Capacity.MaxConcurrentSessions != nil)
+			cfg.EnabledProjectIDs, cfg.ProjectAdmissionMode = stored.EnabledProjectIDs, stored.ProjectAdmissionMode
+			opts.Existing, data = cfg, raw
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
 	binaryName := strings.TrimSpace(opts.BinaryName)
 	if binaryName == "" {
 		binaryName = "donmai"
@@ -181,15 +203,13 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 		if opts.Existing.Machine.ID != "" {
 			defaultID = opts.Existing.Machine.ID
 		}
-		if opts.Existing.Machine.Region != "" {
-			defaultRegion = opts.Existing.Machine.Region
-		}
+		defaultRegion = opts.Existing.Machine.Region
 	}
-	machineID, err := promptDefault(r, out, "Machine ID (auto-generated)", defaultID)
+	machineID, machineIDTyped, err := promptDefault(r, out, "Machine ID (auto-generated)", defaultID)
 	if err != nil {
 		return nil, err
 	}
-	region, err := promptDefault(r, out, "Region (helps the scheduler with latency)", defaultRegion)
+	region, regionTyped, err := promptDefault(r, out, "Region (helps the scheduler with latency)", defaultRegion)
 	if err != nil {
 		return nil, err
 	}
@@ -210,19 +230,17 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 		if opts.Existing.Capacity.ReservedForSystem.MemoryMb > 0 {
 			defaultReservedMem = opts.Existing.Capacity.ReservedForSystem.MemoryMb
 		}
-		if opts.Existing.Capacity.MaxConcurrentSessions > 0 {
-			defaultMaxSess = opts.Existing.Capacity.MaxConcurrentSessions
-		}
+		defaultMaxSess = opts.Existing.Capacity.MaxConcurrentSessions
 	}
-	reservedCores, err := promptInt(r, out, "Reserve cores for system", defaultReservedCores)
+	reservedCores, reservedCoresTyped, err := promptInt(r, out, "Reserve cores for system", defaultReservedCores)
 	if err != nil {
 		return nil, err
 	}
-	reservedMem, err := promptInt(r, out, "Reserve memory MB for system", defaultReservedMem)
+	reservedMem, reservedMemTyped, err := promptInt(r, out, "Reserve memory MB for system", defaultReservedMem)
 	if err != nil {
 		return nil, err
 	}
-	maxSess, err := promptInt(r, out, "Max concurrent sessions", defaultMaxSess)
+	maxSess, maxSessTyped, err := promptInt(r, out, "Max concurrent sessions", defaultMaxSess)
 	if err != nil {
 		return nil, err
 	}
@@ -235,11 +253,12 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 	wln("  Where do work assignments come from?")
 	wln("  > 1. Remote orchestrator           — register with a platform you configure")
 	wln("    2. Local file queue (single-user) — for solo dev, no network")
+	wasLocal := localRuntimeRequested(opts.Existing)
 	choiceDefault := "1"
-	if opts.Existing != nil && strings.HasPrefix(opts.Existing.Orchestrator.URL, "file:") {
+	if wasLocal {
 		choiceDefault = "2"
 	}
-	choiceStr, err := promptDefault(r, out, "Choice", choiceDefault)
+	choiceStr, _, err := promptDefault(r, out, "Choice", choiceDefault)
 	if err != nil {
 		return nil, err
 	}
@@ -248,6 +267,7 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 		return nil, errors.New("orchestrator choice must be 1 or 2")
 	}
 	var orchestratorURL string
+	var urlTyped, tokenTyped bool
 	authToken := ""
 	if opts.Existing != nil {
 		authToken = opts.Existing.Orchestrator.AuthToken
@@ -256,52 +276,82 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 	case 2:
 		queue := statepath.Resolve("queue", "/tmp/.donmai/queue")
 		orchestratorURL = "file://" + queue
-		if opts.Existing != nil && strings.HasPrefix(opts.Existing.Orchestrator.URL, "file:") {
-			if !canonicalLocalQueueURL(opts.Existing.Orchestrator.URL) {
-				return nil, errors.New("existing local file queue URL is not canonical")
-			}
+		if wasLocal {
 			orchestratorURL = opts.Existing.Orchestrator.URL
-			queue = strings.TrimPrefix(orchestratorURL, "file://")
+			queue, err = localQueueRoot(orchestratorURL)
+			if err != nil {
+				return nil, err
+			}
 		}
 		wf("  Using local file queue at %s\n", queue)
 		authToken = ""
 	case 1:
 		// No vendor default — the operator supplies the orchestrator URL.
 		def := ""
-		if opts.Existing != nil && opts.Existing.Orchestrator.URL != "" && !strings.HasPrefix(opts.Existing.Orchestrator.URL, "file:") {
+		if opts.Existing != nil && !wasLocal {
 			def = opts.Existing.Orchestrator.URL
 		}
-		orchestratorURL, err = promptDefault(r, out, "Orchestrator URL", def)
+		orchestratorURL, urlTyped, err = promptDefault(r, out, "Orchestrator URL", def)
 		if err != nil {
 			return nil, err
 		}
-		if orchestratorURL == "" || strings.HasPrefix(orchestratorURL, "file:") {
+		if orchestratorURL == "" || strings.HasPrefix(strings.ToLower(orchestratorURL), "file:") {
 			return nil, errors.New("remote orchestrator URL must be nonempty and must not use file mode")
 		}
-		envTok := os.Getenv("DONMAI_DAEMON_TOKEN")
-		switch {
-		case envTok == "" && authToken == "":
-			tok, err := promptDefault(r, out, "Registration token (rsp_live_...)", "")
+		// A service started later does not have this variable, so the token
+		// itself is saved. A token or reference in the file stays as written.
+		if envTok := os.Getenv("DONMAI_DAEMON_TOKEN"); authToken == "" && envTok != "" {
+			authToken, tokenTyped = envTok, true
+			wln("  Using registration token from DONMAI_DAEMON_TOKEN env var")
+		} else {
+			question := "Registration token (rsp_live_...)"
+			if authToken != "" {
+				question = "Registration token (Enter keeps existing token)"
+			}
+			var tok string
+			tok, tokenTyped, err = promptDefault(r, out, question, "")
 			if err != nil {
 				return nil, err
 			}
-			if tok != "" {
+			if tokenTyped {
 				authToken = tok
 			}
-		case envTok != "":
-			authToken = envTok
-			wln("  Using registration token from DONMAI_DAEMON_TOKEN env var")
-		default:
-			wln("  Using registration token from existing config")
 		}
 	}
 	if !confirmYes(r, out, "  Continue?", true) {
 		return nil, errors.New("setup wizard cancelled by user")
 	}
 
+	switching := wasLocal != (choice == 2)
+	removeLocal := switching && wasLocal
+	existingLocal := choice == 2 && data != nil && (wasLocal || stored.LocalRuntime != nil)
+	initializeLocal := choice == 2
+	if existingLocal {
+		var missing []string
+		local := stored.LocalRuntime
+		if local == nil || local.Harness == "" || strings.TrimSpace(local.Model) == "" {
+			missing = append(missing, "native profile")
+		} else {
+			wf("  Profile: %s (%s/%s)\n", local.Harness, local.ModelAuthor, local.Model)
+		}
+		if local == nil || len(local.Repositories) == 0 {
+			missing = append(missing, "repository and issue label")
+		} else {
+			for _, repo := range local.Repositories {
+				wf("  %s, label %q, ref %q\n", repo.OwnerRepo, repo.Label, repo.Ref)
+			}
+		}
+		if len(missing) > 0 {
+			wf("  Missing: %s\n", strings.Join(missing, ", "))
+		}
+		initializeLocal, _, err = confirmAnswer(r, out, "  Set up local work again?", len(missing) > 0)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var localRuntime *LocalRuntimeConfig
-	if choice == 2 {
-		localRuntime, err = configureLocalRuntime(ctx, r, out, opts)
+	if initializeLocal {
+		localRuntime, err = configureLocalRuntime(ctx, r, out, opts, data == nil)
 		if err != nil {
 			return nil, fmt.Errorf("configure local runtime: %w", err)
 		}
@@ -309,46 +359,72 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 
 	// [4/6] Project allowlist
 	wln("\n[4/6] Project allowlist")
-	projects := []ProjectConfig{}
-	if opts.Existing != nil {
-		projects = append(projects, opts.Existing.EffectiveProjectConfigs()...)
+	configured := stored
+	if data == nil && opts.Existing != nil {
+		configured = *opts.Existing
 	}
-	// The local queue suggests its repository in its own step above, so git
-	// runs here only for a remote orchestrator.
-	remote := ""
-	if choice != 2 {
-		remote = suggestedGitRemote(out, opts)
-	}
-	if remote != "" {
-		repo := remoteToRepository(remote)
-		alreadyAdded := false
+	configured.LocalRuntime = nil
+	projects := configured.EffectiveProjectConfigs()
+	originalCount := len(projects)
+	ids := slices.Clone(configured.EnabledProjectIDs)
+	enabled := configured.EffectiveEnabledProjectIDs()
+	var selected []string
+	addProject := func(repo string, detected bool) error {
+		if repo == "" {
+			return nil
+		}
+		key := setupRepositoryKey(repo)
+		if detected && !strings.HasPrefix(repo, "ssh://") {
+			repo = remoteToRepository(repo)
+		}
+		// Every stored project with this repository is the selected one.
+		var matches []string
 		for _, p := range projects {
-			if p.Repository == repo {
-				alreadyAdded = true
-				break
+			if setupRepositoryKey(p.Repository) == key {
+				matches = append(matches, p.ID)
 			}
 		}
-		if !alreadyAdded {
-			if confirmYes(r, out, fmt.Sprintf("  Detected: %s  [add?]", repo), true) {
-				id := repo
-				if i := strings.LastIndex(repo, "/"); i >= 0 {
-					id = repo[i+1:]
-				}
-				projects = append(projects, ProjectConfig{ID: id, Repository: repo})
+		isEnabled := func(id string) bool { return slices.Contains(enabled, id) }
+		if detected && slices.ContainsFunc(matches, isEnabled) {
+			return nil
+		}
+		if detected {
+			add, _, err := confirmAnswer(r, out, fmt.Sprintf("  Detected: %s  [add?]", repo), opts.Existing == nil)
+			if err != nil || !add {
+				return err
 			}
 		}
+		if len(matches) == 0 {
+			id := setupProjectID(repo, projects)
+			projects = append(projects, ProjectConfig{ID: id, Repository: repo})
+			matches = []string{id}
+		}
+		selected = append(selected, matches...)
+		for _, id := range matches {
+			if !isEnabled(id) {
+				enabled = append(enabled, id)
+				ids = append(ids, id)
+			}
+		}
+		return nil
 	}
-	if choice != 2 && confirmYes(r, out, "  Add another project?", false) {
-		repoURL, err := promptDefault(r, out, "Repository (e.g. github.com/org/repo)", "")
+	var admissionTyped bool
+	if choice != 2 {
+		if err := addProject(suggestedGitRemote(out, opts), true); err != nil {
+			return nil, err
+		}
+		add, _, err := confirmAnswer(r, out, "  Add another project?", false)
 		if err != nil {
 			return nil, err
 		}
-		if repoURL != "" {
-			id := repoURL
-			if i := strings.LastIndex(repoURL, "/"); i >= 0 {
-				id = repoURL[i+1:]
+		if add {
+			repo, _, err := promptDefault(r, out, "Repository (e.g. github.com/org/repo)", "")
+			if err != nil {
+				return nil, err
 			}
-			projects = append(projects, ProjectConfig{ID: id, Repository: repoURL})
+			if err := addProject(repo, false); err != nil {
+				return nil, err
+			}
 		}
 	}
 	// Standing consent, asked ONCE, at the only moment the machine owner is
@@ -361,15 +437,28 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 	// narrowed.
 	admissionDefaultAllRouted := true
 	if opts.Existing != nil {
-		admissionDefaultAllRouted = opts.Existing.AdmitsAnyRoutedProject()
+		admissionDefaultAllRouted = normalizeProjectAdmissionMode(opts.Existing.ProjectAdmissionMode) == ProjectAdmissionModeAllRouted
 	}
 	admissionMode := ProjectAdmissionModeEnumerated
 	if choice != 2 {
 		wln("\n  Project admission")
 		wln("    all-routed  any project your organization routes to this machine runs here")
 		wln("    enumerated  only projects you allow on this machine, one by one")
-		if confirmYes(r, out, "  Accept any project routed to this machine?", admissionDefaultAllRouted) {
+		var all bool
+		all, admissionTyped, err = confirmAnswer(r, out, "  Accept any project routed to this machine?", admissionDefaultAllRouted)
+		if err != nil {
+			return nil, err
+		}
+		if all {
 			admissionMode = ProjectAdmissionModeAllRouted
+		}
+		// Setup adds projects and never takes one away, so show what will run.
+		// Older files admit every entry under projects as well.
+		if !all && len(enabled) > 0 {
+			wf("  Projects that may run here: %s\n", strings.Join(enabled, ", "))
+			wln("  To take one away, remove it from enabledProjectIds and projects in the settings file.")
+		} else if !all {
+			wln("  No project may run here yet.")
 		}
 	} else {
 		wln("  Local intake is limited to the configured GitHub repository and issue label.")
@@ -394,15 +483,15 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 			defDrain = opts.Existing.AutoUpdate.DrainTimeoutSeconds
 		}
 	}
-	channelStr, err := promptDefault(r, out, "Channel (stable/beta/main)", defChannel)
+	channelStr, channelStrTyped, err := promptDefault(r, out, "Channel (stable/beta/main)", defChannel)
 	if err != nil {
 		return nil, err
 	}
-	scheduleStr, err := promptDefault(r, out, "Schedule (nightly/on-release/manual)", defSchedule)
+	scheduleStr, scheduleStrTyped, err := promptDefault(r, out, "Schedule (nightly/on-release/manual)", defSchedule)
 	if err != nil {
 		return nil, err
 	}
-	drain, err := promptInt(r, out, "Drain timeout seconds", defDrain)
+	drain, drainTyped, err := promptInt(r, out, "Drain timeout seconds", defDrain)
 	if err != nil {
 		return nil, err
 	}
@@ -433,11 +522,17 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 	if opts.Existing != nil {
 		usagePing = opts.Existing.UsagePing
 	}
+	var pingTyped, endpointTyped bool
 	if !opts.SkipPing {
 		wln("\n[6/6] Anonymous usage count")
 		wln("  Count this installation in the public usage numbers?")
 		wln("  Sends a random installation id and the version once a week, nothing else.")
-		if confirmYes(r, out, "  Count this installation?", usagePing.Enabled) {
+		enabled, answered, err := confirmAnswer(r, out, "  Count this installation?", usagePing.Enabled)
+		if err != nil {
+			return nil, err
+		}
+		pingTyped = answered
+		if enabled {
 			id := usagePing.InstallationID
 			if !usageping.ValidateInstallationID(id) {
 				var err error
@@ -447,19 +542,23 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 				}
 			}
 			def := strings.TrimSpace(usagePing.Endpoint)
-			endpoint, err := promptDefault(r, out, "Usage-count endpoint (https URL, empty disables sending)", def)
+			var endpoint string
+			endpoint, endpointTyped, err = promptDefault(r, out, "Usage-count endpoint (https URL, empty disables sending)", def)
 			if err != nil {
 				return nil, err
 			}
-			endpoint = strings.TrimSpace(endpoint)
-			if endpoint != "" && !strings.HasPrefix(endpoint, "https://") {
+			if !endpointTyped {
+				endpoint = usagePing.Endpoint
+			}
+			if endpointTyped && endpoint != "" && !strings.HasPrefix(endpoint, "https://") {
 				return nil, errors.New("usage-count endpoint must be https")
 			}
 			if endpoint == "" {
 				wln("  No endpoint configured: consent is recorded but no ping will be sent.")
 			}
 			usagePing = UsagePingConfig{Enabled: true, InstallationID: id, Endpoint: endpoint}
-		} else {
+		} else if answered {
+			endpointTyped = true
 			// Opting out clears the id and the endpoint: a disabled ping
 			// keeps no identifier and no destination at all, and
 			// re-enabling mints a fresh one. A previously configured
@@ -472,6 +571,90 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 		}
 	}
 
+	if data != nil {
+		old := &stored
+		changes := setupChanges{}
+		changes.set("machine.id", machineID, machineIDTyped)
+		changes.set("machine.region", region, regionTyped)
+		changes.set("capacity.maxConcurrentSessions", maxSess, maxSessTyped)
+		changes.set("capacity.reservedForSystem.vCpu", reservedCores, reservedCoresTyped)
+		changes.set("capacity.reservedForSystem.memoryMb", reservedMem, reservedMemTyped)
+		changes.set("autoUpdate.channel", channel, channelStrTyped)
+		changes.set("autoUpdate.schedule", schedule, scheduleStrTyped)
+		changes.set("autoUpdate.drainTimeoutSeconds", drain, drainTyped)
+		changes.set("orchestrator.url", orchestratorURL, urlTyped || switching)
+		changes.set("orchestrator.authToken", authToken, tokenTyped)
+		changes.set("usagePing.enabled", usagePing.Enabled, pingTyped)
+		changes.set("usagePing.endpoint", usagePing.Endpoint, endpointTyped)
+		changes.set("usagePing.installationId", usagePing.InstallationID, pingTyped)
+		var removed []string
+		if switching && choice == 2 && old.Orchestrator.AuthToken != "" {
+			removed = append(removed, "orchestrator.authToken")
+			changes["orchestrator.authToken"] = nil
+		}
+		switch {
+		case initializeLocal:
+			changes["apiVersion"] = LocalRuntimeConfigAPIVersion
+			changes["localRuntime.harness"] = localRuntime.Harness
+			changes["localRuntime.model"] = localRuntime.Model
+			changes["localRuntime.modelAuthor"] = localRuntime.ModelAuthor
+			changes["localRuntime.repositories"] = localRuntime.Repositories
+			if old.LocalRuntime != nil && old.LocalRuntime.ModelCatalogRevision != "" {
+				changes["localRuntime.modelCatalogRevision"] = nil
+			}
+			if old.LocalRuntime == nil || old.LocalRuntime.ExecutionSecurity == nil {
+				changes["localRuntime.executionSecurity"] = localRuntime.ExecutionSecurity
+			}
+		case removeLocal && old.LocalRuntime != nil:
+			changes["apiVersion"], changes["localRuntime"] = "donmai.dev/v1", nil
+			removed = append(removed, "localRuntime")
+		}
+		if choice == 1 {
+			changes.set("projectAdmissionMode", admissionMode, admissionTyped)
+			if added := projects[originalCount:]; len(added) > 0 {
+				changes["projects"] = added
+				if old.ProjectAdmissionVersion == ProjectAdmissionVersionV2 {
+					changes["repositories"] = normalizeRepositories(nil, added)
+				}
+			}
+		}
+		if !slices.Equal(ids, old.EnabledProjectIDs) {
+			changes["enabledProjectIds"] = ids
+		}
+		if len(changes) == 0 {
+			wln("Setup complete: nothing changed.")
+			return LoadConfig(opts.ConfigPath)
+		}
+		if existingLocal && initializeLocal {
+			wln("  Replacing the local profile, repositories, issue labels and base branches.")
+		}
+		if switching || initializeLocal {
+			if len(removed) > 0 {
+				wf("  Removing incompatible settings: %s\n", strings.Join(removed, ", "))
+			}
+			if !confirmYes(r, out, "  Save these changes?", false) {
+				return nil, errors.New("setup wizard cancelled by user")
+			}
+		}
+		err = afclient.EditSetupYAML(opts.ConfigPath, data, changes, func(out []byte) error {
+			next, _, err := decodeHostConfig(out, opts.ConfigPath)
+			if err != nil {
+				return err
+			}
+			admitted := next.EffectiveEnabledProjectIDs()
+			for _, id := range selected {
+				if !slices.Contains(admitted, id) {
+					return fmt.Errorf("setup would leave selected project %q disabled", id)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		wf("Setup complete. Config written to %s\n", opts.ConfigPath)
+		return LoadConfig(opts.ConfigPath)
+	}
 	cfg := &Config{
 		APIVersion:              "donmai.dev/v1",
 		Kind:                    "LocalDaemon",
@@ -517,7 +700,7 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 			cfg.Capacity.MaxMemoryMbPerSession = opts.Existing.Capacity.MaxMemoryMbPerSession
 		}
 	}
-	applyDefaults(cfg)
+	applyDefaultsWithCapacityPresence(cfg, true)
 	if err := validateConfig(cfg); err != nil {
 		return nil, fmt.Errorf("validate setup config: %w", err)
 	}
@@ -532,44 +715,50 @@ func RunSetupWizard(opts WizardOptions) (*Config, error) {
 	wf("  Logs:   %s host logs\n", binaryName)
 	wf("  Stop:   %s host stop\n", binaryName)
 
-	return cfg, nil
+	return setupResult(opts.ConfigPath, cfg)
 }
 
-func canonicalLocalQueueURL(raw string) bool {
-	parsed, err := url.Parse(raw)
-	return err == nil && parsed.Scheme == "file" && parsed.Host == "" && parsed.Opaque == "" && parsed.User == nil && parsed.RawQuery == "" && !parsed.ForceQuery && parsed.Fragment == "" && parsed.RawPath == "" && filepath.IsAbs(parsed.Path) && filepath.Clean(parsed.Path) == parsed.Path
+type setupChanges map[string]any
+
+func (changes setupChanges) set(name string, after any, typed bool) {
+	if typed {
+		changes[name] = after
+	}
+}
+
+func setupResult(path string, cfg *Config) (*Config, error) {
+	if path != "" {
+		return LoadConfig(path)
+	}
+	resolved := *cfg
+	resolved.Orchestrator.AuthToken = substituteEnvVars(cfg.Orchestrator.AuthToken)
+	if token := os.Getenv("DONMAI_DAEMON_TOKEN"); token != "" {
+		resolved.Orchestrator.AuthToken = token
+	}
+	return &resolved, nil
 }
 
 func validLocalIssueSelection(label, ref string) bool {
 	return label != "" && len(label) <= 128 && strings.TrimSpace(label) == label && ref != "" && len(ref) <= 256 && strings.TrimSpace(ref) == ref && !strings.Contains(ref, "..") && !strings.ContainsAny(ref, " \t\r\n")
 }
 
-func configureLocalRuntime(ctx context.Context, r *bufio.Reader, out io.Writer, opts WizardOptions) (*LocalRuntimeConfig, error) {
+func configureLocalRuntime(ctx context.Context, r *bufio.Reader, out io.Writer, opts WizardOptions, inMemory bool) (*LocalRuntimeConfig, error) {
 	if opts.LocalRuntimeResolver == nil {
 		return nil, errors.New("local setup requires a native profile and GitHub repository resolver")
 	}
 	var previous *LocalRuntimeConfig
+	policy := InitialLocalExecutionSecurity()
 	if opts.Existing != nil {
-		switch opts.Existing.APIVersion {
-		case "donmai.dev/v1":
-			// This is an explicit operator transition from a known v1 config.
-		case LocalRuntimeConfigAPIVersion:
-			if err := ValidateLocalExecutionSecurity(opts.Existing); err != nil {
-				return nil, err
-			}
-			previous = opts.Existing.LocalRuntime
-			if previous.Harness != "codex" && previous.Harness != "claude-code" {
-				return nil, errors.New("existing local harness is invalid")
-			}
-			if strings.TrimSpace(previous.Model) == "" || strings.TrimSpace(previous.ModelAuthor) == "" || len(previous.Repositories) == 0 || len(previous.Repositories) > 128 {
-				return nil, errors.New("existing local profile or repository is invalid")
-			}
-			if err := validateLocalRepositories(previous.Repositories); err != nil {
-				return nil, err
-			}
-		default:
+		if opts.Existing.APIVersion != "donmai.dev/v1" && opts.Existing.APIVersion != LocalRuntimeConfigAPIVersion {
 			return nil, errors.New("unknown existing config schema; local setup refuses to guess a migration")
 		}
+		previous = opts.Existing.LocalRuntime
+		if previous != nil && previous.ExecutionSecurity != nil {
+			policy = previous.ExecutionSecurity
+		}
+	}
+	if err := policy.Validate(); err != nil {
+		return nil, err
 	}
 	profiles, err := opts.LocalRuntimeResolver.Profiles(ctx)
 	if err != nil {
@@ -589,10 +778,7 @@ func configureLocalRuntime(ctx context.Context, r *bufio.Reader, out io.Writer, 
 			defaultChoice = i + 1
 		}
 	}
-	if previous != nil && (profiles[defaultChoice-1].Harness != previous.Harness || profiles[defaultChoice-1].Model != previous.Model || profiles[defaultChoice-1].ModelAuthor != previous.ModelAuthor || profiles[defaultChoice-1].ModelCatalogRevision != previous.ModelCatalogRevision) {
-		return nil, errors.New("existing native profile is no longer installed, authenticated, or in the built-in catalog")
-	}
-	choice, err := promptInt(r, out, "Native profile number", defaultChoice)
+	choice, _, err := promptInt(r, out, "Native profile number", defaultChoice)
 	if err != nil {
 		return nil, err
 	}
@@ -602,12 +788,13 @@ func configureLocalRuntime(ctx context.Context, r *bufio.Reader, out io.Writer, 
 	selected := profiles[choice-1]
 
 	defaultRepo := ""
-	if previous != nil {
+	hasRepo := previous != nil && len(previous.Repositories) > 0
+	if hasRepo {
 		defaultRepo = previous.Repositories[0].OwnerRepo
 	} else if remote := remoteToRepository(suggestedGitRemote(out, opts)); strings.HasPrefix(remote, "github.com/") {
 		defaultRepo = strings.TrimPrefix(remote, "github.com/")
 	}
-	ownerRepo, err := promptDefault(r, out, "GitHub owner/repository", defaultRepo)
+	ownerRepo, _, err := promptDefault(r, out, "GitHub owner/repository", defaultRepo)
 	if err != nil {
 		return nil, err
 	}
@@ -621,22 +808,22 @@ func configureLocalRuntime(ctx context.Context, r *bufio.Reader, out io.Writer, 
 	if repository.RepositoryID <= 0 || repository.OwnerRepo == "" || repository.Ref == "" {
 		return nil, errors.New("GitHub repository metadata lacks immutable ID, canonical name, or default ref")
 	}
-	if previous != nil && previous.Repositories[0].RepositoryID != repository.RepositoryID {
+	if inMemory && hasRepo && previous.Repositories[0].RepositoryID != repository.RepositoryID {
 		return nil, errors.New("existing GitHub repository ID changed")
 	}
 	labelDefault := "donmai"
 	refDefault := repository.Ref
-	if previous != nil {
+	if hasRepo {
 		labelDefault = previous.Repositories[0].Label
-		if previous.Repositories[0].Ref != "" {
+		if ownerRepo == defaultRepo && previous.Repositories[0].Ref != "" {
 			refDefault = previous.Repositories[0].Ref
 		}
 	}
-	label, err := promptDefault(r, out, "Issue label to watch", labelDefault)
+	label, _, err := promptDefault(r, out, "Issue label to watch", labelDefault)
 	if err != nil {
 		return nil, err
 	}
-	ref, err := promptDefault(r, out, "Base branch for new PRs", refDefault)
+	ref, _, err := promptDefault(r, out, "Base branch for new PRs", refDefault)
 	if err != nil {
 		return nil, err
 	}
@@ -655,7 +842,8 @@ func configureLocalRuntime(ctx context.Context, r *bufio.Reader, out io.Writer, 
 		return nil, fmt.Errorf("verify GitHub base branch: %w", err)
 	}
 	repositories := []LocalGitHubRepository{repository}
-	if previous != nil {
+	// Callers supplying defaults without a settings file retain their additional sources.
+	if inMemory && hasRepo {
 		for _, configured := range previous.Repositories[1:] {
 			if !validLocalIssueSelection(configured.Label, configured.Ref) {
 				return nil, errors.New("configured GitHub issue label or ref is invalid")
@@ -678,13 +866,6 @@ func configureLocalRuntime(ctx context.Context, r *bufio.Reader, out io.Writer, 
 		}
 	}
 	if err := validateLocalRepositories(repositories); err != nil {
-		return nil, err
-	}
-	policy := InitialLocalExecutionSecurity()
-	if previous != nil {
-		policy = previous.ExecutionSecurity
-	}
-	if err := policy.Validate(); err != nil {
 		return nil, err
 	}
 	_, _ = fmt.Fprintln(out, "\n  Local execution security (explicit policy):")
@@ -732,6 +913,11 @@ func FreshHostConfig() *Config {
 // composition time, but with a typed error the operator can act on, not a
 // reopened prompt.
 func BuildDefaultConfigFromExisting(existing *Config, configPath string) (*Config, error) {
+	if configPath != "" {
+		if loaded, err := LoadConfig(configPath); err != nil || loaded != nil {
+			return loaded, err
+		}
+	}
 	cfg := existing
 	if cfg == nil {
 		// No config file on disk and no explicit non-file orchestrator
@@ -751,20 +937,22 @@ func BuildDefaultConfigFromExisting(existing *Config, configPath string) (*Confi
 		} else {
 			cfg = DefaultConfig()
 		}
-	} else {
-		applyDefaults(cfg)
 	}
-	if strings.HasPrefix(cfg.Orchestrator.URL, "file:") {
+	if localRuntimeRequested(cfg) {
 		if err := ValidateLocalExecutionSecurity(cfg); err != nil {
 			return nil, err
 		}
+	}
+	// In-memory seeds and explicit stubs without a loadable URL stay process-only.
+	if existing != nil || cfg.Orchestrator.URL == "" && stubModeRequested() {
+		return setupResult("", cfg)
 	}
 	if configPath != "" {
 		if err := WriteConfig(configPath, cfg); err != nil {
 			return nil, fmt.Errorf("write default config: %w", err)
 		}
 	}
-	return cfg, nil
+	return setupResult(configPath, cfg)
 }
 
 // explicitOrchestratorURL reports the operator's explicit non-file
@@ -775,7 +963,7 @@ func BuildDefaultConfigFromExisting(existing *Config, configPath string) (*Confi
 // so stub registration and platform polling behave as before.
 func explicitOrchestratorURL() string {
 	raw := strings.TrimSpace(os.Getenv("DONMAI_ORCHESTRATOR_URL"))
-	if raw == "" || strings.HasPrefix(raw, "file:") {
+	if raw == "" || strings.HasPrefix(strings.ToLower(raw), "file:") {
 		return ""
 	}
 	return raw
@@ -783,34 +971,34 @@ func explicitOrchestratorURL() string {
 
 // ── prompt helpers ───────────────────────────────────────────────────────
 
-func promptDefault(r *bufio.Reader, w io.Writer, question, def string) (string, error) {
+func promptDefault(r *bufio.Reader, w io.Writer, question, def string) (string, bool, error) {
 	_, _ = fmt.Fprintf(w, "  %s [%s]: ", question, def)
 	line, err := readLine(r)
-	if err != nil {
-		return "", err
-	}
 	if line == "" {
-		return def, nil
+		return def, false, err
 	}
-	return line, nil
+	return line, true, err
 }
 
-func promptInt(r *bufio.Reader, w io.Writer, question string, def int) (int, error) {
-	s, err := promptDefault(r, w, question, strconv.Itoa(def))
-	if err != nil {
-		return 0, err
-	}
-	if s == "" {
-		return def, nil
+func promptInt(r *bufio.Reader, w io.Writer, question string, def int) (int, bool, error) {
+	s, typed, err := promptDefault(r, w, question, strconv.Itoa(def))
+	if err != nil || !typed {
+		return def, false, err
 	}
 	n, err := strconv.Atoi(s)
 	if err != nil {
-		return def, nil
+		return def, false, nil
 	}
-	return n, nil
+	return n, true, nil
 }
 
 func confirmYes(r *bufio.Reader, w io.Writer, question string, defaultYes bool) bool {
+	yes, _, _ := confirmAnswer(r, w, question, defaultYes)
+	return yes
+}
+
+// confirmAnswer distinguishes accepting the default from an explicit opt-out.
+func confirmAnswer(r *bufio.Reader, w io.Writer, question string, defaultYes bool) (yes, answered bool, err error) {
 	hint := "[Y/n]"
 	if !defaultYes {
 		hint = "[y/N]"
@@ -818,17 +1006,17 @@ func confirmYes(r *bufio.Reader, w io.Writer, question string, defaultYes bool) 
 	_, _ = fmt.Fprintf(w, "%s %s: ", question, hint)
 	line, err := readLine(r)
 	if err != nil {
-		return defaultYes
+		return false, false, err
 	}
 	if line == "" {
-		return defaultYes
+		return defaultYes, false, nil
 	}
-	return strings.HasPrefix(strings.ToLower(line), "y")
+	return strings.HasPrefix(strings.ToLower(line), "y"), true, nil
 }
 
 func readLine(r *bufio.Reader) (string, error) {
 	line, err := r.ReadString('\n')
-	if err != nil && err != io.EOF {
+	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(line), nil
@@ -887,6 +1075,37 @@ func detectGitRemote(limit time.Duration) (string, error) {
 		return "", fmt.Errorf("git remote get-url origin: %w", err)
 	}
 	return strings.TrimSpace(string(raw)), nil
+}
+
+// setupRepositoryKey compares transport spellings without changing stored sources or IDs.
+func setupRepositoryKey(source string) string {
+	_, rest, hasScheme := strings.Cut(source, "://")
+	if hasScheme {
+		source = rest
+	}
+	host, path, _ := strings.Cut(source, "/")
+	if _, rest, ok := strings.Cut(host, "@"); ok {
+		host = rest
+	}
+	if !hasScheme {
+		host = strings.Replace(host, ":", "/", 1)
+	}
+	return normalizeRepositorySource(strings.ToLower(host + "/" + path))
+}
+
+// setupProjectID names a new project after its repository, with as much of the
+// path as it takes to differ from the stored projects.
+func setupProjectID(repo string, projects []ProjectConfig) string {
+	source := strings.TrimRight(repo, "/")
+	id := source
+	for end := len(source); end > 0; {
+		end = strings.LastIndex(source[:end], "/")
+		id = source[end+1:]
+		if !slices.ContainsFunc(projects, func(p ProjectConfig) bool { return p.ID == id }) {
+			break
+		}
+	}
+	return id
 }
 
 // remoteToRepository normalises a git remote URL to "host/org/repo" form.
