@@ -1,11 +1,21 @@
 package mergegroup
 
 import (
+	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/RenseiAI/donmai/internal/testexec"
 )
+
+const testCmdAnchor = "python3 scripts/run-ci-tests.py --coverage=coverage.out"
 
 func TestDecisionIsNoRetry(t *testing.T) {
 	if Decision != "no-retry" {
@@ -50,13 +60,27 @@ func TestResolveNeverMasksFlake(t *testing.T) {
 	}
 }
 
-func repoWorkflow(t *testing.T) string {
+func repoRoot(t *testing.T) string {
 	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "ci.yml"))
+	return root
+}
+
+func repoWorkflow(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(repoRoot(t), ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func repoRunnerScript(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(repoRoot(t), "scripts", "run-ci-tests.py"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,37 +119,31 @@ func TestValidateWorkflowRejectsExitZeroMasking(t *testing.T) {
 	base := repoWorkflow(t)
 	cases := map[string]string{
 		"semicolon-true": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -json ${packages}; true", 1),
+			testCmdAnchor, testCmdAnchor+"; true", 1),
 		"semicolon-noop": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -json ${packages}; :", 1),
+			testCmdAnchor, testCmdAnchor+"; :", 1),
 		"and-true": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -json ${packages} && true", 1),
+			testCmdAnchor, testCmdAnchor+" && true", 1),
 		"exit-single": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -json ${packages}; exit 0", 1),
+			testCmdAnchor, testCmdAnchor+"; exit 0", 1),
 		"exit-tab": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -json ${packages}; exit\t0", 1),
+			testCmdAnchor, testCmdAnchor+"; exit\t0", 1),
 		"exit-double-space": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -json ${packages}; exit  0", 1),
+			testCmdAnchor, testCmdAnchor+"; exit  0", 1),
 		"semicolon-bin-true": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -json ${packages}; /bin/true", 1),
+			testCmdAnchor, testCmdAnchor+"; /bin/true", 1),
 		"semicolon-usr-bin-true": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -json ${packages}; /usr/bin/true", 1),
+			testCmdAnchor, testCmdAnchor+"; /usr/bin/true", 1),
 		"and-bin-true": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -json ${packages} && /bin/true", 1),
+			testCmdAnchor, testCmdAnchor+" && /bin/true", 1),
 		"set-plus-e": strings.Replace(base,
-			"set -o pipefail\n          packages=",
-			"set -o pipefail\n          set +e\n          packages=", 1),
+			"set -o pipefail\n          "+testCmdAnchor,
+			"set -o pipefail\n          set +e\n          "+testCmdAnchor, 1),
 	}
 	for name, txt := range cases {
+		if txt == base {
+			t.Fatalf("case %s: insertion anchor not found", name)
+		}
 		if err := ValidateWorkflow(txt); err == nil {
 			t.Errorf("ValidateWorkflow(%s) = nil, want error", name)
 		}
@@ -136,7 +154,7 @@ func TestValidateWorkflowRejectsPipeMasking(t *testing.T) {
 	base := repoWorkflow(t)
 	cases := map[string]string{
 		"pipe-cat": strings.Replace(base, "timeout-minutes: 30",
-			"timeout-minutes: 30\n      - name: Extra pipe\n        run: go test -race -coverprofile=coverage.out ./... | cat", 1),
+			"timeout-minutes: 30\n      - name: Extra pipe\n        run: "+testCmdAnchor+" | cat", 1),
 		"pipe-tee": strings.Replace(base, "timeout-minutes: 30",
 			"timeout-minutes: 30\n      - name: Extra pipe\n        run: go test -race -coverprofile=coverage.out ./... | tee out.log", 1),
 	}
@@ -150,7 +168,7 @@ func TestValidateWorkflowRejectsPipeMasking(t *testing.T) {
 func TestValidateWorkflowRejectsAlwaysRerun(t *testing.T) {
 	base := repoWorkflow(t)
 	withRerun := strings.Replace(base, "timeout-minutes: 30",
-		"timeout-minutes: 30\n      - name: Follow-up checks\n        if: always()\n        run: go test -race -coverprofile=coverage.out -json ${packages}", 1)
+		"timeout-minutes: 30\n      - name: Follow-up checks\n        if: always()\n        run: "+testCmdAnchor, 1)
 	if err := ValidateWorkflow(withRerun); err == nil {
 		t.Fatal("ValidateWorkflow with if: always() rerun = nil, want error")
 	}
@@ -199,9 +217,9 @@ func TestValidateWorkflowRejectsConfinementRunRemoval(t *testing.T) {
 
 func TestValidateWorkflowRejectsFailureRerun(t *testing.T) {
 	base := repoWorkflow(t)
-	// Neutral step name: no retry/attempt word, only if: failure() + go test.
+	// Neutral step name: no retry/attempt word, only if: failure() + runner.
 	withRerun := strings.Replace(base, "timeout-minutes: 30",
-		"timeout-minutes: 30\n      - name: Follow-up checks\n        if: failure()\n        run: go test -race -coverprofile=coverage.out -json ${packages}", 1)
+		"timeout-minutes: 30\n      - name: Follow-up checks\n        if: failure()\n        run: "+testCmdAnchor, 1)
 	if err := ValidateWorkflow(withRerun); err == nil {
 		t.Fatal("ValidateWorkflow with if: failure() rerun = nil, want error")
 	}
@@ -265,14 +283,11 @@ func TestValidateWorkflowRejectsCoverageRunFilter(t *testing.T) {
 	base := repoWorkflow(t)
 	cases := map[string]string{
 		"run-no-match": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -run '^DoesNotExist$' -json ./...", 1),
+			testCmdAnchor, testCmdAnchor+" -run '^DoesNotExist$'", 1),
 		"run-equals": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -run='^DoesNotExist$' -json ./...", 1),
+			testCmdAnchor, testCmdAnchor+" -run='^DoesNotExist$'", 1),
 		"skip-all": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -skip '.*' -json ./...", 1),
+			testCmdAnchor, testCmdAnchor+" -skip '.*'", 1),
 	}
 	for name, txt := range cases {
 		if txt == base {
@@ -289,21 +304,18 @@ func TestValidateSplit(t *testing.T) {
 	if err := ValidateSplit(base); err != nil {
 		t.Fatal(err)
 	}
-	const part1 = "      - name: Test the split packages, part 1\n"
+	const testStep = "      - name: Test\n"
+	const covStep = "      - name: Coverage summary\n"
 	for name, change := range map[string][2]string{
-		"another pattern in part 1":  {`-run "${SPLIT_TESTS}"`, `-run "^Test[A-M]"`},
-		"another pattern in part 2":  {`-skip "${SPLIT_TESTS}"`, `-skip "^Test[A-Z]"`},
-		"part 2 repeats part 1":      {`-skip "${SPLIT_TESTS}"`, `-run "${SPLIT_TESTS}"`},
-		"no race detector in part 1": {`go test -race -run`, `go test -run`},
-		"no race detector in part 2": {`go test -race -skip`, `go test -skip`},
-		"a package without part 2":   {`coverage-2.out -json ${SPLIT_PACKAGES}`, `coverage-2.out -json ./runner`},
-		"another package left out":   {`go list ${SPLIT_PACKAGES}`, `go list ./afcli ${SPLIT_PACKAGES}`},
-		"coverage of a part lost":    {`coverage-1.out coverage-2.out >>`, `coverage-1.out >>`},
-		"pattern changed for a step": {part1, part1 + "        env:\n          SPLIT_TESTS: ^TestA\n"},
-		"pattern changed in a shell": {`          go test -race -skip`, "          SPLIT_TESTS=^TestA\n          go test -race -skip"},
-		"part 1 not in the queue":    {part1, part1 + "        if: github.event_name == 'pull_request'\n"},
-		"job not in the queue":       {"    runs-on: ubuntu-24.04\n", "    runs-on: ubuntu-24.04\n    if: github.event_name == 'pull_request'\n"},
-		"part 2 commented out":       {`          go test -race -skip`, `          # go test -race -skip`},
+		"runner command removed":      {testCmdAnchor + ` \`, `echo skipped \`},
+		"test summary pipe removed":   {`| python3 scripts/test-summary.py "all packages (${SPLIT_PACKAGES} split)"`, `| cat`},
+		"coverage summary removed":    {`run: go tool cover -func=coverage.out`, `run: echo done`},
+		"pattern changed for a step":  {testStep, testStep + "        env:\n          SPLIT_TESTS: ^TestA\n"},
+		"packages changed in a shell": {"          " + testCmdAnchor, "          SPLIT_PACKAGES=./runner\n          " + testCmdAnchor},
+		"test step not in the queue":  {testStep, testStep + "        if: github.event_name == 'pull_request'\n"},
+		"coverage not in the queue":   {covStep, covStep + "        if: github.event_name == 'pull_request'\n"},
+		"job not in the queue":        {"    runs-on: ubuntu-24.04\n", "    runs-on: ubuntu-24.04\n    if: github.event_name == 'pull_request'\n"},
+		"runner command commented":    {"          " + testCmdAnchor, "          # " + testCmdAnchor},
 	} {
 		broken := strings.Replace(base, change[0], change[1], 1)
 		if broken == base {
@@ -316,13 +328,176 @@ func TestValidateSplit(t *testing.T) {
 	}
 }
 
+func TestValidateRunnerScript(t *testing.T) {
+	base := repoRunnerScript(t)
+	if err := ValidateRunnerScript(base); err != nil {
+		t.Fatalf("ValidateRunnerScript(repo run-ci-tests.py) = %v, want nil", err)
+	}
+	for name, change := range map[string][2]string{
+		"drops module discovery":          {`"./..."`, `"./daemon"`},
+		"drops race detector":             {`"go", "test", "-race", "-p", "1"`, `"go", "test", "-p", "1"`},
+		"drops run filter":                {`"-run", unit.run_pattern`, `"-v"`},
+		"drops skip filter":               {`"-skip", unit.skip_pattern`, `"-v"`},
+		"drops split filter builder":      {`build_split_part_filters`, `raw_split_filters`},
+		"drops SPLIT_PACKAGES read":       {`os.environ.get("SPLIT_PACKAGES"`, `os.environ.get("OTHER_PACKAGES"`},
+		"drops SPLIT_TESTS read":          {`os.environ.get("SPLIT_TESTS"`, `os.environ.get("OTHER_TESTS"`},
+		"drops coverprofile":              {`f"-coverprofile={cov_path}"`, `"-v"`},
+		"drops missing coverage check":    {`ran tests but produced no coverage profile`, `ignored`},
+		"masks failure exit":              {`if failed or merge_rc != 0:`, `if False:`},
+		"adds retry logic":                {`if failed or merge_rc != 0:`, `retry = True\n        if failed or merge_rc != 0:`},
+		"hardcodes SPLIT_TESTS":           {`DEFAULT_SLOTS = 4`, `SPLIT_TESTS = "^TestA"\nDEFAULT_SLOTS = 4`},
+		"reintroduces test2json":          {`DEFAULT_SLOTS = 4`, `WRAPPER = "test2json"\nDEFAULT_SLOTS = 4`},
+		"reintroduces direct test binary": {`DEFAULT_SLOTS = 4`, `FLAG = "-test.run=^TestA"\nDEFAULT_SLOTS = 4`},
+		"reintroduces go test -c":         {`DEFAULT_SLOTS = 4`, `COMPILE = "-c"\nDEFAULT_SLOTS = 4`},
+	} {
+		broken := strings.ReplaceAll(base, change[0], change[1])
+		if broken == base {
+			t.Errorf("%s: %q is not in run-ci-tests.py", name, change[0])
+		} else if err := ValidateRunnerScript(broken); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestRunCITestsScriptEndToEnd(t *testing.T) {
+	root := repoRoot(t)
+	runnerPath := filepath.Join(root, "scripts", "run-ci-tests.py")
+	summaryPath := filepath.Join(root, "scripts", "test-summary.py")
+
+	modDir := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(modDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("go.mod", "module example.com/citestprobe\n\ngo 1.24\n")
+	writeFile("alpha/alpha.go", "package alpha\nfunc Add(a, b int) int { return a + b }\n")
+	writeFile("alpha/alpha_test.go", `package alpha
+import "testing"
+func TestAddOne(t *testing.T) { if Add(1, 2) != 3 { t.Fatal("bad") } }
+func TestAddTwo(t *testing.T) { if Add(2, 3) != 5 { t.Fatal("bad") } }
+`)
+	writeFile("beta/beta.go", "package beta\nfunc Mul(a, b int) int { return a * b }\n")
+	writeFile("beta/beta_test.go", `package beta
+import "testing"
+func TestMul(t *testing.T) { if Mul(3, 4) != 12 { t.Fatal("bad") } }
+`)
+	writeFile("notest/notest.go", "package notest\nfunc Unused() int { return 7 }\n")
+	writeFile("splitpkg/split.go", `package splitpkg
+func Low() int { return 1 }
+func Mid() int { return 2 }
+func High() int { return 3 }
+`)
+	writeFile("splitpkg/split_test.go", `package splitpkg
+import "testing"
+func TestAlpha(t *testing.T) { if Low() != 1 { t.Fatal("bad") } }
+func TestBeta(t *testing.T) { if Mid() != 2 { t.Fatal("bad") } }
+func TestZeta(t *testing.T) { if High() != 3 { t.Fatal("bad") } }
+`)
+
+	runUnified := func(extraEnv ...string) (string, error) {
+		covOut := filepath.Join(modDir, "coverage.out")
+		//nolint:gosec // G204: test invokes repo script with controlled args
+		cmd := exec.Command("python3", runnerPath, "--coverage="+covOut, "--slots=4", "--batch-size=2")
+		cmd.Dir = modDir
+		cmd.Env = append(os.Environ(), "GOWORK=off")
+		cmd.Env = append(cmd.Env, extraEnv...)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	// 1. Passing run: verify exact test count and atomic coverage parity.
+	rawJSON, err := runUnified("SPLIT_PACKAGES=./splitpkg", "SPLIT_TESTS=^Test[A-O]")
+	if err != nil {
+		t.Fatalf("unified runner failed: %v\n%s", err, rawJSON)
+	}
+	//nolint:gosec // G204: test invokes repo test-summary.py
+	sumCmd := exec.Command("python3", summaryPath, "probe")
+	sumCmd.Stdin = strings.NewReader(rawJSON)
+	sumOut, err := sumCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("test-summary.py failed: %v\n%s", err, sumOut)
+	}
+	if !strings.Contains(string(sumOut), "totals: 6 passed, 0 failed, 0 skipped across 5 packages") {
+		t.Fatalf("unexpected summary totals:\n%s", sumOut)
+	}
+
+	covData, err := os.ReadFile(filepath.Join(modDir, "coverage.out"))
+	if err != nil {
+		t.Fatalf("missing merged coverage.out: %v", err)
+	}
+	if !strings.HasPrefix(string(covData), "mode: atomic\n") {
+		t.Fatalf("coverage.out header = %q, want mode: atomic", strings.SplitN(string(covData), "\n", 2)[0])
+	}
+	//nolint:gosec // G204: fixed go tool cover command on test temp dir
+	covCmd := exec.Command("go", "tool", "cover", "-func="+filepath.Join(modDir, "coverage.out"))
+	covCmd.Dir = modDir
+	covCmd.Env = append(os.Environ(), "GOWORK=off")
+	covSummary, err := covCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go tool cover failed: %v\n%s", err, covSummary)
+	}
+	totalRe := regexp.MustCompile(`total:\s+\(statements\)\s+([0-9.]+%)`)
+	unifiedMatch := totalRe.FindStringSubmatch(string(covSummary))
+	if unifiedMatch == nil {
+		t.Fatalf("go tool cover output missing total line:\n%s", covSummary)
+	}
+	// 5 of 6 functions are covered (notest.Unused is uncovered) -> 83.3%.
+	if unifiedMatch[1] != "83.3%" {
+		t.Fatalf("merged coverage = %s, want 83.3%%\n%s", unifiedMatch[1], covSummary)
+	}
+
+	// 2. Fail-closed on missing or invalid split env vars.
+	if _, err := runUnified("SPLIT_PACKAGES=", "SPLIT_TESTS=^Test[A-O]"); err == nil {
+		t.Error("empty SPLIT_PACKAGES succeeded, want error")
+	}
+	if _, err := runUnified("SPLIT_PACKAGES=./splitpkg", "SPLIT_TESTS="); err == nil {
+		t.Error("empty SPLIT_TESTS succeeded, want error")
+	}
+	if _, err := runUnified("SPLIT_PACKAGES=./doesnotexist", "SPLIT_TESTS=^Test[A-O]"); err == nil {
+		t.Error("unknown SPLIT_PACKAGES succeeded, want error")
+	}
+
+	// 3. Failure in split part 2 must exit non-zero (no retry, no masking).
+	writeFile("splitpkg/split_test.go", `package splitpkg
+import "testing"
+func TestAlpha(t *testing.T) { if Low() != 1 { t.Fatal("bad") } }
+func TestBeta(t *testing.T) { if Mid() != 2 { t.Fatal("bad") } }
+func TestZeta(t *testing.T) { t.Fatal("intentional part 2 failure") }
+`)
+	if out, err := runUnified("SPLIT_PACKAGES=./splitpkg", "SPLIT_TESTS=^Test[A-O]"); err == nil {
+		t.Fatalf("part 2 failure succeeded, want non-zero:\n%s", out)
+	}
+
+	// 4. Failure in non-split package must exit non-zero.
+	writeFile("splitpkg/split_test.go", `package splitpkg
+import "testing"
+func TestAlpha(t *testing.T) { if Low() != 1 { t.Fatal("bad") } }
+func TestBeta(t *testing.T) { if Mid() != 2 { t.Fatal("bad") } }
+func TestZeta(t *testing.T) { if High() != 3 { t.Fatal("bad") } }
+`)
+	writeFile("alpha/alpha_test.go", `package alpha
+import "testing"
+func TestAddOne(t *testing.T) { t.Fatal("intentional non-split failure") }
+func TestAddTwo(t *testing.T) { if Add(2, 3) != 5 { t.Fatal("bad") } }
+`)
+	if out, err := runUnified("SPLIT_PACKAGES=./splitpkg", "SPLIT_TESTS=^Test[A-O]"); err == nil {
+		t.Fatalf("non-split failure succeeded, want non-zero:\n%s", out)
+	}
+}
+
 func TestValidateWorkflowRejectsMultilineLoopRetry(t *testing.T) {
 	base := repoWorkflow(t)
-	multilineLoop := "for i in 1 2\ndo\n  if go test -race -coverprofile=coverage.out -json ${packages}; then break; fi\ndone"
+	multilineLoop := "for i in 1 2\ndo\n  if " + testCmdAnchor + "; then break; fi\ndone"
 	cases := map[string]string{
 		"multiline-for-do": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			multilineLoop, 1),
+			testCmdAnchor, multilineLoop, 1),
 		"cond-make-rerun": strings.Replace(base, "timeout-minutes: 30",
 			"timeout-minutes: 30\n      - name: Follow-up checks\n        run: if ! make test; then make test; fi", 1),
 	}
@@ -339,8 +514,8 @@ func TestValidateWorkflowRejectsMultilineLoopRetry(t *testing.T) {
 func TestValidateWorkflowRejectsFakePipefail(t *testing.T) {
 	base := repoWorkflow(t)
 	withEcho := strings.Replace(base,
-		"set -o pipefail\n          packages=",
-		"echo pipefail\n          packages=", 1)
+		"set -o pipefail\n          "+testCmdAnchor,
+		"echo pipefail\n          "+testCmdAnchor, 1)
 	if withEcho == base {
 		t.Fatal("insertion anchor not found")
 	}
@@ -353,11 +528,9 @@ func TestValidateWorkflowRejectsPipeOrFallback(t *testing.T) {
 	base := repoWorkflow(t)
 	cases := map[string]string{
 		"or-true": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -json ${packages} || true", 1),
+			testCmdAnchor, testCmdAnchor+" || true", 1),
 		"or-rerun": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"go test -race -coverprofile=coverage.out -json ${packages} || go test -race -coverprofile=coverage.out -json ${packages}", 1),
+			testCmdAnchor, testCmdAnchor+" || "+testCmdAnchor, 1),
 	}
 	for name, txt := range cases {
 		if txt == base {
@@ -372,8 +545,7 @@ func TestValidateWorkflowRejectsPipeOrFallback(t *testing.T) {
 func TestValidateWorkflowRejectsRepeatedSuite(t *testing.T) {
 	base := repoWorkflow(t)
 	twice := strings.Replace(base,
-		"go test -race -coverprofile=coverage.out -json ${packages}",
-		"go test -race -coverprofile=coverage.out -json ${packages}\n          go test -race ./...", 1)
+		testCmdAnchor, testCmdAnchor+"\n          go test -race ./...", 1)
 	if twice == base {
 		t.Fatal("insertion anchor not found")
 	}
@@ -385,8 +557,7 @@ func TestValidateWorkflowRejectsRepeatedSuite(t *testing.T) {
 func TestValidateWorkflowRejectsEchoOnlyCoverage(t *testing.T) {
 	base := repoWorkflow(t)
 	echoOnly := strings.Replace(base,
-		"go test -race -coverprofile=coverage.out -json ${packages}",
-		"echo go test -race -coverprofile=coverage.out -json ${packages}", 1)
+		testCmdAnchor, "echo "+testCmdAnchor, 1)
 	if echoOnly == base {
 		t.Fatal("insertion anchor not found")
 	}
@@ -447,12 +618,407 @@ func TestValidateWorkflowRejectsShadowBypasses(t *testing.T) {
 		"expression-continue-on-error": strings.Replace(base, "timeout-minutes: 30",
 			"timeout-minutes: 30\n      continue-on-error: ${{ true }}", 1),
 		"shell-retry": strings.Replace(base,
-			"go test -race -coverprofile=coverage.out -json ${packages}",
-			"for i in 1 2; do go test -race -coverprofile=coverage.out -json ${packages} && break; sleep 1; done", 1),
+			testCmdAnchor,
+			"for i in 1 2; do "+testCmdAnchor+" && break; sleep 1; done", 1),
 	}
 	for name, txt := range cases {
 		if err := ValidateWorkflow(txt); err == nil {
 			t.Errorf("ValidateWorkflow(%s) = nil, want error", name)
 		}
+	}
+}
+
+func writeProbeModule(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for rel, content := range files {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func envWithout(base []string, drop ...string) []string {
+	skip := make(map[string]bool, len(drop))
+	for _, k := range drop {
+		skip[k] = true
+	}
+	out := make([]string, 0, len(base))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if skip[k] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func TestRunCITestsFailsWhenSplitPartKilled(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix signal test")
+	}
+	root := repoRoot(t)
+	runnerPath := filepath.Join(root, "scripts", "run-ci-tests.py")
+	modDir := writeProbeModule(t, map[string]string{
+		"go.mod":     "module example.com/killprobe\n\ngo 1.24\n",
+		"alpha/a.go": "package alpha\nfunc A() int { return 1 }\n",
+		"alpha/a_test.go": `package alpha
+import "testing"
+func TestAlpha(t *testing.T) { if A() != 1 { t.Fatal("bad") } }
+`,
+		"splitpkg/s.go": "package splitpkg\nfunc Low() int { return 1 }\nfunc High() int { return 2 }\n",
+		"splitpkg/s_test.go": `package splitpkg
+import (
+	"os"
+	"syscall"
+	"testing"
+)
+func TestAlpha(t *testing.T) { if Low() != 1 { t.Fatal("bad") } }
+func TestZeta(t *testing.T) {
+	if High() != 2 {
+		t.Fatal("bad")
+	}
+	_ = syscall.Kill(os.Getppid(), syscall.SIGKILL)
+	select {}
+}
+`,
+	})
+	covOut := filepath.Join(modDir, "coverage.out")
+	//nolint:gosec // G204: test invokes repo script with controlled args
+	cmd := exec.Command("python3", runnerPath, "--coverage="+covOut, "--slots=2", "--batch-size=2")
+	cmd.Dir = modDir
+	cmd.Env = append(os.Environ(), "GOWORK=off", "SPLIT_PACKAGES=./splitpkg", "SPLIT_TESTS=^Test[A-O]")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("killed split part succeeded (exit 0), want non-zero:\n%s", out)
+	}
+}
+
+func TestRunCITestsPreservesCleanEnvForSplitParts(t *testing.T) {
+	root := repoRoot(t)
+	runnerPath := filepath.Join(root, "scripts", "run-ci-tests.py")
+	modDir := writeProbeModule(t, map[string]string{
+		"go.mod":     "module example.com/envprobe\n\ngo 1.24\n",
+		"alpha/a.go": "package alpha\nfunc A() int { return 1 }\n",
+		"alpha/a_test.go": `package alpha
+import "testing"
+func TestAlpha(t *testing.T) { if A() != 1 { t.Fatal("bad") } }
+`,
+		"splitpkg/s.go": "package splitpkg\nfunc Low() int { return 1 }\nfunc High() int { return 2 }\n",
+		"splitpkg/s_test.go": `package splitpkg
+import (
+	"os"
+	"testing"
+)
+func checkClean(t *testing.T) {
+	t.Helper()
+	if val, ok := os.LookupEnv("GIT_TERMINAL_PROMPT"); ok {
+		t.Fatalf("unexpected inherited GIT_TERMINAL_PROMPT=%q in split part", val)
+	}
+}
+func TestAlpha(t *testing.T) { checkClean(t); if Low() != 1 { t.Fatal("bad") } }
+func TestZeta(t *testing.T) { checkClean(t); if High() != 2 { t.Fatal("bad") } }
+`,
+	})
+	covOut := filepath.Join(modDir, "coverage.out")
+	//nolint:gosec // G204: test invokes repo script with controlled args
+	cmd := exec.Command("python3", runnerPath, "--coverage="+covOut, "--slots=2", "--batch-size=2")
+	cmd.Dir = modDir
+	cmd.Env = append(envWithout(os.Environ(), "GIT_TERMINAL_PROMPT"),
+		"GOWORK=off", "SPLIT_PACKAGES=./splitpkg", "SPLIT_TESTS=^Test[A-O]")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("split part inherited unexpected env (err=%v):\n%s", err, out)
+	}
+}
+
+func TestRunCITestsEndsSplitChildHoldingStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix child-process stdout test")
+	}
+	root := repoRoot(t)
+	runnerPath := filepath.Join(root, "scripts", "run-ci-tests.py")
+	modDir := writeProbeModule(t, map[string]string{
+		"go.mod":     "module example.com/hangprobe\n\ngo 1.24\n",
+		"alpha/a.go": "package alpha\nfunc A() int { return 1 }\n",
+		"alpha/a_test.go": `package alpha
+import "testing"
+func TestAlpha(t *testing.T) { if A() != 1 { t.Fatal("bad") } }
+`,
+		"splitpkg/s.go": "package splitpkg\nfunc Low() int { return 1 }\nfunc High() int { return 2 }\n",
+		"splitpkg/s_test.go": `package splitpkg
+import (
+	"os"
+	"os/exec"
+	"testing"
+)
+func TestAlpha(t *testing.T) { if Low() != 1 { t.Fatal("bad") } }
+func TestZeta(t *testing.T) {
+	if High() != 2 {
+		t.Fatal("bad")
+	}
+	c := exec.Command("sleep", "60")
+	c.Stdout = os.Stdout
+	c.Stderr = os.Stderr
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+}
+`,
+	})
+	covOut := filepath.Join(modDir, "coverage.out")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	//nolint:gosec // G204: test invokes repo script with controlled args
+	cmd := exec.CommandContext(ctx, "python3", runnerPath, "--coverage="+covOut, "--slots=2", "--batch-size=2")
+	cmd.Dir = modDir
+	cmd.Env = append(envWithout(os.Environ(), "GOFLAGS"),
+		"GOWORK=off", "GOFLAGS=-timeout=2s", "SPLIT_PACKAGES=./splitpkg", "SPLIT_TESTS=^Test[A-O]")
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("runner hung past deadline (%v) when split child held stdout; output:\n%s", ctx.Err(), out)
+	}
+	if err == nil {
+		t.Fatalf("runner exited 0 when split child held stdout, want non-zero:\n%s", out)
+	}
+	if !strings.Contains(string(out), "splitpkg") {
+		t.Fatalf("output missing failing split package name:\n%s", out)
+	}
+}
+
+func TestRunCITestsFailsWhenUnitMissingCoverageProfile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell wrapper test")
+	}
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("locate go: %v", err)
+	}
+	root := repoRoot(t)
+	runnerPath := filepath.Join(root, "scripts", "run-ci-tests.py")
+	modDir := writeProbeModule(t, map[string]string{
+		"go.mod":     "module example.com/covprobe\n\ngo 1.24\n",
+		"alpha/a.go": "package alpha\nfunc A() int { return 1 }\n",
+		"alpha/a_test.go": `package alpha
+import "testing"
+func TestAlpha(t *testing.T) { if A() != 1 { t.Fatal("bad") } }
+`,
+		"beta/b.go": "package beta\nfunc B() int { return 2 }\n",
+		"beta/b_test.go": `package beta
+import "testing"
+func TestBeta(t *testing.T) { if B() != 2 { t.Fatal("bad") } }
+`,
+		"notest/n.go":   "package notest\nfunc N() int { return 3 }\n",
+		"splitpkg/s.go": "package splitpkg\nfunc Low() int { return 1 }\nfunc High() int { return 2 }\n",
+		"splitpkg/s_test.go": `package splitpkg
+import "testing"
+func TestAlpha(t *testing.T) { if Low() != 1 { t.Fatal("bad") } }
+func TestZeta(t *testing.T) { if High() != 2 { t.Fatal("bad") } }
+`,
+	})
+	shimDir := t.TempDir()
+	shimPath := filepath.Join(shimDir, "go")
+	shim := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+drop=0
+for arg in "$@"; do
+  if [[ "$arg" == *"example.com/covprobe/beta"* ]]; then
+    drop=1
+  fi
+done
+if [[ "$drop" -eq 1 ]]; then
+  filtered=()
+  for arg in "$@"; do
+    case "$arg" in
+      -coverprofile=*) ;;
+      *) filtered+=("$arg") ;;
+    esac
+  done
+  exec %q "${filtered[@]}"
+fi
+exec %q "$@"
+`, realGo, realGo)
+	if err := testexec.WriteFile(shimPath, []byte(shim), 0o700); err != nil { //nolint:gosec // G306: a test command; it needs the exec bit.
+		t.Fatal(err)
+	}
+	covOut := filepath.Join(modDir, "coverage.out")
+	//nolint:gosec // G204: test invokes repo script with controlled args
+	cmd := exec.Command("python3", runnerPath, "--coverage="+covOut, "--slots=2", "--batch-size=1")
+	cmd.Dir = modDir
+	cmd.Env = append(envWithout(os.Environ(), "PATH"),
+		"PATH="+shimDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"GOWORK=off", "SPLIT_PACKAGES=./splitpkg", "SPLIT_TESTS=^Test[A-O]")
+	out, runErr := cmd.CombinedOutput()
+	if runErr == nil {
+		t.Fatalf("missing coverage profile for beta succeeded (exit 0), want non-zero:\n%s", out)
+	}
+	if !strings.Contains(string(out), "example.com/covprobe/beta") {
+		t.Fatalf("error output did not name unit missing coverage profile:\n%s", out)
+	}
+}
+
+func TestSplitPartitionIsCompleteAndBalanced(t *testing.T) {
+	wf := stripComments(repoWorkflow(t))
+	reTests := regexp.MustCompile(`(?m)^\s*SPLIT_TESTS:\s*(.+?)\s*$`)
+	match := reTests.FindStringSubmatch(wf)
+	if match == nil {
+		t.Fatal("SPLIT_TESTS not found in .github/workflows/ci.yml")
+	}
+	patterns := strings.Fields(strings.Trim(match[1], `"'`))
+	// 2 or 3 explicit patterns => 3 or 4 parts (last part is the catch-all complement).
+	if len(patterns) < 2 || len(patterns) > 3 {
+		t.Fatalf("SPLIT_TESTS has %d patterns (%d parts), want 2-3 patterns (3-4 parts) to keep every split unit well under 300s: %q",
+			len(patterns), len(patterns)+1, match[1])
+	}
+	compiled := make([]*regexp.Regexp, len(patterns))
+	for i, pat := range patterns {
+		if strings.Contains(pat, "/") {
+			t.Fatalf("SPLIT_TESTS pattern %q contains '/': subtest separators break top-level completeness", pat)
+		}
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			t.Fatalf("SPLIT_TESTS pattern %q invalid regexp: %v", pat, err)
+		}
+		compiled[i] = re
+	}
+
+	assignPart := func(name string) int {
+		hits := 0
+		part := -1
+		for idx := range compiled {
+			runOK := compiled[idx].MatchString(name)
+			skipHit := false
+			for prev := 0; prev < idx; prev++ {
+				if compiled[prev].MatchString(name) {
+					skipHit = true
+					break
+				}
+			}
+			if runOK && !skipHit {
+				hits++
+				part = idx + 1
+			}
+		}
+		anyPrev := false
+		for _, re := range compiled {
+			if re.MatchString(name) {
+				anyPrev = true
+				break
+			}
+		}
+		if !anyPrev {
+			hits++
+			part = len(compiled) + 1
+		}
+		if hits != 1 {
+			t.Fatalf("test %q assigned to %d parts, want exactly 1", name, hits)
+		}
+		return part
+	}
+
+	// Synthetic edge cases: unmatched prefixes, underscore, digit, unicode, Example, Fuzz.
+	synthetic := []string{
+		"TestAlpha", "TestHost", "TestList", "TestRunAlpha", "TestRun_Alpha", "TestRun_Zeta",
+		"TestRuntimeFoo", "TestSession", "TestZeta", "Test_Underscore", "Test0Numeric",
+		"TestUnicodeÄ", "ExampleAlpha", "FuzzAlpha",
+	}
+	for _, name := range synthetic {
+		p := assignPart(name)
+		if name == "Test_Underscore" || name == "Test0Numeric" || name == "ExampleAlpha" || name == "FuzzAlpha" {
+			if p != len(compiled)+1 {
+				t.Errorf("unmatched %q assigned to part %d, want catch-all part %d", name, p, len(compiled)+1)
+			}
+		}
+	}
+
+	// Live completeness across all real ./daemon and ./runner top-level tests.
+	root := repoRoot(t)
+	for _, pkg := range []string{"./daemon", "./runner"} {
+		//nolint:gosec // G204: fixed go test -list command on repo root
+		cmd := exec.Command("go", "test", "-list", ".", pkg)
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "GOWORK=off")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go test -list . %s: %v\n%s", pkg, err, out)
+		}
+		counts := make([]int, len(compiled)+1)
+		total := 0
+		for _, line := range strings.Split(string(out), "\n") {
+			name := strings.TrimSpace(line)
+			if !strings.HasPrefix(name, "Test") && !strings.HasPrefix(name, "Example") && !strings.HasPrefix(name, "Fuzz") {
+				continue
+			}
+			p := assignPart(name)
+			counts[p-1]++
+			total++
+		}
+		if total == 0 {
+			t.Fatalf("%s listed 0 tests", pkg)
+		}
+		for i, c := range counts {
+			if c == 0 {
+				t.Errorf("%s part %d has 0 tests (counts=%v)", pkg, i+1, counts)
+			}
+			if pkg == "./daemon" && c*100 > total*40 {
+				t.Errorf("%s part %d has %d/%d tests (>40%%), split is unbalanced (counts=%v)", pkg, i+1, c, total, counts)
+			}
+		}
+	}
+
+	// End-to-end multi-part run verifying every test (including unmatched names, Example) runs once.
+	runnerPath := filepath.Join(root, "scripts", "run-ci-tests.py")
+	summaryPath := filepath.Join(root, "scripts", "test-summary.py")
+	modDir := writeProbeModule(t, map[string]string{
+		"go.mod": "module example.com/partprobe\n\ngo 1.24\n",
+		"splitpkg/s.go": `package splitpkg
+func F1() int { return 1 }
+func F2() int { return 2 }
+func F3() int { return 3 }
+func F4() int { return 4 }
+func F5() int { return 5 }
+func F6() int { return 6 }
+`,
+		"splitpkg/s_test.go": `package splitpkg
+import (
+	"fmt"
+	"testing"
+)
+func TestAlpha(t *testing.T) { if F1() != 1 { t.Fatal("bad") } }
+func TestHotel(t *testing.T) { if F2() != 2 { t.Fatal("bad") } }
+func TestRun_Alpha(t *testing.T) { if F3() != 3 { t.Fatal("bad") } }
+func TestRun_Zeta(t *testing.T) { if F4() != 4 { t.Fatal("bad") } }
+func Test_Unmatched(t *testing.T) { if F5() != 5 { t.Fatal("bad") } }
+func Example_six() {
+	fmt.Println(F6())
+	// Output: 6
+}
+`,
+	})
+	covOut := filepath.Join(modDir, "coverage.out")
+	//nolint:gosec // G204: test invokes repo script with controlled args
+	cmd := exec.Command("python3", runnerPath, "--coverage="+covOut, "--slots=4", "--batch-size=2")
+	cmd.Dir = modDir
+	cmd.Env = append(os.Environ(), "GOWORK=off", "SPLIT_PACKAGES=./splitpkg", "SPLIT_TESTS="+strings.Trim(match[1], `"'`))
+	rawJSON, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("multi-part split run failed: %v\n%s", err, rawJSON)
+	}
+	//nolint:gosec // G204: test invokes repo test-summary.py
+	sumCmd := exec.Command("python3", summaryPath, "parts")
+	sumCmd.Stdin = strings.NewReader(string(rawJSON))
+	sumOut, err := sumCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("test-summary.py failed: %v\n%s", err, sumOut)
+	}
+	wantSummary := fmt.Sprintf("totals: 6 passed, 0 failed, 0 skipped across %d packages", len(compiled)+1)
+	if !strings.Contains(string(sumOut), wantSummary) {
+		t.Fatalf("multi-part summary = \n%s\nwant %q", sumOut, wantSummary)
 	}
 }
