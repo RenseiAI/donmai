@@ -32,6 +32,7 @@ import (
 // terminal event at all, as a killed harness process leaves it.
 type verdictScriptTurn struct {
 	manifest string
+	terminal string // when set, differs from the assistant message
 	text     string
 	crash    bool
 	// silentClose closes the event stream without any terminal event,
@@ -253,6 +254,9 @@ func (h *verdictScriptHandle) playLocked() {
 		}
 		return
 	}
+	if turn.terminal != "" {
+		turn.text = turn.terminal
+	}
 	h.events <- agent.ResultEvent{Success: true, Message: turn.text, Cost: turn.cost}
 }
 
@@ -331,7 +335,9 @@ const followUpRepository = "https://github.com/example/repo"
 
 // scriptedSession configures runScriptedSession.
 type scriptedSession struct {
-	endpoint *agent.EndpointBinding
+	postSession    bool
+	repositoryFree bool
+	endpoint       *agent.EndpointBinding
 	// harness, when set, is the session profile's explicit harness name.
 	harness      string
 	workType     string
@@ -501,6 +507,7 @@ func runScriptedSession(t *testing.T, cfg scriptedSession) (*Result, *verdictScr
 		played = provider
 	}
 	r := newFollowUpRunner(t, platform.URL, platform.Client(), played, func(o *Options) {
+		o.SkipPostSession = !cfg.postSession
 		o.TurnContinuationLimit = cfg.continuationLimit
 		o.TurnContinuationCeiling = cfg.continuationCeiling
 		o.TurnContinuationUndeliveredLimit = cfg.continuationUndeliveredLimit
@@ -574,6 +581,8 @@ func runScriptedSession(t *testing.T, cfg scriptedSession) (*Result, *verdictScr
 	qw.SeatBudget = cfg.seatBudget
 	qw.Delivery = cfg.delivery
 	switch {
+	case cfg.repositoryFree:
+		qw.Repository = ""
 	case cfg.declaration != nil:
 		qw.RepositoryDeclaration = cfg.declaration
 		for _, repo := range cfg.declaration.Repositories {

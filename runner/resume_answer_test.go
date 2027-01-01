@@ -112,7 +112,7 @@ func TestResumeAnswer(t *testing.T) {
 			retries := 0
 			if tc.retry {
 				retries = 1
-				if len(p.prompts) == 0 || p.prompts[0] != retryPrompt {
+				if len(p.prompts) == 0 || p.prompts[0] != retryPrompt+" If that turn already printed or wrote its result, report it again: it did not count." {
 					t.Fatalf("missing provider retry")
 				}
 			}
@@ -125,7 +125,11 @@ func TestResumeAnswer(t *testing.T) {
 			if res.PullRequestURL != "" {
 				t.Errorf("unexpected PR %s", res.PullRequestURL)
 			}
-			if res.StageTransition == nil || res.StageTransition.Attempted || res.StageTransition.Reason != "answer-only" {
+			if tc.verdict == "APPROVE" {
+				if tr := res.StageTransition; tr == nil || !tr.Attempted || tr.WriteStatus != "state-success" || tr.Reason != "passed" {
+					t.Fatalf("stage transition = %+v", tr)
+				}
+			} else if res.StageTransition == nil || res.StageTransition.Attempted || res.StageTransition.Reason != "answer-only" {
 				t.Fatalf("stage transition = %+v", res.StageTransition)
 			}
 			wantContinuations(t, res, 0, retries, false)

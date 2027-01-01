@@ -195,6 +195,62 @@ func TestParseManifest(t *testing.T) {
 	}
 }
 
+// TestParseManifest_VerdictKeySpelling checks files and printed blocks alike: of
+// several values for one verdict key, in any spelling and order, the most
+// negative one counts. A value that is no verdict leaves no pass.
+func TestParseManifest_VerdictKeySpelling(t *testing.T) {
+	for _, tc := range []struct{ members, work, review, entry string }{
+		{`"verdict":"failed","Verdict":"passed"`, "failed", "", ""},
+		{`"VERDICT":"passed","verdict":"failed"`, "failed", "", ""},
+		{`"verdict":"failed","verdict":"passed"`, "failed", "", ""},
+		{`"verdict":"passed","verdict":"passed"`, "passed", "", ""},
+		{`"verdict":"failed","verd\u0069ct":"passed"`, "failed", "", ""},
+		{`"verdict":"passed","reviewVerdict":"REQUEST_CHANGES","ReviewVerdict":"APPROVE"`, "passed", "REQUEST_CHANGES", ""},
+		{`"verdict":"passed","ReviewVerdict":"REQUEST_CHANGES","reviewverdict":"APPROVE"`, "passed", "REQUEST_CHANGES", ""},
+		{`"verdict":"passed","reviewVerdict":"REQUEST_CHANGES","review\u0056erdict":"APPROVE"`, "passed", "REQUEST_CHANGES", ""},
+		{`"verdict":"passed","reviewVerdict":"APPROVE_WITH_FOLLOWUPS","ReviewVerdict":"APPROVE"`, "passed", "APPROVE_WITH_FOLLOWUPS", ""},
+		{`"verdict":"passed","repositories":[{"name":"a","verdict":"failed","Verdict":"passed"}]`, "passed", "", "failed"},
+		{`"verdict":"passed","repositories":[{"name":"a","Verdict":"failed","VERDICT":"passed"}]`, "passed", "", "failed"},
+		{`"verdict":"passed","Repositories":[{"name":"a","verdict":"failed","verdict":"passed"}]`, "passed", "", "failed"},
+		// A value that is no verdict of this key.
+		{`"Verdict":"FAILED","verdict":"passed"`, "", "", ""},
+		{`"Verdict":null,"verdict":"passed"`, "", "", ""},
+		{`"Verdict":"APPROVE","verdict":"passed"`, "", "", ""},
+		{`"verdict":"passed","ReviewVerdict":"failed","reviewVerdict":"APPROVE"`, "", "", ""},
+		{`"verdict":"passed","repositories":[{"name":"a","Verdict":1,"verdict":"passed"}]`, "", "", ""},
+		{`"Verdict":"FAILED","verdict":"failed"`, "failed", "", ""},
+		{`"verdict":"failed","ReviewVerdict":"blocked","reviewVerdict":"APPROVE"`, "failed", "APPROVE", ""},
+		{`"verdict":"passed","reviewVerdict":"REQUEST_CHANGES","ReviewVerdict":"blocked"`, "passed", "REQUEST_CHANGES", ""},
+		{`"Verdict":"FAILED","verdict":"passed","reviewVerdict":"REQUEST_CHANGES"`, "passed", "REQUEST_CHANGES", ""},
+		// A single spelling stays readable, and only the exact one is enough.
+		{`"verdict":"passed","ReviewVerdict":"REQUEST_CHANGES"`, "passed", "REQUEST_CHANGES", ""},
+		{`"verdict":"passed","reviewVerdict":"APPROVE","verdictNote":"ok"`, "passed", "APPROVE", ""},
+		{`"Verdict":"passed"`, "", "", ""},
+	} {
+		raw := `{"schemaVersion":1,` + tc.members + `}`
+		dir := t.TempDir()
+		writeManifestFile(t, dir, raw)
+		file, fileErr := ParseManifest(dir)
+		printed, printedErr := ParseInlineManifest("Intended manifest: " + raw)
+		if (fileErr != nil) != (tc.work == "") || (printedErr != nil) != (tc.work == "") || errors.Is(fileErr, ErrNoManifest) {
+			t.Errorf("%s: file error %v, printed error %v", tc.members, fileErr, printedErr)
+			continue
+		}
+		for _, m := range []*TurnManifest{file, printed} {
+			if m == nil {
+				continue
+			}
+			entry := ""
+			for _, repository := range manifestRepositoryEntries(m) {
+				entry = repository.Verdict
+			}
+			if m.Verdict != tc.work || m.ReviewVerdict != tc.review || entry != tc.entry {
+				t.Errorf("%s: read %q %q %q", tc.members, m.Verdict, m.ReviewVerdict, entry)
+			}
+		}
+	}
+}
+
 func TestParseManifest_EmptyWorktreePath(t *testing.T) {
 	if _, err := ParseManifest(""); err == nil {
 		t.Fatal("ParseManifest(\"\") = nil error, want error")
