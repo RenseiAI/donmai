@@ -30,21 +30,50 @@ type Entry struct {
 
 // Inventory lists every merge-group test job and the coverage that must stay inside it.
 var Inventory = []Entry{
-	{Job: "test", Snippet: "go test -race -coverprofile=coverage.out"},
+	{Job: "test", Snippet: "python3 scripts/run-ci-tests.py --coverage=coverage.out"},
 	{Job: "macos-confinement", Snippet: "live_darwin_test.go"},
 	{Job: "linux-confinement", Snippet: "live_linux_test.go"},
 }
 
-// SplitSuite lists the commands that together run every test once. The packages
-// in SPLIT_PACKAGES are left out of the first command and tested in two parts.
-// The parts share one pattern, once as -run and once as -skip, so that no test
-// can be in neither of them.
+// SplitSuite lists the workflow commands that together run every test once
+// through the unified four-slot runner. Every unit — including each split part
+// of SPLIT_PACKAGES — runs through ordinary `go test -race -coverprofile -json`
+// with complementary -run/-skip filters built from SPLIT_TESTS.
 var SplitSuite = []string{
-	`packages="$(go list ./... | grep -vxF "$(go list ${SPLIT_PACKAGES})")"`,
-	`go test -race -coverprofile=coverage.out -json ${packages} \`,
-	`go test -race -run "${SPLIT_TESTS}" -coverprofile=coverage-1.out -json ${SPLIT_PACKAGES} \`,
-	`go test -race -skip "${SPLIT_TESTS}" -coverprofile=coverage-2.out -json ${SPLIT_PACKAGES} \`,
-	`tail -q -n +2 coverage-1.out coverage-2.out >> coverage.out`,
+	`python3 scripts/run-ci-tests.py --coverage=coverage.out \`,
+	`| python3 scripts/test-summary.py "all packages (${SPLIT_PACKAGES} split)"`,
+	`run: go tool cover -func=coverage.out`,
+}
+
+// RunnerScriptSnippets lists the required invariants inside
+// scripts/run-ci-tests.py: full-module discovery, shared SPLIT_PACKAGES and
+// SPLIT_TESTS env inputs, provably complete complementary -run/-skip filters,
+// ordinary `go test -race -coverprofile -json` execution for every unit,
+// missing-coverage-profile enforcement, and non-zero failure propagation.
+var RunnerScriptSnippets = []string{
+	`"./..."`,
+	`os.environ.get("SPLIT_PACKAGES"`,
+	`os.environ.get("SPLIT_TESTS"`,
+	`"go", "test", "-race", "-p", "1"`,
+	`"-run", unit.run_pattern`,
+	`"-skip", unit.skip_pattern`,
+	`build_split_part_filters`,
+	`f"-coverprofile={cov_path}"`,
+	`"-json"`,
+	`ran tests but produced no coverage profile`,
+	`if failed or merge_rc != 0:`,
+}
+
+// ForbiddenRunnerScriptSnippets lists patterns that must never reappear in
+// scripts/run-ci-tests.py: invoking compiled test binaries directly or wrapping
+// them with `go tool test2json` bypasses `go test`'s signal, env, and hang
+// handling.
+var ForbiddenRunnerScriptSnippets = []string{
+	`test2json`,
+	`"-test.run`,
+	`"-test.skip`,
+	`"go", "tool"`,
+	`"-c"`,
 }
 
 // Marker is the verbatim decision line the verified workflow must carry.
@@ -381,31 +410,84 @@ func ValidateSplit(text string) error {
 	return nil
 }
 
+// ValidateRunnerScript verifies that scripts/run-ci-tests.py preserves full
+// package discovery, race-enabled coverage, complementary split filters, and
+// the no-retry policy.
+func ValidateRunnerScript(script string) error {
+	code := stripPythonCommentsAndDocstrings(script)
+	for _, snippet := range RunnerScriptSnippets {
+		if !strings.Contains(code, snippet) {
+			return fmt.Errorf("runner script missing required invariant %s", snippet)
+		}
+	}
+	for _, forbidden := range ForbiddenRunnerScriptSnippets {
+		if strings.Contains(code, forbidden) {
+			return fmt.Errorf("runner script must not invoke test binaries directly (found %s)", forbidden)
+		}
+	}
+	lower := strings.ToLower(code)
+	if strings.Contains(lower, "retry") || strings.Contains(lower, "attempt") {
+		return fmt.Errorf("retry forbidden: runner script contains retry logic")
+	}
+	if strings.Contains(code, "SPLIT_PACKAGES =") || strings.Contains(code, "SPLIT_TESTS =") {
+		return fmt.Errorf("runner script must not hardcode SPLIT_PACKAGES or SPLIT_TESTS")
+	}
+	return nil
+}
+
+func stripPythonCommentsAndDocstrings(script string) string {
+	var out strings.Builder
+	inDocstring := false
+	for _, line := range strings.Split(script, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !inDocstring && strings.HasPrefix(trimmed, `"""`) {
+			if strings.Count(trimmed, `"""`) == 1 {
+				inDocstring = true
+			}
+			continue
+		}
+		if inDocstring {
+			if strings.Contains(trimmed, `"""`) {
+				inDocstring = false
+			}
+			continue
+		}
+		if i := strings.Index(line, "#"); i >= 0 {
+			line = line[:i]
+		}
+		out.WriteString(line)
+		out.WriteByte('\n')
+	}
+	return out.String()
+}
+
 func hasShellRetry(code string) bool {
 	for _, s := range stepChunks(code) {
 		hasGoTest := strings.Contains(s, "go test")
 		hasMakeTest := strings.Contains(s, "make test")
+		hasRunner := strings.Contains(s, "run-ci-tests.py")
 		// Cross-step retry: a rerun-conditioned step re-executes the
-		// suite, whether it spells `go test` or the `make test` wrapper
-		// (which runs `go test -race ./...`). `cancelled()` does not run
-		// after a failure, so it is not a retry.
+		// suite, whether it spells `go test`, the `make test` wrapper
+		// (which runs `go test -race ./...`), or the unified runner.
+		// `cancelled()` does not run after a failure, so it is not a retry.
 		ll := strings.ToLower(s)
 		if strings.Contains(ll, "failure()") || strings.Contains(ll, "always()") {
-			if hasGoTest || hasMakeTest {
+			if hasGoTest || hasMakeTest || hasRunner {
 				return true
 			}
 		}
-		if !hasGoTest && !hasMakeTest {
+		if !hasGoTest && !hasMakeTest && !hasRunner {
 			continue
 		}
 		if shellLoopRe.MatchString(s) {
 			return true
 		}
 		// A second suite invocation in the same step is a retry however
-		// it is spelled (`go test` again, or the `make test` wrapper).
-		// `make test-...` targets (test-tagged, test-shim-overlap) are
-		// not suite invocations and are excluded by makeTestRe.
-		if strings.Count(s, "go test")+len(makeTestRe.FindAllString(s, -1)) > 1 {
+		// it is spelled (`go test` again, the `make test` wrapper, or
+		// the unified runner). `make test-...` targets (test-tagged,
+		// test-shim-overlap) are not suite invocations and are excluded
+		// by makeTestRe.
+		if strings.Count(s, "go test")+len(makeTestRe.FindAllString(s, -1))+strings.Count(s, "run-ci-tests.py") > 1 {
 			return true
 		}
 		if strings.Contains(s, "||") {

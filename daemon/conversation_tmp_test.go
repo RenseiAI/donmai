@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/conversation"
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
@@ -179,7 +180,9 @@ func testRestartConversation(t *testing.T, mode string) {
 		select {
 		case <-started:
 			return gone.Load()
-		case <-time.After(5 * time.Second):
+		case <-t.Context().Done():
+			return false
+		case <-time.After(testlimit.Hang):
 			t.Error("startup waited for conversation recovery")
 			return false
 		}
@@ -227,21 +230,18 @@ func testRestartConversation(t *testing.T, mode string) {
 
 	h.start(t.Context())
 	if mode == "continued" {
-		select {
-		case <-probing:
-		case <-time.After(5 * time.Second):
-			t.Fatal("recovery did not start")
-		}
+		testlimit.Receive(t, "recovery to start", probing)
 		sp := d.Spawner()
 		sp.SetProjects([]ProjectConfig{{ID: "x", Repository: "github.com/a/b"}})
 		ended := sessionEnds(sp)
 		_, err = sp.AcceptWork(seatTmpSpec(id, ""))
 		requireScratchOK(t, err)
 		waitSessionEnd(t, ended)
+		waitForActiveCount(t, sp, 0)
 	}
 	close(started)
 	store := d.conversationStore()
-	waitFor(t, 5*time.Second, "startup scratch sweep", func() bool {
+	testlimit.Wait(t, "startup scratch sweep", func() bool {
 		r, err := loadSessionTmpRecord(opts.SpawnerOptions.SessionTmpRecordDir)
 		_, stale := r.Entries["_x"]
 		return err == nil && !stale
@@ -267,7 +267,7 @@ func testRestartConversation(t *testing.T, mode string) {
 		}
 		d.sweepConversations(time.Now())
 	}
-	waitFor(t, 5*time.Second, "record closed and scratch removed", func() bool {
+	testlimit.Wait(t, "record closed and scratch removed", func() bool {
 		rec, found, err := store.Get(id)
 		_, statErr := os.Lstat(dir)
 		return err == nil && found && rec.Ended() && os.IsNotExist(statErr)

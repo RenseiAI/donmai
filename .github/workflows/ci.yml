@@ -81,12 +81,15 @@ jobs:
     timeout-minutes: 30
     env:
       # `go test` allows one package 10 minutes. These packages take so long
-      # that they are tested in two parts: the tests that match SPLIT_TESTS, and
-      # the tests that do not. So every test is in exactly one part, also a new
-      # one. internal/mergegroup checks the three steps that use these values.
-      # If a part gets long, choose a pattern that divides the time better.
+      # that they are tested in four parts via ordinary `go test -run/-skip`
+      # calls: one part for each regex in SPLIT_TESTS (excluding earlier parts),
+      # and a final catch-all part that skips all of them. Every test — also a
+      # new one that matches no pattern — runs in exactly one part.
+      # scripts/run-ci-tests.py schedules these parts alongside all remaining
+      # packages across four worker slots. internal/mergegroup checks the
+      # workflow step, runner script, and partition completeness.
       SPLIT_PACKAGES: ./daemon ./runner
-      SPLIT_TESTS: ^Test[A-O]
+      SPLIT_TESTS: ^Test[A-E] ^Test[F-K] ^Test([L-Q]|R(e|o|un([A-Z]|_[A-M])))
     steps:
       - uses: actions/checkout@v7
         with:
@@ -203,31 +206,16 @@ jobs:
       # tests SKIPPED. `go test ./...` reports a skipped test the same way it
       # reports nothing at all — the package still says `ok` — so a test that
       # quietly starts skipping stops protecting anything while CI stays
-      # green. pipefail keeps `go test`'s exit status authoritative.
+      # green. pipefail keeps the runner's exit status authoritative.
       - name: Test
         run: |
           set -o pipefail
-          packages="$(go list ./... | grep -vxF "$(go list ${SPLIT_PACKAGES})")"
-          go test -race -coverprofile=coverage.out -json ${packages} \
-            | python3 scripts/test-summary.py "all packages but ${SPLIT_PACKAGES}"
-
-      - name: Test the split packages, part 1
-        run: |
-          set -o pipefail
-          go test -race -run "${SPLIT_TESTS}" -coverprofile=coverage-1.out -json ${SPLIT_PACKAGES} \
-            | python3 scripts/test-summary.py "${SPLIT_PACKAGES}, part 1"
-
-      - name: Test the split packages, part 2
-        run: |
-          set -o pipefail
-          go test -race -skip "${SPLIT_TESTS}" -coverprofile=coverage-2.out -json ${SPLIT_PACKAGES} \
-            | python3 scripts/test-summary.py "${SPLIT_PACKAGES}, part 2"
+          python3 scripts/run-ci-tests.py --coverage=coverage.out \
+            | python3 scripts/test-summary.py "all packages (${SPLIT_PACKAGES} split)"
 
       # `go tool cover` adds up blocks that both parts of a package report.
       - name: Coverage summary
-        run: |
-          tail -q -n +2 coverage-1.out coverage-2.out >> coverage.out
-          go tool cover -func=coverage.out
+        run: go tool cover -func=coverage.out
 
       - name: Lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
