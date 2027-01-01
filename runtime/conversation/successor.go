@@ -90,8 +90,13 @@ func (s *Store) SnapshotEndedOverrides(id string) (func() error, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		current, ok, err := s.getLocked(id)
-		if err != nil || ok != found {
+		if err != nil || ok && !found {
 			return err
+		}
+		if found && !ok {
+			// Sweep removed the prior run. Remove this attempt's settings
+			// without resurrecting the expired run's outcome.
+			saved = nil
 		}
 		if ok && (!current.Ended() || !current.RunPublishedAt.Equal(rec.RunPublishedAt) || !current.CapturedAt.Equal(rec.CapturedAt) || !current.EndedAt.Equal(*rec.EndedAt)) {
 			return nil
@@ -251,19 +256,28 @@ func (s *Store) PutResumeOutcome(successor string, out ResumeOutcome) error {
 
 // ResumeOutcomeOf reads a successor's resume outcome, if one was recorded.
 func (s *Store) ResumeOutcomeOf(successor string) (ResumeOutcome, bool) {
+	out, ok, err := s.readResumeOutcome(successor)
+	return out, ok && err == nil
+}
+
+// readResumeOutcome also says when an outcome exists that cannot be read now.
+// One whose content is malformed never counts, so it is reported as none.
+func (s *Store) readResumeOutcome(successor string) (out ResumeOutcome, ok bool, err error) {
 	dir, err := s.sessionDir(successor)
 	if err != nil {
-		return ResumeOutcome{}, false
+		return ResumeOutcome{}, false, err
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, resumeFileName)) //nolint:gosec // G304: as above.
+	if errors.Is(err, fs.ErrNotExist) {
+		return ResumeOutcome{}, false, nil
+	}
 	if err != nil {
-		return ResumeOutcome{}, false
+		return ResumeOutcome{}, false, fmt.Errorf("conversation: read resume outcome: %w", err)
 	}
-	var out ResumeOutcome
 	if json.Unmarshal(raw, &out) != nil {
-		return ResumeOutcome{}, false
+		return ResumeOutcome{}, false, nil
 	}
-	return out, true
+	return out, true, nil
 }
 
 // DiscardAdmission removes only the failed admission's staging and outcome.

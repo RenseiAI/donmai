@@ -752,6 +752,8 @@ type Daemon struct {
 	// hands out to `donmai agent run` workers via the local control
 	// HTTP API at /api/daemon/sessions/<id>.
 	sessionDetails *sessionDetailStore
+	// admitting holds the ids of the sessions being admitted right now.
+	admitting sync.Map
 
 	// conversations is the conversation store (conversation.go), created
 	// on first use.
@@ -4076,7 +4078,20 @@ func (d *Daemon) AcceptWorkWithDetail(spec SessionSpec, detail *SessionDetail) (
 }
 
 func (d *Daemon) acceptWorkWithDetail(spec SessionSpec, detail *SessionDetail, permit *localLaunchPermit) (*SessionHandle, error) {
-	handle, err := d.acceptWorkAdmitted(spec, detail, permit)
+	// A caller without a permit must not take the id, not even for a moment.
+	if local := d.localRuntime.Load(); local != nil {
+		if err := local.allowAccept(spec, detail, permit); err != nil {
+			return nil, err
+		}
+	}
+	// A session has one admission at a time, with or without a detail, and it
+	// lasts until the launch receipt is written. A duplicate stops here, before
+	// it can touch the settings of the launch that is still starting.
+	if _, pending := d.admitting.LoadOrStore(spec.SessionID, struct{}{}); pending {
+		return nil, fmt.Errorf("session %q is already being started", spec.SessionID)
+	}
+	defer d.admitting.Delete(spec.SessionID)
+	handle, err := d.acceptWorkAdmitted(spec, detail)
 	if err == nil {
 		d.recordLaunchReceipt(spec, detail, handle)
 	}
@@ -4084,12 +4099,7 @@ func (d *Daemon) acceptWorkWithDetail(spec SessionSpec, detail *SessionDetail, p
 }
 
 // acceptWorkAdmitted reserves the successor before staging its resume.
-func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, permit *localLaunchPermit) (_ *SessionHandle, admitErr error) {
-	if local := d.localRuntime.Load(); local != nil {
-		if err := local.allowAccept(spec, detail, permit); err != nil {
-			return nil, err
-		}
-	}
+func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail) (_ *SessionHandle, admitErr error) {
 	var localPreflight localExecutionPreflightAuthority
 	var preflightReplay ExecutionPreflightReplayStore
 	var localPreflightRequest *executioncell.PreflightRegistrationRequest
@@ -4224,6 +4234,14 @@ func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, per
 			detailReserved = true
 		}
 	}
+	// Release an id whose quarantined session has ended. This can call the
+	// control plane, so it comes before the checks below, which must agree. A
+	// duplicate of a session that already runs, with or without a detail, then
+	// stops before anything is written for it.
+	d.reconcileQuarantinedTombstones()
+	if err := spawner.refuseOwned(spec.SessionID); err != nil {
+		return nil, err
+	}
 	// Snapshot before resume admission writes the successor outcome. Keep
 	// the lease stable through both cleanup and restoration on a failed start.
 	if !d.sessionRunningHere(spec.SessionID) {
@@ -4260,7 +4278,7 @@ func (d *Daemon) acceptWorkAdmitted(spec SessionSpec, detail *SessionDetail, per
 				pending := d.sessionDetails.reserved[spec.SessionID]
 				ownsFolder = d.sessionDetails.generations[spec.SessionID] == detailLease.generation || (pending != nil && pending.generation == detailLease.generation)
 			} else {
-				ownsFolder = !d.sessionRunningHere(spec.SessionID)
+				ownsFolder = !d.sessionStartingOrRunning(spec.SessionID)
 			}
 			if rollback != nil {
 				rollback(ownsFolder)

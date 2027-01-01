@@ -958,7 +958,7 @@ func TestRecoveryUnreadableReceipt(t *testing.T) {
 	mustWrite(t, path, []byte("{"), 0o600)
 	old := now.Add(-48 * time.Hour)
 	requireScratchOK(t, os.Chtimes(filepath.Dir(path), old, old))
-	if removed, err := store.Sweep(now, 24*time.Hour); err == nil || len(removed) != 0 {
+	if removed, err := store.Sweep(now, 24*time.Hour, nil); err == nil || len(removed) != 0 {
 		t.Fatalf("unreadable receipt: removed=%v err=%v", removed, err)
 	}
 }
