@@ -19,8 +19,12 @@ func steerAsync(ctx context.Context, c *acp.Client, sid, msg string) <-chan erro
 	return out
 }
 
+func answerTurnFrame(m map[string]json.RawMessage) string {
+	return `{"jsonrpc":"2.0","id":` + string(m["id"]) + `,"result":{"stopReason":"end_turn"}}`
+}
+
 func answerTurn(pa *pipeAgent, m map[string]json.RawMessage) {
-	pa.send(`{"jsonrpc":"2.0","id":` + string(m["id"]) + `,"result":{"stopReason":"end_turn"}}`)
+	pa.send(answerTurnFrame(m))
 }
 
 // TestSteer_WireOrderDecidesTheOutcome: a steering prompt answered before
@@ -178,6 +182,14 @@ func TestSteer_WhileAPermissionRequestIsPending(t *testing.T) {
 			t.Parallel()
 			asked := make(chan struct{})
 			release := make(chan struct{})
+			var writerDone chan struct{}
+			// Registered before newPipeAgent so LIFO cleanup closes the pipe first
+			// (unblocking a stalled write on failure) before joining the writer.
+			t.Cleanup(func() {
+				if writerDone != nil {
+					<-writerDone
+				}
+			})
 			pa := newPipeAgent(t, func(o *acp.Options) {
 				o.RequestPermission = func(_ context.Context, req acp.RequestPermissionRequest) (acp.PermissionOutcome, error) {
 					close(asked)
@@ -207,7 +219,16 @@ func TestSteer_WhileAPermissionRequestIsPending(t *testing.T) {
 			// The answers are written from another goroutine: were the read
 			// loop held by the handler, the writes would block and the test
 			// would hang instead of failing on waitErr's deadline.
-			go func() { answerTurn(pa, first); answerTurn(pa, second) }()
+			wrote := make(chan error, 1)
+			writerDone = make(chan struct{})
+			go func() {
+				defer close(writerDone)
+				err := pa.trySend(answerTurnFrame(first))
+				if err == nil {
+					err = pa.trySend(answerTurnFrame(second))
+				}
+				wrote <- err
+			}()
 			err := waitErr(t, steered)
 			if steerFirst && err != nil {
 				t.Fatalf("Steer = %v with a permission request pending, want delivered", err)
@@ -221,6 +242,9 @@ func TestSteer_WhileAPermissionRequestIsPending(t *testing.T) {
 			}
 			if err := waitErr(t, turn); err != nil {
 				t.Fatalf("Prompt: %v", err)
+			}
+			if err := testlimit.Receive(t, "agent answer write", wrote); err != nil {
+				t.Fatalf("agent write: %v", err)
 			}
 		})
 	}
