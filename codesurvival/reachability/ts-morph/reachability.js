@@ -102,7 +102,7 @@ function main() {
     tsMorph = require('ts-morph')
   } catch (e) {
     // ts-morph not baked → cannot analyse. Partial (Go side: hotWeighted=null).
-    emit({ status: 'partial', language: 'ts', symbols: [], error: 'ts-morph not installed' })
+    emit({ status: 'partial', reason: 'missing', language: 'ts', symbols: [], error: 'ts-morph not installed' })
     return
   }
   const { Project, Node, SyntaxKind } = tsMorph
@@ -125,18 +125,18 @@ function main() {
     if (fs.existsSync(tsconfig)) opts.tsConfigFilePath = tsconfig
     project = new Project(opts)
   } catch (e) {
-    emit({ status: 'partial', language: 'ts', symbols: [], error: 'project init: ' + String(e && e.message) })
+    emit({ status: 'partial', reason: 'error', language: 'ts', symbols: [], error: 'project init: ' + String(e && e.message) })
     return
   }
 
-  let partial = false
+  let reason
 
   // Add the changed (--files) sources plus all entrypoint files in the repo so
   // the reference graph has roots. Cap total to --max-files.
   let added = 0
   const addFile = (abs) => {
     if (added >= args.maxFiles) {
-      partial = true
+      reason = 'error'
       return null
     }
     try {
@@ -144,7 +144,7 @@ function main() {
       if (sf) added++
       return sf
     } catch (e) {
-      partial = true
+      reason = 'error'
       return null
     }
   }
@@ -176,7 +176,7 @@ function main() {
   const reachable = new Set()
   const queue = [...rootSymbols]
   while (queue.length) {
-    if (overBudget()) { partial = true; break }
+    if (overBudget()) { reason = 'timeout'; break }
     const decl = queue.shift()
     if (!decl || reachable.has(decl)) continue
     reachable.add(decl)
@@ -185,7 +185,7 @@ function main() {
         if (callee && !reachable.has(callee)) queue.push(callee)
       }
     } catch (e) {
-      partial = true
+      reason = 'error'
     }
   }
 
@@ -204,7 +204,7 @@ function main() {
     }
   }
 
-  emit({ status: partial ? 'partial' : 'ok', language: 'ts', symbols })
+  emit({ status: reason ? 'partial' : 'ok', reason, language: 'ts', symbols })
 }
 
 // referencedDeclarations returns the set of declarations a symbol's body refers
@@ -318,5 +318,5 @@ function isUnresolvable(decl) {
 try {
   main()
 } catch (e) {
-  emit({ status: 'partial', language: 'ts', symbols: [], error: String((e && e.stack) || e) })
+  emit({ status: 'partial', reason: 'error', language: 'ts', symbols: [], error: String((e && e.stack) || e) })
 }

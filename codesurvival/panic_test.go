@@ -29,7 +29,7 @@ func TestSerialBuild(t *testing.T) {
 
 func TestNilSSAPackage(t *testing.T) {
 	prog := ssa.NewProgram(token.NewFileSet(), ssa.BuildSerially)
-	if set, _ := goReachableSet(prog, []*ssa.Package{nil}, rta.Analyze); set != nil {
+	if set, _, _ := goReachableSet(prog, []*ssa.Package{nil}, rta.Analyze); set != nil {
 		t.Fatal("unexpected seed")
 	}
 }
@@ -77,7 +77,7 @@ func TestFailureOrder(t *testing.T) {
 	for i := 19; i >= 0; i-- {
 		pkgs = append(pkgs, &packages.Package{PkgPath: fmt.Sprintf("b%02d", i)})
 	}
-	got := failedPackages(pkgs)
+	got, _ := failedPackages(pkgs)
 	if !strings.Contains(got, "y, z, a, b00") || !strings.HasSuffix(got, "b16 (total 23, "+runtime.Version()+")") {
 		t.Fatal(got)
 	}

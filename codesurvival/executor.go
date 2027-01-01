@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -72,6 +73,7 @@ type Executor struct {
 	// goReachability lets tests stub the (expensive, filesystem-bound) Go pass.
 	// nil falls back to analyzeGoReachability.
 	goReachability func(ctx context.Context, log *slog.Logger, repoPath string, survivingByFile map[string][]int) reachabilityResult
+	goVersions     func(ctx context.Context, dir string, loaded bool) (host, scanner string)
 	// now is injectable for deterministic tests.
 	now func() time.Time
 }
@@ -115,7 +117,11 @@ func NewExecutor(opts Options) *Executor {
 		tsRunner:       opts.TSRunner,
 		wCold:          opts.WCold,
 		goReachability: opts.GoReachability,
-		now:            time.Now,
+		goVersions: func(ctx context.Context, dir string, loaded bool) (string, string) {
+			// The limit only stops a go command that hangs.
+			return goToolchainVersion(ctx, dir, loaded, 10*time.Second), runtime.Version()
+		},
+		now: time.Now,
 	}
 	if e.git == nil {
 		e.git = execGitRunner{}
@@ -202,36 +208,48 @@ func (e *Executor) Handle(ctx context.Context, item BatchWorkItem) (err error) {
 	if scanErr != nil {
 		return scanErr
 	}
+	incomplete := res.Status == StatusSkipped || res.Status == StatusFailed
+	detail := ""
+	if res.SkipReason != nil {
+		detail = fmt.Sprintf(" (scan %s: %s)", res.Status, *res.SkipReason)
+	}
 	if err := e.postResult(ctx, log, item, res); err != nil {
-		if cause := ctx.Err(); cause != nil {
-			if e.returnErrors && res.SkipReason != nil {
-				return fmt.Errorf("codesurvival: result POST interrupted (scan skipped: %s): %w", *res.SkipReason, cause)
-			}
-			return cause
-		}
 		// Transport errors can include the result address.
-		if e.returnErrors {
-			if res.SkipReason != nil {
-				return fmt.Errorf("codesurvival: result POST failed (scan skipped: %s)", *res.SkipReason)
-			}
-			return errors.New("codesurvival: result POST failed")
+		if cause := ctx.Err(); cause != nil {
+			return fmt.Errorf("codesurvival: result POST interrupted%s: %w", detail, cause)
 		}
-		log.Warn("code-survival: result POST failed (non-fatal)")
+		if e.returnErrors {
+			return fmt.Errorf("codesurvival: result POST failed%s", detail)
+		}
+		log.Warn("code-survival: result POST failed (non-fatal)" + detail)
+		return nil
 	}
 	if e.returnErrors {
-		if res.SkipReason != nil {
-			return fmt.Errorf("codesurvival: scan skipped: %s", *res.SkipReason)
-		}
-		if res.Status == StatusSkipped || res.Status == StatusFailed {
+		if incomplete {
+			if res.SkipReason != nil {
+				return fmt.Errorf("codesurvival: scan %s: %s", res.Status, *res.SkipReason)
+			}
 			return fmt.Errorf("codesurvival: scan %s", res.Status)
 		}
-		outcome := e.logger
-		if diagnostic != "" {
-			outcome = outcome.With("reachability", diagnostic)
-		}
+		outcome := completionLogger(e.logger, res, diagnostic)
 		outcome.Info("code-survival: scan complete", "batchJobId", item.BatchJobID, "status", res.Status)
 	}
 	return nil
+}
+
+func completionLogger(log *slog.Logger, res CodeSurvivalScanResult, diagnostic string) *slog.Logger {
+	if diagnostic != "" {
+		log = log.With("reachability", diagnostic)
+	}
+	if res.SkipReason == nil {
+		return log
+	}
+	log = log.With("reason", *res.SkipReason)
+	if *res.SkipReason == SkipGoNewerThanScanner {
+		tc := res.Executor.Toolchains
+		log = log.With("guidance", fmt.Sprintf("this host uses Go %s, this program was built with Go %s, so the Go analysis was not possible; use a release built with Go %s or newer.", tc.Go, tc.GoScanner, tc.Go))
+	}
+	return log
 }
 
 // Any posted result closes the check. Return attempt failures separately.
@@ -339,7 +357,7 @@ func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkIte
 		return base, nil
 	}
 
-	log.Info("code-survival: scan complete", "reachability", *diagnostic,
+	completionLogger(log, base, *diagnostic).Info("code-survival: scan complete",
 		"status", base.Status,
 		"linesTotalAtMerge", base.Survival.LinesTotalAtMerge,
 		"linesSurviving", base.Survival.LinesSurviving,
@@ -349,6 +367,20 @@ func (e *Executor) scan(ctx context.Context, log *slog.Logger, item BatchWorkIte
 		"perSymbol", len(base.PerSymbol),
 	)
 	return base, nil
+}
+
+// Recover at the pass boundary so a panic cannot prevent version reporting
+// or hide the result of the other pass.
+func runReachabilityPass(run func() reachabilityResult) (result reachabilityResult) {
+	defer func() {
+		if v := recover(); v != nil {
+			result = reachabilityResult{partial: true, diagnostic: paniclog.Error(v).Error()}
+		}
+		if result.partial && result.reason == "" {
+			result.reason = SkipReachabilityError
+		}
+	}()
+	return run()
 }
 
 // applyReachability runs the per-language reachability passes over the clone,
@@ -366,47 +398,58 @@ func (e *Executor) applyReachability(ctx context.Context, log *slog.Logger, base
 	defer func() {
 		if v := recover(); v != nil {
 			base.Status = StatusPartial
+			base.SkipReason = ptr(SkipReachabilityError)
 			base.HotWeighted = nil
 			base.PerSymbol = []ScanSymbolBreakdown{}
 			diagnostic = paniclog.Error(v).Error()
 		}
 	}()
-	// Stamp toolchain versions (audit + drift detection) regardless of outcome.
-	base.Executor.Toolchains.Go = goToolchainVersion()
-	base.Executor.Toolchains.Node = nodeToolchainVersion(ctx)
+	var gr, tr reachabilityResult
+	hasGo := len(goFiles(survivingByFile)) > 0
+	if hasGo {
+		gr = runReachabilityPass(func() reachabilityResult {
+			return e.goReachability(ctx, log, repoPath, survivingByFile)
+		})
+	}
 
-	// Only the survival-skip/fail paths reach here without surviving lines, but
-	// guard anyway: nothing to weight ⇒ leave reachability null.
+	host, scanner := e.goVersions(ctx, repoPath, gr.loadedGo)
+	tc := &base.Executor.Toolchains
+	tc.Go = strings.TrimPrefix(host, "go")
+	tc.GoScanner = strings.TrimPrefix(scanner, "go")
+	tc.Node = nodeToolchainVersion(ctx)
+	if gr.partial && gr.sourceRejected && newerGo(host, scanner) {
+		gr.reason = SkipGoNewerThanScanner
+	}
 	if len(survivingByFile) == 0 {
-		return
+		return ""
 	}
-
-	goTargets := goFiles(survivingByFile)
-	tsTargets := tsFiles(survivingByFile)
-	if len(goTargets) == 0 && len(tsTargets) == 0 {
-		// Surviving lines exist but in languages we don't analyse (e.g. .py, .rs).
-		// Cannot classify ⇒ degrade to partial, hotWeighted=null (no down-weight).
-		log.Info("code-survival: reachability skipped (unsupported languages only); partial")
+	if len(tsFiles(survivingByFile)) > 0 {
+		tr = runReachabilityPass(func() reachabilityResult {
+			return analyzeTSReachability(ctx, log, e.tsRunner, repoPath, survivingByFile)
+		})
+	} else if !hasGo {
 		base.Status = StatusPartial
-		return
+		base.SkipReason = ptr(SkipLanguageNotSupported)
+		return ""
 	}
 
-	var passes []reachabilityResult
-	degraded := false
-
-	if len(goTargets) > 0 {
-		gr := e.goReachability(ctx, log, repoPath, survivingByFile)
-		diagnostic = gr.diagnostic
-		degraded = degraded || gr.partial
-		passes = append(passes, gr)
+	diagnostic = gr.diagnostic
+	if tr.diagnostic != "" {
+		diagnostic = strings.TrimSpace(diagnostic + " " + tr.diagnostic)
 	}
-	if len(tsTargets) > 0 {
-		tr := analyzeTSReachability(ctx, log, e.tsRunner, repoPath, survivingByFile)
-		degraded = degraded || tr.partial
-		passes = append(passes, tr)
+	// A failed pass takes precedence over a successful but broader analysis.
+	switch {
+	case gr.partial:
+		base.SkipReason = ptr(gr.reason)
+		if tr.partial {
+			diagnostic = strings.TrimSpace(diagnostic + " ts: " + string(tr.reason))
+		}
+	case tr.partial:
+		base.SkipReason = ptr(tr.reason)
+	case gr.reason != "":
+		base.SkipReason = ptr(gr.reason)
 	}
-
-	if degraded {
+	if gr.partial || tr.partial {
 		// Survival preserved; reachability is best-effort and degraded.
 		log.Info("code-survival: reachability degraded; reporting partial with survival intact")
 		base.Status = StatusPartial
@@ -415,7 +458,7 @@ func (e *Executor) applyReachability(ctx context.Context, log *slog.Logger, base
 		return
 	}
 
-	cls := classifySurvivingLines(survivingByFile, passes...)
+	cls := classifySurvivingLines(survivingByFile, gr, tr)
 	hw := computeHotWeighted(cls, base.Survival.LinesTotalAtMerge, e.wCold)
 	base.HotWeighted = &hw
 	base.PerSymbol = cls.perSymbol
