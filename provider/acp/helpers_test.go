@@ -213,9 +213,14 @@ func newPipeAgent(t *testing.T, mutate func(*acp.Options)) *pipeAgent {
 	return pa
 }
 
+func (p *pipeAgent) trySend(line string) error {
+	_, err := io.WriteString(p.toCl, line+"\n")
+	return err
+}
+
 func (p *pipeAgent) send(line string) {
 	p.t.Helper()
-	if _, err := io.WriteString(p.toCl, line+"\n"); err != nil {
+	if err := p.trySend(line); err != nil {
 		p.t.Fatalf("agent write: %v", err)
 	}
 }
