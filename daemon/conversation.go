@@ -240,7 +240,7 @@ func (d *Daemon) finalizeConversation(id, status, reason string) (missing bool) 
 		logRunStaysOpen(id, err)
 		return false
 	}
-	opts := conversation.FinalizeOptions{Status: status, Reason: reason, EndedAt: d.conversationNow(), Retention: retention}
+	opts := conversation.FinalizeOptions{Status: status, Reason: reason, EndedAt: d.conversationNow(), Retention: retention, Now: d.conversationNow()}
 	out, hasOutcome := store.ResumeOutcomeOf(id)
 	if exists {
 		opts.Expected = &prior
@@ -284,6 +284,10 @@ func logRunStaysOpen(id string, err error) {
 func logConversationRetention(rec conversation.Record) {
 	if rec.RetainedFiles == 0 {
 		slog.Warn("daemon: no conversation files retained", "session_id", rec.SessionID)
+		return
+	}
+	if e := rec.Earlier; e != nil && !e.Until.IsZero() {
+		slog.Warn("daemon: run left no conversation files, the copy of an earlier run stays and lacks the later turns", "session_id", rec.SessionID, "retain_until", rec.RetainUntil)
 		return
 	}
 	slog.Info("daemon: conversation retained", "session_id", rec.SessionID, "files", rec.RetainedFiles,
@@ -553,6 +557,7 @@ func (d *Daemon) finalizeJudgedConversation(id, status, reason string, endedAt t
 		Reason:    reason,
 		EndedAt:   end,
 		Retention: retention,
+		Now:       now,
 	})
 	if err != nil {
 		slog.Warn( //nolint:gosec // G706: structured slog handler escapes values; the id is a daemon-validated session id

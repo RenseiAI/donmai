@@ -870,6 +870,11 @@ be verified. The daemon never substitutes its current login for a missing
 session login. `savedStateAvailable` means the retained state is readable
 and unexpired. A launch receipt alone cannot provide saved state.
 
+When a later run of a session leaves no files of the same conversation, the
+copy of the earlier run stays, until the earlier of both deadlines and only if
+both runs used the same known login and organization. It lacks the turns of the later run, and
+the daemon logs a warning.
+
 If a native successor fails before capture, `inheritedFrom` names the
 predecessor that supplies the conversation. Set
 `sessionConversation.maxInheritanceDepth` to limit the number of failed
