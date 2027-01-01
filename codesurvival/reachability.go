@@ -61,6 +61,7 @@ type reachabilityResult struct {
 	partial        bool
 	reason         ScanSkipReason
 	sourceRejected bool   // Go parse/type errors without list or module errors
+	goVersion      string // the Go chosen for this scan; empty if none answered
 	loadedGo       bool   // the Go that go.mod selects is on this host
 	diagnostic     string // host log only
 	// language identifies the pass ("go" | "ts") for logging.

@@ -30,9 +30,18 @@ before admitting more. `host status --json` reports `maxConcurrentScans`,
 Each claim expires locally 50 minutes
 after receipt, including queue time. Set `DONMAI_CODE_SURVIVAL_RUN_TIMEOUT`
 in the daemon environment to limit execution after a scan gets the slot.
+The standalone worker (`donmai worker start`) reads the same variable. A scan
+that runs out of time sends no result, and the log names the variable.
 The default of `15m` leaves room for three serial scans. A longer timeout
 can leave queued claims without time to start. Invalid durations, values
 above `50m` and nonpositive values trigger a warning and use the default.
+
+On a host with a newer Go, a scan may fetch the Go version used to build
+this program once through the machine’s own Go proxy settings. Go keeps
+that version in its module cache. The download counts against the time of
+the scan, `DONMAI_CODE_SURVIVAL_RUN_TIMEOUT`. To prevent this download, run
+`go env -w GOTOOLCHAIN=local`. This setting applies to every use of Go
+by that user.
 
 ## Spawn flow (F.2.8)
 

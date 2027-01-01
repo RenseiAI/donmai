@@ -62,7 +62,7 @@ func TestGoReasons(t *testing.T) {
 			}
 			e := NewExecutor(Options{})
 			rejected := tc.name == "mod" || tc.name == "dependency" || tc.name == "empty"
-			e.goVersions = func(_ context.Context, _ string, loaded bool) (string, string) {
+			e.goVersions = func(_ context.Context, _ string, loaded bool, _ string) (string, string) {
 				if loaded == rejected {
 					t.Errorf("loaded = %t", loaded)
 				}

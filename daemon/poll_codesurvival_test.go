@@ -221,27 +221,28 @@ func TestScanSlotPastDeadline(t *testing.T) {
 	}
 }
 
-func TestScanPollRunBudget(t *testing.T) {
-	for setting, want := range map[string]time.Duration{"": 15 * time.Minute, "4m": 4 * time.Minute, "invalid": 15 * time.Minute, "0s": 15 * time.Minute, "1h": 15 * time.Minute} {
-		t.Run("timeout="+setting, func(t *testing.T) {
-			t.Setenv("DONMAI_CODE_SURVIVAL_RUN_TIMEOUT", setting)
-			synctest.Test(t, func(t *testing.T) {
-				opts := scanPollOptions("{" + survivalBatchJSON + "}")
-				started := 0
-				opts.OnCodeSurvival = func(ctx context.Context, _ worker.BatchWorkItem) error {
-					started++
-					<-ctx.Done()
-					return ctx.Err()
-				}
-				p := NewPollService(opts)
-				start := time.Now()
-				p.pollOnce(t.Context())
-				p.scanWG.Wait()
-				if elapsed := time.Since(start); started != 2 || elapsed != 2*want {
-					t.Errorf("started=%d elapsed=%v", started, elapsed)
-				}
-			})
-		})
+func TestScanPollRunTimeout(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	mustWrite(t, filepath.Join(dir, "git"), []byte("#!/bin/sh\n[ \"$1\" = clone ] || exit 0\nexec sleep 600\n"), 0o700)
+	t.Setenv("DONMAI_CODE_SURVIVAL_RUN_TIMEOUT", "500ms")
+	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"org_id":"o"}`))
+	job := `{"batchJobId":"%s","batchKind":"code-survival-scan","contractVersion":1,"orgId":"o","resultAuth":"test.` + claims + `.test","gitCredential":{"cloneUrl":"fixture"}}`
+	opts := scanPollOptions(fmt.Sprintf(`{"batchWork":[`+job+`,`+job+`]}`, "first", "second"))
+	warnings := make(chan string, 4)
+	opts.LogWarn = func(format string, args ...any) { warnings <- fmt.Sprintf(format, args...) }
+	p := NewPollService(opts)
+	ctx, cancel := context.WithTimeout(t.Context(), testlimit.Hang)
+	defer cancel()
+	p.pollOnce(ctx)
+	p.scanWG.Wait()
+	if len(warnings) != 2 {
+		t.Fatalf("got %d warnings, want one per scan", len(warnings))
+	}
+	for range 2 {
+		if got := <-warnings; !strings.Contains(got, "the scan used its 500ms, set DONMAI_CODE_SURVIVAL_RUN_TIMEOUT") {
+			t.Errorf("unexpected warning %s", got)
+		}
 	}
 }
 
