@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -833,13 +834,10 @@ func (s *Store) Stage(predecessorID, successorID string) (string, error) {
 	return dst, nil
 }
 
-// Sweep deletes every session directory whose retention passed at now, and
-// every directory without a record that has sat untouched for longer than
-// retention (a staged copy whose successor never reported). It returns the
-// session ids it removed.
-func (s *Store) Sweep(now time.Time, retention time.Duration) ([]string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// Sweep removes expired conversations and abandoned launches. A running
+// session sharing an expired record's id keeps its launch files. A nil
+// running function means the caller knows no sessions are running.
+func (s *Store) Sweep(now time.Time, retention time.Duration, running func(id, org string) bool) ([]string, error) {
 	entries, err := os.ReadDir(s.root)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -854,7 +852,14 @@ func (s *Store) Sweep(now time.Time, retention time.Duration) ([]string, error) 
 			continue
 		}
 		id := e.Name()
-		rec, found, err := s.getLocked(id)
+		dir := filepath.Join(s.root, id)
+		before, err := folderSnapshot(dir)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		rec, found, err := s.Get(id)
+		org := rec.OrganizationID
 		expired := false
 		switch {
 		case err != nil:
@@ -862,7 +867,8 @@ func (s *Store) Sweep(now time.Time, retention time.Duration) ([]string, error) 
 		case found:
 			expired = rec.Expired(now)
 		default:
-			receipt, hasReceipt, rerr := s.getLaunchReceiptLocked(id)
+			receipt, hasReceipt, rerr := s.GetLaunchReceipt(id)
+			org = receipt.OrganizationID
 			if rerr != nil {
 				errs = append(errs, fmt.Errorf("conversation: inspect receipt for %s: %w", id, rerr))
 				continue
@@ -870,20 +876,92 @@ func (s *Store) Sweep(now time.Time, retention time.Duration) ([]string, error) 
 			if hasReceipt {
 				expired = receipt.Expired(now, retention)
 			} else {
-				info, ierr := e.Info()
-				expired = ierr == nil && now.Sub(info.ModTime()) > retention
+				expired = now.Sub(before["."].ModTime()) > retention
 			}
 		}
 		if !expired {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(s.root, id)); err != nil {
+		// Rollback can hold a session lock while entering the store.
+		// Ask outside the store lock, then recheck before deleting.
+		live := running != nil && running(id, org)
+		if live && !found {
+			continue
+		}
+		if found && !live && running != nil {
+			// A newer launch can reuse the id under another organization.
+			receipt, launched, err := s.GetLaunchReceipt(id)
+			live = err != nil || launched && receipt.OrganizationID != org && running(id, receipt.OrganizationID)
+		}
+		deleted, err := s.removeExpired(id, dir, before, live)
+		if err != nil {
 			errs = append(errs, fmt.Errorf("conversation: remove %s: %w", id, err))
 			continue
 		}
-		removed = append(removed, id)
+		if deleted {
+			removed = append(removed, id)
+		}
 	}
 	return removed, errors.Join(errs...)
+}
+
+func folderSnapshot(dir string) (map[string]fs.FileInfo, error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fs.ErrInvalid
+	}
+	// Resume outcomes can be overwritten without touching the directory.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	files := map[string]fs.FileInfo{".": info}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			return nil, err
+		}
+		files[entry.Name()] = info
+	}
+	return files, nil
+}
+
+func (s *Store) removeExpired(id, dir string, before map[string]fs.FileInfo, live bool) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	after, err := folderSnapshot(dir)
+	if err != nil {
+		return false, err
+	}
+	if !maps.EqualFunc(before, after, func(a, b fs.FileInfo) bool {
+		return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+	}) {
+		return false, nil
+	}
+	if !live {
+		return true, os.RemoveAll(dir)
+	}
+	names := []string{retainedDirName, successorFileName}
+	// A terminal outcome belongs to the expired run, not to the launch.
+	// Without its record it would lead a follow-up to the predecessor, so the
+	// record also stays while the outcome cannot be read.
+	out, ok, err := s.readResumeOutcome(id)
+	if err != nil {
+		return false, err
+	}
+	if ok && out.EndStatus != "" {
+		names = append(names, resumeFileName)
+	}
+	// Keep the record until last so a partial cleanup is retried.
+	for _, name := range append(names, recordFileName) {
+		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // Unended lists the records that carry no end.

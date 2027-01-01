@@ -256,7 +256,7 @@ func TestSweepHonoursRetention(t *testing.T) {
 			if _, _, err := store.Finalize("s1", EndStatusEnded, "", tc.endedAt, tc.retention); err != nil {
 				t.Fatal(err)
 			}
-			removed, err := store.Sweep(now, tc.retention)
+			removed, err := store.Sweep(now, tc.retention, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

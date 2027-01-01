@@ -1062,17 +1062,9 @@ func (s *WorkerSpawner) AcceptWork(spec SessionSpec) (*SessionHandle, error) {
 		s.mu.Unlock()
 		return nil, errors.New("not accepting new work (paused or draining)")
 	}
-	if _, active := s.sessions[spec.SessionID]; active {
+	if err := s.refuseOwnedLocked(spec.SessionID); err != nil {
 		s.mu.Unlock()
-		return nil, fmt.Errorf("session %q is already active", spec.SessionID)
-	}
-	if _, reserved := s.spawnReservations[spec.SessionID]; reserved {
-		s.mu.Unlock()
-		return nil, fmt.Errorf("session %q is already being started", spec.SessionID)
-	}
-	if s.externallyOwnedLocked(spec.SessionID) {
-		s.mu.Unlock()
-		return nil, fmt.Errorf("session %q is already active", spec.SessionID)
+		return nil, err
 	}
 	if active, capacity := len(s.sessions)+len(s.spawnReservations)+s.externalOccupancy()+s.externalSessionOccupancyLocked(), s.opts.MaxConcurrentSessions; active >= capacity {
 		s.mu.Unlock()
@@ -1101,6 +1093,27 @@ func (s *WorkerSpawner) AcceptWork(spec SessionSpec) (*SessionHandle, error) {
 	s.mu.Unlock()
 
 	return s.spawn(spec, project)
+}
+
+// refuseOwned returns the refusal a second start of sessionID gets, or nil when
+// nothing runs or starts it.
+func (s *WorkerSpawner) refuseOwned(sessionID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.refuseOwnedLocked(sessionID)
+}
+
+func (s *WorkerSpawner) refuseOwnedLocked(sessionID string) error {
+	if _, active := s.sessions[sessionID]; active {
+		return fmt.Errorf("session %q is already active", sessionID)
+	}
+	if _, reserved := s.spawnReservations[sessionID]; reserved {
+		return fmt.Errorf("session %q is already being started", sessionID)
+	}
+	if s.externallyOwnedLocked(sessionID) {
+		return fmt.Errorf("session %q is already active", sessionID)
+	}
+	return nil
 }
 
 // externalOccupancy is the slot count held by sessions this spawner does not

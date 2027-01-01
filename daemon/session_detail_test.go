@@ -433,8 +433,8 @@ func TestDaemon_AcceptWorkWithDetail_ConcurrentSameIDHasSingleOwner(t *testing.T
 	for i := 0; i < attempts-1; i++ {
 		select {
 		case result := <-results:
-			if result.err == nil || !strings.Contains(result.err.Error(), "already has an active detail") {
-				t.Fatalf("attempt %d error = %v, want active-detail rejection", result.attempt, result.err)
+			if result.err == nil || !strings.Contains(result.err.Error(), "already being started") {
+				t.Fatalf("attempt %d error = %v, want a refused duplicate", result.attempt, result.err)
 			}
 		case <-time.After(testlimit.Hang):
 			t.Fatalf("received %d/%d rejected same-id attempts", i, attempts-1)

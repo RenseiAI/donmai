@@ -66,6 +66,30 @@ func (d *Daemon) conversationRetention() time.Duration {
 	return SessionConversationConfig{}.RetentionPeriod()
 }
 
+// Check reservations before active sessions so a handoff between the
+// two checks cannot hide a launch.
+func (d *Daemon) sessionStartingOrRunning(id string) bool {
+	return d.sessionReserved(id) || d.sessionRunningHere(id)
+}
+
+func (d *Daemon) sessionReserved(id string) bool {
+	if details := d.sessionDetails; details != nil {
+		details.mu.RLock()
+		reserved := details.reserved[id] != nil
+		details.mu.RUnlock()
+		if reserved {
+			return true
+		}
+	}
+	if s := d.Spawner(); s != nil {
+		s.mu.Lock()
+		_, reserved := s.spawnReservations[id]
+		s.mu.Unlock()
+		return reserved
+	}
+	return false
+}
+
 // sessionRunningHere reports whether this daemon still runs id: it holds
 // the session's detail (deleted at the end) or lists it active.
 func (d *Daemon) sessionRunningHere(id string) bool {
@@ -488,7 +512,15 @@ func (d *Daemon) sweepConversations(now time.Time) {
 	if d.landingCtx != nil && d.landingCtx.Err() != nil {
 		return
 	}
-	removed, err := store.Sweep(now, d.conversationRetention())
+	removed, err := store.Sweep(now, d.conversationRetention(), func(id, org string) bool {
+		// Asked first: an admission ends only after its session is listed.
+		if _, pending := d.admitting.Load(id); pending {
+			return true
+		}
+		inv := scan()
+		key := sessionshim.Identity{OrgID: d.effectiveShimOrgID(org), SessionID: id}
+		return inv == nil || inv.live[id] || inv.unusable[key.RecordName()] != nil || d.sessionStartingOrRunning(id)
+	})
 	if err != nil {
 		slog.Warn("daemon: conversation sweep incomplete", "err", err)
 	}

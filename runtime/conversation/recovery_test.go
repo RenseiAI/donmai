@@ -74,7 +74,7 @@ func TestRecoveryPublication(t *testing.T) {
 			if _, found, err := s.Finalize(name, "", "", time.Now(), time.Hour); err != nil || !found || !s.RetainedReadable(name) {
 				t.Fatalf("missing archive: %v", err)
 			}
-			if _, err := s.Sweep(time.Now().Add(2*time.Hour), time.Hour); err != nil {
+			if _, err := s.Sweep(time.Now().Add(2*time.Hour), time.Hour, nil); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := os.Stat(filepath.Join(s.Root(), name)); !os.IsNotExist(err) {
@@ -663,5 +663,26 @@ func TestRecoveryUntimedHome(t *testing.T) {
 				t.Error("accepted a folder that does not exist")
 			}
 		})
+	}
+}
+
+func TestSweepResumeOverwrite(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	s := NewStore(t.TempDir())
+	put := func(pred string) {
+		if err := s.PutResumeOutcome("succ", ResumeOutcome{PredecessorSessionID: pred}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("old")
+	removed, err := s.Sweep(time.Now().Add(2*time.Hour), time.Hour, func(string, string) bool {
+		put("replacement")
+		return false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, ok := s.ResumeOutcomeOf("succ"); !ok || out.PredecessorSessionID != "replacement" || len(removed) != 0 {
+		t.Error("lost in-place resume update")
 	}
 }

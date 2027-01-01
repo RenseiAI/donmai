@@ -504,7 +504,7 @@ func TestSweepRespectsLaunchReceipts(t *testing.T) {
 				}
 			}
 
-			removed, err := store.Sweep(now, defaultRetention)
+			removed, err := store.Sweep(now, defaultRetention, nil)
 			if err != nil {
 				t.Fatalf("Sweep: %v", err)
 			}
