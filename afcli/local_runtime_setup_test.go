@@ -107,7 +107,7 @@ func TestDaemonSetupCommandWiresLocalResolverIntoWizard(t *testing.T) {
 	localSetupResolverFactory = func() daemon.LocalRuntimeSetupResolver { return commandSetupResolver{} }
 	setupWizardTTYOverride = &tru
 	t.Cleanup(func() { localSetupResolverFactory, setupWizardTTYOverride, os.Stdin = oldFactory, oldTTY, oldStdin })
-	input := strings.Join([]string{"", "", "y", "", "", "", "y", "2", "y", "", "acme/repo", "", "", "y", "", "", ""}, "\n") + "\n"
+	input := strings.Join([]string{"", "", "y", "", "", "", "y", "2", "y", "", "acme/repo", "", "", "y", "", "", ""}, "\n") + "\n\n\n"
 	inputPath := filepath.Join(t.TempDir(), "stdin")
 	if err := os.WriteFile(inputPath, []byte(input), 0o600); err != nil {
 		t.Fatal(err)

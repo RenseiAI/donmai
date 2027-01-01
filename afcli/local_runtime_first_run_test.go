@@ -60,7 +60,7 @@ func testHostRunFirstWizardComposition(t *testing.T, useDefault bool) {
 		path = daemon.DefaultConfigPath()
 	}
 	command := newDaemonRunCmd(Config{AgentSpecExtensionDecorator: func(agent.Spec) []agent.ExtensionDelivery { return nil }})
-	input := strings.Join([]string{"", "", "y", "", "", "", "y", "2", "y", "", "acme/repo", "", "", "y", "", "", ""}, "\n") + "\n"
+	input := strings.Join([]string{"", "", "y", "", "", "", "y", "2", "y", "", "acme/repo", "", "", "y", "", "", ""}, "\n") + "\n\n\n"
 	var output bytes.Buffer
 	command.SetIn(strings.NewReader(input))
 	command.SetOut(&output)

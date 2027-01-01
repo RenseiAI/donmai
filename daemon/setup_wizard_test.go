@@ -47,7 +47,7 @@ func (f setupResolverFixture) Repository(_ context.Context, ownerRepo string) (L
 }
 
 func defaultLocalRerunAnswers() string {
-	return strings.Join([]string{"", "", "y", "", "", "", "y", "", "y", "", "", "", "", "y", "", "", ""}, "\n") + "\n"
+	return strings.Join([]string{"", "", "y", "", "", "", "y", "", "y", "", "", "", "", "y", "", "", ""}, "\n") + "\n\n\n"
 }
 
 func TestRunSetupWizard_DefaultRerunPreservesLocalQueueAndAllSources(t *testing.T) {
@@ -175,6 +175,7 @@ func TestRunSetupWizard_Interactive_HappyPath(t *testing.T) {
 		"stable",     // Channel
 		"manual",     // Schedule
 		"30",         // Drain timeout
+		"", "",       // continue, usage
 	}, "\n") + "\n")
 	var out bytes.Buffer
 
@@ -238,6 +239,7 @@ func localWizardAnswers() string {
 		"", "", "", "", // profile, repository, label, ref
 		"y",        // local intake
 		"", "", "", // updates
+		"", "", // continue, usage
 	}, "\n") + "\n"
 }
 
@@ -343,6 +345,7 @@ func TestRunSetupWizard_Interactive_DeclinedAdmissionStaysEnumerated(t *testing.
 		"stable",                  // Channel
 		"manual",                  // Schedule
 		"30",                      // Drain timeout
+		"", "",                    // continue, usage
 	}, "\n") + "\n")
 	var out bytes.Buffer
 

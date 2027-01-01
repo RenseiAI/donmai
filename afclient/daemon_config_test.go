@@ -1033,3 +1033,17 @@ func TestRejectWrongHostResultWithDecodeError(t *testing.T) {
 		})
 	}
 }
+
+func TestEditSetupYAML(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon.yaml")
+	data := []byte("machine: {id: old, keep: true}\nlocalRuntime: {}\n")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	invalid := errors.New("invalid")
+	err := EditSetupYAML(path, data, map[string]any{"machine.id": "new", "localRuntime": nil}, func([]byte) error { return invalid })
+	got, readErr := os.ReadFile(path)
+	if !errors.Is(err, invalid) || readErr != nil || !bytes.Equal(got, data) {
+		t.Fatal("failed validation must leave the file untouched")
+	}
+}

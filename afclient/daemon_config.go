@@ -421,6 +421,10 @@ func writeDaemonYAML(path string, cfg *DaemonYAML, intent *capacityWriteIntent) 
 		return fmt.Errorf("merge daemon config: %w", err)
 	}
 
+	return replaceDaemonYAML(path, data)
+}
+
+func replaceDaemonYAML(path string, data []byte) error {
 	// Atomic write: write to a sibling temp file then rename.
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
@@ -590,6 +594,121 @@ func sameYAML(a, b *yaml.Node) bool {
 	return a.Kind == b.Kind && a.Anchor == b.Anchor && a.Value == b.Value && a.Tag == b.Tag && slices.EqualFunc(a.Content, b.Content, sameYAML)
 }
 
+func canAppendSection(body []byte, lines [][]byte, root *yaml.Node, name string) error {
+	if len(body) > 0 && body[len(body)-1] != '\n' {
+		return fmt.Errorf("%w; the file needs a newline at its end", unsafeSection(name))
+	}
+	if err := editable(root, name); err != nil {
+		return err
+	}
+	if len(root.Content) != 0 && root.Content[0].Column != 1 {
+		return fmt.Errorf("%w; cannot add a section when top-level keys are indented", unsafeSection(name))
+	}
+	for _, line := range lines {
+		marker, _, _ := bytes.Cut(line, []byte("#"))
+		if bytes.Equal(bytes.TrimRight(marker, " \r\n\t"), []byte("...")) {
+			return fmt.Errorf("%w; cannot add a section when the file ends with ... on a separate line", unsafeSection(name))
+		}
+	}
+	return nil
+}
+
+// CheckSetupYAML rejects shared or ambiguous settings before prompting.
+func CheckSetupYAML(data []byte) error {
+	root, err := parseHostDocument(data)
+	if err != nil {
+		return fmt.Errorf("line 1: %w", err)
+	}
+	for i := 0; i < len(root.Content); i += 2 {
+		k := root.Content[i]
+		if k.Column != 1 || !plain(k) || !plain(root.Content[i+1]) {
+			return fmt.Errorf("line %d: %s: write out anchors, aliases and indented keys before setup", k.Line, k.Value)
+		}
+	}
+	if local := mappingValue(root, "localRuntime"); local != nil {
+		if policy := mappingValue(local, "executionSecurity"); policy != nil && policy.ShortTag() == "!!null" {
+			return fmt.Errorf("line %d: localRuntime.executionSecurity cannot be null", policy.Line)
+		}
+	}
+	body := bytes.TrimPrefix(data, []byte("\ufeff"))
+	return canAppendSection(body, bytes.SplitAfter(body, []byte("\n")), root, "setup")
+}
+
+// EditSetupYAML applies dotted field changes together. A nil value removes
+// a field. Project and repository edits append rows to the authored lists.
+func EditSetupYAML(path string, data []byte, changes map[string]any, validate func([]byte) error) error {
+	root, err := parseHostDocument(data)
+	if err != nil {
+		return err
+	}
+	// Keep the original section positions, including removed keys.
+	original := *root
+	original.Content = slices.Clone(root.Content)
+	edits := sectionEdits{}
+	for _, key := range slices.Sorted(maps.Keys(changes)) {
+		fields := strings.Split(key, ".")
+		parent := root
+		for _, field := range fields[:len(fields)-1] {
+			child := mappingValue(parent, field)
+			if child == nil || child.ShortTag() == "!!null" {
+				child = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+				upsertMappingKey(parent, field, child)
+			}
+			if child.Kind != yaml.MappingNode {
+				return unsafeSection(field)
+			}
+			parent = child
+		}
+		name := fields[len(fields)-1]
+		old := mappingValue(parent, name)
+		if changes[key] == nil {
+			deleteMappingKey(parent, name)
+		} else {
+			var v *yaml.Node
+			if ids, ok := changes[key].([]string); key == "enabledProjectIds" && ok {
+				v = projectIDNodes(root, ids, nil)
+			} else {
+				v, err = encodeYAMLNode(changes[key])
+				if err != nil {
+					return err
+				}
+			}
+			if v.Kind == yaml.ScalarNode && sameYAML(old, v) {
+				continue
+			}
+			if old != nil {
+				v.HeadComment, v.LineComment, v.FootComment = old.HeadComment, old.LineComment, old.FootComment
+				if old.Kind == v.Kind {
+					v.Style = old.Style
+				}
+				if key == "repositories" || key == "projects" {
+					v.Content = append(old.Content, v.Content...)
+				}
+			}
+			upsertMappingKey(parent, name, v)
+		}
+		edits[fields[0]] = mappingValue(root, fields[0])
+	}
+	if len(edits) == 0 {
+		return nil
+	}
+	out, err := edits.render(data, &original, nil, nil)
+	if err != nil {
+		return err
+	}
+	if err = validate(out); err != nil {
+		return err
+	}
+	current, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, data) {
+		return errors.New("settings changed during setup")
+	}
+	return replaceDaemonYAML(path, out)
+}
+
 type sectionEdits map[string]*yaml.Node
 
 func (edits sectionEdits) render(data []byte, root *yaml.Node, cfg *DaemonYAML, intent *capacityWriteIntent) ([]byte, error) {
@@ -647,20 +766,8 @@ func (edits sectionEdits) render(data []byte, root *yaml.Node, cfg *DaemonYAML, 
 	out.Write(bytes.Join(lines[cursor:], nil))
 	for _, name := range slices.Sorted(maps.Keys(edits)) {
 		if mappingValue(root, name) == nil && edits[name] != nil {
-			if len(body) > 0 && body[len(body)-1] != '\n' {
-				return nil, fmt.Errorf("%w; the file needs a newline at its end", unsafeSection(name))
-			}
-			if err := editable(root, name); err != nil {
+			if err := canAppendSection(body, lines, root, name); err != nil {
 				return nil, err
-			}
-			if len(root.Content) != 0 && root.Content[0].Column != 1 {
-				return nil, fmt.Errorf("%w; cannot add a section when top-level keys are indented", unsafeSection(name))
-			}
-			for _, line := range lines {
-				marker, _, _ := bytes.Cut(line, []byte("#"))
-				if bytes.Equal(bytes.TrimRight(marker, " \r\n\t"), []byte("...")) {
-					return nil, fmt.Errorf("%w; cannot add a section when the file ends with ... on a separate line", unsafeSection(name))
-				}
 			}
 			if err := emit(&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name}, edits[name]); err != nil {
 				return nil, err
@@ -1170,6 +1277,37 @@ func indexProjectRows(list *yaml.Node, repositories bool) (projectRows, error) {
 	return rows, nil
 }
 
+func projectIDNodes(root *yaml.Node, wanted []string, legacy []ProjectEntry) *yaml.Node {
+	ids := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+	pending := make(map[string]bool)
+	for _, id := range wanted {
+		pending[strings.TrimSpace(id)] = true
+	}
+	if list := mappingValue(root, "enabledProjectIds"); list != nil {
+		for _, n := range list.Content {
+			id := strings.TrimSpace(n.Value)
+			if pending[id] {
+				ids.Content = append(ids.Content, n)
+				delete(pending, id)
+			}
+		}
+	}
+	for _, p := range legacy {
+		if pending[p.ID] {
+			ids.Content = append(ids.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: p.ID})
+			delete(pending, p.ID)
+		}
+	}
+	for _, id := range wanted {
+		id = strings.TrimSpace(id)
+		if pending[id] {
+			ids.Content = append(ids.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: id})
+			delete(pending, id)
+		}
+	}
+	return ids
+}
+
 func (edits sectionEdits) projects(root *yaml.Node, old, next DaemonYAML) error {
 	v2 := next.ProjectAdmissionVersion == ProjectAdmissionVersionV2
 	upgrade := v2 && old.ProjectAdmissionVersion != next.ProjectAdmissionVersion
@@ -1186,34 +1324,11 @@ func (edits sectionEdits) projects(root *yaml.Node, old, next DaemonYAML) error 
 		}
 	}
 	if v2 && (upgrade || !slices.Equal(old.EnabledProjectIDs, next.EnabledProjectIDs)) {
-		ids := &yaml.Node{Kind: yaml.SequenceNode}
-		pending := make(map[string]bool)
-		for _, id := range next.EnabledProjectIDs {
-			pending[id] = true
-		}
-		if list := mappingValue(root, "enabledProjectIds"); list != nil {
-			for _, n := range list.Content {
-				id := strings.TrimSpace(n.Value)
-				if pending[id] {
-					ids.Content = append(ids.Content, n)
-					delete(pending, id)
-				}
-			}
-		}
+		var legacy []ProjectEntry
 		if upgrade {
-			for _, p := range old.Projects {
-				if pending[p.ID] {
-					ids.Content = append(ids.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: p.ID})
-					delete(pending, p.ID)
-				}
-			}
+			legacy = old.Projects
 		}
-		for _, id := range next.EnabledProjectIDs {
-			if pending[id] {
-				ids.Content = append(ids.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: id})
-			}
-		}
-		edits["enabledProjectIds"] = ids
+		edits["enabledProjectIds"] = projectIDNodes(root, next.EnabledProjectIDs, legacy)
 	}
 	var authored struct{ Projects, Repositories yaml.Node }
 	if err := root.Decode(&authored); err != nil {
@@ -1515,6 +1630,16 @@ func (edits sectionEdits) verify(data, out []byte, cfg *DaemonYAML, intent *capa
 	}
 	if len(b) > len(a) {
 		return unsafeSection(b[len(a)].Value)
+	}
+	if cfg == nil {
+		// Setup supplies its own full-schema validator. Check every edited node
+		// against the requested tree in addition to the untouched pairs above.
+		for name, want := range edits {
+			if !sameYAML(mappingValue(after, name), want) {
+				return unsafeSection(name)
+			}
+		}
+		return nil
 	}
 	old, wasExplicit, err := saveReading(before)
 	if err != nil {
