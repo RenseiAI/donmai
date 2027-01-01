@@ -27,6 +27,8 @@ type followUpProvider struct {
 	beforeEnd func()
 	// endless, when set, runs once the first turn does. That turn never ends.
 	endless func()
+	// onStop, when set, runs while the endless first turn is stopped.
+	onStop func()
 	// onResume, when set, sees every resume. When it returns true the turn
 	// starts and never ends.
 	onResume      func() (endless bool)
@@ -47,7 +49,9 @@ func (p *followUpProvider) Spawn(ctx context.Context, spec agent.Spec) (agent.Ha
 	}
 	if p.endless != nil {
 		p.endless()
-		return endlessTurn(), nil
+		h := endlessTurn()
+		h.onStop = p.onStop
+		return h, nil
 	}
 	if p.firstEnd != nil {
 		return turnEndingWith(p.firstEnd), nil

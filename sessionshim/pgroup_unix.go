@@ -3,9 +3,13 @@
 package sessionshim
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"syscall"
+	"time"
+
+	"github.com/RenseiAI/donmai/internal/movebudget"
 )
 
 // ProcessGroupGone reports whether process group pgid has no live member left.
@@ -59,5 +63,84 @@ func processGroupGone(pgid int, kill func(int, syscall.Signal) error) (bool, err
 		return !live, nil
 	default:
 		return false, fmt.Errorf("sessionshim: probe process group %d: %w", pgid, err)
+	}
+}
+
+// errZombieMemberPending reports a process group whose table entry still
+// names a member, but only a zombie one: the reap is unproved, not
+// disproved. Callers record the tombstone as not reaped and — after the
+// runner has waited its harness — may ask again. It wraps no syscall
+// error; errors.Is matches it by identity.
+var errZombieMemberPending = errors.New("sessionshim: process group still names a zombie member; reap unproved")
+
+// The PTY leader started a new session. After Wait its PID still names
+// the group, even though Getpgid on the vanished leader would fail.
+func stopMoveGroup(ctx context.Context, pgid int) error {
+	return stopMoveGroupWithKill(ctx, pgid, syscall.Kill)
+}
+
+func stopMoveGroupWithKill(ctx context.Context, pgid int, kill func(int, syscall.Signal) error) error {
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		gone, err := processGroupGone(pgid, kill)
+		if errors.Is(err, errZombieMemberPending) {
+			break // No live member to signal. Wait for the parent to reap.
+		}
+		if err != nil || gone {
+			return err
+		}
+		if sig == syscall.SIGKILL || movebudget.Term(ctx, pgid) {
+			err = kill(-pgid, sig)
+		}
+		if errors.Is(err, syscall.EPERM) {
+			// The last live member may have exited between probe and signal.
+			live, countErr := processGroupHasLiveMember(pgid)
+			if errors.Is(countErr, errZombieMemberPending) {
+				break
+			}
+			if countErr != nil {
+				return countErr
+			}
+			if live {
+				return err
+			}
+			return nil
+		} else if err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		if sig == syscall.SIGKILL {
+			if err == nil {
+				movebudget.RecordKill(ctx)
+			}
+			break
+		}
+		grace := movebudget.TermGrace(ctx, min(750*time.Millisecond, movebudget.Remaining(ctx)/4))
+		wait, cancel := context.WithTimeout(ctx, grace)
+		err = waitMoveGroup(wait, pgid, kill)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+	}
+	return waitMoveGroup(ctx, pgid, kill)
+}
+
+// KILL is asynchronous. Only the group probe proves exit.
+func waitMoveGroup(ctx context.Context, pgid int, kill func(int, syscall.Signal) error) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		gone, err := processGroupGone(pgid, kill)
+		if gone || (err != nil && !errors.Is(err, errZombieMemberPending)) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(15 * time.Millisecond):
+		}
 	}
 }

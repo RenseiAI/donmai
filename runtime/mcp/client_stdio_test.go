@@ -7,8 +7,11 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/movebudget"
+	"github.com/RenseiAI/donmai/internal/movetest"
 	"github.com/RenseiAI/donmai/internal/testlimit"
 )
 
@@ -94,6 +97,32 @@ func runFakeStdioServer() {
 			respond(*req.ID, nil, map[string]any{"code": -32601, "message": "method not found"})
 		}
 	}
+	if dir := os.Getenv("MCP_FAKE_SAVE_DIR"); dir != "" {
+		time.Sleep(stdioCloseGrace + 2*time.Second)
+		_ = os.Rename(dir+"/partial", dir+"/saved") //nolint:gosec // test re-exec writes its caller-owned temp folder
+	}
+}
+
+func TestMoveClock(t *testing.T) {
+	t.Parallel()
+	movetest.Adapter{Own: stdioCloseGrace, NoGroup: true, Start: func(t *testing.T, s movetest.Session) func(context.Context) error {
+		c, err := Dial(s.Run, agent.MCPServerConfig{
+			Name: "fake-stdio", Command: os.Args[0],
+			Env: map[string]string{"MCP_FAKE_STDIO_SERVER": "1", "MCP_FAKE_SAVE_DIR": s.Dir},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		if err := os.WriteFile(s.Dir+"/ready", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var clock movebudget.Clock
+		return func(ctx context.Context) error {
+			clock.Join(ctx)
+			return CloseOn(c, &clock)
+		}
+	}}.Check(t)
 }
 
 func TestStdioClient_EndToEnd(t *testing.T) {

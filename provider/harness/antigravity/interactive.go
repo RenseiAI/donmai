@@ -315,6 +315,9 @@ func (h *interactiveHandle) readEvents(customConsole bool) {
 		case "no_reopen":
 			h.p.noReopen.remember(msg.SessionID)
 
+		case "killed":
+			h.ptyHandle.RecordKill()
+
 		case "handshake_err":
 			gotHandshake = true
 			h.signalReady(h.decodeHandshakeErr(msg.HandshakeErr))

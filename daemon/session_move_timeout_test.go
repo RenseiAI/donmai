@@ -1,27 +1,37 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/RenseiAI/donmai/internal/testexec"
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	"github.com/RenseiAI/donmai/runner"
+	"github.com/RenseiAI/donmai/runtime/worktree"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
 func TestMoveTimeout(t *testing.T) {
-	fx := setupMoveWorkareaFixture(t)
-	if err := testexec.WriteFile(filepath.Join(fx.bareRemote, "hooks", "pre-receive"), []byte("#!/bin/sh\nsleep 2\n"), 0o700); err != nil {
-		t.Fatal(err)
+	root := t.TempDir()
+	d, srv, shim, _ := startAndAdoptPTYShim(t, "org", "slow", root, root, []string{"cat"})
+	stubMoveCapture(d)
+	publish := d.movePublish
+	d.movePublish = func(ctx context.Context, root, id string, opts worktree.CreateMoveCheckpointOptions) (*worktree.MoveCheckpointResult, error) {
+		wait, cancel := movebudget.Phase(ctx, 4)
+		defer cancel()
+		select {
+		case <-wait.Done():
+			return nil, wait.Err()
+		case <-time.After(2 * time.Second):
+		}
+		return publish(ctx, root, id, opts)
 	}
-	_, srv, shim, _ := startAndAdoptPTYShim(t, "org", "slow", fx.workareaRoot, fx.repoDir, []string{"cat"})
 	shim.SetPTYMoveHooks(sessionshim.PTYMoveHooks{CleanExitBytes: []byte{4}})
 	shim.SetMovePrepareTimeout(100 * time.Millisecond)
 	post := func(limit string) *httptest.ResponseRecorder {
@@ -50,20 +60,6 @@ func TestMoveInvalidTimeout(t *testing.T) {
 		if rec.Code != 400 {
 			t.Errorf("limit %s returned %d", limit, rec.Code)
 		}
-	}
-}
-
-func TestBoundMoveTimeout(t *testing.T) {
-	fx := setupMoveWorkareaFixture(t)
-	d := &Daemon{}
-	h := &daemonMoveHeadlessHandle{}
-	if err := d.RegisterMoveSession(&MoveSessionBinding{SessionID: "short", Class: MoveSessionClassHeadless, WorkareaRoot: fx.workareaRoot, Handle: h}); err != nil {
-		t.Fatal(err)
-	}
-	rec := httptest.NewRecorder()
-	NewServer(d).httpd.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/daemon/sessions/short/move-stop", strings.NewReader(`{"moveId":"short","timeoutMs":1}`)))
-	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "move timeout after 1ms") || h.stopped.Load() {
-		t.Fatalf("bound move returned %d, stopped=%v", rec.Code, h.stopped.Load())
 	}
 }
 

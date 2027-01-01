@@ -447,12 +447,32 @@ func TestHTTPMoveStop_ProductionAdoptedShimsAndUnboundRefusal(t *testing.T) {
 		const sessionID = "sess-unbound-1"
 		store := newSessionDetailStore()
 		store.Set(&SessionDetail{SessionID: sessionID})
-		d := &Daemon{sessionDetails: store}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "cat")
+		cmd.Dir = fx.repoDir
+		input, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var output bytes.Buffer
+		cmd.Stdout = &output
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		spawner := NewWorkerSpawner(SpawnerOptions{MaxConcurrentSessions: 1})
+		spawner.sessions[sessionID] = &spawnedSession{cmd: cmd, cancel: cancel, handle: SessionHandle{SessionID: sessionID, PID: cmd.Process.Pid, State: SessionRunning, WorkareaRoot: fx.workareaRoot}}
+		d := &Daemon{sessionDetails: store, spawner: spawner}
 		srv := NewServer(d)
 
 		req := httptest.NewRequest(http.MethodPost, "/api/daemon/sessions/"+sessionID+"/move-stop", bytes.NewBufferString(`{"moveId":"move-unbound-1"}`))
 		httpRec := httptest.NewRecorder()
 		srv.httpd.Handler.ServeHTTP(httpRec, req)
+		_, writeErr := input.Write([]byte("alive"))
+		_ = input.Close()
+		if err := cmd.Wait(); err != nil || writeErr != nil || output.String() != "alive" {
+			t.Fatalf("unbound session unusable: write=%v wait=%v output=%q", writeErr, err, output.String())
+		}
 		if httpRec.Code != http.StatusConflict {
 			t.Fatalf("POST move-stop unbound status = %d, want 409 (body=%s)", httpRec.Code, httpRec.Body.String())
 		}
@@ -613,6 +633,10 @@ func TestAdoptedMoveDisconnectDuringCommit(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected disconnect to refuse commit")
 	}
+	ref := worktree.MoveCheckpointRefPrefix + id
+	if !strings.Contains(runMoveTestGit(t, "", "ls-remote", fx.bareRemote, ref), ref) {
+		t.Fatal("unconfirmed commit lost its recovery ref")
+	}
 	select {
 	case <-cancelled:
 	case <-time.After(time.Second):
@@ -658,21 +682,6 @@ func (h *failedMoveHandle) Stop(ctx context.Context) error {
 	return context.DeadlineExceeded
 }
 
-func TestMoveCommitBoundStopError(t *testing.T) {
-	fx := setupMoveWorkareaFixture(t)
-	d := &Daemon{}
-	const id = "bound-stop-error"
-	h := &failedMoveHandle{&daemonMoveHeadlessHandle{}}
-	if err := d.RegisterMoveSession(&MoveSessionBinding{SessionID: id, Class: MoveSessionClassHeadless, WorkareaRoot: fx.workareaRoot, Handle: h}); err != nil {
-		t.Fatal(err)
-	}
-	_, err := d.StopForMove(t.Context(), StopForMoveRequest{SessionID: id, MoveID: id})
-	ref := worktree.MoveCheckpointRefPrefix + id
-	if !h.stopped.Load() || err == nil || !strings.Contains(err.Error(), ref) || !strings.Contains(runMoveTestGit(t, "", "ls-remote", fx.bareRemote, ref), ref) {
-		t.Fatal("missing checkpoint or recovery ref after stop error")
-	}
-}
-
 func TestMoveCommitCallerGone(t *testing.T) {
 	fx := setupMoveWorkareaFixture(t)
 	const id = "caller-gone"
@@ -715,18 +724,10 @@ func TestMoveCommitLateAbort(t *testing.T) {
 	}
 }
 
-type failingExitPTYHandle struct {
-	*daemonMovePTYHandle
-	exit func(context.Context) error
-}
-
-func (h *failingExitPTYHandle) CleanExit(ctx context.Context) error { return h.exit(ctx) }
-
 func TestMoveCommitExitBeforeDone(t *testing.T) {
-	for _, id := range []string{"adopted", "bound", "closed-write", "live-refusal"} {
+	for _, id := range []string{"adopted", "closed-write", "live-refusal"} {
 		t.Run(id, func(t *testing.T) {
 			fx := setupMoveWorkareaFixture(t)
-			d := &Daemon{}
 			var sess *ptyhost.Session
 			exit := func(ctx context.Context) error {
 				switch id {
@@ -741,27 +742,9 @@ func TestMoveCommitExitBeforeDone(t *testing.T) {
 				return errors.New("exit write failed before wait")
 			}
 			command := []string{"/bin/sh", "-c", "cat; sleep 0.05"}
-			if id == "adopted" {
-				adopted, _, shim, _ := startAndAdoptPTYShim(t, "org-1", id, fx.workareaRoot, fx.repoDir, command)
-				d = adopted
-				sess = shim.Session()
-				shim.SetPTYMoveHooks(sessionshim.PTYMoveHooks{CleanExit: exit})
-			} else {
-				s, err := ptyhost.Spawn(ptyhost.Spec{Command: command})
-				if err != nil {
-					t.Fatal(err)
-				}
-				sess = s
-				t.Cleanup(func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-					defer cancel()
-					_ = s.Stop(ctx)
-				})
-				handle := &failingExitPTYHandle{&daemonMovePTYHandle{sess: s}, exit}
-				if err := d.RegisterMoveSession(&MoveSessionBinding{SessionID: id, Class: MoveSessionClassPTY, WorkareaRoot: fx.workareaRoot, Handle: handle}); err != nil {
-					t.Fatal(err)
-				}
-			}
+			d, _, shim, _ := startAndAdoptPTYShim(t, "org-1", id, fx.workareaRoot, fx.repoDir, command)
+			sess = shim.Session()
+			shim.SetPTYMoveHooks(sessionshim.PTYMoveHooks{CleanExit: exit})
 			_, err := d.StopForMove(t.Context(), StopForMoveRequest{SessionID: id, MoveID: id, PTYQuietInterval: 20 * time.Millisecond, StopBound: time.Second})
 			ref := worktree.MoveCheckpointRefPrefix + id
 			published := strings.Contains(runMoveTestGit(t, "", "ls-remote", fx.bareRemote, ref), ref)
@@ -825,7 +808,7 @@ func TestMoveCommitUncertainExit(t *testing.T) {
 }
 
 func TestMoveLiteralPaths(t *testing.T) {
-	for _, mode := range []string{"bound", "adopted", "nested"} {
+	for _, mode := range []string{"adopted", "nested"} {
 		t.Run(mode, func(t *testing.T) {
 			right, other := setupMoveWorkareaFixture(t), setupMoveWorkareaFixture(t)
 			root := filepath.Join(t.TempDir(), "svc")
@@ -841,15 +824,8 @@ func TestMoveLiteralPaths(t *testing.T) {
 			if err := os.Rename(right.repoDir, repo); err != nil {
 				t.Fatal(err)
 			}
-			d := &Daemon{}
 			id := "live"
-			var srv *Server
-			if mode == "adopted" {
-				d, srv, _, _ = startAndAdoptPTYShim(t, "org-1", id, root, repo, []string{"cat"})
-			} else {
-				bindMove(t, d, root)
-				srv = NewServer(d)
-			}
+			d, srv, _, _ := startAndAdoptPTYShim(t, "org-1", id, root, repo, []string{"cat"})
 			w := httptest.NewRecorder()
 			srv.httpd.Handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/daemon/sessions/live/move-stop", strings.NewReader(`{"moveId":"literal","ptyQuietIntervalMs":20}`)))
 			var result StopForMoveResult

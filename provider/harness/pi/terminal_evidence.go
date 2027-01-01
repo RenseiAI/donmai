@@ -227,10 +227,11 @@ func (c *piEvidenceClaim) release() {
 			delete(piEvidenceActive, c.root)
 		}
 	}
+	claimPath := c.claimPath // two stops can release the claim at once
+	c.claimPath = ""
 	piEvidenceMu.Unlock()
-	if c.claimPath != "" {
-		_ = os.Remove(c.claimPath)
-		c.claimPath = ""
+	if claimPath != "" {
+		_ = os.Remove(claimPath)
 	}
 	clean := c.root
 	if strings.TrimSpace(clean) == "" || clean == "." {

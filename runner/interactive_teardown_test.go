@@ -11,9 +11,11 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	"github.com/RenseiAI/donmai/prompt"
 	"github.com/RenseiAI/donmai/provider/harness/claude"
 	"github.com/RenseiAI/donmai/result"
+	"github.com/RenseiAI/donmai/runtime/workarea"
 	"github.com/RenseiAI/donmai/runtime/worktree"
 )
 
@@ -31,7 +33,10 @@ type failingInteractiveProvider struct {
 	// work the terminal session left uncommitted.
 	files map[string]string
 	// exitCode is the PTY child's terminal exit; nonzero fails the session.
-	exitCode uint64
+	leaseManager *worktree.Manager
+	exitCode     uint64
+	moving       bool
+	abortMove    bool
 }
 
 func (p *failingInteractiveProvider) Name() agent.ProviderName { return agent.ProviderClaude }
@@ -61,9 +66,16 @@ func (p *failingInteractiveProvider) Spawn(_ context.Context, spec agent.Spec) (
 		exit:   attachwire.NewNormalExit(p.exitCode),
 		exitOK: true,
 	}
+	var terminal agent.InteractiveSession = session
+	if p.moving {
+		hold := &movebudget.Hold{}
+		hold.PrepareMoveHold()
+		hold.ResolveMoveHold(!p.abortMove)
+		terminal = heldMoveSession{session, hold}
+	}
 	return &testInteractiveHandle{
 		Handle:  &fakeHandle{events: make(chan agent.Event)},
-		session: session,
+		session: terminal,
 	}, nil
 }
 
@@ -128,6 +140,10 @@ func runInteractiveSession(t *testing.T, provider *failingInteractiveProvider, s
 		AuthToken:       "token",
 		PlatformURL:     server.URL,
 		ResolvedProfile: ResolvedProfile{Provider: agent.ProviderClaude},
+	}
+	if provider.moving && provider.exitCode == 0 {
+		provider.leaseManager = manager
+		qw.TerminalWorkareaLease = terminalLeaseRequest()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -225,5 +241,85 @@ func TestRun_CompletedInteractiveSessionKeepsUnpublishedWorkarea(t *testing.T) {
 	}
 	if patches := rescuePatches(t, rescueDir); len(patches) != 0 {
 		t.Fatalf("rescue patches = %v; want none — the publication hold owns the completed path", patches)
+	}
+}
+
+type heldMoveSession struct {
+	agent.InteractiveSession
+	*movebudget.Hold
+}
+
+func TestMoveInteractiveTeardown(t *testing.T) {
+	p := &failingInteractiveProvider{manifest: (&claude.Provider{}).Manifest(), exitCode: 3, moving: true}
+	res := runInteractiveSession(t, p, "interactive-move", t.TempDir(), false)
+	if _, err := os.Stat(res.WorktreePath); err != nil {
+		t.Fatal("move work folder removed before final checkpoint")
+	}
+}
+
+func TestMoveLeaseReleaseKeepsFolder(t *testing.T) {
+	p := &failingInteractiveProvider{manifest: (&claude.Provider{}).Manifest(), moving: true}
+	res := runInteractiveSession(t, p, runnerLeaseSessionID, t.TempDir(), false)
+	if res.TerminalWorkareaLease == nil {
+		t.Fatalf("missing requested lease: %s", res.Error)
+	}
+	lease, err := p.leaseManager.TerminalLease(res.TerminalWorkareaLease.LeaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.leaseManager.ClaimTerminalLeaseExecution(t.Context(), workarea.ExecutionClaimSpec{
+		LeaseID: lease.LeaseID, SessionID: lease.SessionID, TerminalResultID: lease.TerminalResultID,
+		WorkareaID: lease.WorkareaID, InvocationID: runnerLeaseInvocationID, ClaimID: runnerLeaseClaimID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.leaseManager.AcknowledgeTerminalResult(t.Context(), workarea.TerminalResultAcknowledgement{
+		SchemaVersion: workarea.TerminalLeaseAcknowledgementSchemaV1, Acknowledged: true,
+		InvocationID: runnerLeaseInvocationID, ClaimID: runnerLeaseClaimID, LeaseID: lease.LeaseID,
+		SessionID: lease.SessionID, TerminalResultID: lease.TerminalResultID, WorkareaID: lease.WorkareaID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.leaseManager.ReapExpiredTerminalLeases(t.Context(), 1, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	released, err := p.leaseManager.TerminalLease(lease.LeaseID)
+	if err != nil || released.State != workarea.LeaseReleased {
+		t.Fatalf("lease release failed: %v", err)
+	}
+	if _, err := os.Stat(res.WorktreePath); err != nil {
+		t.Fatal("lease removed move work folder")
+	}
+}
+
+func TestMoveHeadlessTeardown(t *testing.T) {
+	c := NewHeadlessMoveController(newFakeInterruptibleHandle(), agent.Capabilities{})
+	if _, err := c.Prepare(t.Context(), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool, 1)
+	go func() { done <- c.moveHold.AwaitMoveDecision(time.Second) }()
+	select {
+	case <-done:
+		t.Fatal("runner returned before abort")
+	case <-time.After(50 * time.Millisecond):
+	}
+	c.Abort()
+	if <-done {
+		t.Fatal("aborted move suppressed rescue")
+	}
+	if _, err := c.Prepare(t.Context(), time.Second); err == nil {
+		t.Fatal("prepared during teardown")
+	}
+}
+
+func TestMoveAbortRestoresInteractiveRescue(t *testing.T) {
+	p := &failingInteractiveProvider{manifest: (&claude.Provider{}).Manifest(), exitCode: 3, moving: true, abortMove: true, files: map[string]string{"work.txt": "unpublished"}}
+	rescue := t.TempDir()
+	res := runInteractiveSession(t, p, "interactive-abort", rescue, false)
+	if _, err := os.Stat(res.WorktreePath); !os.IsNotExist(err) || !strings.Contains(readFile(t, onlyRescuePatch(t, rescue)), "work.txt") {
+		t.Fatal("abort did not restore rescue and teardown")
 	}
 }

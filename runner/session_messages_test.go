@@ -1900,7 +1900,12 @@ func TestPreparedMoveFollowUp(t *testing.T) {
 	}
 	t.Run("commit", func(t *testing.T) {
 		l, p := newFollowUpLaunch(t, followUpEndings["unfinished"])
-		runDuringMove(t, l, p, "commit")
+		l.h.runner.preserveAlways = false
+		l.h.runner.preserveOnFail = false
+		res := runDuringMove(t, l, p, "commit")
+		if _, err := os.Stat(res.WorktreePath); err != nil {
+			t.Fatal("move work folder removed before final checkpoint")
+		}
 		if len(p.resumed) != 0 {
 			t.Fatal("continued after commit")
 		}

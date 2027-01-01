@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 )
 
@@ -80,7 +81,18 @@ func dialStdio(ctx context.Context, server agent.MCPServerConfig) (Client, error
 // Close signals EOF on stdin (stdio servers exit on it per the spec), then
 // reaps the process — killing it after a grace period if it lingers.
 // Idempotent; always returns nil (teardown is best-effort).
-func (c *stdioClient) Close() error {
+func (c *stdioClient) Close() error { return c.closeOn(nil) }
+
+// CloseOn closes client on the clock of a session move. Outside a move, and
+// for a client without a process, it is Close.
+func CloseOn(client Client, clock *movebudget.Clock) error {
+	if c, ok := client.(*stdioClient); ok {
+		return c.closeOn(clock)
+	}
+	return client.Close()
+}
+
+func (c *stdioClient) closeOn(clock *movebudget.Clock) error {
 	c.closeOnce.Do(func() {
 		_ = c.stdin.Close()
 		waited := make(chan struct{})
@@ -88,10 +100,9 @@ func (c *stdioClient) Close() error {
 			_ = c.cmd.Wait()
 			close(waited)
 		}()
-		select {
-		case <-waited:
-		case <-time.After(stdioCloseGrace):
+		if !clock.Wait(context.Background(), waited, stdioCloseGrace) {
 			if c.cmd.Process != nil {
+				clock.RecordKill()
 				_ = c.cmd.Process.Kill()
 			}
 			<-waited

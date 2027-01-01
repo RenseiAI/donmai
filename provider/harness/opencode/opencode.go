@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 )
 
@@ -503,7 +504,7 @@ func (p *Provider) spawnCLI(ctx context.Context, spec agent.Spec) (*openCodeHand
 	// nolint:gosec // p.binary is resolved at provider construction
 	// from exec.LookPath; argv values come from a typed agent.Spec
 	// and a closed set of CLI flags.
-	cmd := exec.CommandContext(ctx, p.binary, argv...)
+	cmd := exec.Command(p.binary, argv...)
 	if spec.Cwd != "" {
 		cmd.Dir = spec.Cwd
 	}
@@ -513,10 +514,6 @@ func (p *Provider) spawnCLI(ctx context.Context, spec agent.Spec) (*openCodeHand
 	}
 	cmd.Env = composeEnv(parentEnv, spec.Env)
 	configureProcessGroup(cmd)
-	cmd.Cancel = func() error {
-		signalProcessGroup(cmd, syscall.SIGKILL)
-		return nil
-	}
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -534,7 +531,10 @@ func (p *Provider) spawnCLI(ctx context.Context, spec agent.Spec) (*openCodeHand
 		return fail(fmt.Errorf("%w: stderr pipe: %v", agent.ErrSpawnFailed, err))
 	}
 
-	if err := cmd.Start(); err != nil {
+	if err = ctx.Err(); err == nil {
+		err = cmd.Start()
+	}
+	if err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stderr.Close()
@@ -557,6 +557,7 @@ func (p *Provider) spawnCLI(ctx context.Context, spec agent.Spec) (*openCodeHand
 		stderrPipe: stderr,
 		stderrBuf:  stderrBuf,
 		shutdown:   make(chan struct{}),
+		waited:     make(chan struct{}),
 		done:       make(chan struct{}),
 	}
 	if boundary != nil {
@@ -581,6 +582,7 @@ func (p *Provider) spawnCLI(ctx context.Context, spec agent.Spec) (*openCodeHand
 	go writePromptStdin(stdin, spec.Prompt, h.logger)
 	go drainStderr(stderr, stderrBuf, h.logger)
 	go h.readStdout()
+	go h.clock.KillAtRunEnd(ctx, h.done, func() { signalProcessGroup(cmd, syscall.SIGKILL) })
 	go h.watchCtx(ctx) //nolint:gosec // G118: watchCtx intentionally uses context.Background for shutdown (see body)
 
 	return h, nil
@@ -836,10 +838,14 @@ type openCodeHandle struct {
 	// sub-agent lifecycle alongside the plain tool events.
 	mapper openCodeLineMapper
 
+	// clock holds the wait between TERM and KILL. A move replaces it.
+	clock    movebudget.Clock
 	stopOnce sync.Once
 	stopErr  error
 
 	shutdown chan struct{}
+	// waited closes when a stop no longer waits for the child to exit.
+	waited chan struct{}
 
 	eventsClosed atomic.Bool
 	eventsMu     sync.RWMutex
@@ -868,8 +874,10 @@ func (h *openCodeHandle) Inject(_ context.Context, _ string) error {
 }
 
 // Stop aborts the session. Idempotent; safe to call after the events
-// channel has closed.
+// channel has closed. In a session move the clock of the move replaces
+// stopGracePeriod and ctx.
 func (h *openCodeHandle) Stop(ctx context.Context) error {
+	h.clock.Join(ctx)
 	h.stopOnce.Do(func() {
 		h.stopErr = h.doStop(ctx)
 	})
@@ -887,23 +895,17 @@ func (h *openCodeHandle) doStop(ctx context.Context) error {
 	}
 
 	if h.cmd != nil && h.cmd.Process != nil {
-		signalProcessGroup(h.cmd, syscall.SIGTERM)
+		if h.clock.Term(h.cmd.Process.Pid) {
+			signalProcessGroup(h.cmd, syscall.SIGTERM)
+		}
 	}
 
-	timer := time.NewTimer(stopGracePeriod)
-	defer timer.Stop()
-
-	select {
-	case <-h.done:
-	case <-timer.C:
+	if !h.clock.Wait(ctx, h.done, stopGracePeriod) {
 		if h.cmd != nil && h.cmd.Process != nil {
+			h.clock.RecordKill()
 			signalProcessGroup(h.cmd, syscall.SIGKILL)
 		}
-		<-h.done
-	case <-ctx.Done():
-		if h.cmd != nil && h.cmd.Process != nil {
-			signalProcessGroup(h.cmd, syscall.SIGKILL)
-		}
+		close(h.waited)
 		<-h.done
 	}
 	return h.cleanupOwned()
@@ -963,24 +965,35 @@ func (h *openCodeHandle) readStdout() {
 			h.logger.Warn("provider/opencode: clean owned config after child exit", "err", err)
 		}
 	}()
+	wait := sync.OnceValue(h.cmd.Wait)
 	defer func() {
-		err := h.cmd.Wait()
-		if err != nil {
+		if err := wait(); err != nil {
 			h.waitErr.Store(&err)
 		}
 	}()
 
-	// Force-close the pipe when shutdown fires to unblock the scanner.
+	// Close the pipe after shutdown to unblock the scanner, but not before the
+	// child has exited or was killed. It may still save files, and its next
+	// write to a closed pipe would end it. In a move this includes its helpers.
 	pipeCloseDone := make(chan struct{})
+	scanned := make(chan struct{})
 	go func() {
 		defer close(pipeCloseDone)
 		select {
 		case <-h.done:
 		case <-h.shutdown:
+			if h.clock.Moving() {
+				select {
+				case <-scanned:
+				case <-h.waited:
+				}
+			} else {
+				_ = wait()
+			}
 			_ = h.stdoutPipe.Close()
 		}
 	}()
-	defer func() { <-pipeCloseDone }()
+	defer func() { close(scanned); <-pipeCloseDone }()
 
 	scanner := bufio.NewScanner(h.stdoutPipe)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)

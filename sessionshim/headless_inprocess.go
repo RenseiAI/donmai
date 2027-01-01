@@ -35,6 +35,8 @@ func WithStopGrace(d time.Duration) InProcessRunnerOption {
 // the active harness handle without circular imports between sessionshim and
 // runner.
 type InProcessMoveHooks struct {
+	// Retain runs before Abort on controller loss.
+	Retain  func()
 	Prepare func(ctx context.Context, stopBound time.Duration) (HeadlessMovePrepareResult, error)
 	Abort   func()
 	Commit  func(ctx context.Context) error
@@ -151,15 +153,15 @@ func (r *InProcessRunner) stop(ctx context.Context, grace time.Duration) error {
 	if r.cancel != nil {
 		r.cancel()
 	}
-	r.signalRegisteredGroups(syscall.SIGTERM)
+	r.signalRegisteredGroups(ctx, syscall.SIGTERM)
 
-	if r.waitDoneAndGroupsGone(ctx, grace) {
+	if r.waitDoneAndGroupsGone(ctx, movebudget.TermGrace(ctx, grace)) {
 		return nil
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	r.signalRegisteredGroups(syscall.SIGKILL)
+	r.signalRegisteredGroups(ctx, syscall.SIGKILL)
 	return r.waitDoneAndGroupsGoneUntilCtx(ctx)
 }
 
@@ -206,6 +208,15 @@ func (r *InProcessRunner) PrepareMoveStop(ctx context.Context, stopBound time.Du
 	return res, nil
 }
 
+func (r *InProcessRunner) retainMoveFolder() {
+	r.mu.Lock()
+	hooks := r.moveHooks
+	r.mu.Unlock()
+	if hooks != nil && hooks.Retain != nil {
+		hooks.Retain()
+	}
+}
+
 // AbortMoveStop reverses Phase 1 if the daemon's move checkpoint push fails so
 // the predecessor keeps running.
 func (r *InProcessRunner) AbortMoveStop() {
@@ -244,7 +255,8 @@ func (r *InProcessRunner) StopWithReason(ctx context.Context, reason shimwire.St
 			}
 			if hooks.Commit != nil {
 				// Leave time for process-group teardown after the adapter stops.
-				commitCtx, cancel := movebudget.Phase(ctx, 5)
+				// The adapter may own groups that the runner never registered.
+				commitCtx, cancel := movebudget.Phase(movebudget.WithGroups(ctx, r.RegisterHarnessPGID), 5)
 				err := hooks.Commit(commitCtx)
 				cancel()
 				if err != nil {
@@ -304,13 +316,15 @@ func (r *InProcessRunner) snapshotPGIDs() []int {
 	return out
 }
 
-func (r *InProcessRunner) signalRegisteredGroups(sig syscall.Signal) {
+func (r *InProcessRunner) signalRegisteredGroups(ctx context.Context, sig syscall.Signal) {
 	own := r.ownPgrp()
 	for _, pgid := range r.snapshotPGIDs() {
-		if pgid <= 1 || pgid == own {
+		if pgid <= 1 || pgid == own || sig == syscall.SIGTERM && !movebudget.Term(ctx, pgid) {
 			continue
 		}
-		_ = r.killGroup(pgid, sig)
+		if err := r.killGroup(pgid, sig); err == nil && sig == syscall.SIGKILL {
+			movebudget.RecordKill(ctx)
+		}
 	}
 }
 
@@ -370,7 +384,7 @@ func (r *InProcessRunner) waitDoneAndGroupsGoneUntilCtx(ctx context.Context) err
 			if r.allRegisteredGroupsGone() {
 				return nil
 			}
-			r.signalRegisteredGroups(syscall.SIGKILL)
+			r.signalRegisteredGroups(ctx, syscall.SIGKILL)
 		}
 	}
 }

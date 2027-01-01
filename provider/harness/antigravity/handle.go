@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	"github.com/RenseiAI/donmai/provider/acp"
 )
 
@@ -79,6 +81,17 @@ type Handle struct {
 	events   chan agent.Event
 	done     chan struct{} // closed when the session has ended
 	pumpDone chan struct{} // closed when the event channel has closed
+
+	// clock holds the wait for the program to exit. A move replaces it.
+	clock movebudget.Clock
+	// ownerKills is set in the console once the owner of the terminal stops
+	// it. The owner then has the clock, and kills and reports this process
+	// group. killed is set if the program had to be killed before that.
+	// closing is set once the console was asked to stop or the person ended the
+	// session with Ctrl-D: its own clock then runs already, and a TERM must not
+	// extend it or take its result away. Ctrl-C does not set it, because a move
+	// ends the console with Ctrl-C.
+	ownerKills, killed, closing atomic.Bool
 
 	stopOnce sync.Once
 	stopErr  error
@@ -403,9 +416,18 @@ func (h *Handle) Condition() *ConditionError {
 // Launch returns the session's launch record.
 func (h *Handle) Launch() LaunchRecord { return h.launch }
 
+// shutdownProcess closes the program's input, waits for it to exit and then
+// kills it, unless the owner of the terminal does.
 func (h *Handle) shutdownProcess() {
-	ctx, cancel := context.WithTimeout(context.Background(), h.p.stopGrace)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go func() {
+		if !h.clock.Wait(ctx, h.proc.Exited(), h.p.stopGrace) && ctx.Err() == nil && !h.ownerKills.Load() {
+			h.clock.RecordKill()
+			h.killed.Store(true)
+			cancel()
+		}
+	}()
 	_ = h.proc.Shutdown(ctx)
 }
 
@@ -575,8 +597,10 @@ func (h *Handle) Events() <-chan agent.Event { return h.events }
 
 // Stop cancels the running turn with session/cancel and waits for it to
 // end, then for the program to exit. If ctx ends first, the program is
-// killed. Idempotent.
+// killed. In a session move the grace of the move replaces ctx and starts at
+// the first session/cancel, because the program gets no TERM. Idempotent.
 func (h *Handle) Stop(ctx context.Context) error {
+	h.clock.Join(ctx)
 	h.stopOnce.Do(func() { h.stopErr = h.stop(ctx) })
 	return h.stopErr
 }
@@ -590,6 +614,12 @@ func (h *Handle) stop(ctx context.Context) error {
 	h.turnMu.Lock()
 	h.stopRequested = true
 	h.turnMu.Unlock()
+	late := make(chan struct{})
+	go func() {
+		if !h.clock.Wait(ctx, h.done, math.MaxInt64) {
+			close(late)
+		}
+	}()
 	// Send session/cancel while the turn runs, and again until it ends: a
 	// cancel that reaches the program before the turn's own request is
 	// ignored by it.
@@ -605,10 +635,15 @@ func (h *Handle) stop(ctx context.Context) error {
 		select {
 		case <-h.done:
 			return nil
-		case <-ctx.Done():
+		case <-late:
 			// The program did not end the turn in time: kill it. The
 			// turn then fails as closed and run still emits the one
 			// terminal event.
+			select {
+			case <-h.proc.Exited():
+			default:
+				h.clock.RecordKill()
+			}
 			killed, cancel := context.WithCancel(context.Background())
 			cancel()
 			_ = h.proc.Shutdown(killed)

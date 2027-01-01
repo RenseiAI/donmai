@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 )
 
 // Protocol identity and the version range this build speaks.
@@ -112,6 +113,10 @@ const (
 	// ExtContinuationCheckpoint advertises optional v5 checkpoint support in
 	// Hello. Older controllers ignore its value before selecting their version.
 	ExtContinuationCheckpoint = "continuation_checkpoint"
+	// ExtMoveGroupExit advertises group exit proof on move commit.
+	ExtMoveGroupExit = "moveGroupExit"
+	// ExtMoveExitGrace permits the optional exitGraceMs commit field.
+	ExtMoveExitGrace = "moveExitGrace"
 	// ExtWorkload names the closed workload-profile field inside the optional
 	// Hello extension map. A headless shim carries ExtWorkload="headless";
 	// an interactive shim omits the key entirely. The key must never appear in
@@ -122,6 +127,33 @@ const (
 	// WorkloadHeadless is the one workload value a headless shim advertises.
 	WorkloadHeadless = "headless"
 )
+
+// These optional values are negotiated by the controller after preparation.
+var controllerExtensions = map[string]string{ExtMoveGroupExit: "1"}
+
+// PreparedOnly excludes controller-negotiated values from re-preparation.
+// Required keys remain exact, as do the original Welcome and Adopted frames.
+func (e Extensions) PreparedOnly() Extensions {
+	e.Values = maps.Clone(e.Values)
+	for key := range controllerExtensions {
+		delete(e.Values, key)
+	}
+	return e
+}
+
+// WithControllerExtensions adds supported values advertised by this peer.
+func (e Extensions) WithControllerExtensions(hello Extensions) Extensions {
+	e = e.PreparedOnly()
+	for key, value := range controllerExtensions {
+		if hello.Values[key] == value {
+			if e.Values == nil {
+				e.Values = make(map[string]string)
+			}
+			e.Values[key] = value
+		}
+	}
+	return e
+}
 
 // Extensions is the optional, namespaced negotiation map carried on
 // Hello/Welcome.

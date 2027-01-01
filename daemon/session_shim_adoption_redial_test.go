@@ -599,6 +599,12 @@ func TestRepreparedAdoptionBindsOnlyAResignedCarrierEpoch(t *testing.T) {
 				Extensions: epochs("8"), ResumeFrom: cursor(ctrl.ResumeFrom()),
 			},
 			wantErr: []string{"carrier_epoch: re-prepared 8, committed 7"},
+			wantNot: []string{shimwire.ExtMoveGroupExit},
+		},
+		{
+			name:     "a new key in the prepared answer must not be ignored",
+			prepared: sessionshim.PreparedAdoption{Extensions: shimwire.Extensions{Values: map[string]string{shimwire.ExtCarrierEpoch: "7", shimwire.ExtMoveGroupExit: "1"}}, ResumeFrom: cursor(ctrl.ResumeFrom())},
+			wantErr:  []string{"moveGroupExit: re-prepared 1, committed absent"},
 		},
 		{
 			name: "a dropped epoch is refused, and says so rather than eliding it",

@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"time"
+
+	"github.com/RenseiAI/donmai/internal/movebudget"
 )
 
 func syscallSIGTERM() os.Signal              { return os.Interrupt }
@@ -15,6 +17,7 @@ type ownedProcess struct {
 	cmd     *exec.Cmd
 	request chan time.Duration
 	stopped chan struct{}
+	clock   movebudget.Clock // unused: a session cannot move on Windows
 }
 
 func newOwnedProcess(cmd *exec.Cmd) *ownedProcess {

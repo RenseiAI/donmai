@@ -608,6 +608,7 @@ func spawnNamedInteractivePTY(
 	handle, err := ptycli.SpawnWithOptions(ctx, bin, launch.argv, spec, (&Provider{}).Manifest(), ptycli.SpawnOptions{
 		Cleanup:      cleanup,
 		TerminalCost: interactiveTerminalCost(home, resolveThreadID),
+		StopBeside:   server.stopForMove,
 	})
 	if err != nil {
 		return nil, err

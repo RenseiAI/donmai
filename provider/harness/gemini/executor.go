@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	runtimeenv "github.com/RenseiAI/donmai/runtime/env"
 )
 
@@ -45,6 +46,8 @@ type toolExecutor struct {
 	// policy is nil only in narrow executor unit tests. Production Spawn always
 	// supplies the precompiled in-box boundary.
 	policy *toolPolicy
+	// clock decides when a tool that outlives the run is killed.
+	clock *movebudget.Clock
 }
 
 // newToolExecutor builds an executor from the spawn spec. nil-safe: a
@@ -67,7 +70,16 @@ type execResult struct {
 // execute runs one function call and returns its result. It never
 // returns a Go error — a failed tool resolves to an execResult with
 // isError=true so the model receives a functionResponse and can recover.
-func (e *toolExecutor) execute(ctx context.Context, call candidateFuncCall) execResult {
+// No tool starts after the end of the run. A running one is then killed.
+func (e *toolExecutor) execute(run context.Context, call candidateFuncCall) execResult {
+	if run.Err() != nil {
+		return e.errResult("the session is ending; no further tool can start")
+	}
+	ctx, kill := context.WithCancel(context.WithoutCancel(run))
+	defer kill()
+	ended := make(chan struct{})
+	defer close(ended)
+	go e.clock.KillAtRunEnd(run, ended, kill)
 	name := call.Name
 	if e.policy != nil {
 		if allowed, reason := e.policy.allow(call); !allowed {

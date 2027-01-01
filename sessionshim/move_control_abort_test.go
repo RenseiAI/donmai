@@ -171,8 +171,9 @@ func TestShim_PreparedMoveAutoAbortsOnDisconnectAndTimeout(t *testing.T) {
 				t.Cleanup(runCancel)
 				inProc := NewInProcessRunner(runCancel)
 
-				var aborted atomic.Bool
+				var aborted, retained atomic.Bool
 				inProc.SetMoveHooks(InProcessMoveHooks{
+					Retain: func() { retained.Store(true) },
 					Prepare: func(context.Context, time.Duration) (HeadlessMovePrepareResult, error) {
 						if mode == "refusal" {
 							return HeadlessMovePrepareResult{}, context.DeadlineExceeded
@@ -245,6 +246,9 @@ func TestShim_PreparedMoveAutoAbortsOnDisconnectAndTimeout(t *testing.T) {
 					_ = ctrl.Close()
 				}
 				waitForCondition(t, 2*time.Second, "headless AbortMoveStop on "+mode, aborted.Load)
+				if retained.Load() != (mode == "disconnect") {
+					t.Fatalf("retention on %s = %t", mode, retained.Load())
+				}
 				if mode == "timeout" {
 					requireExpiredCommitRefused(t, ctrl, prep.RequestID)
 				}
@@ -319,7 +323,7 @@ func TestMoveBlockedReply(t *testing.T) {
 	ctrl := &controllerConn{conn: conn, w: shimwire.NewWriter(conn), selected: shimwire.V6}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	s := &Shim{gen: 1, ctrl: ctrl, movePrepared: true, moveOwner: &moveAttempt{id: 1, ctrl: ctrl, ctx: ctx, cancel: cancel}}
+	s := &Shim{gen: 1, ctrl: ctrl, movePrepared: true, moveOwner: &moveAttempt{id: 1, ctrl: ctrl, ctx: ctx, cancel: cancel, released: make(chan struct{})}}
 	done := make(chan error, 1)
 	go func() {
 		done <- s.dispatchMoveControl(ctrl, shimwire.HeartbeatMsg{Generation: 1, MoveControl: &shimwire.MoveControl{Action: shimwire.MoveControlAbort, RequestID: 2, PrepareID: 1, TimeoutNanos: int64(200 * time.Millisecond)}}, nil)

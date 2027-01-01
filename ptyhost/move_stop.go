@@ -56,6 +56,26 @@ func (s *Session) LastOutputAt() time.Time {
 	return time.Unix(0, s.lastOutputNano.Load())
 }
 
+// PrepareMoveHold reserves the folder independently of terminal liveness.
+func (s *Session) PrepareMoveHold() bool {
+	if !s.moveHold.PrepareMoveHold() {
+		return false
+	}
+	s.moveExitWritten.Store(false)
+	return true
+}
+
+// ResolveMoveHold records the outcome before releasing the move owner.
+func (s *Session) ResolveMoveHold(keep bool) { s.moveHold.ResolveMoveHold(keep) }
+
+// AwaitMoveDecision fences runner teardown against an outstanding move.
+func (s *Session) AwaitMoveDecision(bound time.Duration) bool {
+	return s.moveHold.AwaitMoveDecision(bound)
+}
+
+// MoveExitWritten reports whether any exit byte reached this terminal.
+func (s *Session) MoveExitWritten() bool { return s.moveExitWritten.Load() }
+
 // InputFrozen reports whether viewer input is currently frozen for a pending
 // session move.
 func (s *Session) InputFrozen() bool {
@@ -147,6 +167,19 @@ func (s *Session) AbortPreparedMove(done func()) {
 	done()
 }
 
+// Stopping closes when the first stop of the session starts. The program got
+// TERM then and may be saving, so nothing else should interrupt it.
+func (s *Session) Stopping() <-chan struct{} { return s.stopping }
+
+// JoinMove puts the stop of the session on the clock of the move in ctx and
+// tells the move about an earlier TERM or KILL. Call it once a stop has started
+// or the session is over, because a refused move must not leave its clock here.
+func (s *Session) JoinMove(ctx context.Context) { s.stopClock.Join(ctx) }
+
+// RecordKill notes that the program had to kill a process of its own. A move
+// reports it, also if it joins later.
+func (s *Session) RecordKill() { s.stopClock.RecordKill() }
+
 // ErrMoveSignal requests signal shutdown after the interrupt grace period.
 var ErrMoveSignal = errors.New("terminal still running after move interrupts")
 
@@ -204,6 +237,9 @@ func (s *Session) WriteCleanExit(ctx context.Context, p []byte) (int, error) {
 		close(interrupted)
 	})
 	n, err := s.writeInputLocked(p)
+	if n > 0 {
+		s.moveExitWritten.Store(true)
+	}
 	if !stop() {
 		<-interrupted
 		_ = s.ptmx.SetWriteDeadline(time.Time{})

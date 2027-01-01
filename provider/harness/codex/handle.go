@@ -175,7 +175,13 @@ func (h *Handle) Inject(_ context.Context, _ string) error {
 // live, so the caller must treat a non-nil Stop as unproved shutdown
 // (unquiesced evidence, never refused). Config cleanup success alone
 // never certifies quiescence.
+//
+// The app-server usually outlives Stop. A session move ends it afterwards, so
+// its only waiter needs the clock of the move.
 func (h *Handle) Stop(ctx context.Context) error {
+	if h.provider != nil && h.provider.ownedProcess != nil {
+		h.provider.ownedProcess.clock.Join(ctx)
+	}
 	h.closeOnce.Do(func() {
 		threadID := h.SessionID()
 		if h.client != nil && threadID != "" {

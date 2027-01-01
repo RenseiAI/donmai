@@ -179,7 +179,7 @@ func TestOwnedProcessInFlightGraceOnlyTightens(t *testing.T) {
 			go func() {
 				err := stopOwnedProcessGroupWithUpdates(cmd, 5*time.Second, owner.request, func() time.Duration {
 					return time.Duration(owner.grace.Load())
-				}, nil, inspect, signal)
+				}, &owner.clock, nil, inspect, signal)
 				owner.stopErr = err
 				close(owner.stopped)
 				finished <- err
@@ -271,7 +271,7 @@ func TestOwnedProcessLateLongerRequestCannotExtendGrace(t *testing.T) {
 	go func() {
 		err := stopOwnedProcessGroupWithUpdates(cmd, 80*time.Millisecond, owner.request, func() time.Duration {
 			return time.Duration(owner.grace.Load())
-		}, nil, inspect, signal)
+		}, &owner.clock, nil, inspect, signal)
 		owner.stopErr = err
 		close(owner.stopped)
 		finished <- err

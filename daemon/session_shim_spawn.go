@@ -3513,6 +3513,12 @@ func (d *Daemon) finishAdoptedShim(id sessionshim.Identity, exit shimwire.ExitMs
 	registry := d.shims.registry
 	d.shims.mu.Unlock()
 
+	// Exit can precede the move reply. Keep the controller and work
+	// folder until the bounded move has finished its post-exit capture.
+	if entry.moveDone != nil {
+		<-entry.moveDone
+	}
+
 	// OnPreSpawn transferred cleanup ownership when this daemon launched the
 	// shim. Deliver the same ordinary lifecycle listeners as a direct child, but
 	// only for the immutable Exit frame. A controller disconnect never reaches

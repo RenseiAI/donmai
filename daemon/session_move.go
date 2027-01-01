@@ -8,7 +8,10 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
@@ -18,33 +21,6 @@ import (
 	"github.com/RenseiAI/donmai/sessionshim"
 	"github.com/RenseiAI/donmai/shimwire"
 )
-
-// MoveSessionClass identifies whether a live session bound for cooperative
-// session-move stop is headless or PTY-hosted.
-type MoveSessionClass string
-
-// Closed set of session classes supported by MoveSessionBinding.
-const (
-	MoveSessionClassHeadless MoveSessionClass = "headless"
-	MoveSessionClassPTY      MoveSessionClass = "pty"
-)
-
-// MoveSessionBinding binds a running session on the daemon to its cooperative
-// session-move stop surface, workarea root, and terminal status emitter.
-type MoveSessionBinding struct {
-	SessionID          string
-	Class              MoveSessionClass
-	WorkareaRoot       string
-	Remote             string
-	Handle             agent.Handle
-	HeadlessController *runner.HeadlessMoveController
-	Capabilities       agent.Capabilities
-	CleanExitBytes     []byte
-	HadTailEvents      bool
-	// EmitTerminalStatus is invoked ONLY after the cooperative stop and git
-	// move checkpoint push both succeed. It is never called on refusal.
-	EmitTerminalStatus func(ctx context.Context, status string, res *StopForMoveResult) error
-}
 
 // Preserve the existing stop bound range for callers.
 const maxMoveStopBound = math.MaxInt64 - 20*time.Second
@@ -60,6 +36,10 @@ type StopForMoveRequest struct {
 	// Timeout covers the entire move, including publication and stop.
 	// Zero defaults to 180 seconds.
 	Timeout time.Duration `json:"timeout,omitempty"`
+	// ExitGraceMs is the TERM wait. Nil defaults to five seconds, zero skips waiting.
+	ExitGraceMs *int64 `json:"exitGraceMs,omitempty"`
+	// FinalCaptureReserve defaults to the smaller of 20 seconds and half the timeout.
+	FinalCaptureReserve time.Duration `json:"finalCaptureReserve,omitempty"`
 	// PTYQuietInterval sets the required quiet period. Zero uses the default.
 	PTYQuietInterval time.Duration `json:"ptyQuietInterval,omitempty"`
 }
@@ -67,6 +47,9 @@ type StopForMoveRequest struct {
 // StopForMoveResult records the completed cooperative move stop and pushed
 // git move checkpoint metadata.
 type StopForMoveResult struct {
+	ExitGraceMs            *int64                        `json:"exitGraceMs,omitempty"`
+	Warning                string                        `json:"warning,omitempty"`
+	FinalCaptureReserveMs  int64                         `json:"finalCaptureReserveMs"`
 	SessionID              string                        `json:"sessionId"`
 	MoveID                 string                        `json:"moveId"`
 	StopReason             shimwire.StopReason           `json:"stopReason"`
@@ -82,49 +65,6 @@ type StopForMoveResult struct {
 	TranscriptCompleteness agent.TranscriptCompleteness  `json:"transcriptCompleteness,omitempty"`
 	TranscriptEvents       []agent.Event                 `json:"-"`
 	TranscriptGaps         []string                      `json:"transcriptGaps,omitempty"`
-}
-
-// RegisterMoveSession is an explicit in-process embedding seam that binds a
-// live handle directly on the daemon for Daemon.StopForMove. Production
-// multi-process sessions do not call this; they use the adopted-shim
-// MoveControl handshake (prepare -> checkpoint -> commit/abort) over shimwire.
-func (d *Daemon) RegisterMoveSession(binding *MoveSessionBinding) error {
-	if d == nil {
-		return errors.New("daemon: nil daemon")
-	}
-	if binding == nil || strings.TrimSpace(binding.SessionID) == "" {
-		return errors.New("daemon: move session binding requires a session id")
-	}
-	if binding.Class != MoveSessionClassHeadless && binding.Class != MoveSessionClassPTY {
-		return fmt.Errorf("daemon: unsupported move session class %q", binding.Class)
-	}
-	d.moveSessionsMu.Lock()
-	defer d.moveSessionsMu.Unlock()
-	if d.moveSessions == nil {
-		d.moveSessions = make(map[string]*MoveSessionBinding)
-	}
-	d.moveSessions[binding.SessionID] = binding
-	return nil
-}
-
-// UnregisterMoveSession removes a previously registered move session binding.
-func (d *Daemon) UnregisterMoveSession(sessionID string) {
-	if d == nil || sessionID == "" {
-		return
-	}
-	d.moveSessionsMu.Lock()
-	defer d.moveSessionsMu.Unlock()
-	delete(d.moveSessions, sessionID)
-}
-
-func (d *Daemon) lookupMoveSession(sessionID string) (*MoveSessionBinding, bool) {
-	d.moveSessionsMu.Lock()
-	defer d.moveSessionsMu.Unlock()
-	if d.moveSessions == nil {
-		return nil, false
-	}
-	b, ok := d.moveSessions[sessionID]
-	return b, ok
 }
 
 // StopForMove performs a cooperative StopReasonSessionMove stop on the
@@ -170,22 +110,30 @@ func (d *Daemon) StopForMove(ctx context.Context, req StopForMoveRequest) (*Stop
 	if req.Timeout < 0 || req.StopBound < 0 || req.StopBound > min(req.Timeout, maxMoveStopBound) || req.PTYQuietInterval < 0 || req.PTYQuietInterval > req.Timeout {
 		return nil, &runner.MoveStopRefusalError{Code: runner.MoveRefusalInvalidRequest, Message: "durations must be nonnegative and stopBoundMs and ptyQuietIntervalMs cannot exceed timeoutMs"}
 	}
-	// Hold the session ID through rollback, even after a shim aborts its
-	// preparation or the runner replaces the binding.
-	d.moveSessionsMu.Lock()
+	if req.FinalCaptureReserve < 0 || req.FinalCaptureReserve >= req.Timeout {
+		return nil, &runner.MoveStopRefusalError{Code: runner.MoveRefusalInvalidRequest, Message: "finalCaptureReserveMs must be nonnegative and below timeoutMs"}
+	}
+	if req.ExitGraceMs != nil && (*req.ExitGraceMs < 0 || *req.ExitGraceMs > math.MaxInt64/int64(time.Millisecond) || time.Duration(*req.ExitGraceMs)*time.Millisecond >= req.Timeout) {
+		return nil, &runner.MoveStopRefusalError{Code: runner.MoveRefusalInvalidRequest, Message: "exitGraceMs must be nonnegative and below timeoutMs"}
+	}
+	if req.FinalCaptureReserve == 0 {
+		req.FinalCaptureReserve = min(20*time.Second, req.Timeout/2).Truncate(time.Millisecond)
+	}
+	// Hold the session ID through rollback, even after a shim aborts preparation.
+	d.moveInProgressMu.Lock()
 	if d.moveInProgress[sessionID] {
-		d.moveSessionsMu.Unlock()
+		d.moveInProgressMu.Unlock()
 		return nil, &runner.MoveStopRefusalError{Code: runner.MoveRefusalInvalidRequest, Message: "move already in progress"}
 	}
 	if d.moveInProgress == nil {
 		d.moveInProgress = make(map[string]bool)
 	}
 	d.moveInProgress[sessionID] = true
-	d.moveSessionsMu.Unlock()
+	d.moveInProgressMu.Unlock()
 	defer func() {
-		d.moveSessionsMu.Lock()
+		d.moveInProgressMu.Lock()
 		delete(d.moveInProgress, sessionID)
-		d.moveSessionsMu.Unlock()
+		d.moveInProgressMu.Unlock()
 	}()
 	moveCtx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
@@ -193,12 +141,9 @@ func (d *Daemon) StopForMove(ctx context.Context, req StopForMoveRequest) (*Stop
 	if req.PTYQuietInterval == 0 {
 		req.PTYQuietInterval = min(runner.DefaultPTYQuietInterval, movebudget.Remaining(moveCtx)/2)
 	}
-	var res *StopForMoveResult
-	var err error
-	if binding, ok := d.lookupMoveSession(sessionID); ok {
-		res, err = d.stopBoundSessionForMove(moveCtx, sessionID, req, binding)
-	} else {
-		res, err = d.stopAdoptedShimForMove(moveCtx, ctx, sessionID, req)
+	res, err := d.stopAdoptedShimForMove(moveCtx, ctx, sessionID, req)
+	if res != nil {
+		res.FinalCaptureReserveMs = req.FinalCaptureReserve.Milliseconds()
 	}
 	if refusal, ok := err.(*runner.MoveStopRefusalError); ok && (errors.Is(moveCtx.Err(), context.DeadlineExceeded) || errors.Is(refusal, context.DeadlineExceeded)) {
 		return nil, &runner.MoveStopRefusalError{Code: runner.MoveRefusalSafePointTimeout, Message: fmt.Sprintf("move timeout after %s", req.Timeout), Cause: refusal}
@@ -213,112 +158,20 @@ func (d *Daemon) worktreeGitAuth() worktree.GitAuth {
 	return worktree.GitAuth(d.opts.GitAuth)
 }
 
-func (d *Daemon) stopBoundSessionForMove(
-	ctx context.Context,
-	sessionID string,
-	req StopForMoveRequest,
-	binding *MoveSessionBinding,
-) (*StopForMoveResult, error) {
-	workareaRoot := req.WorkareaRoot
-	if workareaRoot == "" {
-		workareaRoot = binding.WorkareaRoot
+func (d *Daemon) publishMoveCheckpoint(ctx context.Context, root, id string, opts worktree.CreateMoveCheckpointOptions) (*worktree.MoveCheckpointResult, error) {
+	publish := d.movePublish
+	if publish == nil {
+		publish = worktree.PublishMoveCheckpoint
 	}
-	remote := req.Remote
-	if remote == "" {
-		remote = binding.Remote
+	res, err := publish(ctx, root, id, opts)
+	if err == nil && res == nil {
+		return nil, errors.New("missing move checkpoint result")
 	}
-	gitAuth := d.worktreeGitAuth()
+	return res, err
+}
 
-	var checkpoint worktree.MoveCheckpointResult
-	checkpointFn := func(chkCtx context.Context) error {
-		if workareaRoot == "" {
-			return nil
-		}
-		res, err := worktree.PublishMoveCheckpoint(chkCtx, workareaRoot, req.MoveID, worktree.CreateMoveCheckpointOptions{
-			Remote:  remote,
-			GitAuth: gitAuth,
-		})
-		if res != nil {
-			checkpoint = *res
-		}
-		return err
-	}
-
-	out := &StopForMoveResult{
-		SessionID:      sessionID,
-		MoveID:         req.MoveID,
-		StopReason:     shimwire.StopReasonSessionMove,
-		TerminalStatus: "moved",
-	}
-
-	switch binding.Class {
-	case MoveSessionClassPTY:
-		ptyRes, err := runner.StopPTYForMove(ctx, binding.Handle, binding.Capabilities, runner.PTYMoveStopOptions{
-			QuietInterval:  req.PTYQuietInterval,
-			StopBound:      req.StopBound,
-			CleanExitBytes: binding.CleanExitBytes,
-			HadTailEvents:  binding.HadTailEvents,
-			CheckpointFn:   checkpointFn,
-		})
-		if err != nil {
-			if refusal, ok := err.(*runner.MoveStopRefusalError); ok {
-				refusal.Cause = errors.Join(refusal.Cause, checkpoint.Rollback(ctx, gitAuth))
-				return nil, err
-			}
-			return nil, moveCommitFailure(checkpoint, err)
-		}
-		out.SafePointSource = ptyRes.SafePointSource
-		out.CleanExitUsed = ptyRes.CleanExitUsed
-		out.UnsentInputNotCarried = true
-		out.EscalatedToSignal = ptyRes.EscalatedToSignal
-		out.TranscriptCompleteness = ptyRes.TranscriptCompleteness
-		out.TranscriptEvents = ptyRes.TranscriptEvents
-		out.TranscriptGaps = ptyRes.TranscriptGaps
-
-	case MoveSessionClassHeadless:
-		ctrl := binding.HeadlessController
-		if ctrl == nil {
-			ctrl = runner.NewHeadlessMoveController(binding.Handle, binding.Capabilities)
-		}
-		hlRes, err := ctrl.StopForMove(ctx, runner.HeadlessMoveStopOptions{
-			StopBound:    req.StopBound,
-			CheckpointFn: checkpointFn,
-		})
-		if err != nil {
-			// Stop errors may wrap provider errors. Only a direct refusal is reversible.
-			if refusal, ok := err.(*runner.MoveStopRefusalError); ok {
-				refusal.Cause = errors.Join(refusal.Cause, checkpoint.Rollback(ctx, gitAuth))
-				return nil, err
-			}
-			return nil, moveCommitFailure(checkpoint, err)
-		}
-		out.Interrupted = hlRes.Interrupted
-		out.LostWork = hlRes.LostWork
-
-	default:
-		return nil, &runner.MoveStopRefusalError{
-			Code:    runner.MoveRefusalInvalidRequest,
-			Message: fmt.Sprintf("unsupported session class %q", binding.Class),
-		}
-	}
-
-	out.Checkpoint = checkpoint
-	out.NotCrossed = append([]string(nil), checkpoint.NotCrossed...)
-
-	defer func() {
-		d.moveSessionsMu.Lock()
-		defer d.moveSessionsMu.Unlock()
-		if d.moveSessions[sessionID] == binding {
-			delete(d.moveSessions, sessionID)
-		}
-	}()
-	if binding.EmitTerminalStatus != nil {
-		if err := binding.EmitTerminalStatus(ctx, "moved", out); err != nil {
-			return nil, moveCommitFailure(checkpoint, fmt.Errorf("daemon: emit terminal moved status: %w", err))
-		}
-	}
-
-	return out, nil
+func unknownMoveFolder() error {
+	return &runner.MoveStopRefusalError{Code: runner.MoveRefusalCheckpointPushFailed, Message: "cannot resolve the session work folder; predecessor left running"}
 }
 
 type adoptedShimLookup struct {
@@ -327,29 +180,36 @@ type adoptedShimLookup struct {
 	entry     adoptedShim
 }
 
-func (d *Daemon) lookupAdoptedShimBySessionID(sessionID string) adoptedShimLookup {
+// Hold this exact controller through the final capture. The terminal
+// event can arrive before the peer sends its move commit reply.
+func (d *Daemon) claimAdoptedShimForMove(sessionID string, done <-chan struct{}) adoptedShimLookup {
 	if d.shims == nil {
 		return adoptedShimLookup{}
 	}
-	d.shims.mu.RLock()
-	defer d.shims.mu.RUnlock()
-	var matches []adoptedShim
+	d.shims.mu.Lock()
+	defer d.shims.mu.Unlock()
+	var match sessionshim.Identity
+	var lookup adoptedShimLookup
 	for id, entry := range d.shims.adopted {
-		if id.SessionID == sessionID && entry.controller != nil {
-			matches = append(matches, entry)
+		if id.SessionID == sessionID && entry.controller != nil && !entry.terminal {
+			if lookup.found {
+				return adoptedShimLookup{ambiguous: true}
+			}
+			match = id
+			lookup = adoptedShimLookup{found: true, entry: entry}
 		}
 	}
-	if len(matches) == 0 {
-		return adoptedShimLookup{}
+	if lookup.found {
+		lookup.entry.moveDone = done
+		d.shims.adopted[match] = lookup.entry
 	}
-	if len(matches) > 1 {
-		return adoptedShimLookup{ambiguous: true}
-	}
-	return adoptedShimLookup{found: true, entry: matches[0]}
+	return lookup
 }
 
 func (d *Daemon) stopAdoptedShimForMove(ctx, caller context.Context, sessionID string, req StopForMoveRequest) (*StopForMoveResult, error) {
-	lookup := d.lookupAdoptedShimBySessionID(sessionID)
+	done := make(chan struct{})
+	defer close(done)
+	lookup := d.claimAdoptedShimForMove(sessionID, done)
 	if lookup.ambiguous {
 		return nil, &runner.MoveStopRefusalError{
 			Code:    runner.MoveRefusalInvalidRequest,
@@ -371,6 +231,32 @@ func (d *Daemon) stopAdoptedShimForMove(ctx, caller context.Context, sessionID s
 
 	ctrl := lookup.entry.controller
 	workareaRoot := resolveAdoptedShimWorkareaRoot(req.WorkareaRoot, lookup.entry)
+	if workareaRoot == "" {
+		return nil, unknownMoveFolder()
+	}
+	if ctrl.Hello().Extensions.Values[shimwire.ExtMoveGroupExit] != "1" {
+		return nil, &runner.MoveStopRefusalError{Code: runner.MoveRefusalNotSupported, Message: "shim cannot prove process group exit; the session must end once after the host update before moves are supported"}
+	}
+	if ctrl.Hello().Extensions.Values[shimwire.ExtMoveExitGrace] != "1" {
+		req.ExitGraceMs = nil
+	} else if req.ExitGraceMs == nil {
+		req.ExitGraceMs = new(int64(5000))
+	}
+	return d.moveWithPeer(ctx, caller, sessionID, req, workareaRoot, ctrl)
+}
+
+type movePeer interface {
+	MoveControl(context.Context, shimwire.MoveControl) (shimwire.MoveControl, error)
+	Close() error
+}
+
+func (d *Daemon) moveWithPeer(ctx, caller context.Context, sessionID string, req StopForMoveRequest, workareaRoot string, ctrl movePeer) (*StopForMoveResult, error) {
+	workareaRoot = filepath.Clean(workareaRoot)
+	folder, err := os.OpenFile(workareaRoot, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, &runner.MoveStopRefusalError{Code: runner.MoveRefusalCheckpointPushFailed, Message: "cannot open session work folder as a readable directory without a final symlink; predecessor left running", Cause: err}
+	}
+	defer func() { _ = folder.Close() }()
 	gitAuth := d.worktreeGitAuth()
 
 	abortPrepared := func(prepareID uint64) {
@@ -428,25 +314,23 @@ func (d *Daemon) stopAdoptedShimForMove(ctx, caller context.Context, sessionID s
 
 	// Phase 2: Capture and push the hardened git move checkpoint while the
 	// predecessor is at a safe point with input frozen / quiesced.
-	var checkpoint worktree.MoveCheckpointResult
-	if workareaRoot != "" {
-		res, chkErr := worktree.PublishMoveCheckpoint(ctx, workareaRoot, req.MoveID, worktree.CreateMoveCheckpointOptions{
-			Remote:  req.Remote,
-			GitAuth: gitAuth,
-		})
-		if chkErr != nil {
-			abortPrepared(prep.RequestID)
-			if res != nil {
-				chkErr = errors.Join(chkErr, res.Rollback(ctx, gitAuth))
-			}
-			return nil, &runner.MoveStopRefusalError{
-				Code:    runner.MoveRefusalCheckpointPushFailed,
-				Message: "move checkpoint push failed; predecessor left running",
-				Cause:   chkErr,
-			}
-		}
-		checkpoint = *res
+	opts := worktree.CreateMoveCheckpointOptions{Workarea: folder, Remote: req.Remote, GitAuth: gitAuth}
+	res, chkErr := d.publishMoveCheckpoint(ctx, workareaRoot, req.MoveID, opts)
+	if chkErr == nil {
+		chkErr = opts.CheckWorkarea(workareaRoot)
 	}
+	if chkErr != nil {
+		abortPrepared(prep.RequestID)
+		if res != nil {
+			chkErr = errors.Join(chkErr, res.Rollback(ctx, gitAuth))
+		}
+		return nil, &runner.MoveStopRefusalError{
+			Code:    runner.MoveRefusalCheckpointPushFailed,
+			Message: "move checkpoint push failed; predecessor left running",
+			Cause:   chkErr,
+		}
+	}
+	checkpoint := *res
 
 	// A caller may withdraw until commit is sent. After that, only an
 	// explicit refusal proves it is safe to remove the checkpoint.
@@ -461,20 +345,31 @@ func (d *Daemon) stopAdoptedShimForMove(ctx, caller context.Context, sessionID s
 	deadline, _ := ctx.Deadline()
 	commitCtx, cancelCommit := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	defer cancelCommit()
+	out := &StopForMoveResult{SessionID: sessionID, MoveID: req.MoveID, StopReason: shimwire.StopReasonSessionMove, Checkpoint: checkpoint}
 	commit, err := ctrl.MoveControl(commitCtx, shimwire.MoveControl{
-		Action:       shimwire.MoveControlCommit,
-		PrepareID:    prep.RequestID,
-		TimeoutNanos: int64(movebudget.Remaining(commitCtx)),
+		Action:                shimwire.MoveControlCommit,
+		FinalCaptureReserveMs: req.FinalCaptureReserve.Milliseconds(),
+		ExitGraceMs:           req.ExitGraceMs,
+		PrepareID:             prep.RequestID,
+		TimeoutNanos:          int64(movebudget.Remaining(commitCtx)),
 	})
 	if err != nil {
 		if commit.RequestID == 0 {
 			return refuseBeforeCommit(err)
 		}
-		return nil, moveCommitFailure(checkpoint, err)
+		return d.finishMove(commitCtx, workareaRoot, opts, out, err)
+	}
+	out.ExitGraceMs = commit.ExitGraceMs
+	out.EscalatedToSignal = commit.EscalatedToSignal
+	if req.ExitGraceMs == nil {
+		out.Warning = "Older shim uses its own exit grace and may not report forced kills."
+	}
+	if commit.EscalatedToSignal {
+		out.Warning = strings.TrimSpace(out.Warning + " Stop escalated to a signal. Files may be half written.")
 	}
 	if commit.Status != "committed" {
 		if commit.Status != "refused" {
-			return nil, moveCommitFailure(checkpoint, fmt.Errorf("shim status %q: %s", commit.Status, commit.RefusalMessage))
+			return d.finishMove(commitCtx, workareaRoot, opts, out, fmt.Errorf("shim status %q: %s", commit.Status, commit.RefusalMessage))
 		}
 		abortPrepared(prep.RequestID)
 		rollbackErr := checkpoint.Rollback(ctx, gitAuth)
@@ -493,6 +388,9 @@ func (d *Daemon) stopAdoptedShimForMove(ctx, caller context.Context, sessionID s
 		}
 	}
 
+	if !commit.GroupExited {
+		return d.finishMove(commitCtx, workareaRoot, opts, out, errors.New("shim did not prove process group exit"))
+	}
 	lostSource := commit.LostWork
 	if len(lostSource) == 0 {
 		lostSource = prep.LostWork
@@ -510,22 +408,43 @@ func (d *Daemon) stopAdoptedShimForMove(ctx, caller context.Context, sessionID s
 		}
 	}
 
-	return &StopForMoveResult{
-		SessionID:              sessionID,
-		MoveID:                 req.MoveID,
-		StopReason:             shimwire.StopReasonSessionMove,
-		TerminalStatus:         "moved",
-		Checkpoint:             checkpoint,
-		NotCrossed:             append([]string(nil), checkpoint.NotCrossed...),
-		LostWork:               lostWork,
-		SafePointSource:        prep.SafePointSource,
-		CleanExitUsed:          commit.CleanExitUsed,
-		UnsentInputNotCarried:  prep.SafePointSource != "",
-		EscalatedToSignal:      commit.EscalatedToSignal,
-		Interrupted:            prep.Interrupted || commit.Interrupted,
-		TranscriptCompleteness: agent.TranscriptCompleteness(commit.TranscriptCompleteness),
-		TranscriptGaps:         append([]string(nil), commit.TranscriptGaps...),
-	}, nil
+	out.LostWork = lostWork
+	out.SafePointSource = prep.SafePointSource
+	out.CleanExitUsed = commit.CleanExitUsed
+	out.UnsentInputNotCarried = prep.SafePointSource != ""
+	out.Interrupted = prep.Interrupted || commit.Interrupted
+	out.TranscriptCompleteness = agent.TranscriptCompleteness(commit.TranscriptCompleteness)
+	out.TranscriptGaps = append([]string(nil), commit.TranscriptGaps...)
+	return d.finishMove(commitCtx, workareaRoot, opts, out, nil)
+}
+
+// finishMove is the only path to moved. A nil stop error means that the
+// runner or shim proved group exit. Preserve the recovery refs on every error.
+func (d *Daemon) finishMove(ctx context.Context, root string, opts worktree.CreateMoveCheckpointOptions, out *StopForMoveResult, cause error) (*StopForMoveResult, error) {
+	if cause == nil {
+		// After the irreversible stop, caller cancellation must not strand late writes.
+		deadline, _ := ctx.Deadline()
+		finalCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+		defer cancel()
+		refresh := d.moveRefresh
+		if refresh == nil {
+			refresh = worktree.RefreshMoveCheckpoint
+		}
+		out.Checkpoint, cause = refresh(finalCtx, root, out.Checkpoint, opts)
+		if cause == nil {
+			cause = opts.CheckWorkarea(root)
+		}
+	}
+	out.NotCrossed = append([]string(nil), out.Checkpoint.NotCrossed...)
+	if cause != nil {
+		detail := "later changes are only in the work folder on this host; folder kept"
+		if opts.CheckWorkarea(root) != nil {
+			detail = "work folder unavailable; later changes may be missing"
+		}
+		return out, moveCommitFailure(out.Checkpoint, fmt.Errorf("move incomplete; %s: %w", detail, cause))
+	}
+	out.TerminalStatus = "moved"
+	return out, nil
 }
 
 func resolveAdoptedShimWorkareaRoot(explicit string, entry adoptedShim) string {
@@ -546,11 +465,15 @@ func resolveAdoptedShimWorkareaRoot(explicit string, entry adoptedShim) string {
 // MoveCommitError means the predecessor may have ended. CheckpointRef
 // identifies the retained recovery point when a checkpoint was pushed.
 type MoveCommitError struct {
-	CheckpointRef string
-	Cause         error
+	CheckpointRef          string
+	AlternateCheckpointRef string
+	Cause                  error
 }
 
 func (e *MoveCommitError) Error() string {
+	if e.AlternateCheckpointRef != "" {
+		return fmt.Sprintf("move commit failed; verify the recovery SHA at %s or %s: %v", e.CheckpointRef, e.AlternateCheckpointRef, e.Cause)
+	}
 	if e.CheckpointRef == "" {
 		return fmt.Sprintf("move commit failed: %v", e.Cause)
 	}
@@ -561,6 +484,7 @@ func moveCommitFailure(checkpoint worktree.MoveCheckpointResult, err error) erro
 	failure := &MoveCommitError{Cause: err}
 	if len(checkpoint.Repos) > 0 {
 		failure.CheckpointRef = checkpoint.Repos[0].CheckpointRef
+		failure.AlternateCheckpointRef = checkpoint.Repos[0].AlternateCheckpointRef
 	}
 	return failure
 }
@@ -635,6 +559,10 @@ func decodeMoveStop(r io.Reader, req *StopForMoveRequest) error {
 			maxMS = int64(maxMoveStopBound / time.Millisecond)
 		case "ptyQuietIntervalMs":
 			dest = &req.PTYQuietInterval
+		case "exitGraceMs":
+			// Parsed separately so explicit zero survives.
+		case "finalCaptureReserveMs":
+			dest = &req.FinalCaptureReserve
 		case "timeoutMs":
 			dest = &req.Timeout
 			minMS = 1
@@ -645,6 +573,10 @@ func decodeMoveStop(r io.Reader, req *StopForMoveRequest) error {
 		ms, err := number.Int64()
 		if !ok || err != nil || ms < minMS || ms > maxMS {
 			return fmt.Errorf("%s must be an integer between %d and %d milliseconds", name, minMS, maxMS)
+		}
+		if name == "exitGraceMs" {
+			req.ExitGraceMs = &ms
+			continue
 		}
 		*dest = time.Duration(ms) * time.Millisecond
 	}
@@ -698,6 +630,13 @@ func (s *Server) handleSessionMoveStop(w http.ResponseWriter, r *http.Request, i
 	defer finish()
 	res, err := s.daemon.StopForMove(move, req)
 	if err != nil {
+		if res != nil {
+			writeJSON(w, http.StatusInternalServerError, struct {
+				Error string `json:"error"`
+				*StopForMoveResult
+			}{err.Error(), res})
+			return
+		}
 		var refusal *runner.MoveStopRefusalError
 		if errors.As(err, &refusal) {
 			status := http.StatusConflict

@@ -1610,6 +1610,7 @@ func defaultShimRegistryDir() string {
 // fence, host diagnostics — independent of whether a live connection is still
 // held, which is exactly when those paths matter most.
 type adoptedShim struct {
+	moveDone   <-chan struct{} // closed after final capture or refusal
 	controller *sessionshim.Controller
 	shimID     string
 	// carrierActivationResolved records only that this exact adopted entry's

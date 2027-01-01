@@ -1585,6 +1585,11 @@ func (m *Manager) releaseLeasedWorkarea(ctx context.Context, lease workarea.Term
 }
 
 func (m *Manager) releaseLeasedWorkareaUnlocked(ctx context.Context, lease workarea.TerminalLease) error {
+	// A session move needs the source even after lease acknowledgement.
+	// End the lease without disposing of the workarea.
+	if lease.ReleaseDisposition == "pause" {
+		return nil
+	}
 	repositoryPath := lease.ReleaseMetadata["repositoryWorktreePath"]
 	if repositoryPath == "" {
 		repositoryPath = lease.WorkareaPath

@@ -15,6 +15,8 @@ import (
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/agent/conformance"
 	"github.com/RenseiAI/donmai/attachwire"
+	"github.com/RenseiAI/donmai/internal/testlimit"
+	"github.com/RenseiAI/donmai/ptyhost"
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
@@ -394,6 +396,84 @@ func TestInteractive_Scenarios(t *testing.T) {
 				t.Errorf("stub cancels = %d, want >= %d", r.Cancels, tc.wantCancels)
 			}
 		})
+	}
+}
+
+// TestInteractive_StopEndsAtItsOwnLimit stops a session whose program ignores
+// both its closed input and TERM. The turn ends 300 ms after the cancel, so the
+// TERM of the terminal's owner arrives before the limit of the console. The
+// console must still kill the program at that limit and report the stop, and
+// not wait until the owner kills both of them five seconds later.
+func TestInteractive_StopEndsAtItsOwnLimit(t *testing.T) {
+	t.Parallel()
+	const (
+		grace = 2 * time.Second
+		limit = grace * 3 / 2
+		tries = 3
+	)
+	// A busy machine may make a stop slower, so one stop within the limit is
+	// enough. The result must be right every time.
+	for try := 1; ; try++ {
+		f := newFixture(t, func(o *Options) { o.StopGrace = grace })
+		h, terminal := f.spawnInteractive(f.interactiveSpec("ignore-exit", "wait-cancel"))
+		startCollector(t, terminal).waitOutput(t, "working")
+
+		stopped := make(chan error, 1)
+		start := time.Now()
+		go func() { stopped <- h.Stop(context.Background()) }()
+		// The time ends with the result. The console itself needs one more
+		// second to exit when it was built with the race detector.
+		var result agent.ResultEvent
+		var took time.Duration
+		for ev := testlimit.Receive(t, "an event", h.Events()); ev != nil; ev = testlimit.Receive(t, "an event", h.Events()) {
+			if r, ok := ev.(agent.ResultEvent); ok {
+				result, took = r, time.Since(start)
+			}
+		}
+		if err := testlimit.Receive(t, "Stop", stopped); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+
+		exit, ok := terminal.Exit()
+		if !ok || exit.ExitCode != 0 || exit.Signal != "" || result.Success || result.ErrorSubtype != "stopped" {
+			t.Fatalf("after %v: exit %+v (%v), result %q %v; want exit 0 and result stopped", took, exit, ok, result.ErrorSubtype, result.Errors)
+		}
+		if took < grace {
+			t.Fatalf("stopped after %v, before the grace of %v: the program did not ignore the stop", took, grace)
+		}
+		if took <= limit {
+			return
+		}
+		if try == tries {
+			t.Fatalf("stopped after %v with a grace of %v, want at most %v", took, grace, limit)
+		}
+		t.Logf("try %d: stopped after %v, want at most %v", try, took, limit)
+	}
+}
+
+// TestInteractive_OwnEndKeepsItsResult: the person ends the session, the
+// program hangs, and an ordinary stop reaches the terminal while the console
+// already counts down its own limit.
+func TestInteractive_OwnEndKeepsItsResult(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, func(o *Options) { o.StopGrace = 3 * time.Second })
+	h, terminal := f.spawnInteractive(f.interactiveSpec("ignore-exit", ""))
+	startCollector(t, terminal).waitOutput(t, "> ")
+	writePTY(t, terminal, "\x04")
+	time.Sleep(time.Second)
+	stopped := make(chan error, 1)
+	go func() { stopped <- terminal.(*ptyhost.Session).Stop(context.Background()) }()
+	var result agent.ResultEvent
+	for ev := testlimit.Receive(t, "an event", h.Events()); ev != nil; ev = testlimit.Receive(t, "an event", h.Events()) {
+		if r, ok := ev.(agent.ResultEvent); ok {
+			result = r
+		}
+	}
+	if err := testlimit.Receive(t, "Stop", stopped); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if !result.Success {
+		t.Fatalf("result %q %v; want the success of the ended session", result.ErrorSubtype, result.Errors)
 	}
 }
 

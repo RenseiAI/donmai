@@ -5,6 +5,8 @@ package pi
 import (
 	"os/exec"
 	"syscall"
+
+	"github.com/RenseiAI/donmai/internal/processgroup"
 )
 
 // configureProcessGroup places the child in its own process group so
@@ -18,17 +20,7 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
-// signalProcessGroup sends sig to the whole process group led by cmd.Process,
-// falling back to the leader alone when the group cannot be discovered.
+// signalProcessGroup sends sig to the child and to every helper in its group.
 func signalProcessGroup(cmd *exec.Cmd, sig syscall.Signal) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	pid := cmd.Process.Pid
-	pgid, err := syscall.Getpgid(pid)
-	if err != nil {
-		_ = cmd.Process.Signal(sig)
-		return
-	}
-	_ = syscall.Kill(-pgid, sig)
+	processgroup.Signal(cmd, sig)
 }

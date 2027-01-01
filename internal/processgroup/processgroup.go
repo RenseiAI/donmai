@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"syscall"
 	"time"
@@ -64,6 +65,34 @@ func inspect(group, parent int, read func(group int) ([]member, error)) (State, 
 		}
 	}
 	return state, nil
+}
+
+// LeftBehind reports whether a group still runs although its leader has exited.
+// A group that cannot be read counts as running.
+func LeftBehind(group int) bool {
+	state, err := Inspect(group)
+	return err != nil || state.WritersRunning && !state.LeaderRunning
+}
+
+// Reused reports whether the number of a group that this process once started
+// belongs to somebody else by now. The number stays reserved while the group
+// has a member, so a leader that runs under it is either a child of this
+// process or a stranger.
+func Reused(group int) bool {
+	state, err := Inspect(group)
+	return err == nil && state.LeaderRunning && !state.Anchored
+}
+
+// Signal sends sig to the group that cmd leads, and to cmd alone if there is no
+// such group. Do not look the group up first: Getpgid fails once the leader has
+// exited, while its helpers still run in the group.
+func Signal(cmd *exec.Cmd, sig syscall.Signal) {
+	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 1 {
+		return
+	}
+	if err := syscall.Kill(-cmd.Process.Pid, sig); err != nil {
+		_ = cmd.Process.Signal(sig)
+	}
 }
 
 // Check reports whether process groups can be read here, before a caller

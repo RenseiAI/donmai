@@ -650,13 +650,13 @@ func TestNamedInteractiveAppServer_CloseClientConcurrentWithFullClose(t *testing
 		if err := cmd.Start(); err != nil {
 			t.Fatalf("iteration %d: start fixture process: %v", i, err)
 		}
-		waitCh := make(chan error, 1)
-		go func() { waitCh <- cmd.Wait() }()
+		exitDone := make(chan struct{})
+		go func() { _ = cmd.Wait(); close(exitDone) }()
 
 		server := &namedInteractiveAppServer{
 			remoteURL: "unix:///dev/null",
 			cmd:       cmd,
-			waitCh:    waitCh,
+			exitDone:  exitDone,
 			socketDir: t.TempDir(),
 		}
 		server.setClient(&interactiveWebSocketClient{conn: conn, transport: &http.Transport{}})

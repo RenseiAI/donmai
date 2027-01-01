@@ -17,15 +17,6 @@ import (
 	"github.com/RenseiAI/donmai/sessionshim"
 )
 
-type waitingMovePTY struct {
-	*daemonMovePTYHandle
-	prepare func() (bool, <-chan struct{})
-	exit    func(context.Context) error
-}
-
-func (h waitingMovePTY) TurnCompleted() (bool, <-chan struct{}) { return h.prepare() }
-func (h waitingMovePTY) CleanExit(ctx context.Context) error    { return h.exit(ctx) }
-
 type waitingMoveHeadless struct {
 	*daemonMoveHeadlessHandle
 	stop func(context.Context) error
@@ -33,15 +24,24 @@ type waitingMoveHeadless struct {
 
 func (h waitingMoveHeadless) Stop(ctx context.Context) error { return h.stop(ctx) }
 
-func adoptWaitingHeadless(t *testing.T, fx moveWorkareaFixture, ctrl *runner.HeadlessMoveController) *Daemon {
+func adoptWaitingHeadless(t *testing.T, fx moveWorkareaFixture, ctrl *runner.HeadlessMoveController, groups ...int) *Daemon {
+	run, end := context.WithCancel(t.Context())
+	t.Cleanup(end)
+	return adoptHeadlessRun(run, t, fx, ctrl, end, func() {}, groups...)
+}
+
+// adoptHeadlessRun adopts the shim of a run. The shim ends the run with end, and
+// teardown is what the run still does after that.
+func adoptHeadlessRun(run context.Context, t *testing.T, fx moveWorkareaFixture, ctrl *runner.HeadlessMoveController, end, teardown func(), groups ...int) *Daemon {
 	registry, err := sessionshim.NewRegistry(shortShimTestDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := sessionshim.Identity{OrgID: "org", SessionID: "live"}
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	proc := sessionshim.NewInProcessRunner(cancel)
+	proc := sessionshim.NewInProcessRunner(end)
+	for _, group := range groups {
+		proc.RegisterHarnessPGID(group)
+	}
 	proc.SetMoveHooks(sessionshim.InProcessMoveHooks{
 		Prepare: func(ctx context.Context, bound time.Duration) (sessionshim.HeadlessMovePrepareResult, error) {
 			_, err := ctrl.Prepare(ctx, bound)
@@ -51,17 +51,17 @@ func adoptWaitingHeadless(t *testing.T, fx moveWorkareaFixture, ctrl *runner.Hea
 		Commit: func(ctx context.Context) error {
 			_, err := ctrl.Commit(ctx, runner.DefaultMoveStopBound)
 			if err == nil {
-				cancel()
+				end()
 			}
 			return err
 		},
 	})
-	go func() { <-ctx.Done(); proc.Finish(sessionshim.RunnerExit{}) }()
+	go func() { <-run.Done(); teardown(); proc.Finish(sessionshim.RunnerExit{}) }()
 	shim, err := sessionshim.StartHeadless(sessionshim.HeadlessOptions{Identity: id, Registry: registry, Runner: proc, WorkareaPath: fx.repoDir, WorkareaRoot: fx.workareaRoot, ProcessEpoch: 1, Orphan: sessionshim.OrphanPolicy{Deadline: 30 * time.Second, TerminationGrace: time.Second}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cancel(); _ = shim.Close() })
+	t.Cleanup(func() { end(); _ = shim.Close() })
 	rec, err := registry.Get(id)
 	if err != nil {
 		t.Fatal(err)
@@ -88,7 +88,7 @@ func waitMoveCondition(t *testing.T, ready func() bool) {
 
 func TestMoveOwner(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"bound-pty", "adopted-pty", "bound-headless", "adopted-headless", "bound-no-controller"} {
+	for _, kind := range []string{"adopted-pty", "adopted-headless"} {
 		for _, rollback := range []bool{false, true} {
 			name := kind
 			if rollback {
@@ -97,9 +97,7 @@ func TestMoveOwner(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				fx := setupMoveWorkareaFixture(t)
-				d := &Daemon{}
-				bound := strings.HasPrefix(kind, "bound")
-				b := &MoveSessionBinding{SessionID: "live", WorkareaRoot: fx.workareaRoot}
+				var d *Daemon
 				var sess *ptyhost.Session
 				var ctrl *runner.HeadlessMoveController
 				waiting, quiet, stopping, finish := make(chan struct{}, 1), make(chan struct{}), make(chan struct{}, 1), make(chan struct{})
@@ -127,37 +125,15 @@ func TestMoveOwner(t *testing.T) {
 						}
 						return false, quiet
 					}
-					if bound {
-						var err error
-						sess, err = ptyhost.Spawn(ptyhost.Spec{Command: []string{"cat"}})
-						if err != nil {
-							t.Fatal(err)
-						}
-						defer func() { _ = sess.Stop(t.Context()) }()
-						b.Class = MoveSessionClassPTY
-						b.Handle = waitingMovePTY{&daemonMovePTYHandle{sess: sess}, prepare, stop}
-					} else {
-						var shim *sessionshim.Shim
-						d, _, shim, _ = startAndAdoptPTYShim(t, "org", "live", fx.workareaRoot, fx.repoDir, []string{"cat"})
-						sess = shim.Session()
-						shim.SetPTYMoveHooks(sessionshim.PTYMoveHooks{TurnCompleted: prepare, CleanExit: stop})
-					}
+					var shim *sessionshim.Shim
+					d, _, shim, _ = startAndAdoptPTYShim(t, "org", "live", fx.workareaRoot, fx.repoDir, []string{"cat"})
+					sess = shim.Session()
+					shim.SetPTYMoveHooks(sessionshim.PTYMoveHooks{TurnCompleted: prepare, CleanExit: stop})
 				} else {
-					b.Class = MoveSessionClassHeadless
-					b.Handle = waitingMoveHeadless{&daemonMoveHeadlessHandle{}, stop}
-					if kind != "bound-no-controller" {
-						ctrl = runner.NewHeadlessMoveController(b.Handle, agent.Capabilities{})
-						ctrl.ObserveEvent(agent.ToolUseEvent{ToolUseID: "active"})
-						b.HeadlessController = ctrl
-						if !bound {
-							d = adoptWaitingHeadless(t, fx, ctrl)
-						}
-					}
-				}
-				if bound {
-					if err := d.RegisterMoveSession(b); err != nil {
-						t.Fatal(err)
-					}
+					handle := waitingMoveHeadless{&daemonMoveHeadlessHandle{}, stop}
+					ctrl = runner.NewHeadlessMoveController(handle, agent.Capabilities{})
+					ctrl.ObserveEvent(agent.ToolUseEvent{ToolUseID: "active"})
+					d = adoptWaitingHeadless(t, fx, ctrl)
 				}
 				hook := filepath.Join(fx.bareRemote, "hooks", "pre-receive")
 				phase := "publish"
@@ -191,15 +167,9 @@ fi
 				}()
 				busy := func(stage string, frozen bool) {
 					t.Helper()
-					if bound {
-						copyBinding := *b
-						if err := d.RegisterMoveSession(&copyBinding); err != nil {
-							t.Fatal(err)
-						}
-					}
 					_, err := d.StopForMove(t.Context(), StopForMoveRequest{SessionID: "live", MoveID: "second", Timeout: time.Second, PTYQuietInterval: time.Millisecond})
 					var refusal *runner.MoveStopRefusalError
-					if !errors.As(err, &refusal) || refusal.Code != runner.MoveRefusalInvalidRequest || (bound && refusal.Message != "move already in progress") {
+					if !errors.As(err, &refusal) || refusal.Code != runner.MoveRefusalInvalidRequest || refusal.Message != "move already in progress" {
 						t.Errorf("%s: competing move: %v", stage, err)
 					}
 					if frozen && sess != nil {

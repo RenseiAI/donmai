@@ -43,20 +43,15 @@ func liveGroupMember(pgid int, procs []unix.KinfoProc, err error) (bool, error) 
 		}
 		return false, err
 	}
+	var pending error
 	for _, kp := range procs {
 		if int(kp.Eproc.Pgid) == pgid {
 			if kp.Proc.P_stat == darwinZombie {
-				return false, errZombieMemberPending
+				pending = errZombieMemberPending
+				continue
 			}
 			return true, nil
 		}
 	}
-	return false, nil
+	return false, pending
 }
-
-// errZombieMemberPending reports a process group whose table entry still
-// names a member, but only a zombie one: the reap is unproved, not
-// disproved. Callers record the tombstone as not reaped and — after the
-// runner has waited its harness — may ask again. It wraps no syscall
-// error; errors.Is matches it by identity.
-var errZombieMemberPending = errors.New("sessionshim: process group still names a zombie member; reap unproved")

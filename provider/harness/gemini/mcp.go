@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/movebudget"
 	"github.com/RenseiAI/donmai/runtime/mcp"
 )
 
@@ -178,13 +180,19 @@ func (b *mcpBridge) call(ctx context.Context, name string, args map[string]any) 
 
 // Close releases every live server connection. nil-safe and idempotent
 // (underlying clients are idempotent on Close).
-func (b *mcpBridge) Close() {
+func (b *mcpBridge) Close() { b.closeOn(nil) }
+
+// closeOn is Close on the clock of a session move, which can also join later.
+// The servers of a move share one grace, so they all start to save at once.
+func (b *mcpBridge) closeOn(clock *movebudget.Clock) {
 	if b == nil {
 		return
 	}
+	var closing sync.WaitGroup
 	for _, c := range b.clients {
-		_ = c.Close()
+		closing.Go(func() { _ = mcp.CloseOn(c, clock) })
 	}
+	closing.Wait()
 }
 
 // geminiSchemaAllowedKeys is the OpenAPI-subset key whitelist the Gemini

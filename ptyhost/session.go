@@ -94,7 +94,11 @@ type Session struct {
 	// inputFrozen blocks viewer and notice writes during a cooperative
 	// session-move stop. FreezeInput holds writeMu so the freeze
 	// forms a clean barrier with any in-flight WriteInput call.
-	inputFrozen atomic.Bool
+	inputFrozen     atomic.Bool
+	moveHold        movebudget.Hold
+	stopClock       movebudget.Clock // a move replaces the wait between TERM and KILL
+	stopping        chan struct{}    // see Stopping
+	moveExitWritten atomic.Bool
 
 	// lastOutputNano tracks the Unix-nanosecond timestamp of the most recent
 	// PTY output bytes (initialized to spawnAt) for terminal-quiet safe-point
@@ -232,6 +236,7 @@ func Spawn(spec Spec) (*Session, error) {
 		subs:           make(map[*subscription]struct{}),
 		outputNotifyCh: make(chan struct{}),
 		shutdown:       make(chan struct{}),
+		stopping:       make(chan struct{}),
 		done:           make(chan struct{}),
 	}
 	s.lastOutputNano.Store(spawnAt.UnixNano())
@@ -347,23 +352,23 @@ func (s *Session) finalize() {
 // (the relay `kill` control message) maps to this same path. Idempotent.
 func (s *Session) Stop(ctx context.Context) error {
 	moving := movebudget.IsSignalPhase(ctx)
+	s.stopClock.Join(ctx)
 	s.stopOnce.Do(func() {
-		signalProcessGroup(s.cmd, syscall.SIGTERM)
-		graceTime := stopGrace
+		close(s.stopping)
+		if s.stopClock.Term(s.PID()) {
+			signalProcessGroup(s.cmd, syscall.SIGTERM)
+		}
+		movebudget.TermGrace(ctx, 0) // the grace of a move must also end before ctx
+		grace := stopGrace
 		if moving {
 			// Reserve half of the signal phase for SIGKILL and terminal proof.
-			graceTime = movebudget.Remaining(ctx) / 2
+			grace = movebudget.Remaining(ctx) / 2
 		}
-		grace := time.NewTimer(graceTime)
-		defer grace.Stop()
-		select {
-		case <-s.done:
+		if s.stopClock.Wait(ctx, s.done, grace) {
 			return
-		case <-grace.C:
-			signalProcessGroup(s.cmd, syscall.SIGKILL)
-		case <-ctx.Done():
-			signalProcessGroup(s.cmd, syscall.SIGKILL)
 		}
+		s.stopClock.RecordKill()
+		signalProcessGroup(s.cmd, syscall.SIGKILL)
 		// Backstop: if a wedged read keeps the child from EOF-ing, unblock it.
 		if moving {
 			select {
