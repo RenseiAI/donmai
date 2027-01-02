@@ -25,7 +25,11 @@ func TestExecutionEventSinkPreservesActivityAndPostsNormalizedEvent(t *testing.T
 	synctest.Test(t, func(t *testing.T) {
 		posted := make(chan struct{}, 1)
 		server := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			posted <- struct{}{}
+			// The sink may post more often than the test reads; that must not block it.
+			select {
+			case posted <- struct{}{}:
+			default:
+			}
 			w.WriteHeader(http.StatusOK)
 		})
 		uploader, err := executionevent.New(executionevent.Config{SessionID: "session_1", BaseURL: "http://platform", HTTPClient: testlimit.Client(server), JournalDir: t.TempDir(), AuthToken: "test", MaxRetries: 1, InitialBackoff: time.Nanosecond, Sleep: func(time.Duration) {}})
