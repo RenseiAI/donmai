@@ -8,9 +8,45 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
+### Features
+
+- A host can now stop a running session so that another host can continue it. The local control API does this with `POST /api/daemon/sessions/<id>/move-stop`:
+  - The host saves the work of the session to a git checkpoint, rebuilds that checkpoint as the next host would, and compares both before it stops the session. A refusal leaves the session running
+  - After the processes of the session have ended, the host compares the work folder once more, so files written during the exit are not lost. The request can set how long the processes have to exit (`exitGraceMs`, 5 seconds by default). A kill at the end of that time is always reported
+  - A repository or work folder that was replaced or removed since the first comparison makes the move incomplete, and the reply names it. Checkpoints that a move keeps on the remote are listed in `keptCheckpoints`, with the command that removes each
+  - Work that a checkpoint cannot carry refuses the move, for example unpublished branches. The reply lists ignored files and empty directories that stay behind
+  - A session in a terminal is stopped with Ctrl-C only, and then with a signal. Nothing is typed into it
+- `donmai host run --shutdown-timeout` sets how long the daemon waits for its background work and open connections when it stops, from above zero to 5 minutes. The default stays 5 seconds
+- After a crash of the host the daemon reports the background sessions that died with it when it registers again, so that they can end at once and do not wait for a timeout. It never reports a session that it cannot prove dead. Servers that do not know the report ignore it
+
 ### Fixes
 
-- A resumed background session now recognizes a follow-up that starts with spaces or a tab, so a reply alone can complete the session without a pull request.
+- A follow-up message to a finished QA or review session can now change its verdict. An answer that passes or rejects the work moves the work item, and the posted result and the routing feedback say the same. An answer without a verdict leaves the work item where it is. In QA and review work a rejection is no longer erased by a follow-up that only talks, breaks off or is stopped
+- When a manifest gives several values for the same verdict, the most negative one counts. In a follow-up answer this also holds for several markers in one message
+- A follow-up message whose session fails or asks to close no longer moves or closes the work item, except that a rejection in a QA or review follow-up still counts
+- A resumed background session now recognizes a follow-up that starts with spaces or a tab, so a reply alone can complete the session without a pull request
+- A session with several repositories no longer fails because a repository that it only read has no pull request. This holds only when Git proves that nothing was changed there and another repository has the session's own pull request
+- A session that ends on a provider error without an answer, a tool call, a verdict, a pull request or a commit reports that error. It was reported as a session without changes, so it could not be resumed
+- A conversation that ended together with the daemon is no longer lost. After a start, and then every hour, the daemon copies it out of the session's temporary folder before it removes the folder. Earlier runs of the same session are kept, and one damaged record no longer stops the others
+- The clean-up after sessions deletes less than before when it cannot be sure:
+  - When a session continues and its later run leaves no conversation behind, the copy of the earlier run stays until its own deadline, so a follow-up is still possible. This holds only for the same account and organization
+  - A follow-up message keeps the launch files it needs when older conversations of the same session expire
+  - The folder and the login files of a conversation record that this version cannot interpret stay. A folder in another spelling is recognized on volumes that ignore case
+  - When the server refuses the registration or the first heartbeat of a start, the daemon still reads every session registry it has opened, so the files of living sessions stay. If one of these registries cannot be read, nothing is deleted
+- A second delivery of a running session is refused before anything is written, and a session has only one start in work at a time
+- The first heartbeat of a daemon without durable sessions no longer says `draining`. A server could hold back work until the next heartbeat
+- A write to the relay goes out whole also when its caller gives up, so the connection stays usable and nothing has to be sent twice. Each write has its own limit of 30 seconds
+- A refused start of the daemon ends its background work and closes its port before the command returns
+- A panic in a background code-survival scan or graph extraction no longer ends the daemon and the sessions it runs. The job is reported as failed, or as partial when some of its results are complete
+- Code-survival scans of Go repositories:
+  - A module keeps its counts when one of its packages fails to type-check. Code with open type parameters is analyzed too. In such a module more symbols can count as reachable than are
+  - The result of a partial scan says why it is partial. When the Go version is the reason, it names the version of the host and the one that built the scanner
+  - A host with a newer Go uses the Go release that built the scanner when downloads are allowed
+  - Every scan ends when its time is over (`DONMAI_CODE_SURVIVAL_RUN_TIMEOUT`, 15 minutes by default, 50 at most), now also in the standalone worker
+- Project commands and `donmai host set` change only the section of `daemon.yaml` that they were asked to change. Comments, unknown keys, other sections and the Git settings of each project stay as they are. A section that uses anchors, aliases or merge keys is refused, and the message says what to write out
+- A rerun of `donmai host setup` keeps every setting that you do not answer anew, including zero sessions, repository details and token references. A run without changes leaves the file as it is. Setup lists the projects that may run before it saves, and never takes a project away by itself
+- The setup of a new host offers its default number of sessions, its region and the repositories it found also when it was started with some values already set
+- The help of `host run` names the program it belongs to
 
 ## v0.73.43 — 2026-12-31
 
