@@ -36,12 +36,17 @@ def main() -> int:
     # that test's own output rather than guessed from interleaved package
     # output — `go test -json` attributes each output event to its test, and
     # parallel tests interleave freely.
+    # build_output buffers `build-output` events keyed by ImportPath so compile
+    # and vet errors are printed with their failing package instead of dropped.
     pkg_output = collections.defaultdict(list)
     test_output = collections.defaultdict(list)
+    build_output = collections.defaultdict(list)
+    build_failed = set()
     pkg_result = {}
     pkg_elapsed = {}
     skipped_tests = []
     failed_tests = []
+    failed_pkgs = []
 
     for line in sys.stdin:
         line = line.strip()
@@ -56,6 +61,13 @@ def main() -> int:
             continue
 
         action = event.get("Action", "")
+        if action == "build-output":
+            build_output[event.get("ImportPath", "")].append(event.get("Output", ""))
+            continue
+        if action == "build-fail":
+            build_failed.add(event.get("ImportPath", ""))
+            continue
+
         pkg = event.get("Package", "")
         test = event.get("Test", "")
 
@@ -84,22 +96,51 @@ def main() -> int:
         if action in ("pass", "fail", "skip"):
             pkg_result[pkg] = action
             pkg_elapsed[pkg] = event.get("Elapsed", 0.0)
-            emit_package(pkg, action, pkg_elapsed[pkg], pkg_output.pop(pkg, []))
+            output = pkg_output.pop(pkg, [])
+            failed_build = event.get("FailedBuild", "")
+            if action == "fail":
+                failed_pkgs.append(pkg)
+                if failed_build:
+                    build_lines = build_output.pop(failed_build, [])
+                    build_failed.discard(failed_build)
+                    if build_lines:
+                        output = build_lines + output
+            emit_package(
+                pkg,
+                action,
+                pkg_elapsed[pkg],
+                output,
+                failed_build=bool(failed_build),
+            )
 
     # Anything left un-emitted (e.g. a build failure that never produced a
     # package result event) still gets printed rather than dropped.
+    for out in build_output.values():
+        if out:
+            sys.stdout.write("".join(out))
+            sys.stdout.flush()
     for pkg, out in pkg_output.items():
         if out:
             print(f"--- output for {pkg} ---", flush=True)
             sys.stdout.write("".join(out))
+            sys.stdout.flush()
 
-    write_summary(passed, failed, skipped, pkg_result, skipped_tests, failed_tests)
+    all_failed_pkgs = sorted(set(failed_pkgs) | {imp for imp in build_failed if imp})
+    write_summary(
+        passed,
+        failed,
+        skipped,
+        pkg_result,
+        skipped_tests,
+        failed_tests,
+        all_failed_pkgs,
+    )
     print(
         f"\ntotals: {passed} passed, {failed} failed, {skipped} skipped "
         f"across {len(pkg_result)} packages",
         flush=True,
     )
-    return 1 if failed else 0
+    return 1 if (failed or all_failed_pkgs or build_failed) else 0
 
 
 def skip_reason(output_lines):
@@ -121,18 +162,20 @@ def skip_reason(output_lines):
     return reason
 
 
-def emit_package(pkg, action, elapsed, output):
+def emit_package(pkg, action, elapsed, output, failed_build=False):
     if action == "fail":
         # Print the package's whole output so the failure is diagnosable
         # straight from the console log, exactly as `go test` would show it —
         # minus go's own trailing FAIL lines, which we reprint in one
         # canonical form (a build failure produces no such line at all).
-        body = "".join(output).rstrip("\n").split("\n")
+        raw = "".join(output).rstrip("\n")
+        body = raw.split("\n") if raw else []
         while body and (body[-1] == "FAIL" or body[-1].startswith("FAIL\t")):
             body.pop()
         if body:
             print("\n".join(body), flush=True)
-        print(f"FAIL\t{pkg}\t{elapsed:.3f}s", flush=True)
+        suffix = "[build failed]" if failed_build else f"{elapsed:.3f}s"
+        print(f"FAIL\t{pkg}\t{suffix}", flush=True)
         return
     if action == "skip":
         print(f"ok  \t{pkg}\t(no test files)", flush=True)
@@ -147,7 +190,9 @@ def emit_package(pkg, action, elapsed, output):
     print(f"ok  \t{pkg}\t{elapsed:.3f}s{coverage}", flush=True)
 
 
-def write_summary(passed, failed, skipped, pkg_result, skipped_tests, failed_tests):
+def write_summary(
+    passed, failed, skipped, pkg_result, skipped_tests, failed_tests, failed_pkgs
+):
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not path:
         return
@@ -159,6 +204,11 @@ def write_summary(passed, failed, skipped, pkg_result, skipped_tests, failed_tes
         f"| {passed} | {failed} | **{skipped}** | {len(pkg_result)} |",
         "",
     ]
+
+    if failed_pkgs:
+        lines += ["### Failed packages", ""]
+        lines += [f"- `{pkg}`" for pkg in failed_pkgs]
+        lines.append("")
 
     if failed_tests:
         lines += ["### Failed", ""]

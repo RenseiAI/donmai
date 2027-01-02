@@ -81,9 +81,7 @@ COVER_LINE_RE = re.compile(r"^.+:\d+\.\d+,\d+\.\d+ \d+ \d+$")
 @dataclass(frozen=True)
 class PackageInfo:
     import_path: str
-    dir_path: str
     rel_path: str
-    has_tests: bool
 
 
 @dataclass(frozen=True)
@@ -173,25 +171,20 @@ def build_split_part_filters(patterns: list[str]) -> list[tuple[str, str]]:
 
 def discover_packages(split_patterns: list[str]) -> tuple[list[PackageInfo], list[PackageInfo]]:
     mod_path = module_path()
-    fmt = "{{.ImportPath}}\t{{.Dir}}\t{{len .TestGoFiles}}\t{{len .XTestGoFiles}}"
 
     all_pkgs: list[PackageInfo] = []
     by_import: dict[str, PackageInfo] = {}
-    for line in run_go_list(["-f", fmt, "./..."]):
-        import_path, dir_path, test_count, xtest_count = line.split("\t")
+    for import_path in run_go_list(["-f", "{{.ImportPath}}", "./..."]):
         info = PackageInfo(
             import_path=import_path,
-            dir_path=dir_path,
             rel_path=relative_pkg_path(import_path, mod_path),
-            has_tests=(int(test_count) + int(xtest_count)) > 0,
         )
         all_pkgs.append(info)
         by_import[import_path] = info
 
     split_pkgs: list[PackageInfo] = []
     seen_split: set[str] = set()
-    for line in run_go_list(["-f", "{{.ImportPath}}\t{{.Dir}}", *split_patterns]):
-        import_path, _dir_path = line.split("\t")
+    for import_path in run_go_list(["-f", "{{.ImportPath}}", *split_patterns]):
         if import_path in seen_split:
             sys.stderr.write(f"duplicate package in SPLIT_PACKAGES: {import_path}\n")
             raise SystemExit(2)
