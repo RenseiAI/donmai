@@ -590,7 +590,6 @@ func (a *stubAgent) request(m stubMsg) {
 }
 
 func (a *stubAgent) prompt(m stubMsg) {
-	a.record(func(r *stubReport) { r.Prompts++ })
 	var p struct {
 		SessionID string `json:"sessionId"`
 		Prompt    []struct {
@@ -603,7 +602,9 @@ func (a *stubAgent) prompt(m stubMsg) {
 		text = p.Prompt[0].Text
 	}
 	sid := p.SessionID
+	// Stored before it is counted: a test that saw the count may resume at once.
 	a.remember(sid, text)
+	a.record(func(r *stubReport) { r.Prompts++ })
 	a.record(func(r *stubReport) { r.Ran = append(r.Ran, text) })
 	end := func(reason string) { a.result(m.ID, map[string]any{"stopReason": reason}) }
 	switch {
