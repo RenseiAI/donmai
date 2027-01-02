@@ -293,6 +293,12 @@ def emit_failure_events(pkg_label: str, output_text: str, elapsed: float, lock: 
         sys.stdout.flush()
 
 
+def expected_unit_packages(unit: WorkUnit) -> list[str]:
+    if unit.kind == "split":
+        return [unit.label]
+    return [pkg.import_path for pkg in unit.packages]
+
+
 def stream_unit_output(
     unit: WorkUnit,
     json_path: str,
@@ -300,9 +306,11 @@ def stream_unit_output(
     returncode: int,
     elapsed: float,
     lock: threading.Lock,
-) -> bool:
+) -> tuple[bool, list[str]]:
     ran_tests = False
     saw_package_fail = False
+    ended_packages: set[str] = set()
+    ends_with_newline = True
     split_pkg = unit.packages[0].import_path if unit.kind == "split" else ""
     with lock:
         if os.path.isfile(json_path):
@@ -322,20 +330,51 @@ def stream_unit_output(
                         action = ev.get("Action")
                         if ev.get("Test") and action in ("run", "pass", "fail", "skip"):
                             ran_tests = True
-                        if not ev.get("Test") and action == "fail":
-                            saw_package_fail = True
+                        if not ev.get("Test") and action in ("pass", "fail", "skip"):
+                            pkg_name = ev.get("Package")
+                            if isinstance(pkg_name, str) and pkg_name:
+                                ended_packages.add(pkg_name)
+                            if action == "fail":
+                                saw_package_fail = True
                     sys.stdout.write(line)
+                    ends_with_newline = line.endswith("\n")
+
+        missing_packages = [
+            pkg for pkg in expected_unit_packages(unit) if pkg not in ended_packages
+        ]
+
+        def ensure_newline() -> None:
+            nonlocal ends_with_newline
+            if not ends_with_newline:
+                sys.stdout.write("\n")
+                ends_with_newline = True
+
         if stderr_text:
+            ensure_newline()
             for line in stderr_text.splitlines(keepends=True):
                 sys.stdout.write(
                     json.dumps({"Action": "output", "Package": unit.label, "Output": line}) + "\n"
                 )
-        if returncode != 0 and not saw_package_fail:
+        if missing_packages:
+            ensure_newline()
+            for pkg in missing_packages:
+                if returncode == 0:
+                    msg = f"package {pkg} produced no terminal go test event (pass/fail/skip)\n"
+                    sys.stderr.write(msg)
+                    sys.stdout.write(
+                        json.dumps({"Action": "output", "Package": pkg, "Output": msg}) + "\n"
+                    )
+                sys.stdout.write(
+                    json.dumps({"Action": "fail", "Package": pkg, "Elapsed": round(elapsed, 3)})
+                    + "\n"
+                )
+        elif returncode != 0 and not saw_package_fail:
+            ensure_newline()
             sys.stdout.write(
                 json.dumps({"Action": "fail", "Package": unit.label, "Elapsed": round(elapsed, 3)}) + "\n"
             )
         sys.stdout.flush()
-    return ran_tests
+    return ran_tests, missing_packages
 
 
 def execute_unit(
@@ -372,11 +411,14 @@ def execute_unit(
             check=False,
         )
     elapsed = time.monotonic() - started
-    ran_tests = stream_unit_output(
+    ran_tests, missing_packages = stream_unit_output(
         unit, json_path, proc.stderr or "", proc.returncode, elapsed, lock
     )
+    effective_returncode = proc.returncode
+    if effective_returncode == 0 and missing_packages:
+        effective_returncode = 1
     return UnitResult(
-        returncode=proc.returncode,
+        returncode=effective_returncode,
         cov_path=cov_path,
         ran_tests=ran_tests,
         elapsed=elapsed,
