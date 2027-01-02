@@ -84,6 +84,7 @@ type stallScriptProvider struct {
 	t           *testing.T
 	clock       stallClock
 	resumeTurns [][]agent.Event
+	says        string // printed by the first turn before its tool call
 	stops       atomic.Int32
 	resumes     atomic.Int32
 }
@@ -94,6 +95,9 @@ func (p *stallScriptProvider) Spawn(_ context.Context, _ agent.Spec) (agent.Hand
 		events:   make(chan agent.Event, 64),
 	}
 	h.events <- agent.InitEvent{SessionID: "stall-session"}
+	if p.says != "" {
+		h.events <- agent.AssistantTextEvent{Text: p.says}
+	}
 	h.events <- agent.ToolUseEvent{ToolName: "bash", ToolUseID: "call-1", Input: map[string]any{"command": "go test ./..."}}
 	h.events <- agent.ToolResultEvent{ToolName: "bash", ToolUseID: "call-1", Content: "ok"}
 	// Then silence: the provider accepted the follow-up model request and

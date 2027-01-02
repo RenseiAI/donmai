@@ -1087,10 +1087,16 @@ func (r *Runner) run(ctx context.Context, qw QueuedWork, admission *HarnessAdmis
 	//
 	// A work item carrying stage transitions moves its tracker status here,
 	// not in the legacy post-session block: start before the loop, the
-	// outcome's target after it (stage_outcome.go).
-	stageStart := r.applyStageStart(runCtx, qw)
+	// outcome's target after it (stage_outcome.go). A follow-up may leave the
+	// issue where it is, so its start waits for the outcome.
+	qw.ResumeHasPrompt = withBriefedStagePrompt(qw).ResumeHasPrompt // false if another stage prompt wins
+	var stageStart *StageTransitionRecord
+	if !qw.followUp() {
+		stageStart = r.applyStageStart(runCtx, qw)
+	}
 	res, runErr := r.runLoop(runCtx, qw, startedAt, admission)
 	if res != nil {
+		qw.ResumeHasPrompt = qw.ResumeHasPrompt && !res.messageDropped
 		if qw.ResumeHasPrompt {
 			qw.settleAnswer(res)
 		}

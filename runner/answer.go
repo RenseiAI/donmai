@@ -213,6 +213,29 @@ func (a answerState) next(qw QueuedWork, turn streamObservation, now manifestSta
 	return a
 }
 
+// sendsBack reports a rejection.
+func (o streamObservation) sendsBack() bool {
+	return o.workResult == "failed" || o.reviewVerdict == "REQUEST_CHANGES"
+}
+
+// noteRejection remembers a rejection that a turn printed. The result shows none
+// when the turn was stopped, or when it broke off and its retry gave no verdict.
+// It counts until a later turn answers itself (settlesRejection).
+func (a answerState) noteRejection(qw QueuedWork, res *Result, turn streamObservation, file manifestStamp, exists bool) {
+	qw.answerOnly = false // says something of the turn before
+	if a.next(qw, turn.withVerdict(streamObservation{}), file, exists).verdict.sendsBack() {
+		res.rejected = true
+	}
+}
+
+// settlesRejection reports whether a turn that ended well takes back an earlier
+// rejection: it answered or passed. An empty turn, or one that left work without
+// a verdict, did neither.
+func (a answerState) settlesRejection() bool {
+	passed := positive(a.verdict.workResult) || positive(a.verdict.reviewVerdict)
+	return (a.answered || passed) && !a.verdict.sendsBack()
+}
+
 // applyTo makes the result and the session's observation say what the answer
 // came to, and nothing else. The zero state says nothing.
 func (a answerState) applyTo(res *Result, obs *streamObservation) {
@@ -270,6 +293,37 @@ func (q QueuedWork) answerVerdict(res *Result) string {
 	return ""
 }
 
+// followUp reports a headless run that somebody's new message started.
+func (q QueuedWork) followUp() bool { return q.ResumeHasPrompt && !q.isInteractive() }
+
+// followUpRejects reports a QA or review follow-up that printed a rejection. It
+// counts even if the session then failed.
+func (q QueuedWork) followUpRejects(res *Result) bool {
+	return q.followUp() && (q.WorkType == WorkTypeQAStr || q.WorkType == "review") &&
+		(res.rejected || res.WorkResult == "failed" || res.ReviewVerdict == "REQUEST_CHANGES")
+}
+
+// followUpStays returns why a follow-up leaves its work item where it is although
+// it ended with an outcome, "" when the ordinary rules decide. A question must
+// not move the work item because its session failed, and closing is not for the
+// answer to decide. A decline, a stop from outside and a time limit have rules of
+// their own (classifyStageOutcome).
+func (q QueuedWork) followUpStays(res *Result) string {
+	switch {
+	case !q.followUp():
+		return ""
+	case res.WorkClose != nil:
+		return "follow-up-close"
+	case res.Status != "failed" || q.followUpRejects(res):
+		return ""
+	}
+	switch res.FailureMode {
+	case FailureAgentBlocked, FailureOperatorCancelled, FailureTimeout, FailureLostOwnership:
+		return ""
+	}
+	return "follow-up-failed"
+}
+
 // printedPassRE matches the markers of a positive verdict.
 var printedPassRE = regexp.MustCompile(`(?i)(` + markerLead + `)(?:work_result` + markerSeparator +
 	`passed|review_verdict` + markerSeparator + `approve(?:_with_followups)?)\b`)
@@ -284,13 +338,14 @@ func readsAsPass(manifest string) bool {
 }
 
 // settleAnswer ends a run that answered a new message. A session that failed
-// posts no positive verdict, but it keeps a rejection. A reader of the posted summary may look for a
-// verdict there, so a sentence replaces each pass in it unless the run passed.
+// posts no positive verdict, whatever its work owes, but it keeps a rejection. A
+// reader of the posted summary may look for a verdict there, so a sentence
+// replaces each pass in it unless the run passed.
 func (q QueuedWork) settleAnswer(res *Result) {
 	why := "the answer has no valid verdict"
 	passed := positive(res.WorkResult) || positive(res.ReviewVerdict)
 	switch {
-	case passed && res.Status == "failed" && (res.answerOnly || !q.requiresPR()):
+	case passed && res.Status == "failed" && (q.followUp() || res.answerOnly || !q.requiresPR()):
 		why = "the session failed"
 		said := streamObservation{workResult: res.WorkResult, reviewVerdict: res.ReviewVerdict}
 		answerState{verdict: said, manifest: res.Manifest}.withoutPass().applyTo(res, &streamObservation{})

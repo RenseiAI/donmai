@@ -55,6 +55,10 @@ type QueuedWork struct {
 	// answerOnly is resolved locally after the turn, never from the wire.
 	answerOnly bool
 
+	// turnEnded, when set, sees every turn of a run once, however it ended
+	// (consumeEventsWithin).
+	turnEnded func(streamObservation)
+
 	// runtimeTransport is derived solely from trusted registry configuration.
 	runtimeTransport RuntimeTransportMode
 
@@ -564,6 +568,14 @@ type Result struct {
 
 	// Carry the resolved contract back to Run for stage transitions.
 	answerOnly bool
+
+	// messageDropped: the launch did not repeat the new message, so the run did
+	// the stage's own work (launch_prompt.go, stage_retry.go).
+	messageDropped bool
+
+	// rejected: a turn of this answer printed a rejection, and no later turn
+	// took it back (answerState.noteRejection).
+	rejected bool
 
 	// untouchedMissing: the only pull requests missing are for repositories
 	// the session never changed.

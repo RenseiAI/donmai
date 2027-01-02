@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 
@@ -76,10 +75,14 @@ func runAnswer(t *testing.T, path, inherited string, cfg scriptedSession) (answe
 		seen.move = tr.TargetStatus
 	}
 	cfg.platform.mu.Lock()
-	writes := slices.DeleteFunc(slices.Clone(cfg.platform.issueWrites), func(state string) bool { return state == "state-start" })
+	writes := strings.Join(cfg.platform.issueWrites, " ")
 	cfg.platform.mu.Unlock()
-	if got := strings.TrimPrefix(strings.Join(writes, " "), "state-"); got != seen.move {
-		t.Errorf("the issue was moved to %q, the result says %q", got, seen.move)
+	want := seen.move
+	if path == "stage" && want != "" {
+		want = "state-start state-" + want // the start waits for the end and is not written without a move
+	}
+	if writes != want {
+		t.Errorf("the issue was moved to %q, want %q", writes, want)
 	}
 	var posted struct {
 		Result, ReviewVerdict, Summary string
@@ -346,7 +349,7 @@ func TestAnswerTurns(t *testing.T) {
 		{"reject, then a printed pass", "", []verdictScriptTurn{said(reject, intended+passedManifest)}, answerSeen{move: "failure", work: "passed", review: "REQUEST_CHANGES", manifest: "all done", feedback: "failed"}},
 		{"blocked, then a printed pass", "", []verdictScriptTurn{said(blocked, intended+passedManifest)}, none},
 		{"blocked, then approve", "", []verdictScriptTurn{said(blocked, approve)}, none},
-		{"close, then pass", "", []verdictScriptTurn{said("WORK_RESULT: close obsolete", pass)}, answerSeen{move: "close", feedback: "unknown"}},
+		{"close, then pass", "", []verdictScriptTurn{said("WORK_RESULT: close obsolete", pass)}, none},
 		{"printed pass and printed fail", "", []verdictScriptTurn{said(lines(intended+passedManifest, intended+failedManifest))}, failedFile},
 		{"printed pass and printed decline", "", []verdictScriptTurn{said(lines(intended+passedManifest, intended+blockedManifest))}, answerSeen{manifest: "cannot proceed", feedback: "unknown"}},
 		{"printed approval and printed rejection", "", []verdictScriptTurn{said(lines(intended+strings.ReplaceAll(rejectManifest, "REQUEST_CHANGES", "APPROVE"), intended+rejectManifest))}, answerSeen{move: "failure", work: "passed", review: "REQUEST_CHANGES", manifest: "needs edits", feedback: "failed"}},
@@ -392,7 +395,7 @@ func TestAnswerTurns(t *testing.T) {
 		{"old dangling link, then a printed pass", "dangling", []verdictScriptTurn{said(intended + passedManifest)}, none},
 		{"old damaged file, then a printed pass", "{", []verdictScriptTurn{said(intended + passedManifest)}, none},
 		{"old unreadable file, then a printed pass", "unreadable", []verdictScriptTurn{said(intended + passedManifest)}, none},
-		{"close beside an old pass", passedManifest, []verdictScriptTurn{said("WORK_RESULT: close obsolete")}, answerSeen{move: "close", feedback: "unknown"}},
+		{"close beside an old pass", passedManifest, []verdictScriptTurn{said("WORK_RESULT: close obsolete")}, none},
 		{"file repaired", "{", []verdictScriptTurn{wrote(passedManifest, "Repaired.")}, passedFile},
 		{"file removed", "{", []verdictScriptTurn{{removeManifest: true, text: pass}}, passed},
 		{"file rewritten unchanged", passedManifest, []verdictScriptTurn{wrote(passedManifest, "Still good.")}, passedFile},
@@ -410,7 +413,7 @@ func TestAnswerTurns(t *testing.T) {
 		{"reject, then an approval that broke off", "", []verdictScriptTurn{said(reject), broke(approve)}, answerSeen{review: "APPROVE", feedback: "unknown"}},
 		{"reject, then no verdict and broken off", "", []verdictScriptTurn{said(reject), broke("Looking.")}, rejected},
 		{"question, then a pass that broke off", "", []verdictScriptTurn{said("The limit is three."), broke(pass)}, passed},
-		{"pass, always broken off", "", []verdictScriptTurn{broke(pass), broke(pass), broke(pass), broke(pass)}, answerSeen{move: "failure", feedback: "unknown"}},
+		{"pass, always broken off", "", []verdictScriptTurn{broke(pass), broke(pass), broke(pass), broke(pass)}, none},
 		{"pass, then a fail that broke off", "", []verdictScriptTurn{said(pass), broke("WORK_RESULT: failed")}, failed},
 		{"pass, then a decline that broke off", "", []verdictScriptTurn{said(pass), broke(blocked)}, answerSeen{move: "blocked", feedback: "unknown"}},
 		{"fail, then a question", "", []verdictScriptTurn{wrote(failedManifest, "Not yet."), said("The limit is three.")}, none},
@@ -657,7 +660,7 @@ func TestAnswerStoppedBeforeRetry(t *testing.T) {
 
 // TestDeclineAtBudgetStop checks a decline and a close request in a turn that the
 // budget ended, in a first run and in an answer. The session failed: it neither
-// declines nor closes its work item.
+// declines nor closes its work item. An answer leaves it where it is.
 func TestDeclineAtBudgetStop(t *testing.T) {
 	t.Parallel()
 	spent := concat(modelCall("Checking CI.", 1100, "checks"), modelCall("Rebasing.", 50, "rebase"))
@@ -686,8 +689,12 @@ func TestDeclineAtBudgetStop(t *testing.T) {
 				cfg.inject = "And now?"
 			}
 			res, _ := runScriptedSession(t, cfg)
-			if tr := res.StageTransition; tr == nil || tr.WriteStatus != "state-failure" {
-				t.Errorf("transition = %+v, want the failure target", tr)
+			want := "state-failure"
+			if tc.answer {
+				want = ""
+			}
+			if tr := res.StageTransition; tr == nil || tr.WriteStatus != want {
+				t.Errorf("transition = %+v, want the target %q", tr, want)
 			}
 			if res.WorkClose != nil || res.FailureMode != FailureBudgetExceeded {
 				t.Errorf("close request %+v, failure mode %q", res.WorkClose, res.FailureMode)
@@ -719,7 +726,7 @@ func TestAnswerKeepsFileOverBrokenTurn(t *testing.T) {
 
 // TestAnswerFailsOnFatalError checks that a pass, also one in a retried turn or
 // in the answer before, does not hide a provider error that a new attempt
-// cannot fix. Nobody sees or rewards that pass.
+// cannot fix. Nobody sees or rewards that pass, and the work item stays.
 func TestAnswerFailsOnFatalError(t *testing.T) {
 	t.Parallel()
 	fatal := verdictScriptTurn{events: lookedAtPR, text: "WORK_RESULT: passed", providerError: "401 Unauthorized" + agent.ProviderErrorNotRetryableSuffix}
@@ -734,7 +741,7 @@ func TestAnswerFailsOnFatalError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got, res := runAnswer(t, "stage", "", scriptedSession{workType: "qa", repositoryFree: true, inject: tc.inject, turns: tc.turns})
-			if want := (answerSeen{move: "failure", feedback: "unknown"}); got != want {
+			if want := (answerSeen{feedback: "unknown"}); got != want {
 				t.Errorf("got  %+v\nwant %+v", got, want)
 			}
 			if res.Status != "failed" || res.FailureMode != FailureProviderError || !strings.Contains(res.Error, "not retryable") {
@@ -755,7 +762,7 @@ func TestAnswerInFailedSession(t *testing.T) {
 	}{
 		{"stage", "WORK_RESULT: failed", answerSeen{move: "failure", work: "failed", feedback: "failed"}},
 		{"legacy", "WORK_RESULT: failed", answerSeen{move: "Rejected", work: "failed", feedback: "failed"}},
-		{"stage", "WORK_RESULT: passed", answerSeen{move: "failure", feedback: "unknown"}},
+		{"stage", "WORK_RESULT: passed", answerSeen{feedback: "unknown"}},
 		{"legacy", "WORK_RESULT: passed", answerSeen{feedback: "unknown"}},
 		{"stage", "WORK_RESULT: passed\nREVIEW_VERDICT: REQUEST_CHANGES", answerSeen{move: "failure", review: "REQUEST_CHANGES", feedback: "failed"}},
 		{"legacy", "WORK_RESULT: passed\nREVIEW_VERDICT: REQUEST_CHANGES", answerSeen{move: "Rejected", review: "REQUEST_CHANGES", feedback: "failed"}},
@@ -780,7 +787,8 @@ func TestAnswerInFailedSession(t *testing.T) {
 
 // TestAnswerAtBudgetStop checks a second turn that the budget ended. For work
 // that owes a pull request it counts, also without one: what it reported is not
-// lost. Otherwise nobody sees the pass of the answer before, as the session fails.
+// lost. Without one the session fails: nobody sees a pass, also not that of the
+// answer before, and the work item stays.
 func TestAnswerAtBudgetStop(t *testing.T) {
 	const pass = "WORK_RESULT: passed"
 	spent := concat(modelCall("Checking CI.", 1100, "checks"), modelCall("Rebasing onto main.", 50, "rebase"))
@@ -791,8 +799,8 @@ func TestAnswerAtBudgetStop(t *testing.T) {
 		want         answerSeen
 	}{
 		{"development", "completed", []verdictScriptTurn{{text: "The limit is three."}, {events: concat(opened, spent)}}, answerSeen{move: "success", work: "passed", feedback: "passed"}},
-		{"development", "failed", []verdictScriptTurn{{text: "The limit is three."}, {events: concat(modelCall("WORK_RESULT: failed", 100), spent)}}, answerSeen{move: "failure", work: "failed"}},
-		{"qa", "failed", []verdictScriptTurn{{text: pass}, {events: spent}}, answerSeen{move: "failure"}},
+		{"development", "failed", []verdictScriptTurn{{text: "The limit is three."}, {events: concat(modelCall("WORK_RESULT: failed", 100), spent)}}, answerSeen{work: "failed"}},
+		{"qa", "failed", []verdictScriptTurn{{text: pass}, {events: spent}}, answerSeen{}},
 	} {
 		t.Run(tc.work+"/"+tc.status, func(t *testing.T) {
 			got, res := runAnswer(t, "stage", "", scriptedSession{
@@ -1037,7 +1045,7 @@ func TestAnswerAfterBrokenDecline(t *testing.T) {
 		retried   int
 	}{
 		{"retried", interrupted, answerSeen{move: "failure", work: "failed", feedback: "failed"}, 1},
-		{"fatal", "401 Unauthorized" + agent.ProviderErrorNotRetryableSuffix, answerSeen{move: "failure", feedback: "unknown"}, 0},
+		{"fatal", "401 Unauthorized" + agent.ProviderErrorNotRetryableSuffix, answerSeen{feedback: "unknown"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
