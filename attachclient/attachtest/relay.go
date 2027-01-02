@@ -23,8 +23,14 @@ import (
 type Config struct {
 	// Addr is the loopback listen address. Empty → 127.0.0.1:0 (ephemeral port).
 	Addr string
-	// RoomID names the single room; it must match the AttachURL path segment.
+	// RoomID names the default room; it must match the AttachURL path segment.
 	RoomID string
+	// ExtraRoomIDs adds further independent rooms served by the same relay
+	// process, each at its own …/rooms/<id> route. The StubRelay accessors
+	// address the default room; Room(id) addresses any of them. A process-wide
+	// fault (SimulateRingLoss) hits every room at once, which is how a real
+	// relay restart lands on all of its live sessions together.
+	ExtraRoomIDs []string
 	// RingSize bounds the seq-keyed ring (frames). Default 256.
 	RingSize int
 	// RefuseWSS makes the WSS upgrade endpoint return 404 (proxy-stripped Upgrade
@@ -43,7 +49,7 @@ type Config struct {
 	Logger *slog.Logger
 }
 
-// StubRelay is a deliberately-dumb, single-room, mechanism-only relay for
+// StubRelay is a deliberately-dumb, mechanism-only relay for
 // exercising the attach client end to end. It is TEST INFRASTRUCTURE: it carries
 // the wire mechanism (epoch CAS, ring/resume, degraded batch/ack, snapshot
 // round-trip) but NONE of the platform's relay policy (arbitration, quotas,
@@ -52,6 +58,7 @@ type StubRelay struct {
 	cfg    Config
 	log    *slog.Logger
 	room   *room
+	rooms  map[string]*room // every served room by id, including the default; immutable after New
 	server *http.Server
 	ln     net.Listener
 
@@ -104,6 +111,12 @@ func New(cfg Config) *StubRelay {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	s := &StubRelay{cfg: cfg, log: log, room: newRoom(cfg.RingSize), restart: make(chan struct{})}
+	s.rooms = map[string]*room{cfg.RoomID: s.room}
+	for _, id := range cfg.ExtraRoomIDs {
+		if _, dup := s.rooms[id]; !dup {
+			s.rooms[id] = newRoom(cfg.RingSize)
+		}
+	}
 	s.refuseWSS.Store(cfg.RefuseWSS)
 	s.refuseWSSStatus.Store(int64(cfg.RefuseWSSStatus))
 	return s
@@ -127,10 +140,12 @@ func (s *StubRelay) Start() error {
 	s.ln = ln
 
 	mux := http.NewServeMux()
-	roomPath := "/" + attachwire.VersionPathSegment + "/rooms/" + s.cfg.RoomID
-	mux.HandleFunc(roomPath, s.handleWS)
-	mux.HandleFunc(roomPath+"/host/sse", s.handleHostSSE)
-	mux.HandleFunc(roomPath+"/host/output", s.handleHostOutput)
+	for id, rm := range s.rooms {
+		roomPath := "/" + attachwire.VersionPathSegment + "/rooms/" + id
+		mux.HandleFunc(roomPath, func(w http.ResponseWriter, r *http.Request) { s.handleWS(rm, w, r) })
+		mux.HandleFunc(roomPath+"/host/sse", func(w http.ResponseWriter, r *http.Request) { s.handleHostSSE(rm, w, r) })
+		mux.HandleFunc(roomPath+"/host/output", func(w http.ResponseWriter, r *http.Request) { s.handleHostOutput(rm, w, r) })
+	}
 
 	s.server = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	s.started = true
@@ -147,8 +162,10 @@ func (s *StubRelay) Addr() string {
 }
 
 // BaseWSURL is the ws:// attach URL for this room (ends in /v1/rooms/<roomId>).
-func (s *StubRelay) BaseWSURL() string {
-	return "ws://" + s.Addr() + "/" + attachwire.VersionPathSegment + "/rooms/" + s.cfg.RoomID
+func (s *StubRelay) BaseWSURL() string { return s.roomURL(s.cfg.RoomID) }
+
+func (s *StubRelay) roomURL(id string) string {
+	return "ws://" + s.Addr() + "/" + attachwire.VersionPathSegment + "/rooms/" + id
 }
 
 // SetRefuseWSS toggles WSS-upgrade refusal at runtime (upgrade-back testing).
@@ -262,6 +279,114 @@ func (s *StubRelay) SimulateRestart() {
 		cancel()
 	}
 }
+
+// SimulateRingLoss is the restart shape that loses the ring but not the
+// room: every room's buffered frames are gone while the room itself (epoch,
+// durable high-water) survives, and every bound host leg is dropped. Until a
+// host leg declares the gap (subscribe gapFrom/gapTo on WSS, a gapFrom batch on
+// the degraded lane), the relay cannot place the host's stream: each WSS host
+// bind that declares no gap is answered with error.code = ring-miss, and each
+// degraded batch that declares no gap is rejected with a 409. A declared gap is
+// accepted (ring truncated, stream accepted from the gap's end) and
+// acknowledged with snapshot_request(reason "resync"). It applies to every room
+// this relay serves.
+func (s *StubRelay) SimulateRingLoss() {
+	for _, rm := range s.rooms {
+		if cancel := rm.loseRing(); cancel != nil {
+			cancel()
+		}
+	}
+}
+
+// SetIgnoreGaps makes every room refuse gap declarations: a persistently
+// failing relay that keeps answering ring-miss (WSS) or 409 (degraded) no
+// matter what the host declares. Clearing it lets the next declared gap heal
+// the room.
+func (s *StubRelay) SetIgnoreGaps(v bool) {
+	for _, rm := range s.rooms {
+		rm.mu.Lock()
+		rm.ignoreGaps = v
+		rm.mu.Unlock()
+	}
+}
+
+// SetWithholdGapAck makes every room accept WSS gap declarations without
+// acknowledging them (no snapshot_request follows): a relay that takes the
+// recovery but never confirms it, so the host's recovery window must expire.
+func (s *StubRelay) SetWithholdGapAck(v bool) {
+	for _, rm := range s.rooms {
+		rm.mu.Lock()
+		rm.withholdGapAck = v
+		rm.mu.Unlock()
+	}
+}
+
+// Room returns an accessor for one room this relay serves (the default room
+// or one of Config.ExtraRoomIDs), or nil for an unknown id.
+func (s *StubRelay) Room(id string) *Room {
+	rm, ok := s.rooms[id]
+	if !ok {
+		return nil
+	}
+	return &Room{s: s, id: id, r: rm}
+}
+
+// Room is a read/inject accessor for one room of a StubRelay.
+type Room struct {
+	s  *StubRelay
+	id string
+	r  *room
+}
+
+// URL is the ws:// attach URL for this room.
+func (rh *Room) URL() string { return rh.s.roomURL(rh.id) }
+
+// HostBound reports whether a host leg is currently bound to this room.
+func (rh *Room) HostBound() bool {
+	rh.r.mu.Lock()
+	defer rh.r.mu.Unlock()
+	return rh.r.hostBound
+}
+
+// HostBinds counts successful host-leg binds to this room; only grows.
+func (rh *Room) HostBinds() uint64 {
+	rh.r.mu.Lock()
+	defer rh.r.mu.Unlock()
+	return rh.r.hostBinds
+}
+
+// Head is the highest host seq this room holds.
+func (rh *Room) Head() uint64 {
+	rh.r.mu.Lock()
+	defer rh.r.mu.Unlock()
+	return rh.r.head
+}
+
+// RingLost reports whether the room is still waiting for a host leg to
+// declare the gap left by SimulateRingLoss.
+func (rh *Room) RingLost() bool {
+	rh.r.mu.Lock()
+	defer rh.r.mu.Unlock()
+	return rh.r.lost
+}
+
+// LastSnapshotSeq is the seq of the newest seq-bearing Snapshot in the room.
+func (rh *Room) LastSnapshotSeq() uint64 {
+	rh.r.mu.Lock()
+	defer rh.r.mu.Unlock()
+	return rh.r.lastSnapshotSeq
+}
+
+// DeclaredGaps returns every host gap declaration this room accepted.
+func (rh *Room) DeclaredGaps() []DeclaredGap {
+	rh.r.mu.Lock()
+	defer rh.r.mu.Unlock()
+	return append([]DeclaredGap(nil), rh.r.gaps...)
+}
+
+// SendToHost injects a relay→host frame on this room's bound host leg (see
+// StubRelay.SendToHost for the reconnect caveat).
+func (rh *Room) SendToHost(f attachwire.Frame) { rh.r.sendToHost(f) }
 
 // AnnounceRestart puts the relay into the drain a PLANNED restart runs, which
 // is the opposite of SimulateRestart's "the box died" shape: the restart is
@@ -382,7 +507,7 @@ func restartAnnouncement(after time.Duration) (message, closeReason string) {
 
 // ---- WSS lane ---------------------------------------------------------------
 
-func (s *StubRelay) handleWS(w http.ResponseWriter, r *http.Request) {
+func (s *StubRelay) handleWS(rm *room, w http.ResponseWriter, r *http.Request) {
 	s.dialMu.Lock()
 	s.dialHeaders = append(s.dialHeaders, r.Header.Clone())
 	s.dialMu.Unlock()
@@ -429,23 +554,36 @@ func (s *StubRelay) handleWS(w http.ResponseWriter, r *http.Request) {
 			_ = conn.Close(websocket.StatusPolicyViolation, "host epoch required")
 			return
 		}
-		s.serveHostWSS(ctx, conn, claims)
+		s.serveHostWSS(ctx, rm, conn, claims, sub)
 	default:
-		s.serveViewerWSS(ctx, conn, claims, sub)
+		s.serveViewerWSS(ctx, rm, conn, claims, sub)
 	}
 }
 
-func (s *StubRelay) serveHostWSS(ctx context.Context, conn *websocket.Conn, claims claims) {
+func (s *StubRelay) serveHostWSS(ctx context.Context, rm *room, conn *websocket.Conn, claims claims, sub attachwire.Subscribe) {
 	legCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	out := make(chan attachwire.Frame, 256)
-	if s.room.bindHost(claims.Epoch, claims.Jti, out, cancel) == bindStale {
+	if rm.bindHost(claims.Epoch, claims.Jti, out, cancel) == bindStale {
 		_ = writeFrame(ctx, conn, errorControlFrame(attachwire.CodeEpochStale, "a newer or equal host leg is bound", false))
 		_ = conn.Close(websocket.StatusPolicyViolation, "epoch-stale")
 		return
 	}
-	defer s.room.unbindHost(out)
+	defer rm.unbindHost(out)
+
+	// A host subscribe that declares a gap (gapFrom/gapTo) is the recovery
+	// handshake after lost ring state: accept it as a § 4.1 mid-epoch gap and
+	// acknowledge with snapshot_request(resync). A room still waiting for that
+	// declaration answers any other host subscribe with ring-miss.
+	switch {
+	case sub.GapFrom != nil && sub.GapTo != nil && rm.acceptGap(uint64(*sub.GapFrom), uint64(*sub.GapTo), "wss"): //nolint:gosec // G115: host seq lives in the protocol varint domain
+		if !rm.gapAckWithheld() {
+			rm.sendToHost(snapshotRequestFrame(attachwire.ReasonResync))
+		}
+	case rm.ringLost():
+		rm.sendToHost(errorControlFrame(attachwire.CodeRingMiss, "relay lost ring state; declare the gap to re-attach", false))
+	}
 
 	// Writer: relay→host frames → the connection, plus the planned-restart
 	// announcement, which is the one thing this side originates.
@@ -490,13 +628,13 @@ func (s *StubRelay) serveHostWSS(ctx context.Context, conn *websocket.Conn, clai
 			_ = conn.Close(websocket.StatusProtocolError, "framing")
 			return
 		}
-		s.ingestHostFrame(frame)
+		s.ingestHostFrame(rm, frame)
 	}
 }
 
 // ingestHostFrame routes one host-produced frame: Control (subscribe/error) is
 // handled locally; everything else feeds the ring.
-func (s *StubRelay) ingestHostFrame(f attachwire.Frame) {
+func (s *StubRelay) ingestHostFrame(rm *room, f attachwire.Frame) {
 	if f.Type == attachwire.TypeControl {
 		if j, err := attachwire.DecodeControlPayload(f.Payload); err == nil {
 			if msg, err := attachwire.DecodeControl(j); err == nil {
@@ -508,41 +646,41 @@ func (s *StubRelay) ingestHostFrame(f attachwire.Frame) {
 		}
 		return
 	}
-	s.room.appendHostFrame(f)
+	rm.appendHostFrame(f)
 }
 
-func (s *StubRelay) serveViewerWSS(ctx context.Context, conn *websocket.Conn, claims claims, sub attachwire.Subscribe) {
+func (s *StubRelay) serveViewerWSS(ctx context.Context, rm *room, conn *websocket.Conn, claims claims, sub attachwire.Subscribe) {
 	legCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	connID := claims.Jti
-	s.room.join(member{userID: claims.UserID, connID: connID, role: string(sub.AsRole)})
-	defer s.room.leave(connID)
-	s.room.assignPenIfDriver(connID, claims.UserID, string(sub.AsRole))
+	rm.join(member{userID: claims.UserID, connID: connID, role: string(sub.AsRole)})
+	defer rm.leave(connID)
+	rm.assignPenIfDriver(connID, claims.UserID, string(sub.AsRole))
 
 	// Join controls (§ 7): room_state, pen_state, presence.
-	s.room.mu.Lock()
-	sinceSeq := int64(s.room.head) //nolint:gosec // G115: host seq lives in the protocol varint domain
-	ended := s.room.ended
-	s.room.mu.Unlock()
+	rm.mu.Lock()
+	sinceSeq := int64(rm.head) //nolint:gosec // G115: host seq lives in the protocol varint domain
+	ended := rm.ended
+	rm.mu.Unlock()
 	state := attachwire.RoomLive
 	if ended {
 		state = attachwire.RoomEnded
 	}
 	_ = writeFrame(legCtx, conn, roomStateFrame(state, &sinceSeq))
-	hu, hc, hg := s.room.penSnapshot()
+	hu, hc, hg := rm.penSnapshot()
 	_ = writeFrame(legCtx, conn, penStateFrame(hu, hc, hg))
-	_ = writeFrame(legCtx, conn, presenceFrame(attachwire.PresenceJoin, s.membersList()))
+	_ = writeFrame(legCtx, conn, presenceFrame(attachwire.PresenceJoin, s.membersList(rm)))
 
 	// Inbound: viewer Input / controls.
-	go s.viewerInbound(legCtx, conn, connID, claims)
+	go s.viewerInbound(legCtx, rm, conn, connID, claims)
 
 	// Outbound: resume (§ 13) then live tail.
 	resumeFrom := int64(0)
 	if sub.ResumeFrom != nil {
 		resumeFrom = *sub.ResumeFrom
 	}
-	if err := s.deliverToViewer(legCtx, conn, uint64(resumeFrom)); err != nil {
+	if err := s.deliverToViewer(legCtx, rm, conn, uint64(resumeFrom)); err != nil {
 		_ = conn.Close(websocket.StatusNormalClosure, "bye")
 		return
 	}
@@ -551,22 +689,22 @@ func (s *StubRelay) serveViewerWSS(ctx context.Context, conn *websocket.Conn, cl
 
 // deliverToViewer implements § 13: ring hit → replay from seq+1; ring miss →
 // snapshot + tail with the atSeq+1 contiguity rule.
-func (s *StubRelay) deliverToViewer(ctx context.Context, conn *websocket.Conn, resumeFrom uint64) error {
+func (s *StubRelay) deliverToViewer(ctx context.Context, rm *room, conn *websocket.Conn, resumeFrom uint64) error {
 	cursor := resumeFrom + 1
 
 	// § 13: resumeFrom null ≡ 0 ≡ "no applied history" → ALWAYS snapshot + tail
 	// (seq 0 never addresses a buffered frame). A positive resumeFrom hits the
 	// ring only when still buffered.
-	s.room.mu.Lock()
-	hit := resumeFrom > 0 && s.room.ringHasLocked(cursor)
-	s.room.mu.Unlock()
+	rm.mu.Lock()
+	hit := resumeFrom > 0 && rm.ringHasLocked(cursor)
+	rm.mu.Unlock()
 
 	if !hit {
 		reason := attachwire.ReasonJoin
 		if resumeFrom > 0 {
 			reason = attachwire.ReasonRingMiss
 		}
-		snap, atSeq, err := s.requestSnapshot(ctx, reason)
+		snap, atSeq, err := s.requestSnapshot(ctx, rm, reason)
 		if err != nil {
 			return err
 		}
@@ -577,12 +715,12 @@ func (s *StubRelay) deliverToViewer(ctx context.Context, conn *websocket.Conn, r
 	}
 
 	for {
-		s.room.mu.Lock()
-		pending := s.room.framesFromLocked(cursor)
-		wait := s.room.waitLocked()
-		ended := s.room.ended
-		exitSeq := s.room.exitSeq
-		s.room.mu.Unlock()
+		rm.mu.Lock()
+		pending := rm.framesFromLocked(cursor)
+		wait := rm.waitLocked()
+		ended := rm.ended
+		exitSeq := rm.exitSeq
+		rm.mu.Unlock()
 
 		for _, f := range pending {
 			if err := writeFrame(ctx, conn, f); err != nil {
@@ -605,29 +743,29 @@ func (s *StubRelay) deliverToViewer(ctx context.Context, conn *websocket.Conn, r
 // Snapshot frame + its atSeq (pre-Exit seq-bearing, or the post-Exit final). It
 // re-requests periodically so a host that binds late (e.g. mid-reconnect) still
 // answers a waiting late joiner.
-func (s *StubRelay) requestSnapshot(ctx context.Context, reason attachwire.SnapshotReason) (attachwire.Frame, uint64, error) {
-	s.room.mu.Lock()
-	reqHead := s.room.head
-	s.room.mu.Unlock()
+func (s *StubRelay) requestSnapshot(ctx context.Context, rm *room, reason attachwire.SnapshotReason) (attachwire.Frame, uint64, error) {
+	rm.mu.Lock()
+	reqHead := rm.head
+	rm.mu.Unlock()
 
-	s.room.sendToHost(snapshotRequestFrame(reason))
+	rm.sendToHost(snapshotRequestFrame(reason))
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
-		s.room.mu.Lock()
-		if s.room.finalSnapshot != nil {
-			f := *s.room.finalSnapshot
-			s.room.mu.Unlock()
+		rm.mu.Lock()
+		if rm.finalSnapshot != nil {
+			f := *rm.finalSnapshot
+			rm.mu.Unlock()
 			env, err := attachwire.DecodeSnapshotEnvelope(f.Payload)
 			if err != nil {
 				return attachwire.Frame{}, 0, fmt.Errorf("attachtest: decoding final snapshot: %w", err)
 			}
 			return f, env.AtSeq, nil
 		}
-		if s.room.lastSnapshotSeq > reqHead {
-			f, ok := s.room.ringFrameLocked(s.room.lastSnapshotSeq)
-			s.room.mu.Unlock()
+		if rm.lastSnapshotSeq > reqHead {
+			f, ok := rm.ringFrameLocked(rm.lastSnapshotSeq)
+			rm.mu.Unlock()
 			if ok {
 				if env, err := attachwire.DecodeSnapshotEnvelope(f.Payload); err == nil {
 					return f, env.AtSeq, nil
@@ -635,19 +773,19 @@ func (s *StubRelay) requestSnapshot(ctx context.Context, reason attachwire.Snaps
 			}
 			continue
 		}
-		wait := s.room.waitLocked()
-		s.room.mu.Unlock()
+		wait := rm.waitLocked()
+		rm.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return attachwire.Frame{}, 0, ctx.Err()
 		case <-wait:
 		case <-ticker.C:
-			s.room.sendToHost(snapshotRequestFrame(reason))
+			rm.sendToHost(snapshotRequestFrame(reason))
 		}
 	}
 }
 
-func (s *StubRelay) viewerInbound(ctx context.Context, conn *websocket.Conn, connID string, claims claims) {
+func (s *StubRelay) viewerInbound(ctx context.Context, rm *room, conn *websocket.Conn, connID string, claims claims) {
 	for {
 		typ, data, err := conn.Read(ctx)
 		if err != nil {
@@ -666,11 +804,11 @@ func (s *StubRelay) viewerInbound(ctx context.Context, conn *websocket.Conn, con
 			if err != nil {
 				continue
 			}
-			if !s.room.isPenHolder(connID) {
+			if !rm.isPenHolder(connID) {
 				continue // dropped: not the pen holder (§ 5 admission)
 			}
 			in.UserID = []byte(claims.UserID) // relay stamps the verified userId
-			s.room.sendToHost(attachwire.Frame{Type: attachwire.TypeInput, Payload: in.Encode()})
+			rm.sendToHost(attachwire.Frame{Type: attachwire.TypeInput, Payload: in.Encode()})
 		case attachwire.TypeControl:
 			// A viewer-driven snapshot_request is forwarded to the host; the
 			// resulting seq-bearing Snapshot rides the ring back to viewers via
@@ -684,7 +822,7 @@ func (s *StubRelay) viewerInbound(ctx context.Context, conn *websocket.Conn, con
 						if reason == "" {
 							reason = attachwire.ReasonResync
 						}
-						s.room.sendToHost(snapshotRequestFrame(reason))
+						rm.sendToHost(snapshotRequestFrame(reason))
 					}
 				}
 			}
@@ -692,11 +830,11 @@ func (s *StubRelay) viewerInbound(ctx context.Context, conn *websocket.Conn, con
 	}
 }
 
-func (s *StubRelay) membersList() []attachwire.PresenceMember {
-	s.room.mu.Lock()
-	defer s.room.mu.Unlock()
-	out := make([]attachwire.PresenceMember, 0, len(s.room.members))
-	for _, m := range s.room.members {
+func (s *StubRelay) membersList(rm *room) []attachwire.PresenceMember {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	out := make([]attachwire.PresenceMember, 0, len(rm.members))
+	for _, m := range rm.members {
 		out = append(out, attachwire.PresenceMember{UserID: m.userID, ConnID: m.connID, Role: m.role, Driving: m.driving})
 	}
 	return out
@@ -704,7 +842,7 @@ func (s *StubRelay) membersList() []attachwire.PresenceMember {
 
 // ---- degraded host lane -----------------------------------------------------
 
-func (s *StubRelay) handleHostSSE(w http.ResponseWriter, r *http.Request) {
+func (s *StubRelay) handleHostSSE(rm *room, w http.ResponseWriter, r *http.Request) {
 	s.sseMu.Lock()
 	s.sseHeaders = append(s.sseHeaders, r.Header.Clone())
 	s.sseMu.Unlock()
@@ -731,11 +869,11 @@ func (s *StubRelay) handleHostSSE(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	out := make(chan attachwire.Frame, 256)
-	if s.room.bindHost(epoch, claims.Jti, out, cancel) == bindStale {
+	if rm.bindHost(epoch, claims.Jti, out, cancel) == bindStale {
 		http.Error(w, "epoch-stale", http.StatusConflict)
 		return
 	}
-	defer s.room.unbindHost(out)
+	defer rm.unbindHost(out)
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -768,7 +906,7 @@ func (s *StubRelay) handleHostSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *StubRelay) handleHostOutput(w http.ResponseWriter, r *http.Request) {
+func (s *StubRelay) handleHostOutput(rm *room, w http.ResponseWriter, r *http.Request) {
 	s.batchMu.Lock()
 	s.batchHeaders = append(s.batchHeaders, r.Header.Clone())
 	s.batchMu.Unlock()
@@ -788,35 +926,47 @@ func (s *StubRelay) handleHostOutput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.room.mu.Lock()
-	if ack, seen := s.room.batchSeen[batch.BatchID]; seen {
-		s.room.mu.Unlock()
+	rm.mu.Lock()
+	if ack, seen := rm.batchSeen[batch.BatchID]; seen {
+		rm.mu.Unlock()
 		writeJSON(w, http.StatusOK, attachwire.HostBatchAccepted{BatchID: batch.BatchID, AckSeq: ack})
 		return
 	}
+	// § 14 gapFrom: the host cannot rewind to our ack — accept the batch as a
+	// § 4.1 mid-epoch gap, truncating the ring before it. A room that lost its
+	// ring accepts nothing else until such a declaration arrives.
+	gapAccepted := false
+	if batch.GapFrom != nil && *batch.GapFrom == batch.FirstSeq && len(batch.Frames) > 0 &&
+		(batch.FirstSeq != rm.hostAckSeq+1 || rm.lost) && rm.acceptGapLocked(
+		uint64(rm.hostAckSeq+1), uint64(batch.FirstSeq-1), "degraded") { //nolint:gosec // G115: host seq lives in the protocol varint domain
+		gapAccepted = true
+	}
 	// Contiguity (§ 14): a non-empty frame batch must start at hostAckSeq+1.
-	if len(batch.Frames) > 0 && batch.FirstSeq != s.room.hostAckSeq+1 {
-		ack := s.room.hostAckSeq
-		s.room.mu.Unlock()
+	if len(batch.Frames) > 0 && (batch.FirstSeq != rm.hostAckSeq+1 || rm.lost) {
+		ack := rm.hostAckSeq
+		rm.mu.Unlock()
 		writeJSON(w, http.StatusConflict, attachwire.HostBatchRejected{BatchID: batch.BatchID, AckSeq: ack})
 		return
 	}
 	for _, b64 := range batch.Frames {
 		if f, derr := attachwire.DecodeFrameBase64(b64); derr == nil {
-			s.room.appendHostFrameLocked(f)
+			rm.appendHostFrameLocked(f)
 		}
 	}
 	for _, b64 := range batch.OutOfSeq {
 		if f, derr := attachwire.DecodeFrameBase64(b64); derr == nil {
-			s.applyOutOfSeqLocked(f)
+			s.applyOutOfSeqLocked(rm, f)
 		}
 	}
 	if len(batch.Frames) > 0 {
-		s.room.hostAckSeq = batch.LastSeq
+		rm.hostAckSeq = batch.LastSeq
 	}
-	ack := s.room.hostAckSeq
-	s.room.batchSeen[batch.BatchID] = ack
-	s.room.mu.Unlock()
+	ack := rm.hostAckSeq
+	rm.batchSeen[batch.BatchID] = ack
+	rm.mu.Unlock()
+	if gapAccepted {
+		rm.sendToHost(snapshotRequestFrame(attachwire.ReasonResync))
+	}
 
 	if s.cfg.DropHostPOSTOnce && s.droppedPOST.CompareAndSwap(false, true) {
 		// Simulate a lost 200: applied, but the client sees a failure and retries
@@ -829,9 +979,9 @@ func (s *StubRelay) handleHostOutput(w http.ResponseWriter, r *http.Request) {
 
 // applyOutOfSeqLocked handles an out-of-namespace host frame from a POST batch:
 // a post-Exit Snapshot feeds finalSnapshot; subscribe/error are informational.
-func (s *StubRelay) applyOutOfSeqLocked(f attachwire.Frame) {
+func (s *StubRelay) applyOutOfSeqLocked(rm *room, f attachwire.Frame) {
 	if f.Type == attachwire.TypeSnapshot {
-		s.room.appendHostFrameLocked(f) // seq==0 → stored as finalSnapshot
+		rm.appendHostFrameLocked(f) // seq==0 → stored as finalSnapshot
 		return
 	}
 	// Control (subscribe echo / error) — nothing to store in the stub.

@@ -28,12 +28,19 @@ type ViewerInputBatch struct {
 // OutOfSeq carries out-of-namespace frames (host Control such as subscribe and
 // error, plus post-Exit Snapshot replies), outside the contiguity rule and
 // uncovered by the ack.
+//
+// GapFrom is the optional §14 gap declaration (v1-draft4): when set it equals
+// FirstSeq and tells the relay the host cannot rewind to its ack, so the relay
+// treats the batch as a §4.1 mid-epoch delivery gap — it truncates its ring
+// before GapFrom, accepts the batch, and acks from LastSeq. It never moves the
+// ack backward and is ignored when it equals lastAck + 1.
 type HostFrameBatch struct {
 	BatchID  string   `json:"batchId"`
 	FirstSeq int64    `json:"firstSeq"`
 	LastSeq  int64    `json:"lastSeq"`
 	Frames   []string `json:"frames"`   // base64(host frame), contiguous host seq order
 	OutOfSeq []string `json:"outOfSeq"` // base64(Control or post-Exit Snapshot)
+	GapFrom  *int64   `json:"gapFrom,omitempty"`
 }
 
 // InputBatchAccepted is the viewer POST 200 body (§14): success; advance the

@@ -108,6 +108,18 @@ type Viewport struct {
 // Subscribe joins a room (§7). Epoch is host-legs-only and MUST equal the token
 // claim. ResumeFrom/ResumeEpoch are int|null (null ≡ 0 ≡ "no applied history",
 // §13). Nil pointers marshal as JSON null.
+//
+// GapFrom/GapTo are an optional host-leg gap declaration (v1-draft optional
+// fields, omitted when nil, so an older relay never sees them). A host sets
+// both when it re-attaches after the relay lost its ring state (a ring-miss
+// control, or a degraded-lane rewind the host can no longer serve): host seqs
+// GapFrom..GapTo (inclusive) are unavailable and will never be sent, and the
+// next seq-bearing frames start at GapTo+1 and include a fresh Snapshot. The
+// relay treats this as a §4.1 mid-epoch delivery gap: it truncates its ring
+// so no resume can replay across the gap, accepts the stream from GapTo+1,
+// and acknowledges by sending snapshot_request (reason "resync") on the host
+// leg. A relay that ignores the fields keeps its pre-existing behaviour; the
+// host bounds how long it waits for that acknowledgement.
 type Subscribe struct {
 	// ContinuationSchemas is a positive host capability advertisement.
 	ContinuationSchemas []string    `json:"continuationSchemas,omitempty"`
@@ -118,6 +130,8 @@ type Subscribe struct {
 	ResumeFrom          *int64      `json:"resumeFrom"`
 	ResumeEpoch         *int64      `json:"resumeEpoch"`
 	Viewport            *Viewport   `json:"viewport,omitempty"`
+	GapFrom             *int64      `json:"gapFrom,omitempty"`
+	GapTo               *int64      `json:"gapTo,omitempty"`
 }
 
 // ControlType implements ControlMessage for Subscribe, returning CtrlSubscribe.

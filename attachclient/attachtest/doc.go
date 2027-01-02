@@ -1,4 +1,4 @@
-// Package attachtest is a deliberately-dumb, single-room, mechanism-only stub
+// Package attachtest is a deliberately-dumb, mechanism-only stub
 // relay for exercising the attachclient host leg end to end. It is TEST
 // INFRASTRUCTURE, not a relay: it carries the wire MECHANISM the client must
 // interoperate with — WSS accept + subprotocol echo, the (sessionId, epoch)
@@ -21,7 +21,12 @@
 //     and epoch-presence on host legs (cheap conformance). No Ed25519
 //     verification, jti single-use accounting, orgId scoping, exp/leeway, or
 //     the browser bearer-subprotocol slot.
-//   - Multi-tenancy: one room, one org. No (orgId, sessionId) room key.
+//   - Multi-tenancy: one org; a default room plus optional Config.ExtraRoomIDs,
+//     each an independent room at its own route. No (orgId, sessionId) room key.
+//   - Relay restart: SimulateRestart wipes a room outright; SimulateRingLoss
+//     keeps the rooms but loses every ring and refuses host streams until the
+//     host declares the gap (subscribe gapFrom/gapTo, or the § 14 batch
+//     gapFrom), acknowledging a WSS declaration with snapshot_request(resync).
 //   - Backpressure: none — the ring is bounded but per-viewer send queues,
 //     token buckets, and the backpressure disconnect are the real relay's job.
 //   - Sanitization (§ 9): NOT applied — the stub forwards host Output verbatim.

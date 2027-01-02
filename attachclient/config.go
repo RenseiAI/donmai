@@ -17,6 +17,8 @@ const (
 	defaultEpochStaleWindow  = 2 * time.Minute
 	defaultEpochStableWindow = 30 * time.Second
 	defaultRingMissCeiling   = 60 * time.Second
+	defaultRecoveryWindow    = 15 * time.Second
+	defaultStatusInterval    = 60 * time.Second
 	defaultFallbackAfterN    = 3
 	defaultFinalScreenWindow = 60 * time.Second
 	defaultUpgradeProbeEvery = 30 * time.Second
@@ -107,8 +109,29 @@ type HostConfig struct {
 	// host.run) — it just settles into this steady cadence and keeps trying,
 	// because a relay restart is rare but multi-bounce windows happen, and the
 	// session should reacquire its view whenever the relay returns however
-	// late. Default 60s.
+	// late. Default 60s. Together with RingRecoveryWindow it bounds how long a
+	// session takes to converge once the relay is healthy again: at most one
+	// ceiling of backoff plus one recovery window.
 	RingMissRetryCeiling time.Duration
+
+	// RingRecoveryWindow bounds one ring-recovery attempt: after the host
+	// re-subscribes with a declared gap and sends a fresh Snapshot, the relay
+	// must acknowledge (snapshot_request on WSS; a 200 covering the Snapshot on
+	// the degraded lane) within this window, or the attempt counts as failed,
+	// the status turns degraded, and the host backs off and retries. The PTY
+	// and its harness are never touched. Default 15s.
+	RingRecoveryWindow time.Duration
+
+	// OnStatus, when set, receives attach-health transitions (live →
+	// recovering → degraded → live). It is rate-limited: a change of State is
+	// reported at once, a repeat of the same State at most once per
+	// StatusInterval. It is called from the RunHost goroutine and must not
+	// block. Optional.
+	OnStatus func(AttachStatus)
+
+	// StatusInterval is the minimum spacing between repeated OnStatus reports
+	// (and warning logs) for an unchanged degraded state. Default 60s.
+	StatusInterval time.Duration
 
 	// DisableDegraded turns off the § 14 degraded lane entirely (WSS-only). When
 	// false (default) the client falls back to the degraded lane after
@@ -199,6 +222,12 @@ func (c *HostConfig) withDefaults() error {
 		if c.RingMissRetryCeiling < c.BackoffMin {
 			c.RingMissRetryCeiling = c.BackoffMin
 		}
+	}
+	if c.RingRecoveryWindow <= 0 {
+		c.RingRecoveryWindow = defaultRecoveryWindow
+	}
+	if c.StatusInterval <= 0 {
+		c.StatusInterval = defaultStatusInterval
 	}
 	if c.FallbackAfterN <= 0 {
 		c.FallbackAfterN = defaultFallbackAfterN
