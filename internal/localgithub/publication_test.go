@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/RenseiAI/donmai/daemon"
@@ -855,6 +856,312 @@ func TestIntentDurabilityAndCorruptionRefuseAutomaticPOST(t *testing.T) {
 				reopened := fixture.source(t, root)
 				if _, err := reopened.Publish(context.Background(), task); !errors.Is(err, ErrAmbiguousPublication) {
 					t.Fatalf("ambiguous intent reposted after restart: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestIntentLinkCountAcceptsOwnTempLinkAndRefusesForeignLinks(t *testing.T) {
+	writeValidIntent := func(t *testing.T, root string, task daemon.LocalPublicationTask) (string, []byte) {
+		t.Helper()
+		name := intentName(task.Key)
+		intent := publicationIntent{
+			Version: intentVersion, KeySHA256: digestHex([]byte(task.Key)), RepositoryID: 1234,
+			OwnerRepo: "acme/repo", IssueNumber: 9, SessionID: task.SessionID, Status: task.Status,
+			ResultSHA256: task.ResultSHA256, Marker: commentMarker(task.Key),
+			BodySHA256: digestHex([]byte(prReceiptBody(task))), AuthorID: 42,
+		}
+		raw, err := json.Marshal(intent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return name, raw
+	}
+
+	t.Run("own temp link left by crash between Link and Remove stays readable and GET-only", func(t *testing.T) {
+		fixture := newGitHubFixture(t)
+		root := filepath.Join(t.TempDir(), "publication")
+		source := fixture.source(t, root)
+		task := fixtureTask(publicationPR)
+		task.Status = "completed"
+		name, _ := writeValidIntent(t, root, task)
+		tempPath := filepath.Join(root, name+".tmp-0123456789abcdef")
+		if err := os.Link(filepath.Join(root, name), tempPath); err != nil {
+			t.Fatal(err)
+		}
+
+		// With no remote comment yet, the linked intent holds at ErrAmbiguousPublication
+		// instead of ErrCorruptPublicationRoot and sends zero POSTs.
+		if _, err := source.Publish(context.Background(), task); !errors.Is(err, ErrAmbiguousPublication) {
+			t.Fatalf("own temp link refused or accepted = %v, want ErrAmbiguousPublication", err)
+		}
+		// Readers do not remove the temporary name; a live writer may still own it.
+		if _, err := os.Lstat(tempPath); err != nil {
+			t.Fatalf("reader removed leftover temporary link: %v", err)
+		}
+		// Once the remote receipt exists, GET-only reconciliation succeeds with zero POSTs.
+		fixture.mu.Lock()
+		fixture.comments = []fixtureComment{{ID: 101, Body: prReceiptBody(task), AuthorID: 42, TargetNumber: 9}}
+		fixture.mu.Unlock()
+		result, err := source.Publish(context.Background(), task)
+		if err != nil || result.URL != task.PullRequestURL || result.HeadSHA != task.CommitSHA {
+			t.Fatalf("reconciling intent with own temp link = %+v, %v", result, err)
+		}
+		fixture.mu.Lock()
+		posts := fixture.postCalls
+		fixture.mu.Unlock()
+		if posts != 0 {
+			t.Fatalf("reconciliation sent %d POSTs, want zero", posts)
+		}
+	})
+
+	t.Run("own temp link alongside another writer temp inode stays readable", func(t *testing.T) {
+		fixture := newGitHubFixture(t)
+		root := filepath.Join(t.TempDir(), "publication")
+		source := fixture.source(t, root)
+		task := fixtureTask(publicationPR)
+		task.Status = "completed"
+		name, raw := writeValidIntent(t, root, task)
+		if err := os.Link(filepath.Join(root, name), filepath.Join(root, name+".tmp-0123456789abcdef")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name+".tmp-fedcba9876543210"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := source.Publish(context.Background(), task); !errors.Is(err, ErrAmbiguousPublication) {
+			t.Fatalf("own temp link plus unrelated temp file = %v, want ErrAmbiguousPublication", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, root, name string, raw []byte)
+	}{
+		{
+			name: "foreign name in same folder",
+			setup: func(t *testing.T, root, name string, _ []byte) {
+				if err := os.Link(filepath.Join(root, name), filepath.Join(root, "foreign.json")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "foreign name outside folder matching temp pattern",
+			setup: func(t *testing.T, root, name string, _ []byte) {
+				outside := filepath.Join(t.TempDir(), name+".tmp-0123456789abcdef")
+				if err := os.Link(filepath.Join(root, name), outside); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "other intent temp prefix in same folder",
+			setup: func(t *testing.T, root, name string, _ []byte) {
+				other := filepath.Join(root, intentName("other-task-key")+".tmp-0123456789abcdef")
+				if err := os.Link(filepath.Join(root, name), other); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "malformed temp suffix in same folder",
+			setup: func(t *testing.T, root, name string, _ []byte) {
+				if err := os.Link(filepath.Join(root, name), filepath.Join(root, name+".tmp-short")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "uppercase hex temp suffix in same folder",
+			setup: func(t *testing.T, root, name string, _ []byte) {
+				if err := os.Link(filepath.Join(root, name), filepath.Join(root, name+".tmp-0123456789ABCDEF")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "foreign link with decoy temp symlink",
+			setup: func(t *testing.T, root, name string, _ []byte) {
+				if err := os.Link(filepath.Join(root, name), filepath.Join(root, "foreign.json")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(name, filepath.Join(root, name+".tmp-0123456789abcdef")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "foreign link with decoy temp regular copy",
+			setup: func(t *testing.T, root, name string, raw []byte) {
+				if err := os.Link(filepath.Join(root, name), filepath.Join(root, "foreign.json")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, name+".tmp-0123456789abcdef"), raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "own temp link plus foreign link (3 links)",
+			setup: func(t *testing.T, root, name string, _ []byte) {
+				if err := os.Link(filepath.Join(root, name), filepath.Join(root, name+".tmp-0123456789abcdef")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(filepath.Join(root, name), filepath.Join(root, "foreign.json")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "two own temp links (3 links)",
+			setup: func(t *testing.T, root, name string, _ []byte) {
+				if err := os.Link(filepath.Join(root, name), filepath.Join(root, name+".tmp-0123456789abcdef")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(filepath.Join(root, name), filepath.Join(root, name+".tmp-fedcba9876543210")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newGitHubFixture(t)
+			root := filepath.Join(t.TempDir(), "publication")
+			source := fixture.source(t, root)
+			task := fixtureTask(publicationPR)
+			task.Status = "completed"
+			name, raw := writeValidIntent(t, root, task)
+			tc.setup(t, root, name, raw)
+			if _, err := source.Publish(context.Background(), task); !errors.Is(err, ErrCorruptPublicationRoot) {
+				t.Fatalf("%s: got %v, want ErrCorruptPublicationRoot", tc.name, err)
+			}
+			fixture.mu.Lock()
+			posts := fixture.postCalls
+			fixture.mu.Unlock()
+			if posts != 0 {
+				t.Fatalf("%s: sent %d POSTs, want zero", tc.name, posts)
+			}
+		})
+	}
+}
+
+func TestIntentLinkCountDropDuringReadIsNotCorruption(t *testing.T) {
+	fixture := newGitHubFixture(t)
+	root := filepath.Join(t.TempDir(), "publication")
+	source := fixture.source(t, root)
+	for i := range 64 {
+		task := fixtureTask(publicationPR)
+		task.Key = fmt.Sprintf("task-drop-%d", i)
+		task.Status = "completed"
+		name := intentName(task.Key)
+		intent := publicationIntent{
+			Version: intentVersion, KeySHA256: digestHex([]byte(task.Key)), RepositoryID: 1234,
+			OwnerRepo: "acme/repo", IssueNumber: 9, SessionID: task.SessionID, Status: task.Status,
+			ResultSHA256: task.ResultSHA256, Marker: commentMarker(task.Key),
+			BodySHA256: digestHex([]byte(prReceiptBody(task))), AuthorID: 42,
+		}
+		raw, err := json.Marshal(intent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		temp := name + ".tmp-0123456789abcdef"
+		if err := os.WriteFile(filepath.Join(root, temp), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(root, temp), filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		var readErr error
+		var got publicationIntent
+		go func() {
+			defer wg.Done()
+			<-start
+			got, readErr = source.readIntent(name)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = os.Remove(filepath.Join(root, temp))
+		}()
+		close(start)
+		wg.Wait()
+		if readErr != nil || got != intent {
+			t.Fatalf("iteration %d: concurrent temp unlink broke readIntent: got=%+v err=%v", i, got, readErr)
+		}
+	}
+}
+
+func TestPublishIntentWriterFaultStepsPostAtMostOnce(t *testing.T) {
+	for _, step := range []string{"before_link", "between_link_and_remove", "after_link"} {
+		t.Run(step, func(t *testing.T) {
+			fixture := newGitHubFixture(t)
+			root := filepath.Join(t.TempDir(), "publication")
+			source := fixture.source(t, root)
+			task := fixtureTask(publicationPR)
+			task.Status = "completed"
+			switch step {
+			case "before_link", "after_link":
+				source.fault = func(stage string) error {
+					if stage == step {
+						return errors.New("injected crash at " + stage)
+					}
+					return nil
+				}
+				_, err := source.Publish(context.Background(), task)
+				if err == nil {
+					t.Fatalf("fault %s succeeded unexpectedly", step)
+				}
+				if step == "after_link" && !errors.Is(err, ErrAmbiguousPublication) {
+					t.Fatalf("fault after_link = %v, want ErrAmbiguousPublication", err)
+				}
+			case "between_link_and_remove":
+				name := intentName(task.Key)
+				intent := publicationIntent{
+					Version: intentVersion, KeySHA256: digestHex([]byte(task.Key)), RepositoryID: 1234,
+					OwnerRepo: "acme/repo", IssueNumber: 9, SessionID: task.SessionID, Status: task.Status,
+					ResultSHA256: task.ResultSHA256, Marker: commentMarker(task.Key),
+					BodySHA256: digestHex([]byte(prReceiptBody(task))), AuthorID: 42,
+				}
+				raw, err := json.Marshal(intent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tempPath := filepath.Join(root, name+".tmp-0123456789abcdef")
+				if err := os.WriteFile(tempPath, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(tempPath, filepath.Join(root, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fixture.mu.Lock()
+			postsAfterFault := fixture.postCalls
+			fixture.mu.Unlock()
+			if postsAfterFault != 0 {
+				t.Fatalf("fault %s still sent %d POSTs", step, postsAfterFault)
+			}
+			if err := source.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened := fixture.source(t, root)
+			_, err := reopened.Publish(context.Background(), task)
+			fixture.mu.Lock()
+			postsAfterRetry := fixture.postCalls
+			fixture.mu.Unlock()
+			if step == "before_link" {
+				if err != nil || postsAfterRetry != 1 {
+					t.Fatalf("before_link recovery: err=%v posts=%d, want nil and 1", err, postsAfterRetry)
+				}
+			} else {
+				if !errors.Is(err, ErrAmbiguousPublication) || postsAfterRetry != 0 {
+					t.Fatalf("%s recovery: err=%v posts=%d, want ErrAmbiguousPublication and 0", step, err, postsAfterRetry)
 				}
 			}
 		})
