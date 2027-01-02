@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -24,6 +25,13 @@ import (
 
 // Preserve the existing stop bound range for callers.
 const maxMoveStopBound = math.MaxInt64 - 20*time.Second
+
+// finalCaptureRepeats is how often the final capture is repeated while nothing
+// but change times differs. More than one is normal. After a program that ended
+// with an error the runner changes the Git directory in two steps: it removes its
+// commit credit, and git status for its own checkpoint writes the index. Each can
+// fall into another capture, and an open editor can add one.
+const finalCaptureRepeats = 4
 
 // StopForMoveRequest configures Daemon.StopForMove.
 type StopForMoveRequest struct {
@@ -47,14 +55,17 @@ type StopForMoveRequest struct {
 // StopForMoveResult records the completed cooperative move stop and pushed
 // git move checkpoint metadata.
 type StopForMoveResult struct {
-	ExitGraceMs            *int64                        `json:"exitGraceMs,omitempty"`
-	Warning                string                        `json:"warning,omitempty"`
-	FinalCaptureReserveMs  int64                         `json:"finalCaptureReserveMs"`
-	SessionID              string                        `json:"sessionId"`
-	MoveID                 string                        `json:"moveId"`
-	StopReason             shimwire.StopReason           `json:"stopReason"`
-	TerminalStatus         string                        `json:"terminalStatus"`
-	Checkpoint             worktree.MoveCheckpointResult `json:"checkpoint"`
+	ExitGraceMs           *int64                        `json:"exitGraceMs,omitempty"`
+	Warning               string                        `json:"warning,omitempty"`
+	FinalCaptureReserveMs int64                         `json:"finalCaptureReserveMs"`
+	SessionID             string                        `json:"sessionId"`
+	MoveID                string                        `json:"moveId"`
+	StopReason            shimwire.StopReason           `json:"stopReason"`
+	TerminalStatus        string                        `json:"terminalStatus"`
+	Checkpoint            worktree.MoveCheckpointResult `json:"checkpoint"`
+	// KeptCheckpoints are references of this session's moves, this one and
+	// earlier ones, that stay on the remote until a person removes them.
+	KeptCheckpoints        []worktree.KeptMoveCheckpoint `json:"keptCheckpoints,omitempty"`
 	NotCrossed             []string                      `json:"notCrossed,omitempty"`
 	LostWork               []agent.LostWorkItem          `json:"lostWork,omitempty"`
 	SafePointSource        string                        `json:"safePointSource,omitempty"`
@@ -145,10 +156,53 @@ func (d *Daemon) StopForMove(ctx context.Context, req StopForMoveRequest) (*Stop
 	if res != nil {
 		res.FinalCaptureReserveMs = req.FinalCaptureReserve.Milliseconds()
 	}
-	if refusal, ok := err.(*runner.MoveStopRefusalError); ok && (errors.Is(moveCtx.Err(), context.DeadlineExceeded) || errors.Is(refusal, context.DeadlineExceeded)) {
-		return nil, &runner.MoveStopRefusalError{Code: runner.MoveRefusalSafePointTimeout, Message: fmt.Sprintf("move timeout after %s", req.Timeout), Cause: refusal}
+	refusal, _ := err.(*runner.MoveStopRefusalError)
+	var kept []worktree.KeptMoveCheckpoint
+	if res != nil {
+		kept = res.Checkpoint.KeptCheckpoints
+	} else if refusal != nil {
+		kept, refusal.KeptCheckpoints = refusal.KeptCheckpoints, nil
+	}
+	kept = d.rememberKeptMoves(sessionID, kept)
+	if refusal != nil && (errors.Is(moveCtx.Err(), context.DeadlineExceeded) || errors.Is(refusal, context.DeadlineExceeded)) {
+		refusal = &runner.MoveStopRefusalError{Code: runner.MoveRefusalSafePointTimeout, Message: fmt.Sprintf("move timeout after %s", req.Timeout), Cause: refusal}
+		err = refusal
+	}
+	if refusal != nil {
+		refusal.KeptCheckpoints = kept
+	}
+	if res != nil && len(kept) > 0 {
+		res.KeptCheckpoints = kept
+		// Each entry ends with a command, so no full stop follows it.
+		text := "Checkpoints kept until a person removes them"
+		for _, k := range kept {
+			text += "; " + k.String()
+		}
+		res.Warning = strings.TrimSpace(res.Warning + " " + text)
+		if err != nil {
+			err = fmt.Errorf("%w. %s", err, text)
+		}
 	}
 	return res, err
+}
+
+// rememberKeptMoves adds to the kept checkpoints of a session and returns all.
+func (d *Daemon) rememberKeptMoves(sessionID string, added []worktree.KeptMoveCheckpoint) []worktree.KeptMoveCheckpoint {
+	d.moveInProgressMu.Lock()
+	defer d.moveInProgressMu.Unlock()
+	if len(added) > 0 {
+		if d.keptMoves == nil {
+			d.keptMoves = make(map[string][]worktree.KeptMoveCheckpoint)
+		}
+		for _, k := range added {
+			if !slices.ContainsFunc(d.keptMoves[sessionID], func(old worktree.KeptMoveCheckpoint) bool {
+				return old.RemoteURL == k.RemoteURL && old.Ref == k.Ref && old.SHA == k.SHA
+			}) {
+				d.keptMoves[sessionID] = append(d.keptMoves[sessionID], k)
+			}
+		}
+	}
+	return slices.Clone(d.keptMoves[sessionID])
 }
 
 func (d *Daemon) worktreeGitAuth() worktree.GitAuth {
@@ -257,7 +311,23 @@ func (d *Daemon) moveWithPeer(ctx, caller context.Context, sessionID string, req
 		return nil, &runner.MoveStopRefusalError{Code: runner.MoveRefusalCheckpointPushFailed, Message: "cannot open session work folder as a readable directory without a final symlink; predecessor left running", Cause: err}
 	}
 	defer func() { _ = folder.Close() }()
+	// The first capture fills it. It stays open until the final one is compared.
+	folders := &worktree.HeldFolders{}
+	defer folders.Close()
 	gitAuth := d.worktreeGitAuth()
+	// A refused move removes its checkpoint only while every folder that it was
+	// read from is still in place. Otherwise it can be the only copy of the work.
+	drop := func(res *worktree.MoveCheckpointResult) ([]worktree.KeptMoveCheckpoint, error) {
+		if res == nil {
+			return nil, nil
+		}
+		// The second check follows the session's own path, which can lead
+		// through a link to another folder by now.
+		if err := errors.Join(folders.Check(), (worktree.CreateMoveCheckpointOptions{Workarea: folder}).CheckWorkarea(workareaRoot)); err != nil {
+			return res.Keep("the move was refused and a folder was replaced or is gone"), err
+		}
+		return nil, res.Rollback(ctx, gitAuth)
+	}
 
 	abortPrepared := func(prepareID uint64) {
 		// Release input first, retaining time for leased rollback.
@@ -314,20 +384,22 @@ func (d *Daemon) moveWithPeer(ctx, caller context.Context, sessionID string, req
 
 	// Phase 2: Capture and push the hardened git move checkpoint while the
 	// predecessor is at a safe point with input frozen / quiesced.
-	opts := worktree.CreateMoveCheckpointOptions{Workarea: folder, Remote: req.Remote, GitAuth: gitAuth}
+	opts := worktree.CreateMoveCheckpointOptions{Workarea: folder, Folders: folders, Remote: req.Remote, GitAuth: gitAuth}
 	res, chkErr := d.publishMoveCheckpoint(ctx, workareaRoot, req.MoveID, opts)
 	if chkErr == nil {
 		chkErr = opts.CheckWorkarea(workareaRoot)
 	}
+	if chkErr == nil {
+		chkErr = folders.Check()
+	}
 	if chkErr != nil {
 		abortPrepared(prep.RequestID)
-		if res != nil {
-			chkErr = errors.Join(chkErr, res.Rollback(ctx, gitAuth))
-		}
+		kept, err := drop(res)
 		return nil, &runner.MoveStopRefusalError{
-			Code:    runner.MoveRefusalCheckpointPushFailed,
-			Message: "move checkpoint push failed; predecessor left running",
-			Cause:   chkErr,
+			Code:            runner.MoveRefusalCheckpointPushFailed,
+			Message:         "move checkpoint push failed; predecessor left running",
+			Cause:           errors.Join(chkErr, err),
+			KeptCheckpoints: kept,
 		}
 	}
 	checkpoint := *res
@@ -336,8 +408,8 @@ func (d *Daemon) moveWithPeer(ctx, caller context.Context, sessionID string, req
 	// explicit refusal proves it is safe to remove the checkpoint.
 	refuseBeforeCommit := func(cause error) (*StopForMoveResult, error) {
 		abortPrepared(prep.RequestID)
-		cause = errors.Join(cause, checkpoint.Rollback(ctx, gitAuth))
-		return nil, &runner.MoveStopRefusalError{Code: runner.MoveRefusalSafePointTimeout, Message: "move cancelled before commit", Cause: cause}
+		kept, err := drop(&checkpoint)
+		return nil, &runner.MoveStopRefusalError{Code: runner.MoveRefusalSafePointTimeout, Message: "move cancelled before commit", Cause: errors.Join(cause, err), KeptCheckpoints: kept}
 	}
 	if err := caller.Err(); err != nil {
 		return refuseBeforeCommit(err)
@@ -372,7 +444,7 @@ func (d *Daemon) moveWithPeer(ctx, caller context.Context, sessionID string, req
 			return d.finishMove(commitCtx, workareaRoot, opts, out, fmt.Errorf("shim status %q: %s", commit.Status, commit.RefusalMessage))
 		}
 		abortPrepared(prep.RequestID)
-		rollbackErr := checkpoint.Rollback(ctx, gitAuth)
+		kept, dropErr := drop(&checkpoint)
 		msg := "shim refused cooperative move-stop commit"
 		if commit.RefusalMessage != "" {
 			msg = commit.RefusalMessage
@@ -382,9 +454,10 @@ func (d *Daemon) moveWithPeer(ctx, caller context.Context, sessionID string, req
 			code = runner.MoveStopRefusalCode(commit.RefusalCode)
 		}
 		return nil, &runner.MoveStopRefusalError{
-			Code:    code,
-			Message: msg,
-			Cause:   rollbackErr,
+			Code:            code,
+			Message:         msg,
+			Cause:           dropErr,
+			KeptCheckpoints: kept,
 		}
 	}
 
@@ -421,7 +494,8 @@ func (d *Daemon) moveWithPeer(ctx, caller context.Context, sessionID string, req
 // finishMove is the only path to moved. A nil stop error means that the
 // runner or shim proved group exit. Preserve the recovery refs on every error.
 func (d *Daemon) finishMove(ctx context.Context, root string, opts worktree.CreateMoveCheckpointOptions, out *StopForMoveResult, cause error) (*StopForMoveResult, error) {
-	if cause == nil {
+	folderErr := opts.Folders.Check()
+	if cause == nil && folderErr == nil {
 		// After the irreversible stop, caller cancellation must not strand late writes.
 		deadline, _ := ctx.Deadline()
 		finalCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
@@ -431,16 +505,32 @@ func (d *Daemon) finishMove(ctx context.Context, root string, opts worktree.Crea
 			refresh = worktree.RefreshMoveCheckpoint
 		}
 		out.Checkpoint, cause = refresh(finalCtx, root, out.Checkpoint, opts)
+		// Something was created or deleted beside the files that were read, for
+		// example the lock file of a git status. Any other result is final.
+		for n := 0; n < finalCaptureRepeats && errors.Is(cause, worktree.ErrMoveFolderTouched); n++ {
+			out.Checkpoint, cause = refresh(finalCtx, root, out.Checkpoint, opts)
+		}
 		if cause == nil {
 			cause = opts.CheckWorkarea(root)
 		}
 	}
+	if folderErr == nil {
+		folderErr = opts.Folders.Check()
+	}
+	var replaced *worktree.MoveFolderError
+	if folderErr != nil && !errors.As(cause, &replaced) {
+		cause = errors.Join(cause, folderErr)
+	}
 	out.NotCrossed = append([]string(nil), out.Checkpoint.NotCrossed...)
 	if cause != nil {
 		detail := "later changes are only in the work folder on this host; folder kept"
-		if opts.CheckWorkarea(root) != nil {
+		switch known := errors.As(cause, &replaced); {
+		case known && replaced.RepoPath != "":
+			detail = "a repository was replaced, is gone or is new; later changes may be missing"
+		case known || folderErr != nil || opts.CheckWorkarea(root) != nil:
 			detail = "work folder unavailable; later changes may be missing"
 		}
+		out.Checkpoint.KeptCheckpoints = append(out.Checkpoint.KeptCheckpoints, out.Checkpoint.Keep("the move is incomplete, this can be the only copy")...)
 		return out, moveCommitFailure(out.Checkpoint, fmt.Errorf("move incomplete; %s: %w", detail, cause))
 	}
 	out.TerminalStatus = "moved"
@@ -482,9 +572,13 @@ func (e *MoveCommitError) Error() string {
 
 func moveCommitFailure(checkpoint worktree.MoveCheckpointResult, err error) error {
 	failure := &MoveCommitError{Cause: err}
-	if len(checkpoint.Repos) > 0 {
-		failure.CheckpointRef = checkpoint.Repos[0].CheckpointRef
-		failure.AlternateCheckpointRef = checkpoint.Repos[0].AlternateCheckpointRef
+	var folder *worktree.MoveFolderError
+	errors.As(err, &folder)
+	for i, repo := range checkpoint.Repos {
+		if i == 0 || folder != nil && folder.RepoPath == repo.RepoPath {
+			failure.CheckpointRef = repo.CheckpointRef
+			failure.AlternateCheckpointRef = repo.AlternateCheckpointRef
+		}
 	}
 	return failure
 }
@@ -593,6 +687,8 @@ type moveStopHTTPRefusal struct {
 	Error   string                     `json:"error"`
 	Code    runner.MoveStopRefusalCode `json:"code"`
 	Message string                     `json:"message"`
+
+	KeptCheckpoints []worktree.KeptMoveCheckpoint `json:"keptCheckpoints,omitempty"`
 }
 
 // handleSessionMoveStop serves POST /api/daemon/sessions/<id>/move-stop.
@@ -650,6 +746,8 @@ func (s *Server) handleSessionMoveStop(w http.ResponseWriter, r *http.Request, i
 				Error:   refusal.Error(),
 				Code:    refusal.Code,
 				Message: refusal.Message,
+
+				KeptCheckpoints: refusal.KeptCheckpoints,
 			})
 			return
 		}
