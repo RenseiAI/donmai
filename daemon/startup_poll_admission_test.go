@@ -30,9 +30,7 @@ func startupPollFixture(t *testing.T, prepare ...func(*Daemon)) (*Daemon, contex
 	t.Setenv("DONMAI_MACHINE_ID", "f9834001-a009-4c53-b4c3-b6c65973eb89")
 	var daemon *Daemon
 	held := make(chan struct{})
-	heartbeat := make(chan struct{})
 	polls := make(chan State, 8)
-	var beatOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/workers/register":
@@ -42,7 +40,6 @@ func startupPollFixture(t *testing.T, prepare ...func(*Daemon)) (*Daemon, contex
 			close(held)
 			_ = json.NewEncoder(w).Encode(map[string]any{"workerId": "startup-worker", "runtimeToken": "synthetic-runtime", "heartbeatInterval": startupPollIntervalMS, "pollInterval": startupPollIntervalMS})
 		case "/api/workers/startup-worker/heartbeat":
-			beatOnce.Do(func() { close(heartbeat) })
 			_ = json.NewEncoder(w).Encode(map[string]any{"acknowledged": true})
 		case "/api/workers/startup-worker/poll":
 			polls <- daemon.State()
@@ -79,10 +76,13 @@ func startupPollFixture(t *testing.T, prepare ...func(*Daemon)) (*Daemon, contex
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { daemon.lifecycleMu.Unlock() }) }
 	t.Cleanup(func() { release(); _ = daemon.Stop(context.Background()) })
-	select {
-	case <-heartbeat:
-	case <-ctx.Done():
-		t.Fatal("setup did not start heartbeat behind readiness barrier")
+	// The poll loop comes right after the heartbeat service, which itself waits
+	// for the barrier.
+	for daemon.heartbeatService() == nil {
+		if ctx.Err() != nil {
+			t.Fatal("setup did not reach the readiness barrier")
+		}
+		time.Sleep(time.Millisecond)
 	}
 
 	return daemon, ctx, cancel, release, started, polls

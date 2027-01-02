@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/RenseiAI/donmai/agent"
+	"github.com/RenseiAI/donmai/internal/kit"
 	"github.com/RenseiAI/donmai/internal/testlimit"
 	"github.com/RenseiAI/donmai/runtime/heartbeat"
 	"github.com/RenseiAI/donmai/stagewire"
@@ -72,6 +73,12 @@ func TestFollowUpStays(t *testing.T) {
 		cfg.repositoryFree, cfg.work = false, func(q *QueuedWork) { q.Repository = "/nonexistent/repository" }
 	}
 	idle := func(cfg *scriptedSession) { cfg.idleTimeout = time.Minute }
+	oldRejection := func(cfg *scriptedSession) {
+		cfg.kitComposer = func(root string, _ kit.CompositionTarget, _ []kit.Selection) (*kit.ToolchainDemand, error) {
+			writeVerdictFile(t, root, failedManifest)
+			return &kit.ToolchainDemand{}, nil
+		}
+	}
 	hang := func(turn verdictScriptTurn) []verdictScriptTurn {
 		turn.hang = true
 		return []verdictScriptTurn{turn}
@@ -131,6 +138,7 @@ func TestFollowUpStays(t *testing.T) {
 		{"rejection, retry without verdict, work left", "qa", breaks(verdictScriptTurn{text: fail}, left(verdictScriptTurn{text: "Looking."}), verdictScriptTurn{text: "Looking."}), retries, FailureContinuationsUnproductive, rejected, "Rejected", ""},
 		{"decline, then rejection, then hangs", "qa", append([]verdictScriptTurn{{text: "The limit is three."}}, hang(declinesFirst(verdictScriptTurn{text: fail}))...), idle, FailureNoProgress, stopped, "", ""},
 		{"rejection, work left", "qa", []verdictScriptTurn{left(verdictScriptTurn{text: reject})}, nil, "failed", answerSeen{move: "failure", review: "REQUEST_CHANGES", feedback: "unknown"}, "", ""},
+		{"verdict file from before", "qa", []verdictScriptTurn{fatal("Looking.")}, oldRejection, staysFailed, answerSeen{feedback: "unknown"}, "", ""},
 		{"work left", "qa", []verdictScriptTurn{left(fatal("Looking."))}, nil, staysFailed, answerSeen{feedback: "unknown"}, "", ""},
 		{"budget", "development", []verdictScriptTurn{spent}, budget, staysFailed, answerSeen{}, "", "state-start state-failure"},
 		{"no harness", "qa", []verdictScriptTurn{{text: pass}}, noHarness, staysFailed, answerSeen{}, "", "state-start state-failure"},
