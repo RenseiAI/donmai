@@ -2533,8 +2533,6 @@ func (d *Daemon) Start(ctx context.Context) error {
 				d.setState(StateRunning)
 			}
 			d.lifecycleMu.Unlock()
-		} else {
-			heartbeat.Start()
 		}
 
 		// Live quota probes — the reads that fill the quota cache
@@ -2683,6 +2681,11 @@ func (d *Daemon) Start(ctx context.Context) error {
 	if d.ownsLifecycleLocked(lease) && d.stopGen == nil {
 		if !d.sessionShimReadinessWithdrawn.Load() {
 			d.setState(StateRunning)
+		}
+		// A heartbeat reports the state, so the first one waits until the
+		// daemon has reached it. With durable sessions the loop runs already.
+		if heartbeat := d.heartbeatService(); heartbeat != nil {
+			heartbeat.Start()
 		}
 		// Initialization is complete even when shim claim readiness is still
 		// recovering. Diagnostics must remain available in that state.
