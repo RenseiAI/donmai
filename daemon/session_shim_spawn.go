@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -4931,7 +4932,24 @@ func (d *Daemon) sessionShimRegistry() (*sessionshim.Registry, error) {
 		return nil, fmt.Errorf("session shim: open registry: %w", err)
 	}
 	d.shims.registry = registry
+	d.shims.noteRegistryLocked(registry)
 	return registry, nil
+}
+
+// noteRegistryLocked keeps the directory of an opened registry known to the
+// cleanup after another registry has replaced it: sessions may still live there.
+// The caller holds s.mu.
+func (s *sessionShimState) noteRegistryLocked(registry *sessionshim.Registry) {
+	if dir := registry.Dir(); !slices.Contains(s.openedRegistryDirs, dir) {
+		s.openedRegistryDirs = append(s.openedRegistryDirs, dir)
+	}
+}
+
+// openedShimRegistryDirs lists every registry directory this daemon opened.
+func (d *Daemon) openedShimRegistryDirs() []string {
+	d.shims.mu.RLock()
+	defer d.shims.mu.RUnlock()
+	return slices.Clone(d.shims.openedRegistryDirs)
 }
 
 // envPairs renders an overlay map as KEY=VALUE entries, sorted so a spawn

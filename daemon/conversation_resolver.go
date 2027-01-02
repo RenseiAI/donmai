@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -299,12 +300,17 @@ func (d *Daemon) effectiveShimOrgID(organizationID string) string {
 }
 
 // cleanupRegistries never installs a registry or repairs its permissions.
-// A directory lost after launch or adoption is not evidence of absence.
+// A directory lost after launch or adoption is not evidence of absence. A
+// refused startup or a later setup changes the configured directory; the ones
+// used before are read too, because their sessions may still live.
 func (d *Daemon) cleanupRegistries() ([]*sessionshim.Registry, error) {
 	paths := []string{d.sessionShimConfig().RegistryDir}
 	require := func(path string) {
 		paths = append(paths, path)
 		d.seenShimRegistries.Store(filepath.Clean(path), struct{}{})
+	}
+	if d.opts.SessionShim.RegistryDir != "" {
+		paths = append(paths, d.opts.SessionShim.RegistryDir)
 	}
 	if declared := d.opts.SessionShimPendingSetup; declared != nil {
 		paths = append(paths, resolveSessionShimConfig(SessionShimConfig{RegistryDir: declared.RegistryDir}).RegistryDir)
@@ -316,16 +322,16 @@ func (d *Daemon) cleanupRegistries() ([]*sessionshim.Registry, error) {
 		if hold := d.currentSessionShimHold(); hold != nil && hold.registry != nil {
 			require(hold.registry.Dir())
 		}
-		if opened := d.openedShimRegistry(); opened != nil {
-			require(opened.Dir())
+		for _, dir := range d.openedShimRegistryDirs() {
+			require(dir)
 		}
 	}
 	var out []*sessionshim.Registry
-	resolved := make(map[string]bool)
+	var read []os.FileInfo
 	for _, path := range dedupePaths(paths) {
 		// Setup can announce an unused directory. Once observed, its
 		// disappearance makes absence of live sessions unprovable.
-		canonical, err := filepath.EvalSymlinks(path)
+		info, err := os.Stat(path)
 		if errors.Is(err, os.ErrNotExist) {
 			if _, seen := d.seenShimRegistries.Load(path); !seen {
 				if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
@@ -337,10 +343,10 @@ func (d *Daemon) cleanupRegistries() ([]*sessionshim.Registry, error) {
 			return nil, err
 		}
 		d.seenShimRegistries.Store(path, struct{}{})
-		if resolved[canonical] {
+		if slices.ContainsFunc(read, func(other os.FileInfo) bool { return os.SameFile(info, other) }) {
 			continue
 		}
-		resolved[canonical] = true
+		read = append(read, info)
 		reg, err := sessionshim.OpenExistingRegistry(path)
 		if err != nil {
 			return nil, err

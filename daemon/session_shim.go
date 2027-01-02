@@ -1820,8 +1820,12 @@ type sessionShimState struct {
 	// honoured per lineage during a re-adoption window. It is bookkeeping the
 	// window itself does not read: without it, "the daemon extended the shim's
 	// clock" is a claim no test and no operator can check.
-	keepalives  map[sessionshim.Identity]sessionShimKeepaliveState
-	registry    *sessionshim.Registry
+	keepalives map[sessionshim.Identity]sessionShimKeepaliveState
+	registry   *sessionshim.Registry
+	// openedRegistryDirs are the registry directories this daemon has opened,
+	// including those a later configuration replaced.
+	openedRegistryDirs []string
+
 	adopted     map[sessionshim.Identity]adoptedShim
 	launching   map[sessionshim.Identity]launchingShim
 	quarantined []sessionshim.QuarantinedSession
