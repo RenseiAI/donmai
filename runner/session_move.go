@@ -9,6 +9,7 @@ import (
 
 	"github.com/RenseiAI/donmai/agent"
 	"github.com/RenseiAI/donmai/internal/movebudget"
+	"github.com/RenseiAI/donmai/runtime/worktree"
 	"github.com/RenseiAI/donmai/shimwire"
 )
 
@@ -47,6 +48,9 @@ type MoveStopRefusalError struct {
 	Code    MoveStopRefusalCode `json:"code"`
 	Message string              `json:"message"`
 	Cause   error               `json:"-"`
+	// KeptCheckpoints are references of this session's moves that stay on the
+	// remote until a person removes them.
+	KeptCheckpoints []worktree.KeptMoveCheckpoint `json:"keptCheckpoints,omitempty"`
 }
 
 // Error implements error.
@@ -54,10 +58,18 @@ func (e *MoveStopRefusalError) Error() string {
 	if e == nil {
 		return ""
 	}
+	text := fmt.Sprintf("session move refused (%s): %s", e.Code, e.Message)
 	if e.Cause != nil {
-		return fmt.Sprintf("session move refused (%s): %s: %v", e.Code, e.Message, e.Cause)
+		text += fmt.Sprintf(": %v", e.Cause)
 	}
-	return fmt.Sprintf("session move refused (%s): %s", e.Code, e.Message)
+	for _, kept := range e.KeptCheckpoints {
+		text += "; checkpoint kept"
+		if kept.Ref == worktree.MoveCheckpointRefPrefix+kept.MoveID {
+			text += ", use another move id"
+		}
+		text += ": " + kept.String()
+	}
+	return text
 }
 
 // MoveRefusalCode lets the shim recognize a reversible refusal without importing runner.

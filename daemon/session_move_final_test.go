@@ -190,8 +190,19 @@ esac
 		}
 		return
 	}
-	if refs := git("for-each-ref", "--format=%(refname)", worktree.MoveCheckpointRefPrefix); refs != ref {
-		t.Fatalf("unexpected refs: %s", refs)
+	// Only a changed branch name or list of excluded files leaves the content
+	// alone. Everything else keeps the first checkpoint, and the reply names it.
+	want := []string{ref}
+	if scenario != "branch" && scenario != "excluded" {
+		if len(res.KeptCheckpoints) != 1 || res.KeptCheckpoints[0].SHA != first || git("rev-parse", res.KeptCheckpoints[0].Ref) != first {
+			t.Fatalf("first checkpoint is not named: %+v", res.KeptCheckpoints)
+		}
+		want = append(want, res.KeptCheckpoints[0].Ref)
+	} else if len(res.KeptCheckpoints) != 0 {
+		t.Fatalf("kept the same content twice: %+v", res.KeptCheckpoints)
+	}
+	if refs := strings.Fields(git("for-each-ref", "--format=%(refname)", worktree.MoveCheckpointRefPrefix)); !slices.Equal(refs, want) {
+		t.Fatalf("refs %v, want %v", refs, want)
 	}
 	if rec.CheckpointSHA == first {
 		t.Fatal("returned stale checkpoint")
@@ -313,8 +324,14 @@ if test -f initial; then sleep 60; else echo "$new" >initial; fi
 	if err != nil || strings.TrimSpace(string(initial)) != kept.CheckpointSHA || strings.TrimSpace(runMoveTestGit(t, fx.bareRemote, "rev-parse", kept.CheckpointRef)) != kept.CheckpointSHA {
 		t.Fatal("lost original checkpoint")
 	}
-	if got := runMoveTestGit(t, fx.bareRemote, "show", worktree.MoveCheckpointRefPrefix+"lost:late"); got != "exit\n" {
+	final := worktree.MoveCheckpointRefPrefix + "lost"
+	if got := runMoveTestGit(t, fx.bareRemote, "show", final+":late"); got != "exit\n" {
 		t.Fatal("replacement never reached remote")
+	}
+	// Only the final state holds the late work, so the reply names it as well.
+	sha := strings.TrimSpace(runMoveTestGit(t, fx.bareRemote, "rev-parse", final))
+	if !slices.ContainsFunc(res.KeptCheckpoints, func(k worktree.KeptMoveCheckpoint) bool { return k.Ref == final && k.SHA == sha }) || !strings.Contains(res.Warning, sha+" at "+final) {
+		t.Errorf("final state %s is not named: %+v, %s", sha, res.KeptCheckpoints, res.Warning)
 	}
 }
 
@@ -429,6 +446,12 @@ exec "` + git + `" "$@"
 	}
 	if strings.Contains(w.Body.String(), "checkpoint retained at "+kept.CheckpointRef+":") {
 		t.Error("unverified primary reported as confirmed")
+	}
+	// Nobody knows which of the two holds the first checkpoint. Both are listed.
+	for _, ref := range []string{kept.CheckpointRef, kept.AlternateCheckpointRef} {
+		if !slices.ContainsFunc(res.KeptCheckpoints, func(k worktree.KeptMoveCheckpoint) bool { return k.Ref == ref && k.SHA == kept.CheckpointSHA }) {
+			t.Errorf("%s is not listed: %+v", ref, res.KeptCheckpoints)
+		}
 	}
 	t.Setenv("PATH", path)
 	restored, err := worktree.MaterializeWorkareaFromMoveCheckpoint(t.Context(), filepath.Join(t.TempDir(), "restore"), &res.Checkpoint)

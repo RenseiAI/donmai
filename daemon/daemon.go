@@ -673,6 +673,9 @@ type Daemon struct {
 
 	moveInProgressMu sync.Mutex
 	moveInProgress   map[string]bool
+	// keptMoves names, per session, the checkpoints that its moves left on the
+	// remote. In memory only: after a restart no reply repeats them.
+	keptMoves map[string][]worktree.KeptMoveCheckpoint
 	// Checkpoint overrides isolate deadline tests from Git.
 	movePublish func(context.Context, string, string, worktree.CreateMoveCheckpointOptions) (*worktree.MoveCheckpointResult, error)
 	moveRefresh func(context.Context, string, worktree.MoveCheckpointResult, worktree.CreateMoveCheckpointOptions) (worktree.MoveCheckpointResult, error)
