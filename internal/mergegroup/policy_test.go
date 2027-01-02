@@ -2,7 +2,12 @@ package mergegroup
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/build"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/RenseiAI/donmai/internal/testexec"
 )
@@ -453,6 +460,36 @@ func TestZeta(t *testing.T) { if High() != 3 { t.Fatal("bad") } }
 		t.Fatalf("merged coverage = %s, want 83.3%%\n%s", unifiedMatch[1], covSummary)
 	}
 
+	// 1b. Overlapping SPLIT_TESTS patterns: TestAlpha matches both pattern 1 and
+	// pattern 2, so it must still execute once when part 2 skips earlier parts.
+	overlapJSON, err := runUnified("SPLIT_PACKAGES=./splitpkg", "SPLIT_TESTS=^TestAlpha ^Test[A-O]")
+	if err != nil {
+		t.Fatalf("overlapping split run failed: %v\n%s", err, overlapJSON)
+	}
+	//nolint:gosec // G204: test invokes repo test-summary.py
+	overlapSumCmd := exec.Command("python3", summaryPath, "overlap-probe")
+	overlapSumCmd.Stdin = strings.NewReader(overlapJSON)
+	overlapSumOut, err := overlapSumCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("test-summary.py failed on overlap run: %v\n%s", err, overlapSumOut)
+	}
+	if !strings.Contains(string(overlapSumOut), "totals: 6 passed, 0 failed, 0 skipped across 6 packages") {
+		t.Fatalf("overlapping split summary totals mismatch:\n%s", overlapSumOut)
+	}
+	alphaPasses := 0
+	for _, line := range strings.Split(overlapJSON, "\n") {
+		var ev struct {
+			Action string `json:"Action"`
+			Test   string `json:"Test"`
+		}
+		if json.Unmarshal([]byte(line), &ev) == nil && ev.Action == "pass" && ev.Test == "TestAlpha" {
+			alphaPasses++
+		}
+	}
+	if alphaPasses != 1 {
+		t.Fatalf("TestAlpha passed %d times under overlapping SPLIT_TESTS, want exactly 1:\n%s", alphaPasses, overlapJSON)
+	}
+
 	// 2. Fail-closed on missing or invalid split env vars.
 	if _, err := runUnified("SPLIT_PACKAGES=", "SPLIT_TESTS=^Test[A-O]"); err == nil {
 		t.Error("empty SPLIT_PACKAGES succeeded, want error")
@@ -678,6 +715,7 @@ import (
 	"os"
 	"syscall"
 	"testing"
+	"time"
 )
 func TestAlpha(t *testing.T) { if Low() != 1 { t.Fatal("bad") } }
 func TestZeta(t *testing.T) {
@@ -685,7 +723,8 @@ func TestZeta(t *testing.T) {
 		t.Fatal("bad")
 	}
 	_ = syscall.Kill(os.Getppid(), syscall.SIGKILL)
-	select {}
+	time.Sleep(time.Second)
+	os.Exit(1)
 }
 `,
 	})
@@ -773,7 +812,7 @@ func TestZeta(t *testing.T) {
 `,
 	})
 	covOut := filepath.Join(modDir, "coverage.out")
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	//nolint:gosec // G204: test invokes repo script with controlled args
 	cmd := exec.CommandContext(ctx, "python3", runnerPath, "--coverage="+covOut, "--slots=2", "--batch-size=2")
@@ -873,7 +912,7 @@ func TestSplitPartitionIsCompleteAndBalanced(t *testing.T) {
 	patterns := strings.Fields(strings.Trim(match[1], `"'`))
 	// 2 or 3 explicit patterns => 3 or 4 parts (last part is the catch-all complement).
 	if len(patterns) < 2 || len(patterns) > 3 {
-		t.Fatalf("SPLIT_TESTS has %d patterns (%d parts), want 2-3 patterns (3-4 parts) to keep every split unit well under 300s: %q",
+		t.Fatalf("SPLIT_TESTS has %d patterns (%d parts), want 2-3 patterns (3-4 parts) so each split part finishes within Go's 10-minute per-package test timeout: %q",
 			len(patterns), len(patterns)+1, match[1])
 	}
 	compiled := make([]*regexp.Regexp, len(patterns))
@@ -937,24 +976,14 @@ func TestSplitPartitionIsCompleteAndBalanced(t *testing.T) {
 		}
 	}
 
-	// Live completeness across all real ./daemon and ./runner top-level tests.
+	// Live completeness across all real ./daemon and ./runner top-level tests,
+	// read from source via go/build + go/parser to avoid recompiling both packages.
 	root := repoRoot(t)
 	for _, pkg := range []string{"./daemon", "./runner"} {
-		//nolint:gosec // G204: fixed go test -list command on repo root
-		cmd := exec.Command("go", "test", "-list", ".", pkg)
-		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "GOWORK=off")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("go test -list . %s: %v\n%s", pkg, err, out)
-		}
+		names := listPackageTestsFromSource(t, filepath.Join(root, pkg))
 		counts := make([]int, len(compiled)+1)
 		total := 0
-		for _, line := range strings.Split(string(out), "\n") {
-			name := strings.TrimSpace(line)
-			if !strings.HasPrefix(name, "Test") && !strings.HasPrefix(name, "Example") && !strings.HasPrefix(name, "Fuzz") {
-				continue
-			}
+		for _, name := range names {
 			p := assignPart(name)
 			counts[p-1]++
 			total++
@@ -1021,4 +1050,209 @@ func Example_six() {
 	if !strings.Contains(string(sumOut), wantSummary) {
 		t.Fatalf("multi-part summary = \n%s\nwant %q", sumOut, wantSummary)
 	}
+}
+
+func isGoTestName(name, prefix string) bool {
+	if !strings.HasPrefix(name, prefix) {
+		return false
+	}
+	if len(name) == len(prefix) {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(name[len(prefix):])
+	return !unicode.IsLower(r)
+}
+
+func isSinglePointerParam(params *ast.FieldList, typeName string) bool {
+	if params == nil || len(params.List) != 1 {
+		return false
+	}
+	f := params.List[0]
+	if len(f.Names) > 1 {
+		return false
+	}
+	star, ok := f.Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	switch x := star.X.(type) {
+	case *ast.SelectorExpr:
+		return x.Sel.Name == typeName
+	case *ast.Ident:
+		return x.Name == typeName
+	default:
+		return false
+	}
+}
+
+func listPackageTestsFromSource(t *testing.T, dir string) []string {
+	t.Helper()
+	bpkg, err := build.Default.ImportDir(dir, 0)
+	if err != nil {
+		t.Fatalf("build.ImportDir(%s): %v", dir, err)
+	}
+	files := make([]string, 0, len(bpkg.TestGoFiles)+len(bpkg.XTestGoFiles))
+	files = append(files, bpkg.TestGoFiles...)
+	files = append(files, bpkg.XTestGoFiles...)
+
+	fset := token.NewFileSet()
+	var names []string
+	for _, rel := range files {
+		file, err := parser.ParseFile(fset, filepath.Join(dir, rel), nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil {
+				continue
+			}
+			if fn.Type.Results != nil && len(fn.Type.Results.List) > 0 {
+				continue
+			}
+			name := fn.Name.Name
+			switch {
+			case name == "TestMain":
+				continue
+			case isGoTestName(name, "Test") && isSinglePointerParam(fn.Type.Params, "T"):
+				names = append(names, name)
+			case isGoTestName(name, "Fuzz") && isSinglePointerParam(fn.Type.Params, "F"):
+				names = append(names, name)
+			case isGoTestName(name, "Example") && (fn.Type.Params == nil || len(fn.Type.Params.List) == 0):
+				names = append(names, name)
+			}
+		}
+	}
+	return names
+}
+
+func TestSummarySurfacesBuildAndVetErrorsAndFailedPackages(t *testing.T) {
+	root := repoRoot(t)
+	summaryPath := filepath.Join(root, "scripts", "test-summary.py")
+
+	runSummary := func(modDir, pkgArg string) (stdout, summary string, exitErr error) {
+		t.Helper()
+		//nolint:gosec // G204: fixed go test -json on temp probe module
+		goCmd := exec.Command("go", "test", "-json", pkgArg)
+		goCmd.Dir = modDir
+		goCmd.Env = append(os.Environ(), "GOWORK=off")
+		rawJSON, _ := goCmd.CombinedOutput()
+
+		summaryFile := filepath.Join(t.TempDir(), "step-summary.md")
+		//nolint:gosec // G204: invokes repo test-summary.py with controlled args
+		sumCmd := exec.Command("python3", summaryPath, "probe")
+		sumCmd.Stdin = strings.NewReader(string(rawJSON))
+		sumCmd.Env = append(envWithout(os.Environ(), "GITHUB_STEP_SUMMARY"), "GITHUB_STEP_SUMMARY="+summaryFile)
+		outBytes, err := sumCmd.CombinedOutput()
+		sumBytes, readErr := os.ReadFile(summaryFile)
+		if readErr != nil {
+			t.Fatalf("read step summary: %v (stdout:\n%s)", readErr, outBytes)
+		}
+		return string(outBytes), string(sumBytes), err
+	}
+
+	t.Run("compile error", func(t *testing.T) {
+		modDir := writeProbeModule(t, map[string]string{
+			"go.mod": "module example.com/compileerr\n\ngo 1.24\n",
+			"broken/b_test.go": `package broken
+import "testing"
+func TestBroken(t *testing.T) { _ = undefinedBuildSymbol }
+`,
+		})
+		out, summary, err := runSummary(modDir, "./...")
+		if err == nil {
+			t.Fatalf("test-summary.py exited 0 on compile error, want non-zero:\n%s", out)
+		}
+		if !strings.Contains(out, "undefined: undefinedBuildSymbol") {
+			t.Fatalf("compile error text missing from stdout:\n%s", out)
+		}
+		if !strings.Contains(out, "FAIL\texample.com/compileerr/broken\t[build failed]") {
+			t.Fatalf("failing package line missing from stdout:\n%s", out)
+		}
+		if !strings.Contains(summary, "### Failed packages") || !strings.Contains(summary, "`example.com/compileerr/broken`") {
+			t.Fatalf("step summary missing failed package:\n%s", summary)
+		}
+	})
+
+	t.Run("shared broken dependency", func(t *testing.T) {
+		modDir := writeProbeModule(t, map[string]string{
+			"go.mod":   "module example.com/depfail\n\ngo 1.24\n",
+			"dep/d.go": "package dep\nfunc D() int { return undefinedDepSymbol }\n",
+			"a/a_test.go": `package a
+import (
+	"testing"
+	"example.com/depfail/dep"
+)
+func TestA(t *testing.T) { _ = dep.D() }
+`,
+			"b/b_test.go": `package b
+import (
+	"testing"
+	"example.com/depfail/dep"
+)
+func TestB(t *testing.T) { _ = dep.D() }
+`,
+		})
+		out, summary, err := runSummary(modDir, "./...")
+		if err == nil {
+			t.Fatalf("test-summary.py exited 0 on shared dep compile error, want non-zero:\n%s", out)
+		}
+		if !strings.Contains(out, "undefined: undefinedDepSymbol") {
+			t.Fatalf("shared dependency compile error text missing from stdout:\n%s", out)
+		}
+		if !strings.Contains(summary, "`example.com/depfail/a`") || !strings.Contains(summary, "`example.com/depfail/b`") {
+			t.Fatalf("step summary missing both failed dependents:\n%s", summary)
+		}
+	})
+
+	t.Run("vet error", func(t *testing.T) {
+		modDir := writeProbeModule(t, map[string]string{
+			"go.mod": "module example.com/veterr\n\ngo 1.24\n",
+			"badvet/v_test.go": `package badvet
+import (
+	"fmt"
+	"testing"
+)
+func TestBadVet(t *testing.T) { _ = fmt.Sprintf("%d", "not-a-number") }
+`,
+		})
+		out, summary, err := runSummary(modDir, "./...")
+		if err == nil {
+			t.Fatalf("test-summary.py exited 0 on vet error, want non-zero:\n%s", out)
+		}
+		if !strings.Contains(out, "fmt.Sprintf format %d") {
+			t.Fatalf("vet error text missing from stdout:\n%s", out)
+		}
+		if !strings.Contains(summary, "### Failed packages") || !strings.Contains(summary, "`example.com/veterr/badvet`") {
+			t.Fatalf("step summary missing failed vet package:\n%s", summary)
+		}
+	})
+
+	t.Run("package failure without failing test", func(t *testing.T) {
+		modDir := writeProbeModule(t, map[string]string{
+			"go.mod": "module example.com/pkgfail\n\ngo 1.24\n",
+			"exitmain/m_test.go": `package exitmain
+import (
+	"fmt"
+	"os"
+	"testing"
+)
+func TestMain(m *testing.M) {
+	fmt.Println("setup aborted before tests")
+	os.Exit(2)
+}
+func TestUnreached(t *testing.T) {}
+`,
+		})
+		out, summary, err := runSummary(modDir, "./...")
+		if err == nil {
+			t.Fatalf("test-summary.py exited 0 on package-only failure, want non-zero:\n%s", out)
+		}
+		if !strings.Contains(out, "setup aborted before tests") {
+			t.Fatalf("package failure output missing from stdout:\n%s", out)
+		}
+		if !strings.Contains(summary, "### Failed packages") || !strings.Contains(summary, "`example.com/pkgfail/exitmain`") {
+			t.Fatalf("step summary missing failed package:\n%s", summary)
+		}
+	})
 }

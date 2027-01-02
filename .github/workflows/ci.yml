@@ -213,7 +213,7 @@ jobs:
           python3 scripts/run-ci-tests.py --coverage=coverage.out \
             | python3 scripts/test-summary.py "all packages (${SPLIT_PACKAGES} split)"
 
-      # `go tool cover` adds up blocks that both parts of a package report.
+      # `go tool cover` adds up blocks reported across all parts of a split package.
       - name: Coverage summary
         run: go tool cover -func=coverage.out
 
