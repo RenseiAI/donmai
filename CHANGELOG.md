@@ -8,6 +8,10 @@ Format: `## vX.Y.Z — YYYY-MM-DD` with subsections `Features`, `Fixes`, `Chores
 
 ## [Unreleased]
 
+No unreleased changes.
+
+## v0.73.44 — 2027-01-02
+
 ### Features
 
 - A host can now stop a running session so that another host can continue it. The local control API does this with `POST /api/daemon/sessions/<id>/move-stop`:
