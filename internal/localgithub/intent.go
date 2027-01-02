@@ -13,11 +13,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
-	intentVersion  = 1
-	maxIntentBytes = 4096
+	intentVersion    = 1
+	maxIntentBytes   = 4096
+	tempIntentHexLen = 16
 )
 
 type publicationIntent struct {
@@ -120,9 +122,66 @@ func syncParent(path string) error {
 	return nil
 }
 
-func validIntentFile(info fs.FileInfo) bool {
-	return info.Mode().IsRegular() && info.Mode().Perm() == 0o600 && fileLinkCount(info) == 1 &&
-		info.Size() >= 0 && info.Size() <= maxIntentBytes
+func validIntentInfo(info fs.FileInfo) (uint64, bool) {
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 ||
+		info.Size() < 0 || info.Size() > maxIntentBytes {
+		return 0, false
+	}
+	links := fileLinkCount(info)
+	if links != 1 && links != 2 {
+		return 0, false
+	}
+	return links, true
+}
+
+func isTemporaryIntentName(final, candidate string) bool {
+	suffix, ok := strings.CutPrefix(candidate, final+".tmp-")
+	if !ok || len(suffix) != tempIntentHexLen {
+		return false
+	}
+	for i := range len(suffix) {
+		c := suffix[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Source) countMatchingTempLinks(name string, target fs.FileInfo) (int, error) {
+	dir, err := s.root.Open(".")
+	if err != nil {
+		return 0, ErrCorruptPublicationRoot
+	}
+	defer func() { _ = dir.Close() }()
+	entries, err := dir.Readdirnames(-1)
+	if err != nil {
+		return 0, ErrCorruptPublicationRoot
+	}
+	matches := 0
+	for _, entry := range entries {
+		if !isTemporaryIntentName(name, entry) {
+			continue
+		}
+		candidate, err := s.root.Lstat(entry)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return 0, ErrCorruptPublicationRoot
+		}
+		if !os.SameFile(target, candidate) {
+			continue
+		}
+		if _, ok := validIntentInfo(candidate); !ok {
+			return 0, ErrCorruptPublicationRoot
+		}
+		matches++
+		if matches > 1 {
+			return 0, ErrCorruptPublicationRoot
+		}
+	}
+	return matches, nil
 }
 
 func (s *Source) readIntent(name string) (publicationIntent, error) {
@@ -131,7 +190,8 @@ func (s *Source) readIntent(name string) (publicationIntent, error) {
 	if err != nil {
 		return record, err
 	}
-	if !validIntentFile(before) {
+	beforeLinks, ok := validIntentInfo(before)
+	if !ok {
 		return record, ErrCorruptPublicationRoot
 	}
 	file, err := s.root.Open(name)
@@ -140,7 +200,11 @@ func (s *Source) readIntent(name string) (publicationIntent, error) {
 	}
 	defer func() { _ = file.Close() }()
 	opened, err := file.Stat()
-	if err != nil || !validIntentFile(opened) || !os.SameFile(before, opened) {
+	if err != nil {
+		return record, ErrCorruptPublicationRoot
+	}
+	openedLinks, ok := validIntentInfo(opened)
+	if !ok || openedLinks > beforeLinks || !os.SameFile(before, opened) {
 		return record, ErrCorruptPublicationRoot
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, maxIntentBytes+1))
@@ -148,8 +212,32 @@ func (s *Source) readIntent(name string) (publicationIntent, error) {
 		return record, ErrCorruptPublicationRoot
 	}
 	after, err := s.root.Lstat(name)
-	if err != nil || !validIntentFile(after) || !os.SameFile(opened, after) {
+	if err != nil {
 		return record, ErrCorruptPublicationRoot
+	}
+	afterLinks, ok := validIntentInfo(after)
+	if !ok || afterLinks > openedLinks || !os.SameFile(opened, after) {
+		return record, ErrCorruptPublicationRoot
+	}
+	if afterLinks == 2 {
+		matches, err := s.countMatchingTempLinks(name, opened)
+		if err != nil {
+			return record, err
+		}
+		// Decide on a look taken after the folder search: the writer may have
+		// unlinked its temporary name before or during the scan, dropping the
+		// link count from 2 to 1.
+		final, err := s.root.Lstat(name)
+		if err != nil {
+			return record, ErrCorruptPublicationRoot
+		}
+		finalLinks, ok := validIntentInfo(final)
+		if !ok || finalLinks > afterLinks || !os.SameFile(opened, final) {
+			return record, ErrCorruptPublicationRoot
+		}
+		if finalLinks == 2 && matches != 1 {
+			return record, ErrCorruptPublicationRoot
+		}
 	}
 	if json.Unmarshal(raw, &record) != nil {
 		return publicationIntent{}, ErrCorruptPublicationRoot
