@@ -417,6 +417,9 @@ func (d *Daemon) holdReleasedSessionShims(cfg SessionShimConfig, afterFailure bo
 		// What was held before is still known, and is what must not lapse now.
 		registry = previous.registry
 	}
+	d.shims.mu.Lock()
+	d.shims.noteRegistryLocked(registry)
+	d.shims.mu.Unlock()
 	d.placeSessionShimHold(cfg, registry, previous, announced, afterFailure)
 }
 
