@@ -6,10 +6,12 @@ package runner
 // resolved where the work item goes on each outcome, as a stage key plus the
 // tracker's native state id. The runner then:
 //
-//   - applies `start` when the run starts;
+//   - applies `start` when the run starts. A follow-up (answer.go) applies it
+//     directly before its outcome's target, and not at all when it stays;
 //   - classifies the finished run into one outcome (success, failure,
 //     blocked, close) or into "stay" (no verdict, operator cancel, timeout,
-//     lost ownership, a deferred provider error);
+//     lost ownership, a deferred provider error, and a follow-up that failed
+//     or asks to close);
 //   - applies the matching target, where "stay" moves nothing;
 //   - never consults the name-keyed status tables in sdlc.go.
 //
@@ -116,13 +118,18 @@ type stageDecision struct {
 	comment string
 }
 
-// classifyStageOutcome classifies a finished run. Order matters: an explicit
-// close or decline wins; runs that did not finish (operator cancel, timeout,
-// lost ownership) and a deferred provider error stay; a failed session or a
-// failed verdict is a failure; then the completion contract decides.
+// classifyStageOutcome classifies a finished run. Order matters: a follow-up
+// that failed or asks to close stays; then an explicit close or decline wins;
+// runs that did not finish (operator cancel, timeout, lost ownership) and a
+// deferred provider error stay; a failed session or a failed verdict is a
+// failure; then the completion contract decides. A follow-up that left work
+// without the pull request it owes stays too.
 func classifyStageOutcome(qw QueuedWork, res *Result) stageDecision {
 	if res == nil {
 		return stageDecision{reason: "no-result"}
+	}
+	if stays := qw.followUpStays(res); stays != "" {
+		return stageDecision{reason: stays}
 	}
 	switch {
 	case res.WorkClose != nil:
@@ -151,6 +158,8 @@ func classifyStageOutcome(qw QueuedWork, res *Result) stageDecision {
 	}
 	contract := qw.completionContract()
 	switch {
+	case contract.pr && res.PullRequestURL == "" && !res.untouchedMissing && qw.followUp():
+		return stageDecision{reason: "no-pull-request"}
 	case contract.pr && res.PullRequestURL == "" && !res.untouchedMissing:
 		return stageDecision{outcome: stagewire.OutcomeFailure, reason: "no-pull-request"}
 	case (contract.verdict || contract.workResult) && res.WorkResult != "passed":
@@ -185,21 +194,29 @@ func (r *Runner) applyStageStart(ctx context.Context, qw QueuedWork) *StageTrans
 }
 
 // finishStageTransition classifies the finished run and applies the
-// matching target, recording both records and any warning on res. The
-// tracker calls outlive run cancellation (a timed-out run still gets its
+// matching target, recording both records and any warning on res. Without a
+// start record the start was held back: a follow-up that stays gets none,
+// nor does a run that was cancelled or lost its work item to another worker.
+// The tracker calls outlive run cancellation (a timed-out run still gets its
 // comment) but stay bounded.
 func (r *Runner) finishStageTransition(ctx context.Context, qw QueuedWork, res *Result, start *StageTransitionRecord) {
 	if res == nil || !stageTransitionsApply(qw) {
 		return
 	}
+	decision := classifyStageOutcome(qw, res)
+	stays := qw.followUp() && qw.Transitions.For(decision.outcome).Stay()
+	if start == nil && (stays || res.FailureMode == FailureLostOwnership || res.FailureMode == FailureOperatorCancelled) {
+		start = &StageTransitionRecord{Outcome: string(stagewire.OutcomeStart), Reason: decision.reason}
+	} else if start == nil {
+		start = r.applyStageStart(context.WithoutCancel(ctx), qw)
+	}
 	res.StageStart = start
-	if start != nil && start.Error != "" {
+	if start.Error != "" {
 		res.PostSessionWarnings = append(res.PostSessionWarnings,
 			fmt.Sprintf("stage start transition failed (stageKey=%s): %s", start.StageKey, start.Error))
 	}
 	ctx, cancel := terminalResultPostContext(ctx)
 	defer cancel()
-	decision := classifyStageOutcome(qw, res)
 	record := &StageTransitionRecord{Reason: decision.reason}
 	if decision.outcome != "" {
 		record = r.writeStageTransition(ctx, qw, decision.outcome, decision.reason)

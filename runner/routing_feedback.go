@@ -146,6 +146,8 @@ func (r *Runner) recordRoutingFeedback(parentCtx context.Context, qw QueuedWork,
 	qaResult := cmp.Or(res.WorkResult, "unknown")
 	if qw.answerOnly {
 		qaResult = cmp.Or(qw.answerVerdict(res), "unknown")
+	} else if res.Status == "failed" && qw.followUpRejects(res) {
+		qaResult = "failed"
 	}
 	var totalCost float64
 	if res.Cost != nil {

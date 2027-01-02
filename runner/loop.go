@@ -1229,6 +1229,9 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 	// Render source-addressed prompt authorities. The exact harness profile,
 	// not a coarse provider capability, decides whether memory/context rides a
 	// native system surface or the first turn.
+	if qw.ResumeHasPrompt {
+		defer func() { res.messageDropped = !qw.ResumeHasPrompt }()
+	}
 	qw = withBriefedStagePrompt(qw)
 	composition, err := promptBuilder.BuildComposition(qw.QueuedWork)
 	if err != nil {
@@ -1545,6 +1548,12 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 	}
 	// Spawn or Resume can write the answer synchronously.
 	answer := answerState{seen: stampManifest(runnerStatePath)}
+	qw.turnEnded = func(turn streamObservation) {
+		if qw.ResumeHasPrompt {
+			_, err := os.Lstat(filepath.Join(runnerStatePath, state.AgentDirName, ManifestFileName))
+			answer.noteRejection(qw, res, turn, stampManifest(runnerStatePath), !errors.Is(err, os.ErrNotExist))
+		}
+	}
 	*handedOff = true
 	handle, err := r.spawnWhileOwned(ctx, provider, spec, &qw, pulser)
 	liveBearer := harnessKeptLiveMCPGatewayBearer(provider, effectiveMCPBearerFile.Path)
@@ -1998,6 +2007,7 @@ func (r *Runner) runLoopSteps(ctx context.Context, qw QueuedWork, startedAt int6
 		next := answer.next(qw, *turn, file, !errors.Is(err, os.ErrNotExist))
 		if turn.endedWell() {
 			answer = next
+			res.rejected = res.rejected && !answer.settlesRejection()
 			*turn = turn.withVerdict(answer.verdict)
 		} else {
 			next.left = answer.left || qw.leavesWork(verifyCtx, res)
@@ -2954,9 +2964,14 @@ tailRecovery:
 	// Linear-side row), and for a work item that carries stage
 	// transitions: Run applies those instead (stage_outcome.go), and the
 	// name-keyed status tables are never consulted for it. An answer without
-	// a verdict moves nothing.
-	if (!qw.answerOnly || qw.answerVerdict(res) != "") && qw.Transitions == nil && !r.skipPostSession && qw.IssueID != "" {
-		r.runPostSession(ctx, qw, res)
+	// a verdict moves nothing, nor does a follow-up that failed or asks to close.
+	if qw.Transitions == nil && !r.skipPostSession && qw.IssueID != "" {
+		if stays := qw.followUpStays(res); stays != "" {
+			r.logger.Info("post-session: the follow-up leaves the issue where it is",
+				"sessionId", qw.SessionID, "issueId", qw.IssueID, "reason", stays)
+		} else if !qw.answerOnly || qw.answerVerdict(res) != "" {
+			r.runPostSession(ctx, qw, res)
+		}
 	}
 
 	// 11c. Router-learning A2 (write side). POST a routing observation so the
@@ -3781,6 +3796,10 @@ func (r *Runner) consumeEventsWithin(
 		traceProcessor = noopSpanProcessor{}
 	}
 	obs := streamObservation{}
+	if qw.turnEnded != nil {
+		// Here, not where the caller goes on: a stopped turn has many exits.
+		defer func() { qw.turnEnded(obs) }()
+	}
 	if res != nil {
 		// Like the tool-call count, the serving-attempt total is
 		// metered per stream on every return: each stream counts exactly

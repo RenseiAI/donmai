@@ -158,6 +158,7 @@ func TestOperationalPayloadProjectionClassifiesEveryQueuedWorkField(t *testing.T
 		"AdmissionReceipt":    "execution-sidecar", "ClaimReceipt": "execution-sidecar", "EffectiveCell": "execution-sidecar",
 		"ExecutionRuntimeBinding": "execution-sidecar", "OperationalPayload": "execution-sidecar", "HostAdaptationReceipt": "execution-sidecar",
 		"answerOnly":             "execution-sidecar",
+		"turnEnded":              "execution-sidecar",
 		"toolLifecycleProfileID": "execution-sidecar",
 		// The provider policy block only narrows what the session may do and
 		// is applied as a second line behind the sender; it rides beside the
