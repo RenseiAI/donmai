@@ -308,13 +308,14 @@ type SweepOptions struct {
 	// Empty means DefaultRetainedHomeTTL.
 	RetainedHomeTTL time.Duration
 	// ProtectedHomes names absolute codex-home paths the sweep must never
-	// touch: homes still referenced by a live adopted session's resume key.
+	// touch: homes still referenced by a live adopted session's resume key, and
+	// the state paths of conversations that are still open.
 	// A restarted daemon's owner manifest names a dead process for those
 	// homes, so the ordinary owner-liveness gate cannot protect them — yet
 	// their app-server may have been re-adopted and be serving. Entries are
 	// compared after filepath.Clean, against both the Root-joined and the
-	// symlink-resolved spelling of each candidate (see isProtectedHome); an
-	// empty set protects nothing.
+	// symlink-resolved spelling of each candidate, and then by the identity of
+	// the folder (see isProtectedHome); an empty set protects nothing.
 	ProtectedHomes map[string]struct{}
 	// NeverUsedOnly restricts the call to codex homes no codex process was
 	// ever handed and whose owner identity is confirmed dead (see
@@ -324,6 +325,9 @@ type SweepOptions struct {
 	// never touches any other entry; those count as SkippedOutOfScope and
 	// stay with the daemon's full sweep.
 	NeverUsedOnly bool
+
+	// protected holds what ProtectedHomes names, read once per call.
+	protected []protectedHome
 
 	// processAlive / processLooksLikeCodex / identityAlive / now / startAt
 	// are test seams; production leaves them nil and gets the real
@@ -524,6 +528,7 @@ func (opts SweepOptions) withDefaults() SweepOptions {
 // consume the action budget at all (see MaxEntries).
 func SweepOrphans(ctx context.Context, opts SweepOptions) SweepReport {
 	opts = opts.withDefaults()
+	opts.protected = readProtectedHomes(opts.ProtectedHomes)
 	var report SweepReport
 
 	// The wall-clock budget is enforced through ctx so that every blocking
@@ -719,7 +724,9 @@ func (opts SweepOptions) sweepOne(ctx context.Context, path, kind string, report
 }
 
 // isProtectedHome reports whether path names a home in ProtectedHomes under
-// either spelling: as joined from Root, or with Root's symlinks resolved.
+// any spelling: as joined from Root, with Root's symlinks resolved, or as
+// another name of the same folder. An entry that holds a protected path is
+// protected too.
 // Both spellings occur in production. A boundary creates its home under the
 // symlink-resolved parent (see newCodexConfigBoundaryWithAuthMode), so a
 // resume key records that resolved path, while the sweep joins entries onto
@@ -736,10 +743,44 @@ func (opts SweepOptions) isProtectedHome(path string) bool {
 	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return false
+		return !errors.Is(err, fs.ErrNotExist)
 	}
-	_, ok := opts.ProtectedHomes[filepath.Clean(resolved)]
-	return ok
+	if _, ok := opts.ProtectedHomes[filepath.Clean(resolved)]; ok {
+		return true
+	}
+	// A volume may ignore upper and lower case, and resolving keeps the
+	// spelling. A protected home that cannot be read speaks for the entry of
+	// its own name only.
+	info, err := os.Stat(resolved)
+	for _, home := range opts.protected {
+		if err == nil && home.info != nil && os.SameFile(info, home.info) ||
+			home.unreadable && strings.EqualFold(filepath.Base(home.path), filepath.Base(path)) ||
+			strings.HasPrefix(home.path, filepath.Clean(path)+string(filepath.Separator)) ||
+			strings.HasPrefix(home.path, resolved+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// protectedHome is one entry of ProtectedHomes. info is nil when the path does
+// not exist or cannot be read.
+type protectedHome struct {
+	path       string
+	info       os.FileInfo
+	unreadable bool
+}
+
+func readProtectedHomes(homes map[string]struct{}) []protectedHome {
+	out := make([]protectedHome, 0, len(homes))
+	for path := range homes {
+		info, err := os.Stat(path)
+		if err != nil {
+			info = nil
+		}
+		out = append(out, protectedHome{path: filepath.Clean(path), info: info, unreadable: err != nil && !errors.Is(err, fs.ErrNotExist)})
+	}
+	return out
 }
 
 // sweepManifested handles an entry whose owner manifest this process proved

@@ -79,12 +79,25 @@ func (d *Daemon) sweepCodexOrphans(ctx context.Context) providercodex.SweepRepor
 			cause = "conversation_store_unreadable"
 		}
 		for _, rec := range open {
-			if rec.StateKind == conversation.StateKindCodexHome {
+			known := rec.StateKind == conversation.StateKindCodexHome
+			if known {
 				openRuns++
-				if !protectCodexHome(protected, rec.StatePath, rec.ResolvedStatePath) {
-					ok = false
-					cause = "home_unresolved"
+			}
+			// A kind this version does not know may be a Codex home too. Its
+			// path is protected as written if it cannot be resolved: one odd
+			// record does not stop the sweep.
+			home := rec.StatePath
+			if !filepath.IsAbs(home) {
+				home = rec.ResolvedStatePath
+				for _, file := range rec.CredentialFiles {
+					if filepath.IsAbs(file) {
+						protected[filepath.Dir(file)] = struct{}{}
+					}
 				}
+			}
+			if filepath.IsAbs(home) && !protectCodexHome(protected, home, rec.ResolvedStatePath) && known {
+				ok = false
+				cause = "home_unresolved"
 			}
 		}
 	}

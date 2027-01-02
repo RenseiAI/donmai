@@ -1611,6 +1611,8 @@ func (d *Daemon) recordHarnessStateRetention(spec SessionSpec) error {
 		if err := d.keepRunRetention(store, spec.SessionID); err != nil {
 			slog.Warn("daemon accept: earlier conversation setting not saved", "session_id", spec.SessionID, "err", err)
 		}
+		// An earlier run of this id may have been staged to continue another.
+		store.DiscardStaged(spec.SessionID)
 	}
 	if err := store.ClearRunOverrides(spec.SessionID, spec.Resume != nil); err != nil {
 		return err
