@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -702,6 +703,7 @@ func TestRunCITestsFailsWhenSplitPartKilled(t *testing.T) {
 	}
 	root := repoRoot(t)
 	runnerPath := filepath.Join(root, "scripts", "run-ci-tests.py")
+	summaryPath := filepath.Join(root, "scripts", "test-summary.py")
 	modDir := writeProbeModule(t, map[string]string{
 		"go.mod":     "module example.com/killprobe\n\ngo 1.24\n",
 		"alpha/a.go": "package alpha\nfunc A() int { return 1 }\n",
@@ -724,7 +726,7 @@ func TestZeta(t *testing.T) {
 	}
 	_ = syscall.Kill(os.Getppid(), syscall.SIGKILL)
 	time.Sleep(time.Second)
-	os.Exit(1)
+	t.Log("parent-not-killed")
 }
 `,
 	})
@@ -737,6 +739,261 @@ func TestZeta(t *testing.T) {
 	if err == nil {
 		t.Fatalf("killed split part succeeded (exit 0), want non-zero:\n%s", out)
 	}
+	if strings.Contains(string(out), "parent-not-killed") {
+		t.Fatalf("parent go test process survived SIGKILL:\n%s", out)
+	}
+
+	const part1Pkg = "example.com/killprobe/splitpkg (part 1)"
+	const part2Pkg = "example.com/killprobe/splitpkg (part 2)"
+	var sawPart1Pass, sawPart2PkgFail, sawZetaDone bool
+	for _, rawLine := range strings.Split(string(out), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var ev struct {
+			Action  string `json:"Action"`
+			Package string `json:"Package"`
+			Test    string `json:"Test"`
+		}
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		if ev.Package == part1Pkg && ev.Test == "" && ev.Action == "pass" {
+			sawPart1Pass = true
+		}
+		if ev.Package == part2Pkg && ev.Test == "" && ev.Action == "fail" {
+			sawPart2PkgFail = true
+		}
+		if ev.Package == part2Pkg && ev.Test == "TestZeta" && (ev.Action == "pass" || ev.Action == "fail") {
+			sawZetaDone = true
+		}
+	}
+	if !sawPart1Pass {
+		t.Fatalf("expected package pass event for %q:\n%s", part1Pkg, out)
+	}
+	if !sawPart2PkgFail {
+		t.Fatalf("expected synthetic package fail event for %q:\n%s", part2Pkg, out)
+	}
+	if sawZetaDone {
+		t.Fatalf("TestZeta finished normally instead of its parent go test being killed:\n%s", out)
+	}
+
+	summaryFile := filepath.Join(t.TempDir(), "step-summary.md")
+	//nolint:gosec // G204: invokes repo test-summary.py with controlled args
+	sumCmd := exec.Command("python3", summaryPath, "killprobe")
+	sumCmd.Stdin = strings.NewReader(string(out))
+	sumCmd.Env = append(envWithout(os.Environ(), "GITHUB_STEP_SUMMARY"), "GITHUB_STEP_SUMMARY="+summaryFile)
+	sumOut, sumErr := sumCmd.CombinedOutput()
+	if sumErr == nil {
+		t.Fatalf("test-summary.py exited 0 on killed split part, want non-zero:\n%s", sumOut)
+	}
+	sumBytes, readErr := os.ReadFile(summaryFile)
+	if readErr != nil {
+		t.Fatalf("read step summary: %v", readErr)
+	}
+	if !strings.Contains(string(sumBytes), "`"+part2Pkg+"`") {
+		t.Fatalf("step summary missing killed split part %q:\n%s", part2Pkg, sumBytes)
+	}
+}
+
+func TestRunCITestsFailsOnMissingPackageEndEventAndTruncatedJSON(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell shim / syscall test")
+	}
+	root := repoRoot(t)
+	runnerPath := filepath.Join(root, "scripts", "run-ci-tests.py")
+	summaryPath := filepath.Join(root, "scripts", "test-summary.py")
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("look up go binary: %v", err)
+	}
+
+	runSummary := func(rawJSON string) (stdout, summary string, exitErr error) {
+		t.Helper()
+		summaryFile := filepath.Join(t.TempDir(), "step-summary.md")
+		//nolint:gosec // G204: invokes repo test-summary.py with controlled args
+		sumCmd := exec.Command("python3", summaryPath, "probe")
+		sumCmd.Stdin = strings.NewReader(rawJSON)
+		sumCmd.Env = append(envWithout(os.Environ(), "GITHUB_STEP_SUMMARY"), "GITHUB_STEP_SUMMARY="+summaryFile)
+		outBytes, runErr := sumCmd.CombinedOutput()
+		sumBytes, readErr := os.ReadFile(summaryFile)
+		if readErr != nil {
+			t.Fatalf("read step summary: %v (stdout:\n%s)", readErr, outBytes)
+		}
+		return string(outBytes), string(sumBytes), runErr
+	}
+
+	t.Run("zero-exit without terminal package event", func(t *testing.T) {
+		modDir := writeProbeModule(t, map[string]string{
+			"go.mod":     "module example.com/silentprobe\n\ngo 1.24\n",
+			"alpha/a.go": "package alpha\nfunc A() int { return 1 }\n",
+			"alpha/a_test.go": `package alpha
+import "testing"
+func TestAlpha(t *testing.T) { if A() != 1 { t.Fatal("bad") } }
+`,
+			"splitpkg/s.go": "package splitpkg\nfunc S() int { return 1 }\n",
+			"splitpkg/s_test.go": `package splitpkg
+import "testing"
+func TestAlpha(t *testing.T) { if S() != 1 { t.Fatal("bad") } }
+func TestZeta(t *testing.T) { if S() != 1 { t.Fatal("bad") } }
+`,
+		})
+		shimDir := t.TempDir()
+		shimPath := filepath.Join(shimDir, "go")
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "test" ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      example.com/silentprobe/alpha)
+        printf '{"Action":"start","Package":"example.com/silentprobe/alpha"}\n'
+        exit 0
+        ;;
+    esac
+  done
+fi
+exec %q "$@"
+`, realGo)
+		if err := testexec.WriteFile(shimPath, []byte(shim), 0o700); err != nil { //nolint:gosec // G306: a test command; it needs the exec bit.
+			t.Fatal(err)
+		}
+		covOut := filepath.Join(modDir, "coverage.out")
+		//nolint:gosec // G204: test invokes repo script with controlled args
+		cmd := exec.Command("python3", runnerPath, "--coverage="+covOut, "--slots=2", "--batch-size=2")
+		cmd.Dir = modDir
+		cmd.Env = append(
+			envWithout(os.Environ(), "PATH"),
+			"PATH="+shimDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"GOWORK=off",
+			"SPLIT_PACKAGES=./splitpkg",
+			"SPLIT_TESTS=^Test[A-O]",
+		)
+		out, runErr := cmd.CombinedOutput()
+		if runErr == nil {
+			t.Fatalf("runner exited 0 when alpha emitted no terminal event:\n%s", out)
+		}
+		if !strings.Contains(string(out), "produced no terminal go test event") {
+			t.Fatalf("missing diagnostic for missing terminal event:\n%s", out)
+		}
+		_, summary, sumErr := runSummary(string(out))
+		if sumErr == nil {
+			t.Fatalf("test-summary.py exited 0 on missing terminal package event:\n%s", out)
+		}
+		if !strings.Contains(summary, "`example.com/silentprobe/alpha`") {
+			t.Fatalf("step summary missing failed package alpha:\n%s", summary)
+		}
+	})
+
+	t.Run("syscall Exit(0) inside test", func(t *testing.T) {
+		modDir := writeProbeModule(t, map[string]string{
+			"go.mod":     "module example.com/sysexitprobe\n\ngo 1.24\n",
+			"alpha/a.go": "package alpha\nfunc A() int { return 1 }\n",
+			"alpha/a_test.go": `package alpha
+import (
+	"syscall"
+	"testing"
+)
+func TestAlpha(t *testing.T) {
+	if A() != 1 {
+		t.Fatal("bad")
+	}
+	syscall.Exit(0)
+}
+`,
+			"splitpkg/s.go": "package splitpkg\nfunc S() int { return 1 }\n",
+			"splitpkg/s_test.go": `package splitpkg
+import "testing"
+func TestAlpha(t *testing.T) { if S() != 1 { t.Fatal("bad") } }
+func TestZeta(t *testing.T) { if S() != 1 { t.Fatal("bad") } }
+`,
+		})
+		covOut := filepath.Join(modDir, "coverage.out")
+		//nolint:gosec // G204: test invokes repo script with controlled args
+		cmd := exec.Command("python3", runnerPath, "--coverage="+covOut, "--slots=2", "--batch-size=2")
+		cmd.Dir = modDir
+		cmd.Env = append(os.Environ(), "GOWORK=off", "SPLIT_PACKAGES=./splitpkg", "SPLIT_TESTS=^Test[A-O]")
+		out, runErr := cmd.CombinedOutput()
+		if runErr == nil {
+			t.Fatalf("runner exited 0 when test called syscall.Exit(0):\n%s", out)
+		}
+		_, summary, sumErr := runSummary(string(out))
+		if sumErr == nil {
+			t.Fatalf("test-summary.py exited 0 on syscall.Exit(0):\n%s", out)
+		}
+		if !strings.Contains(summary, "`example.com/sysexitprobe/alpha`") {
+			t.Fatalf("step summary missing failed package alpha:\n%s", summary)
+		}
+	})
+
+	t.Run("truncated JSON line gets newline before synthetic fail", func(t *testing.T) {
+		modDir := writeProbeModule(t, map[string]string{
+			"go.mod":        "module example.com/truncprobe\n\ngo 1.24\n",
+			"splitpkg/s.go": "package splitpkg\nfunc S() int { return 1 }\n",
+			"splitpkg/s_test.go": `package splitpkg
+import "testing"
+func TestAlpha(t *testing.T) { if S() != 1 { t.Fatal("bad") } }
+func TestZeta(t *testing.T) { if S() != 1 { t.Fatal("bad") } }
+`,
+		})
+		shimDir := t.TempDir()
+		shimPath := filepath.Join(shimDir, "go")
+		shim := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "test" ]; then
+  for arg in "$@"; do
+    if [ "$arg" = "^Test[A-O]" ]; then
+      printf '{"Action":"output","Package":"example.com/truncprobe/splitpkg","Output":"cut-off'
+      exit 137
+    fi
+  done
+fi
+exec %q "$@"
+`, realGo)
+		if err := testexec.WriteFile(shimPath, []byte(shim), 0o700); err != nil { //nolint:gosec // G306: a test command; it needs the exec bit.
+			t.Fatal(err)
+		}
+		covOut := filepath.Join(modDir, "coverage.out")
+		//nolint:gosec // G204: test invokes repo script with controlled args
+		cmd := exec.Command("python3", runnerPath, "--coverage="+covOut, "--slots=2", "--batch-size=2")
+		cmd.Dir = modDir
+		cmd.Env = append(
+			envWithout(os.Environ(), "PATH"),
+			"PATH="+shimDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"GOWORK=off",
+			"SPLIT_PACKAGES=./splitpkg",
+			"SPLIT_TESTS=^Test[A-O]",
+		)
+		out, runErr := cmd.CombinedOutput()
+		if runErr == nil {
+			t.Fatalf("runner exited 0 on truncated JSON failure:\n%s", out)
+		}
+
+		const wantPkg = "example.com/truncprobe/splitpkg (part 1)"
+		sawCleanFail := false
+		for _, rawLine := range strings.Split(string(out), "\n") {
+			line := strings.TrimSpace(rawLine)
+			if !strings.HasPrefix(line, "{") {
+				continue
+			}
+			var ev struct {
+				Action  string `json:"Action"`
+				Package string `json:"Package"`
+				Test    string `json:"Test"`
+			}
+			if json.Unmarshal([]byte(line), &ev) == nil && ev.Package == wantPkg && ev.Test == "" && ev.Action == "fail" {
+				sawCleanFail = true
+			}
+		}
+		if !sawCleanFail {
+			t.Fatalf("synthetic fail event was glued to truncated JSON line or missing:\n%s", out)
+		}
+		_, summary, sumErr := runSummary(string(out))
+		if sumErr == nil {
+			t.Fatalf("test-summary.py exited 0 on truncated JSON fail stream:\n%s", out)
+		}
+		if !strings.Contains(summary, "`"+wantPkg+"`") {
+			t.Fatalf("step summary missing failed split part %q:\n%s", wantPkg, summary)
+		}
+	})
 }
 
 func TestRunCITestsPreservesCleanEnvForSplitParts(t *testing.T) {
@@ -979,6 +1236,7 @@ func TestSplitPartitionIsCompleteAndBalanced(t *testing.T) {
 	// Live completeness across all real ./daemon and ./runner top-level tests,
 	// read from source via go/build + go/parser to avoid recompiling both packages.
 	root := repoRoot(t)
+	minExpected := map[string]int{"./daemon": 500, "./runner": 300}
 	for _, pkg := range []string{"./daemon", "./runner"} {
 		names := listPackageTestsFromSource(t, filepath.Join(root, pkg))
 		counts := make([]int, len(compiled)+1)
@@ -988,8 +1246,8 @@ func TestSplitPartitionIsCompleteAndBalanced(t *testing.T) {
 			counts[p-1]++
 			total++
 		}
-		if total == 0 {
-			t.Fatalf("%s listed 0 tests", pkg)
+		if total < minExpected[pkg] {
+			t.Fatalf("%s listed %d tests, want at least %d (source test discovery may have dropped names)", pkg, total, minExpected[pkg])
 		}
 		for i, c := range counts {
 			if c == 0 {
@@ -1001,11 +1259,13 @@ func TestSplitPartitionIsCompleteAndBalanced(t *testing.T) {
 		}
 	}
 
-	// End-to-end multi-part run verifying every test (including unmatched names, Example) runs once.
+	// End-to-end multi-part run verifying every test (including unmatched names,
+	// Example) runs once and a package with no test files still completes cleanly.
 	runnerPath := filepath.Join(root, "scripts", "run-ci-tests.py")
 	summaryPath := filepath.Join(root, "scripts", "test-summary.py")
 	modDir := writeProbeModule(t, map[string]string{
-		"go.mod": "module example.com/partprobe\n\ngo 1.24\n",
+		"go.mod":       "module example.com/partprobe\n\ngo 1.24\n",
+		"notests/n.go": "package notests\nfunc N() int { return 1 }\n",
 		"splitpkg/s.go": `package splitpkg
 func F1() int { return 1 }
 func F2() int { return 2 }
@@ -1046,10 +1306,124 @@ func Example_six() {
 	if err != nil {
 		t.Fatalf("test-summary.py failed: %v\n%s", err, sumOut)
 	}
-	wantSummary := fmt.Sprintf("totals: 6 passed, 0 failed, 0 skipped across %d packages", len(compiled)+1)
+	wantSummary := fmt.Sprintf("totals: 6 passed, 0 failed, 0 skipped across %d packages", len(compiled)+2)
 	if !strings.Contains(string(sumOut), wantSummary) {
 		t.Fatalf("multi-part summary = \n%s\nwant %q", sumOut, wantSummary)
 	}
+}
+
+func TestListPackageTestsFromSourceMatchesGoTestList(t *testing.T) {
+	t.Run("valid package matches go test -list", func(t *testing.T) {
+		modDir := writeProbeModule(t, map[string]string{
+			"go.mod": "module example.com/discoverprobe\n\ngo 1.24\n",
+			"probe/p.go": `package probe
+func Value() int { return 1 }
+`,
+			"probe/p_test.go": `package probe
+
+import (
+	"fmt"
+	"testing"
+)
+
+type receiver struct{}
+
+func TestMain(m *testing.M) { m.Run() }
+func TestAlpha(t *testing.T) {}
+func Test_Underscore(t *testing.T) {}
+func Test(t *testing.T) {}
+func FuzzParse(f *testing.F) {}
+func ExampleValue() {
+	fmt.Println(Value())
+	// Output: 1
+}
+func Example_suffix() {
+	fmt.Println(Value())
+	// Output: 1
+}
+
+// Non-test functions that must be ignored.
+func (*receiver) TestMethod(t *testing.T) {}
+func helper(t *testing.T) {}
+`,
+			"probe/ext_test.go": `package probe_test
+import "testing"
+func TestExternal(t *testing.T) {}
+`,
+			"probe/matched_test.go": `//go:build darwin || linux || windows
+
+package probe
+import "testing"
+func TestBuildMatched(t *testing.T) {}
+`,
+			"probe/ignored_test.go": `//go:build ignore
+
+package probe
+import "testing"
+func TestIgnored(t *testing.T) {}
+`,
+		})
+		pkgDir := filepath.Join(modDir, "probe")
+		got := listPackageTestsFromSource(t, pkgDir)
+		slices.Sort(got)
+
+		want := []string{
+			"ExampleValue",
+			"Example_suffix",
+			"FuzzParse",
+			"Test",
+			"TestAlpha",
+			"TestBuildMatched",
+			"TestExternal",
+			"Test_Underscore",
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("listPackageTestsFromSource = %v, want %v", got, want)
+		}
+
+		// Cross-check against `go test -list .` on the tiny fixture package so any
+		// divergence from Go's own discovery rules fails immediately.
+		//nolint:gosec // G204: fixed go test -list on temp probe module
+		listCmd := exec.Command("go", "test", "-list", ".", "./probe")
+		listCmd.Dir = modDir
+		listCmd.Env = append(os.Environ(), "GOWORK=off")
+		listOut, err := listCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go test -list . ./probe: %v\n%s", err, listOut)
+		}
+		var fromGo []string
+		for _, line := range strings.Split(string(listOut), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "ok ") || strings.HasPrefix(line, "ok\t") || strings.HasPrefix(line, "?") {
+				continue
+			}
+			fromGo = append(fromGo, line)
+		}
+		slices.Sort(fromGo)
+		if !slices.Equal(got, fromGo) {
+			t.Fatalf("source discovery %v != go test -list %v", got, fromGo)
+		}
+	})
+
+	t.Run("non-matching names and signatures ignored by AST filter", func(t *testing.T) {
+		modDir := writeProbeModule(t, map[string]string{
+			"go.mod": "module example.com/sigprobe\n\ngo 1.24\n",
+			"probe/s_test.go": `package probe
+import "testing"
+func TestValid(t *testing.T) {}
+func Testlowercase(t *testing.T) {}
+func TestWrongParam(x int) {}
+func TestTwoParams(t *testing.T, extra int) {}
+func TestWithReturn(t *testing.T) int { return 0 }
+func ExampleWithParam(x int) {}
+`,
+		})
+		got := listPackageTestsFromSource(t, filepath.Join(modDir, "probe"))
+		want := []string{"TestValid"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("listPackageTestsFromSource = %v, want %v", got, want)
+		}
+	})
 }
 
 func isGoTestName(name, prefix string) bool {
@@ -1253,6 +1627,58 @@ func TestUnreached(t *testing.T) {}
 		}
 		if !strings.Contains(summary, "### Failed packages") || !strings.Contains(summary, "`example.com/pkgfail/exitmain`") {
 			t.Fatalf("step summary missing failed package:\n%s", summary)
+		}
+	})
+
+	runRawSummary := func(rawJSON string) (stdout, summary string, exitErr error) {
+		t.Helper()
+		summaryFile := filepath.Join(t.TempDir(), "step-summary.md")
+		//nolint:gosec // G204: invokes repo test-summary.py with controlled args
+		sumCmd := exec.Command("python3", summaryPath, "probe")
+		sumCmd.Stdin = strings.NewReader(rawJSON)
+		sumCmd.Env = append(envWithout(os.Environ(), "GITHUB_STEP_SUMMARY"), "GITHUB_STEP_SUMMARY="+summaryFile)
+		outBytes, err := sumCmd.CombinedOutput()
+		sumBytes, readErr := os.ReadFile(summaryFile)
+		if readErr != nil {
+			t.Fatalf("read step summary: %v (stdout:\n%s)", readErr, outBytes)
+		}
+		return string(outBytes), string(sumBytes), err
+	}
+
+	t.Run("orphan build-fail and leftover build-output", func(t *testing.T) {
+		raw := strings.Join([]string{
+			`{"Action":"build-output","ImportPath":"example.com/orphan/pkg","Output":"orphan.go:7:2: synthetic build error\n"}`,
+			`{"Action":"build-fail","ImportPath":"example.com/orphan/pkg"}`,
+		}, "\n") + "\n"
+		out, summary, err := runRawSummary(raw)
+		if err == nil {
+			t.Fatalf("test-summary.py exited 0 on orphan build-fail, want non-zero:\n%s", out)
+		}
+		if !strings.Contains(out, "orphan.go:7:2: synthetic build error") {
+			t.Fatalf("leftover build-output missing from stdout:\n%s", out)
+		}
+		if !strings.Contains(summary, "### Failed packages") || !strings.Contains(summary, "`example.com/orphan/pkg`") {
+			t.Fatalf("step summary missing orphan build-fail package:\n%s", summary)
+		}
+	})
+
+	t.Run("leftover build-output without package fail and empty-import build-fail", func(t *testing.T) {
+		raw := strings.Join([]string{
+			`{"Action":"build-output","ImportPath":"example.com/warn/pkg","Output":"warn.go:3:1: leftover compiler note\n"}`,
+			`{"Action":"pass","Package":"example.com/warn/pkg","Elapsed":0.1}`,
+		}, "\n") + "\n"
+		out, _, err := runRawSummary(raw)
+		if err != nil {
+			t.Fatalf("passing stream with build-output note failed unexpectedly: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "warn.go:3:1: leftover compiler note") {
+			t.Fatalf("unconsumed build-output was dropped at EOF:\n%s", out)
+		}
+
+		emptyFail := `{"Action":"build-fail","ImportPath":""}` + "\n"
+		out, _, err = runRawSummary(emptyFail)
+		if err == nil {
+			t.Fatalf("empty-ImportPath build-fail exited 0, want non-zero:\n%s", out)
 		}
 	})
 }
