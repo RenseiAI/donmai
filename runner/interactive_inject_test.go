@@ -840,6 +840,7 @@ func TestInteractive_AttemptCapDeadLettersAndUnblocksTheQueue(t *testing.T) {
 	if !strings.Contains(string(writes[0]), "starved behind it") {
 		t.Fatalf("the payload behind the stuck one never got a turn; wrote %q", writes[0])
 	}
+	d.pulser.waitAcked(t, "dlv-behind")
 	if got := d.pulser.acked(); len(got) != 1 || got[0] != "dlv-behind" {
 		t.Fatalf("acks = %v; want exactly the delivered payload", got)
 	}
