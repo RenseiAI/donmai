@@ -88,7 +88,13 @@ type Store struct {
 }
 
 // NewStore returns a store rooted at root. The directory is created lazily.
-func NewStore(root string) *Store { return &Store{root: root} }
+// A relative root is resolved once, so the saved copies keep an absolute path.
+func NewStore(root string) *Store {
+	if abs, err := filepath.Abs(root); root != "" && err == nil {
+		root = abs
+	}
+	return &Store{root: root}
+}
 
 // Root returns the store's root directory.
 func (s *Store) Root() string { return s.root }
@@ -784,8 +790,15 @@ func CaptureReadable(c Capture) bool {
 // conversationFiles lists the harness files that make up the conversation,
 // each with its path relative to the retained copy's root. The retained
 // copy mirrors the harness's own layout below the state location, so a
-// successor stages it back byte for byte.
+// successor stages it back byte for byte. A capture it cannot interpret, for
+// example one of a later version, is an error and not an empty conversation.
 func conversationFiles(c Capture) ([]stateFile, error) {
+	if c.StateKind != StateKindCodexHome && c.StateKind != StateKindClaudeConfig {
+		return nil, fmt.Errorf("conversation: unknown state kind %q", c.StateKind)
+	}
+	if !filepath.IsAbs(c.StatePath) {
+		return nil, fmt.Errorf("conversation: state path %q is not absolute", c.StatePath)
+	}
 	var out []stateFile
 	add := func(path string) error {
 		if forbiddenRetainedFiles[filepath.Base(path)] {
@@ -922,7 +935,8 @@ func (s *Store) RetainedReadable(id string) bool {
 }
 
 // PendingScratch protects all runs during recovery. At worker exit only
-// state inside the claim blocks removal. A failed read always blocks it.
+// state inside the claim blocks removal, or an open record that does not say
+// where its state is. A failed read always blocks it.
 func (s *Store) PendingScratch(id, dir string) bool {
 	if s == nil {
 		return false
@@ -958,11 +972,14 @@ func (s *Store) PendingScratch(id, dir string) bool {
 		if dir == "" {
 			return true
 		}
+		if !filepath.IsAbs(rec.StatePath) {
+			return true // nobody can tell where its files are
+		}
 		root, err := filepath.EvalSymlinks(dir)
 		if err != nil {
 			return true
 		}
-		if rec.ResolvedStatePath == root || within(root, rec.ResolvedStatePath) {
+		if rec.ResolvedStatePath == root || within(root, rec.ResolvedStatePath) || holdsPath(root, rec.ResolvedStatePath) {
 			return true
 		}
 		state, err := filepath.EvalSymlinks(rec.StatePath)
@@ -973,11 +990,39 @@ func (s *Store) PendingScratch(id, dir string) bool {
 			return true
 		}
 		rel, err := filepath.Rel(root, state)
-		if err != nil || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if err != nil || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) || holdsPath(root, state) {
 			return true
 		}
 	}
 	return false
+}
+
+// holdsPath reports whether path is the folder root or lies in it, by the
+// identity of the folders: a volume may ignore upper and lower case, and
+// resolving links keeps the spelling. A path that does not exist is in no
+// folder. One that cannot be read counts as held.
+func holdsPath(root, path string) bool {
+	if !filepath.IsAbs(path) {
+		return false
+	}
+	want, err := os.Stat(root)
+	if err != nil {
+		return true
+	}
+	for {
+		info, err := os.Stat(path)
+		if err != nil {
+			return !errors.Is(err, fs.ErrNotExist)
+		}
+		if os.SameFile(want, info) {
+			return true
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return false
+		}
+		path = parent
+	}
 }
 
 // Stage copies the predecessor's retained conversation into a directory

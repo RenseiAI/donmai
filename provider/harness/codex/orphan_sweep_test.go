@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -2035,5 +2036,51 @@ func TestHoldsOnlyPreSpawnEntries_FallbackBearerIsPreSpawn(t *testing.T) {
 	}
 	if holdsOnlyPreSpawnEntries(home) {
 		t.Fatal("codex-written state was treated as pre-spawn")
+	}
+}
+
+// TestIsProtectedHomeOtherSpelling protects a home under a name that differs from
+// the one the sweep finds.
+func TestIsProtectedHomeOtherSpelling(t *testing.T) {
+	root := t.TempDir()
+	home, loop := filepath.Join(root, codexHomePrefix+"a"), filepath.Join(t.TempDir(), codexHomePrefix+"b")
+	beside := filepath.Join(root, codexHomePrefix+"b")
+	for _, dir := range []string{home, beside} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(root, strings.ToUpper(codexHomePrefix+"a"))
+	for _, tc := range []struct {
+		name, protected, path string
+		want                  bool
+	}{
+		{"other spelling", other, home, true},
+		{"another home", other, beside, false},
+		{"unreadable, same name", loop, beside, true},
+		{"unreadable, another name", loop, home, false},
+		{"gone", filepath.Join(root, "gone"), home, false},
+		{"path inside the home", filepath.Join(home, "sessions"), home, true},
+		{"path inside another home", filepath.Join(home, "sessions"), beside, false},
+		{"entry that cannot be read", home, loop, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := os.Stat(other); err != nil && tc.protected == other {
+				t.Skip("this volume tells upper and lower case apart")
+			}
+			opts := SweepOptions{ProtectedHomes: map[string]struct{}{tc.protected: {}}}
+			opts.protected = readProtectedHomes(opts.ProtectedHomes)
+			if got := opts.isProtectedHome(tc.path); got != tc.want {
+				t.Errorf("protected %t, want %t", got, tc.want)
+			}
+			if opts.Root, opts.protected = root, nil; tc.want && filepath.Dir(tc.path) == root {
+				if report := SweepOrphans(context.Background(), opts); report.SkippedProtected != 1 {
+					t.Errorf("sweep: %+v, want one protected entry", report)
+				}
+			}
+		})
 	}
 }
