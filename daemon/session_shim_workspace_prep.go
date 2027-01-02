@@ -59,6 +59,7 @@ func shimDiscoveryAbandonReason(err error) string {
 type launchingShim struct {
 	processEpoch uint64
 	handle       SessionHandle
+	mode         string
 }
 
 type launchingSessionProjection struct {
@@ -107,6 +108,7 @@ func (d *Daemon) registerLaunchingShim(
 	d.shims.launching[id] = launchingShim{
 		processEpoch: processEpoch,
 		handle:       handle,
+		mode:         spec.Mode,
 	}
 	d.shims.mu.Unlock()
 }

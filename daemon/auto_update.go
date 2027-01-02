@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -91,6 +92,25 @@ type UpdaterOptions struct {
 	CDNBase string
 	// PlatformSuffix overrides the auto-detected suffix (test injection).
 	PlatformSuffix string
+	// TargetVersion optionally pins a specific release version to install
+	// (including a rollback to a version older than CurrentVersion). When set,
+	// CheckForUpdate requires the manifest to advertise this version.
+	TargetVersion string
+	// AllowRollback permits installing a manifest release older than
+	// CurrentVersion (as long as it differs from CurrentVersion and passes the
+	// headless session adoption guard).
+	AllowRollback bool
+	// LiveHeadlessSessions returns the session IDs of live headless sessions
+	// currently running on this host. When non-empty, updates or rollbacks to
+	// releases older than MinHeadlessSessionAdoptionVersion are refused unless
+	// RollbackOverride explicitly authorizes and names every live session.
+	LiveHeadlessSessions func() []string
+	// RollbackOverride carries the explicit override flag and named session IDs
+	// required to permit installing a release older than
+	// MinHeadlessSessionAdoptionVersion while live headless sessions exist.
+	RollbackOverride HeadlessRollbackOverride
+	// Logger receives structured override warnings. Defaults to slog.Default().
+	Logger *slog.Logger
 }
 
 // Updater runs the full update flow: check → fetch → verify → swap → restart.
@@ -158,8 +178,12 @@ func (u *Updater) BuildSignatureURL(binURL string) string {
 	return binURL + ".sigstore"
 }
 
-// CheckForUpdate fetches the version manifest and returns it iff a strictly
-// newer version is available. Returns (nil, nil) when up-to-date.
+// CheckForUpdate fetches the version manifest and returns it when an
+// actionable target release is available. By default only a strictly newer
+// version is returned; when AllowRollback or TargetVersion is set, an older
+// release differing from CurrentVersion is also returned so rollback flows can
+// proceed through signature verification and the headless-adoption guard.
+// Returns (nil, nil) when up-to-date.
 func (u *Updater) CheckForUpdate(ctx context.Context) (*VersionManifest, error) {
 	if strings.TrimSpace(u.opts.CDNBase) == "" {
 		// No CDN configured — auto-update is opt-in and disabled. The OSS
@@ -187,10 +211,32 @@ func (u *Updater) CheckForUpdate(ctx context.Context) (*VersionManifest, error) 
 	if m.Version == "" {
 		return nil, errors.New("malformed manifest: missing version")
 	}
+	if target := strings.TrimSpace(u.opts.TargetVersion); target != "" {
+		if !sameVersion(m.Version, target) {
+			return nil, fmt.Errorf("manifest version %q does not match requested target version %q", m.Version, target)
+		}
+		if sameVersion(m.Version, u.opts.CurrentVersion) {
+			return nil, nil
+		}
+		return &m, nil
+	}
+	if u.opts.AllowRollback {
+		if sameVersion(m.Version, u.opts.CurrentVersion) {
+			return nil, nil
+		}
+		return &m, nil
+	}
 	if !IsNewerVersion(m.Version, u.opts.CurrentVersion) {
 		return nil, nil
 	}
 	return &m, nil
+}
+
+func (u *Updater) liveHeadlessSessions() []string {
+	if u.opts.LiveHeadlessSessions == nil {
+		return nil
+	}
+	return u.opts.LiveHeadlessSessions()
 }
 
 // RunUpdate executes the complete update flow. When successful and SkipExit
@@ -198,12 +244,20 @@ func (u *Updater) CheckForUpdate(ctx context.Context) (*VersionManifest, error) 
 //
 //nolint:gocyclo // The flow is intentionally linear and each step is a guard.
 func (u *Updater) RunUpdate(ctx context.Context) (*UpdateResult, error) {
+	if target := strings.TrimSpace(u.opts.TargetVersion); target != "" {
+		if err := checkHeadlessRollbackGuard(target, u.liveHeadlessSessions(), u.opts.RollbackOverride, u.opts.Logger, false); err != nil {
+			return &UpdateResult{Updated: false, Version: u.opts.CurrentVersion, Reason: "rollback-guard-refused: " + err.Error()}, err
+		}
+	}
 	manifest, err := u.CheckForUpdate(ctx)
 	if err != nil {
 		return &UpdateResult{Updated: false, Version: u.opts.CurrentVersion, Reason: "version-check-failed: " + err.Error()}, err
 	}
 	if manifest == nil {
 		return &UpdateResult{Updated: false, Version: u.opts.CurrentVersion, Reason: "already-up-to-date"}, nil
+	}
+	if err := checkHeadlessRollbackGuard(manifest.Version, u.liveHeadlessSessions(), u.opts.RollbackOverride, u.opts.Logger, true); err != nil {
+		return &UpdateResult{Updated: false, Version: u.opts.CurrentVersion, Reason: "rollback-guard-refused: " + err.Error()}, err
 	}
 
 	binURL := u.BuildBinaryURL(u.opts.Config.Channel, manifest.Version)
@@ -250,6 +304,12 @@ func (u *Updater) RunUpdate(ctx context.Context) (*UpdateResult, error) {
 	// the binary and then reports a refusal.
 	if err := ctx.Err(); err != nil {
 		return &UpdateResult{Updated: false, Version: u.opts.CurrentVersion, Reason: "update-cancelled: " + err.Error()}, err
+	}
+	// Re-check the headless adoption guard right before the irreversible binary
+	// swap so a live headless session that started while the binary downloaded
+	// cannot be stranded. Override logging already ran at pre-download admission.
+	if err := checkHeadlessRollbackGuard(manifest.Version, u.liveHeadlessSessions(), u.opts.RollbackOverride, u.opts.Logger, false); err != nil {
+		return &UpdateResult{Updated: false, Version: u.opts.CurrentVersion, Reason: "rollback-guard-refused: " + err.Error()}, err
 	}
 
 	if u.opts.CurrentBinaryPath == "" {

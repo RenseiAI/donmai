@@ -475,12 +475,20 @@ func (d *Daemon) autoUpdateDeferral() *afclient.DaemonAutoUpdateDeferral {
 // bound plus the attempt deadline), so no waiter goroutine is needed.
 func (d *Daemon) checkAutoUpdateRelease(ctx context.Context, autoCfg AutoUpdateConfig) (*VersionManifest, error) {
 	u := NewUpdater(UpdaterOptions{
-		CurrentVersion: d.EffectiveVersion(),
-		Config:         autoCfg,
-		CDNBase:        effectiveUpdateCDNBase(autoCfg),
-		SkipExit:       true,
+		CurrentVersion:       d.EffectiveVersion(),
+		Config:               autoCfg,
+		CDNBase:              effectiveUpdateCDNBase(autoCfg),
+		SkipExit:             true,
+		LiveHeadlessSessions: d.LiveHeadlessSessions,
 	})
-	return u.CheckForUpdate(ctx)
+	manifest, err := u.CheckForUpdate(ctx)
+	if err != nil || manifest == nil {
+		return manifest, err
+	}
+	if guardErr := checkHeadlessRollbackGuard(manifest.Version, d.LiveHeadlessSessions(), HeadlessRollbackOverride{}, nil, false); guardErr != nil {
+		return nil, guardErr
+	}
+	return manifest, nil
 }
 
 // validateAutoUpdateRestartHandoff revalidates the retained restart
