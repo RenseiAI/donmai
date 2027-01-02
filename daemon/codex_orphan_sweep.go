@@ -84,18 +84,21 @@ func (d *Daemon) sweepCodexOrphans(ctx context.Context) providercodex.SweepRepor
 				openRuns++
 			}
 			// A kind this version does not know may be a Codex home too. Its
-			// path is protected as written if it cannot be resolved: one odd
-			// record does not stop the sweep.
+			// path is protected as written if it cannot be resolved, and so is
+			// the saved path of a record without its own: one odd record does
+			// not stop the sweep.
 			home := rec.StatePath
 			if !filepath.IsAbs(home) {
 				home = rec.ResolvedStatePath
+			}
+			if !known || !filepath.IsAbs(rec.StatePath) {
 				for _, file := range rec.CredentialFiles {
 					if filepath.IsAbs(file) {
 						protected[filepath.Dir(file)] = struct{}{}
 					}
 				}
 			}
-			if filepath.IsAbs(home) && !protectCodexHome(protected, home, rec.ResolvedStatePath) && known {
+			if filepath.IsAbs(home) && !protectCodexHome(protected, home, rec.ResolvedStatePath) && known && filepath.IsAbs(rec.StatePath) {
 				ok = false
 				cause = "home_unresolved"
 			}

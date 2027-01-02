@@ -100,28 +100,47 @@ func TestOddRecordKeepsItsFiles(t *testing.T) {
 	}
 }
 
-// TestUnresolvedOddPathDoesNotStopTheSweep has a record of an unknown kind whose
-// path cannot be resolved, and one that has only the path resolved earlier.
-func TestUnresolvedOddPathDoesNotStopTheSweep(t *testing.T) {
-	d, _, _ := recoveryDaemon(t)
+// TestUnresolvedPathInTheSweep has records whose path cannot be resolved. Only a
+// Codex home that a good record names stops the sweep. Otherwise it runs, and what
+// the record names is protected as written, also the folder of a login file.
+func TestUnresolvedPathInTheSweep(t *testing.T) {
 	loop := filepath.Join(t.TempDir(), "loop")
 	requireScratchOK(t, os.Symlink(loop, loop))
-	resolved := filepath.Join(t.TempDir(), "resolved")
-	for id, paths := range map[string][2]string{"odd": {loop, ""}, "damaged": {"", resolved}} {
-		raw, err := json.Marshal(map[string]any{"sessionId": id, "harness": "later", "conversationId": "thread", "stateKind": "later-kind", "statePath": paths[0], "resolvedStatePath": paths[1]})
-		requireScratchOK(t, err)
-		mustWrite(t, filepath.Join(d.conversationStore().Root(), id, "record.json"), raw, 0o600)
-	}
-	protected := false
-	d.opts.CodexOrphanSweeper = func(_ context.Context, opts providercodex.SweepOptions) providercodex.SweepReport {
-		_, first := opts.ProtectedHomes[loop]
-		_, second := opts.ProtectedHomes[resolved]
-		protected = first && second
-		return providercodex.SweepReport{}
-	}
-	d.sweepCodexOrphans(t.Context())
-	if !protected {
-		t.Error("the sweep did not run, or a path is not protected")
+	gone, login := filepath.Join(t.TempDir(), "gone"), filepath.Join(t.TempDir(), "login")
+	for _, tc := range []struct {
+		name, kind, path, resolved string
+		protects                   []string // nil: no sweep
+	}{
+		{"unknown kind", "later-kind", loop, "", []string{loop, login}},
+		{"unknown kind, good path", "later-kind", gone, gone, []string{gone, login}},
+		{"unknown kind, saved path only", "later-kind", "", gone, []string{gone, login}},
+		{"codex home", conversation.StateKindCodexHome, loop, "", nil},
+		{"codex home, saved path only", conversation.StateKindCodexHome, "", loop, []string{loop, login}},
+		{"codex home, relative path", conversation.StateKindCodexHome, "home", loop, []string{loop, login}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _, _ := recoveryDaemon(t)
+			raw, err := json.Marshal(map[string]any{
+				"sessionId": "odd", "harness": "later", "conversationId": "thread", "stateKind": tc.kind,
+				"statePath": tc.path, "resolvedStatePath": tc.resolved, "credentialFiles": []string{filepath.Join(login, "auth.json")},
+			})
+			requireScratchOK(t, err)
+			mustWrite(t, filepath.Join(d.conversationStore().Root(), "odd", "record.json"), raw, 0o600)
+			var swept map[string]struct{}
+			d.opts.CodexOrphanSweeper = func(_ context.Context, opts providercodex.SweepOptions) providercodex.SweepReport {
+				swept = opts.ProtectedHomes
+				return providercodex.SweepReport{}
+			}
+			d.sweepCodexOrphans(t.Context())
+			if (swept != nil) != (tc.protects != nil) {
+				t.Fatalf("swept %t, want %t", swept != nil, tc.protects != nil)
+			}
+			for _, path := range tc.protects {
+				if _, ok := swept[path]; !ok {
+					t.Errorf("%s is not protected", path)
+				}
+			}
+		})
 	}
 }
 
