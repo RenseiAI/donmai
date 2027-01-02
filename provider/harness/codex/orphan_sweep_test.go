@@ -2053,6 +2053,15 @@ func TestIsProtectedHomeOtherSpelling(t *testing.T) {
 	if err := os.Symlink(loop, loop); err != nil {
 		t.Fatal(err)
 	}
+	// The sweep may come through a link, while the protected path is resolved.
+	linked, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(linked, link); err != nil {
+		t.Fatal(err)
+	}
 	other := filepath.Join(root, strings.ToUpper(codexHomePrefix+"a"))
 	for _, tc := range []struct {
 		name, protected, path string
@@ -2064,6 +2073,8 @@ func TestIsProtectedHomeOtherSpelling(t *testing.T) {
 		{"unreadable, another name", loop, home, false},
 		{"gone", filepath.Join(root, "gone"), home, false},
 		{"path inside the home", filepath.Join(home, "sessions"), home, true},
+		{"path inside the home, behind a link", filepath.Join(linked, codexHomePrefix+"a", "sessions"), filepath.Join(link, codexHomePrefix+"a"), true},
+		{"path inside the home, link kept", filepath.Join(link, codexHomePrefix+"a", "sessions"), filepath.Join(link, codexHomePrefix+"a"), true},
 		{"path inside another home", filepath.Join(home, "sessions"), beside, false},
 		{"entry that cannot be read", home, loop, true},
 	} {

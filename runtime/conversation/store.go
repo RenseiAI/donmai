@@ -793,7 +793,7 @@ func CaptureReadable(c Capture) bool {
 // successor stages it back byte for byte. A capture it cannot interpret, for
 // example one of a later version, is an error and not an empty conversation.
 func conversationFiles(c Capture) ([]stateFile, error) {
-	if c.StateKind != StateKindCodexHome && c.StateKind != StateKindClaudeConfig {
+	if !knownStateKind(c.StateKind) {
 		return nil, fmt.Errorf("conversation: unknown state kind %q", c.StateKind)
 	}
 	if !filepath.IsAbs(c.StatePath) {
@@ -936,7 +936,8 @@ func (s *Store) RetainedReadable(id string) bool {
 
 // PendingScratch protects all runs during recovery. At worker exit only
 // state inside the claim blocks removal, or an open record that does not say
-// where its state is. A failed read always blocks it.
+// where its state is or has a kind this version does not know. A failed read
+// always blocks it.
 func (s *Store) PendingScratch(id, dir string) bool {
 	if s == nil {
 		return false
@@ -972,7 +973,7 @@ func (s *Store) PendingScratch(id, dir string) bool {
 		if dir == "" {
 			return true
 		}
-		if !filepath.IsAbs(rec.StatePath) {
+		if !filepath.IsAbs(rec.StatePath) || !knownStateKind(rec.StateKind) {
 			return true // nobody can tell where its files are
 		}
 		root, err := filepath.EvalSymlinks(dir)
@@ -995,6 +996,10 @@ func (s *Store) PendingScratch(id, dir string) bool {
 		}
 	}
 	return false
+}
+
+func knownStateKind(kind string) bool {
+	return kind == StateKindCodexHome || kind == StateKindClaudeConfig
 }
 
 // holdsPath reports whether path is the folder root or lies in it, by the

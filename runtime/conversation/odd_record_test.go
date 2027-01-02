@@ -28,8 +28,12 @@ func TestOddCaptureStaysOpen(t *testing.T) {
 			if rec, _, err := s.Finalize("s", EndStatusEnded, "", time.Now(), time.Hour); err == nil || rec.Ended() {
 				t.Errorf("ended %t, %v, want an open record and an error", rec.Ended(), err)
 			}
-			if !filepath.IsAbs(c.StatePath) && !s.PendingScratch("s", scratch) {
-				t.Error("the folder is free to delete")
+			// The folder is kept whatever the record names: here its home is in
+			// it, in the next check it is not.
+			for _, dir := range []string{scratch, t.TempDir()} {
+				if !s.PendingScratch("s", dir) {
+					t.Errorf("the folder %s is free to delete", dir)
+				}
 			}
 		})
 	}
@@ -83,6 +87,7 @@ func TestPendingScratchOtherSpelling(t *testing.T) {
 		{"home behind a link that moved", moved, filepath.Join(other, "home"), true},
 		{"home elsewhere", moved, moved, false},
 		{"home that cannot be read", moved, loop, true},
+		{"home elsewhere, saved path gone", moved, filepath.Join(moved, "gone"), false},
 		{"home that is gone", filepath.Join(other, "gone"), "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
